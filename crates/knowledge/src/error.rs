@@ -38,4 +38,12 @@ pub enum KnowledgeError {
     /// A storage statement failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+
+    /// Text extraction from an uploaded file failed.
+    #[error("document extraction failed: {0}")]
+    Extraction(String),
+
+    /// Object storage was unavailable or returned an error.
+    #[error("object storage failed: {0}")]
+    ObjectStore(String),
 }

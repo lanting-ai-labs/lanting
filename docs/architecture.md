@@ -69,11 +69,11 @@ flowchart LR
 | `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`），M2 扩到 12 个（新增 `ReadKnowledge`、`WriteKnowledge`），M3 扩到 14 个（新增 `ReadComputer`、`WriteComputer`：viewer 只读，member 及以上可写）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测（含 4×14 矩阵） |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库、多步工具循环（最多 8 步 / 16 次调用）、`waiting_approval` 持久化等待、取消检查、消息折叠与用量落库；配额 `LANTING_QUOTA_MAX_RUNS_PER_DAY`；`RunStorage` + `PgRunStorage` | 已实现：工具循环、审批等待、预算超限、取消与用量；带内存存储测试 |
-| `lanting-knowledge` | lib | 知识库：结构感知分块 `chunk_text`（Markdown 标题 / 空行 / 代码块边界 + 重叠窗口，纯函数）、`embed_chunks` 批量嵌入（复用 `lanting_provider::ModelProvider::embed`）、混合检索 `hybrid_search`（pgvector 余弦 + `tsv` 全文，RRF `k=60` 融合）、摄取流水线 `ingest_document`（分块 → 嵌入 → 写 `chunks` → 置 `ready`，失败置 `failed` 并记 `error`）；`LANTING_EMBEDDING_DIM` 必须与迁移里的 `vector(1536)` 一致，不一致时启动告警 | 已实现，带单测 + 静态 SQL 断言 |
+| `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
 | `lanting-tools` | lib | 工具规范与审批策略：`ToolRegistry`、`computer_exec`、`computer_fs`；工具调用以 `Auto` / `Ask` / `Deny` 策略执行，`Ask` 持久化到 `tool_approvals` 并等待用户决定 | 已实现，带工具注册与审批策略测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait（`DockerRuntime` 用 `bollard` 起容器：非 root、只读 rootfs、`--network none`、cgroup 限额；`MemoryRuntime` 是测试假实现，记录调用）、`ComputerStore` trait（`PgComputerStore` 每次调用走 `Store::begin_tenant`）、`ComputerManager`（`create/list/get/delete/suspend/mark_idle/reap_expired`，状态机 `provisioning → ready → idle → suspended → destroyed`，每 space 配额 `LANTING_MAX_COMPUTERS_PER_SPACE` 默认 2，删除保留卷且幂等，租约 `expires_at` 与空闲回收） | 已实现，带单测（用 `MemoryRuntime`，不依赖 Docker） |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：36 条路由（见 §5）、auth 提取器 + authz 检查、每用户限流、SSE 重放 + tail、CORS、run 配额、BYOK、知识库、云电脑代理与工具审批接口 | 已实现：36 条路由 + SSE + 配额 + BYOK + 知识库 + 云电脑 + 审批 |
+| `lanting-gateway` | lib | NSH 网关：38 条路由（见 §5）、auth 提取器 + authz 检查、每用户限流、SSE 重放 + tail、CORS、run 配额、BYOK、知识库直传/引用、云电脑代理与工具审批接口 | 已实现：38 条路由 + SSE + 配额 + BYOK + 知识库 + 云电脑 + 审批 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
@@ -88,6 +88,7 @@ flowchart LR
 | `0003_knowledge.sql` | `CREATE EXTENSION IF NOT EXISTS vector`，`collections`（同一 space 内 `name` 唯一）、`documents`（`status` ∈ `pending` / `indexing` / `ready` / `failed`，`error` 记失败原因，`content` 存待摄取的纯文本）、`chunks`（`chunk_index` 唯一、`embedding vector(1536)` 可空、`tsv` 生成列 `to_tsvector('english', content)`）；索引 `chunks_embedding_hnsw_idx`（HNSW，`vector_cosine_ops`）、`chunks_tsv_gin_idx`（GIN）、`documents_tenant_space_status_idx`；三张表 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 与 `0002` 相同的策略谓词 |
 | `0004_computers.sql` | `computers`（`id` / `tenant_id` / `space_id` / `owner_user_id` / `name` / `image` / `state` ∈ `provisioning` / `ready` / `idle` / `suspended` / `destroyed` / `cpu_limit` / `memory_mb` / `volume_key` / `expires_at` / `created_at` / `updated_at`）；索引 `computers_tenant_space_state_idx`（`tenant_id, space_id, state`）与 `computers_tenant_owner_idx`（`tenant_id, owner_user_id`）；`ENABLE` + `FORCE ROW LEVEL SECURITY` + 与 `0002` 相同的策略谓词 |
 | `0005_tool_approvals.sql` | `tool_approvals`（`run_id`、`tool_call_id`、`tool_name`、`args`、`status`、`decided_by`）；同租户 `(tenant_id, run_id, tool_call_id)` 唯一；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
+| `0006_document_objects.sql` | `documents.object_key` 与 `(tenant_id, object_key)` 唯一索引，用于 S3 直传对象登记 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -378,8 +379,10 @@ sequenceDiagram
 | `DELETE` | `/collections/{id}` | — | 204（文档保留，只解除归档） | `WriteKnowledge` |
 | `GET` | `/documents` | `?collection_id=` | `Document[]` = `{id, collection_id, name, mime, byte_size, status, error, created_at}` | `ReadKnowledge` |
 | `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
+| `POST` | `/documents/uploads` | `{name, mime, byte_size?}` | `{object_key, upload_url, expires_in}` | `WriteKnowledge` |
 | `DELETE` | `/documents/{id}` | — | 204（连带删 `chunks`） | `WriteKnowledge` |
 | `GET` | `/knowledge/search` | `?q=&collection_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
+| `GET` | `/chunks/{id}` | — | `Citation` = `{chunk_id, document_id, document_name, content, page, char_offset}` | `ReadKnowledge` |
 | `GET` | `/computers` | — | `Computer[]` = `{id, name, state, image, cpu_limit, memory_mb, expires_at, created_at}` | `ReadComputer` |
 | `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?}` | `Computer`（201）／`409 computer_quota_exceeded` | `WriteComputer` |
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
@@ -432,7 +435,8 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
-`0004_computers.sql`、`0005_tool_approvals.sql`，建表 + 索引 + RLS 策略；`0003` 还会
+`0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`，
+建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后
 才不是空操作）。迁移目录是整目录挂载，新增迁移不需要改 compose。服务端与 worker

@@ -21,12 +21,13 @@ use lanting_computer::{
     ComputerError, ComputerManager, ComputerState, CreateComputer, DockerRuntime, PgComputerStore,
     max_computers_per_space_from_env,
 };
+use lanting_knowledge::S3Store;
 use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, ComputerRow, DocumentId,
-    DocumentStatus, EventRow, Store, StoreError, approvals, collections, credentials, documents,
-    events, messages, projects, runs, sessions, usage,
+    ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow,
+    DocumentId, DocumentStatus, EventRow, Store, StoreError, approvals, collections, credentials,
+    documents, events, messages, projects, runs, sessions, usage,
 };
 use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
@@ -249,6 +250,8 @@ pub struct DocumentView {
     pub mime: String,
     /// Size of the content in bytes.
     pub byte_size: i64,
+    /// Object-storage key for direct uploads.
+    pub object_key: Option<String>,
     /// Ingestion state (`pending`, `indexing`, `ready` or `failed`).
     pub status: DocumentStatus,
     /// Why ingestion failed, when it did.
@@ -276,6 +279,23 @@ pub struct SearchHitView {
     pub score: f64,
 }
 
+/// A source citation returned when opening a knowledge hit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CitationView {
+    /// Chunk identifier.
+    pub chunk_id: ChunkId,
+    /// Document identifier.
+    pub document_id: DocumentId,
+    /// Document name.
+    pub document_name: String,
+    /// Chunk text.
+    pub content: String,
+    /// Page number, when known.
+    pub page: Option<i32>,
+    /// Character offset in the source.
+    pub char_offset: i32,
+}
+
 /// Fields of `POST /documents`.
 #[derive(Clone, Debug)]
 pub struct NewDocumentInput {
@@ -287,6 +307,10 @@ pub struct NewDocumentInput {
     pub mime: String,
     /// Extracted plain text; the worker chunks and embeds it.
     pub content: String,
+    /// Direct-upload object key.
+    pub object_key: Option<String>,
+    /// Declared object size for direct uploads.
+    pub byte_size: Option<i64>,
 }
 
 /// A knowledge search request (`GET /knowledge/search`).
@@ -553,6 +577,13 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         request: KnowledgeSearchRequest,
     ) -> Result<Vec<SearchHitView>, StoreError>;
+
+    /// Loads the source citation for one chunk.
+    async fn get_citation(
+        &self,
+        tenant_id: TenantId,
+        chunk_id: ChunkId,
+    ) -> Result<CitationView, StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -749,6 +780,7 @@ fn document_view(row: lanting_store::DocumentRow) -> DocumentView {
         name: row.name,
         mime: row.mime,
         byte_size: row.byte_size,
+        object_key: row.object_key,
         status: row.status,
         error: row.error,
         created_at: row.created_at,
@@ -764,6 +796,17 @@ fn search_hit_view(hit: lanting_knowledge::SearchHit) -> SearchHitView {
         page: hit.page,
         char_offset: hit.char_offset,
         score: hit.score,
+    }
+}
+
+fn citation_view(row: CitationRow) -> CitationView {
+    CitationView {
+        chunk_id: row.chunk_id,
+        document_id: row.document_id,
+        document_name: row.document_name,
+        content: row.content,
+        page: row.page,
+        char_offset: row.char_offset,
     }
 }
 
@@ -1182,6 +1225,8 @@ impl Backend for PgBackend {
                 name: &new.name,
                 mime: &new.mime,
                 content: &new.content,
+                object_key: new.object_key.as_deref(),
+                byte_size: new.byte_size.unwrap_or(0),
             },
         )
         .await?;
@@ -1309,6 +1354,17 @@ impl Backend for PgBackend {
 
         Ok(hits.into_iter().map(search_hit_view).collect())
     }
+
+    async fn get_citation(
+        &self,
+        tenant_id: TenantId,
+        chunk_id: ChunkId,
+    ) -> Result<CitationView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = lanting_store::chunks::citation(&mut tx, chunk_id).await?;
+        tx.commit().await?;
+        Ok(citation_view(row))
+    }
 }
 
 /// Everything the HTTP handlers need.
@@ -1330,6 +1386,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     /// Command and filesystem operations on remote computers.
     pub computer_ops: Arc<dyn ComputerOps>,
+    /// Optional S3-compatible object store for direct uploads.
+    pub object_store: Option<S3Store>,
 }
 
 impl AppState {
@@ -1349,6 +1407,7 @@ impl AppState {
             terminal: Arc::new(WsTerminalConnector::from_env()),
             rate_limiter: RateLimiter::from_env(),
             computer_ops: Arc::new(HttpComputerOps::from_env()),
+            object_store: S3Store::from_env(),
         }
     }
 
@@ -1373,6 +1432,12 @@ impl AppState {
     /// Replaces the remote-computer operations client.
     pub fn with_computer_ops(mut self, computer_ops: Arc<dyn ComputerOps>) -> Self {
         self.computer_ops = computer_ops;
+        self
+    }
+
+    /// Replaces the S3-compatible object store.
+    pub fn with_object_store(mut self, object_store: Option<S3Store>) -> Self {
+        self.object_store = object_store;
         self
     }
 }

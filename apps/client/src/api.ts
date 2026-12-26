@@ -92,6 +92,7 @@ export interface Document {
   name: string;
   mime: string;
   byte_size: number;
+  object_key?: string | null;
   status: DocumentStatus;
   error?: string | null;
   created_at?: string;
@@ -105,6 +106,15 @@ export interface SearchHit {
   page?: number | null;
   char_offset: number;
   score: number;
+}
+
+export interface Citation {
+  chunk_id: string;
+  document_id: string;
+  document_name: string;
+  content: string;
+  page?: number | null;
+  char_offset: number;
 }
 
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
@@ -230,9 +240,18 @@ export interface CreateDocumentInput {
   /** Collection the document is filed into; omitted leaves it unfiled. */
   collection_id?: string | null;
   name: string;
-  /** One of `text/plain`, `text/markdown` or `text/html`. */
+  /** Supported text or office MIME type. */
   mime: string;
-  content: string;
+  content?: string;
+  /** Presigned-upload object key; mutually exclusive with inline content. */
+  object_key?: string;
+  byte_size?: number;
+}
+
+export interface DocumentUpload {
+  object_key: string;
+  upload_url: string;
+  expires_in: number;
 }
 
 export interface SearchKnowledgeOptions extends ApiOptions {
@@ -860,8 +879,27 @@ export function createDocument(
     name: input.name,
     mime: input.mime,
     content: input.content,
+    object_key: input.object_key,
+    byte_size: input.byte_size,
   });
   return request<Document>("POST", "/documents", body, options);
+}
+
+/** Create a presigned S3 PUT URL for a direct document upload. */
+export function createDocumentUpload(
+  input: { name: string; mime: string; byte_size?: number },
+  options: ApiOptions = {},
+): Promise<DocumentUpload> {
+  return request<DocumentUpload>(
+    "POST",
+    "/documents/uploads",
+    definedFields({
+      name: input.name,
+      mime: input.mime,
+      byte_size: input.byte_size,
+    }),
+    options,
+  );
 }
 
 /** Delete a document and its chunks (`DELETE /documents/{id}`). */
@@ -892,4 +930,14 @@ export async function searchKnowledge(
   );
   if (Array.isArray(data)) return data;
   return data?.hits ?? [];
+}
+
+/** Open the source citation for one knowledge chunk. */
+export function getCitation(chunkId: string, options: ApiOptions = {}): Promise<Citation> {
+  return request<Citation>(
+    "GET",
+    `/chunks/${encodeURIComponent(chunkId)}`,
+    undefined,
+    options,
+  );
 }

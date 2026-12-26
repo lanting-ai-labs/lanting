@@ -85,8 +85,8 @@ pub mod usage;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CollectionId, CollectionRow, ComputerId,
-    ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
+    ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId, CollectionRow,
+    ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
     DocumentWithContent, EventRow, MessageRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow,
     SpaceRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
 };

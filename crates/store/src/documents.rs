@@ -24,7 +24,7 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 ///
 /// `content` is deliberately absent: see the module docs.
 const DOCUMENT_COLUMNS: &str = "id, tenant_id, space_id, collection_id, name, mime, byte_size, \
-                                status, error, created_at, updated_at";
+                                object_key, status, error, created_at, updated_at";
 
 /// Fields required to store an uploaded document.
 #[derive(Clone, Debug)]
@@ -39,6 +39,10 @@ pub struct NewDocument<'a> {
     pub mime: &'a str,
     /// Extracted plain text; its byte length becomes `byte_size`.
     pub content: &'a str,
+    /// Object-storage key when the file was uploaded directly to S3.
+    pub object_key: Option<&'a str>,
+    /// Declared object size; ignored for inline content.
+    pub byte_size: i64,
 }
 
 /// Stores a document in `pending` state and returns its metadata row.
@@ -55,8 +59,8 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewDocument<'_>) -> Result<Docum
 
     let row = sqlx::query_as::<_, DocumentRow>(&format!(
         "INSERT INTO documents
-             (id, tenant_id, space_id, collection_id, name, mime, byte_size, content, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
+             (id, tenant_id, space_id, collection_id, name, mime, byte_size, content, object_key, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending')
          RETURNING {DOCUMENT_COLUMNS}"
     ))
     .bind(id.into_inner())
@@ -65,8 +69,13 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewDocument<'_>) -> Result<Docum
     .bind(new.collection_id.map(CollectionId::into_inner))
     .bind(new.name)
     .bind(new.mime)
-    .bind(new.content.len() as i64)
+    .bind(if new.object_key.is_some() {
+        new.byte_size.max(0)
+    } else {
+        new.content.len() as i64
+    })
     .bind(new.content)
+    .bind(new.object_key)
     .fetch_one(tx.conn())
     .await?;
 

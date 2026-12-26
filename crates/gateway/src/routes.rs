@@ -31,8 +31,10 @@
 //! | `DELETE` | `/collections/{id}` | — | `204` |
 //! | `GET` | `/documents?collection_id=` | — | `Document[]` |
 //! | `POST` | `/documents` | `{ "collection_id"?, "name", "mime", "content" }` | `Document` |
+//! | `POST` | `/documents/uploads` | `{ "name", "mime", "byte_size"? }` | presigned upload |
 //! | `DELETE` | `/documents/{id}` | — | `204` |
 //! | `GET` | `/knowledge/search?q=&collection_id=&top_k=` | — | `SearchHit[]` |
+//! | `GET` | `/chunks/{id}` | — | `Citation` |
 //! | `GET` | `/computers` | — | `Computer[]` |
 //! | `POST` | `/computers` | `{ "name"?, "image"?, "cpu_limit"?, "memory_mb"? }` | `Computer` |
 //! | `GET` | `/computers/{id}` | — | `Computer` |
@@ -66,7 +68,7 @@ use lanting_computer::{
     DEFAULT_NAME,
 };
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
-use lanting_knowledge::{DEFAULT_TOP_K, MAX_TOP_K};
+use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId};
 use lanting_types::{ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer};
@@ -75,9 +77,9 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AppState, ApprovalView, CollectionView, ComputerView, CredentialView, DocumentView,
-    KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, ProjectPatch, ProjectView, RunView,
-    SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
+    AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
+    DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, ProjectPatch,
+    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -869,7 +871,14 @@ pub struct CreateDocumentRequest {
     /// MIME type of `content`; only plain text flavours are accepted in M2.
     pub mime: String,
     /// Extracted plain text of the document.
+    #[serde(default)]
     pub content: String,
+    /// Object key returned by `POST /documents/uploads`.
+    #[serde(default)]
+    pub object_key: Option<String>,
+    /// Declared object size for a direct upload.
+    #[serde(default)]
+    pub byte_size: Option<i64>,
 }
 
 /// The MIME types `POST /documents` accepts in M2.
@@ -877,6 +886,86 @@ pub struct CreateDocumentRequest {
 /// Binary formats (PDF, DOCX, ...) need an extraction step that M2 does not
 /// have yet; the client is expected to send already extracted text.
 pub const SUPPORTED_MIMES: [&str; 3] = ["text/plain", "text/markdown", "text/html"];
+/// MIME types accepted by direct S3 uploads.
+pub const UPLOAD_MIMES: [&str; 7] = [
+    "text/plain",
+    "text/markdown",
+    "text/html",
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+];
+
+/// Request body of `POST /documents/uploads`.
+#[derive(Debug, Deserialize)]
+pub struct CreateDocumentUploadRequest {
+    /// Human readable document name.
+    pub name: String,
+    /// MIME type of the file to upload.
+    pub mime: String,
+    /// Declared byte size.
+    #[serde(default)]
+    pub byte_size: Option<i64>,
+}
+
+/// Presigned direct-upload response.
+#[derive(Debug, serde::Serialize)]
+pub struct DocumentUploadView {
+    /// Object key to pass to `POST /documents`.
+    pub object_key: String,
+    /// Presigned PUT URL.
+    pub upload_url: String,
+    /// URL lifetime in seconds.
+    pub expires_in: u64,
+}
+
+/// `POST /documents/uploads` — creates a presigned S3 PUT URL.
+pub async fn create_document_upload(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateDocumentUploadRequest>,
+) -> Result<(StatusCode, Json<DocumentUploadView>), ApiError> {
+    authorize(&state, principal, Action::WriteKnowledge)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_name",
+            "document name must not be empty",
+        ));
+    }
+    let mime = normalize_mime(&body.mime);
+    if !UPLOAD_MIMES.contains(&mime.as_str()) {
+        return Err(ApiError::bad_request(
+            "unsupported_mime",
+            format!("mime type must be one of {}", UPLOAD_MIMES.join(", ")),
+        ));
+    }
+    let Some(store) = &state.object_store else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "s3_disabled",
+            "LANTING_S3_ENDPOINT, LANTING_S3_ACCESS_KEY and LANTING_S3_SECRET_KEY are required",
+        ));
+    };
+    let object_key = format!(
+        "{}/{}/{}",
+        principal.tenant_id,
+        principal.space_id,
+        Uuid::new_v4()
+    );
+    let upload_url = store
+        .presign_put(&object_key, DEFAULT_PRESIGN_TTL)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(DocumentUploadView {
+            object_key,
+            upload_url,
+            expires_in: DEFAULT_PRESIGN_TTL.as_secs(),
+        }),
+    ))
+}
 
 /// Largest `content` `POST /documents` accepts, in bytes (1 MiB).
 ///
@@ -919,25 +1008,40 @@ pub async fn create_document(
     }
 
     let mime = normalize_mime(&body.mime);
-    if !SUPPORTED_MIMES.contains(&mime.as_str()) {
+    let supported = if body.object_key.is_some() {
+        &UPLOAD_MIMES[..]
+    } else {
+        &SUPPORTED_MIMES[..]
+    };
+    if !supported.contains(&mime.as_str()) {
         return Err(ApiError::bad_request(
             "unsupported_mime",
-            format!("mime type must be one of {}", SUPPORTED_MIMES.join(", ")),
+            format!("mime type must be one of {}", supported.join(", ")),
         ));
     }
 
-    if body.content.trim().is_empty() {
+    if body.object_key.is_none() && body.content.trim().is_empty() {
         return Err(ApiError::bad_request(
             "empty_content",
             "document content must not be empty",
         ));
     }
 
-    if body.content.len() > MAX_CONTENT_BYTES {
+    if body.object_key.is_none() && body.content.len() > MAX_CONTENT_BYTES {
         return Err(ApiError::bad_request(
             "content_too_large",
             format!("document content must be at most {MAX_CONTENT_BYTES} bytes"),
         ));
+    }
+
+    if let Some(object_key) = &body.object_key {
+        let prefix = format!("{}/{}/", principal.tenant_id, principal.space_id);
+        if !object_key.starts_with(&prefix) {
+            return Err(ApiError::bad_request(
+                "invalid_object_key",
+                "object_key does not belong to the caller's tenant/space",
+            ));
+        }
     }
 
     let document = state
@@ -950,6 +1054,8 @@ pub async fn create_document(
                 name: name.to_owned(),
                 mime,
                 content: body.content,
+                object_key: body.object_key,
+                byte_size: body.byte_size,
             },
         )
         .await?;
@@ -1030,6 +1136,21 @@ pub async fn search_knowledge(
         .await?;
 
     Ok(Json(hits))
+}
+
+/// `GET /chunks/{id}` — opens the source citation of a search hit.
+pub async fn get_citation(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(chunk_id): Path<lanting_store::ChunkId>,
+) -> Result<Json<CitationView>, ApiError> {
+    authorize(&state, principal, Action::ReadKnowledge)?;
+    Ok(Json(
+        state
+            .backend
+            .get_citation(principal.tenant_id, chunk_id)
+            .await?,
+    ))
 }
 
 /// Lowercases a MIME type and drops any parameter (`; charset=utf-8`).

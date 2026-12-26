@@ -201,6 +201,16 @@ test("对话页知识库检索用当前输入作为 query 并展示可折叠命�
     storage: { "auth.token": "test-token" },
     network: baseRoutes({
       [`GET ${BASE}/knowledge/search?q=*`]: { body: [SEARCH_HIT_HANDBOOK] },
+      [`GET ${BASE}/chunks/${SEARCH_HIT_HANDBOOK.chunk_id}`]: {
+        body: {
+          chunk_id: SEARCH_HIT_HANDBOOK.chunk_id,
+          document_id: SEARCH_HIT_HANDBOOK.document_id,
+          document_name: SEARCH_HIT_HANDBOOK.document_name,
+          content: SEARCH_HIT_HANDBOOK.content,
+          page: SEARCH_HIT_HANDBOOK.page,
+          char_offset: SEARCH_HIT_HANDBOOK.char_offset,
+        },
+      },
     }),
   });
   await app.waitFor("id:chat-knowledge-search");
@@ -213,6 +223,8 @@ test("对话页知识库检索用当前输入作为 query 并展示可折叠命�
   await app.press(`id:chat-kb-hit-header-${SEARCH_HIT_HANDBOOK.chunk_id}`);
   await app.waitFor(`id:chat-kb-hit-content-${SEARCH_HIT_HANDBOOK.chunk_id}`);
   expect(app.texts()).toContain("lanting keeps run events in postgres");
+  await app.press(`id:chat-kb-source-${SEARCH_HIT_HANDBOOK.chunk_id}`);
+  await app.waitFor(`id:chat-kb-source-view-${SEARCH_HIT_HANDBOOK.chunk_id}`);
   expect(
     app
       .requests()

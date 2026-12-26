@@ -25,10 +25,10 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AppState, ApprovalView, Backend, CollectionView, ComputerView, CredentialView, DEFAULT_MODEL,
-    DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend,
-    ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
-    UsageView,
+    AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView, CredentialView,
+    DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput,
+    PgBackend, ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch,
+    SessionView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
@@ -71,8 +71,10 @@ use tower_http::cors::CorsLayer;
 /// DELETE /collections/{id}
 /// GET    /documents?collection_id=
 /// POST   /documents
+/// POST   /documents/uploads
 /// DELETE /documents/{id}
 /// GET    /knowledge/search?q=&collection_id=&top_k=
+/// GET    /chunks/{id}
 /// GET    /computers
 /// POST   /computers
 /// GET    /computers/{id}
@@ -128,8 +130,10 @@ pub fn build_router(state: AppState) -> Router {
             "/documents",
             get(routes::list_documents).post(routes::create_document),
         )
+        .route("/documents/uploads", post(routes::create_document_upload))
         .route("/documents/{id}", delete(routes::delete_document))
         .route("/knowledge/search", get(routes::search_knowledge))
+        .route("/chunks/{id}", get(routes::get_citation))
         .route(
             "/computers",
             get(routes::list_computers).post(routes::create_computer),

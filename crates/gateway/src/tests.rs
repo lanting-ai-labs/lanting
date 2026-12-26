@@ -239,6 +239,7 @@ impl MockBackend {
             name: name.to_owned(),
             mime: "text/plain".to_owned(),
             byte_size: 11,
+            object_key: None,
             status: DocumentStatus::Pending,
             error: None,
             created_at: timestamp(),
@@ -673,7 +674,8 @@ impl Backend for MockBackend {
             collection_id: new.collection_id,
             name: new.name,
             mime: new.mime,
-            byte_size: new.content.len() as i64,
+            byte_size: new.byte_size.unwrap_or(new.content.len() as i64),
+            object_key: new.object_key,
             status: DocumentStatus::Pending,
             error: None,
             created_at: timestamp(),
@@ -813,6 +815,27 @@ impl Backend for MockBackend {
             .take(request.top_k.max(0) as usize)
             .cloned()
             .collect())
+    }
+
+    async fn get_citation(
+        &self,
+        _tenant_id: TenantId,
+        chunk_id: ChunkId,
+    ) -> Result<CitationView, StoreError> {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|hit| hit.chunk_id == chunk_id)
+            .map(|hit| CitationView {
+                chunk_id: hit.chunk_id,
+                document_id: hit.document_id,
+                document_name: hit.document_name.clone(),
+                content: hit.content.clone(),
+                page: hit.page,
+                char_offset: hit.char_offset,
+            })
+            .ok_or_else(|| StoreError::not_found("chunk", chunk_id))
     }
 }
 
@@ -2257,6 +2280,64 @@ async fn documents_are_created_pending_and_listed() {
 }
 
 #[tokio::test]
+async fn direct_document_uploads_return_a_presigned_url_and_register_the_object() {
+    let state = state(Role::Owner, MockBackend::default())
+        .0
+        .with_object_store(Some(lanting_knowledge::S3Store::new(
+            "http://localhost:9000",
+            "lanting",
+            "us-east-1",
+            "lanting",
+            "lanting_dev_changeme",
+        )));
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents/uploads",
+            Some(TOKEN),
+            Some(json!({
+                "name": "report.pdf",
+                "mime": "application/pdf",
+                "byte_size": 1234
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let upload = body_json(response).await;
+    let object_key = upload["object_key"].as_str().unwrap().to_owned();
+    assert!(object_key.starts_with(&format!("{}/{}/", tenant_id(), space_id())));
+    assert!(
+        upload["upload_url"]
+            .as_str()
+            .unwrap()
+            .contains("X-Amz-Signature=")
+    );
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "report.pdf",
+                "mime": "application/pdf",
+                "object_key": object_key.clone(),
+                "byte_size": 1234
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let document = body_json(response).await;
+    assert_eq!(document["object_key"], json!(object_key));
+    assert_eq!(document["status"], json!("pending"));
+}
+
+#[tokio::test]
 async fn only_plain_text_documents_are_accepted() {
     let app = router(Role::Member, MockBackend::default());
 
@@ -2455,6 +2536,36 @@ async fn knowledge_search_returns_fused_hits() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_knowledge_hit_opens_its_source_citation() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_hit(SearchHitView {
+            chunk_id: chunk_id(),
+            document_id: document_id(),
+            document_name: "handbook.md".to_owned(),
+            content: "lanting keeps run events in postgres".to_owned(),
+            page: Some(3),
+            char_offset: 42,
+            score: 0.5,
+        }),
+    );
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/chunks/{}", chunk_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let citation = body_json(response).await;
+    assert_eq!(citation["document_name"], json!("handbook.md"));
+    assert_eq!(citation["page"], json!(3));
+    assert_eq!(citation["char_offset"], json!(42));
 }
 
 #[tokio::test]

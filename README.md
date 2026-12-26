@@ -77,7 +77,8 @@ docker compose -f deploy/docker-compose.yml up -d
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
 （按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
-`0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`）→
+`0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
+`0006_document_objects.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -224,6 +225,10 @@ docker build -t lanting-computer:dev images/computer
 Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要审批的调用写入
 `tool_approvals` 后进入 `waiting_approval`，客户端在对话页批准或拒绝后继续执行；
 工具循环与工具调用数量均有硬预算，超限以 `budget_exceeded` 收尾。
+
+知识库支持 `POST /documents/uploads` 生成 S3 SigV4 预签名 PUT URL，再以
+`object_key` 登记文档；worker 下载对象并提取 PDF、DOCX、PPTX、XLSX、HTML 或纯文本，
+随后进入分块、嵌入和 RRF 检索。`GET /chunks/{id}` 返回命中片段的原文位置与文本。
 
 ## 许可证
 

@@ -2,8 +2,8 @@ import { List, platform, Scroll, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
-import { searchKnowledge } from "../api";
-import type { Approval, SearchHit } from "../api";
+import { getCitation, searchKnowledge } from "../api";
+import type { Approval, Citation, SearchHit } from "../api";
 import { describeError, formatScore, truncateText } from "../format";
 import type { ChatMessage } from "../format";
 
@@ -236,7 +236,7 @@ function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: stri
   );
 }
 
-function hitLocation(hit: SearchHit): string {
+function hitLocation(hit: Pick<SearchHit, "page" | "char_offset">): string {
   if (hit.page !== undefined && hit.page !== null) {
     return `第 ${hit.page} 页 · 偏移 ${hit.char_offset}`;
   }
@@ -245,6 +245,16 @@ function hitLocation(hit: SearchHit): string {
 
 function HitCard(props: { hit: Accessor<SearchHit> }) {
   const collapsed = signal(true);
+  const source = signal<Citation | null>(null);
+  const sourceError = signal<string | null>(null);
+  const openSource = async (): Promise<void> => {
+    sourceError.set(null);
+    try {
+      source.set(await getCitation(props.hit().chunk_id));
+    } catch (error) {
+      sourceError.set(describeError(error));
+    }
+  };
   return (
     <View
       testID={`chat-kb-hit-${props.hit().chunk_id}`}
@@ -270,6 +280,31 @@ function HitCard(props: { hit: Accessor<SearchHit> }) {
           >
             {truncateText(props.hit().content, 240)}
           </Text>
+          <Button
+            testID={`chat-kb-source-${props.hit().chunk_id}`}
+            onPress={() => {
+              void openSource();
+            }}
+            class="self-start rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-primary">打开原文位置</Text>
+          </Button>
+          <If when={sourceError()}>
+            {(text) => <Text class="text-xs text-destructive">{text()}</Text>}
+          </If>
+          <If when={source()}>
+            {(citation) => (
+              <View
+                testID={`chat-kb-source-view-${props.hit().chunk_id}`}
+                class="gap-1 rounded-(--radius) bg-background p-2"
+              >
+                <Text class="text-xs font-medium text-foreground">
+                  {citation().document_name} · {hitLocation(citation())}
+                </Text>
+                <Text class="text-xs text-foreground">{citation().content}</Text>
+              </View>
+            )}
+          </If>
         </View>
       </If>
     </View>

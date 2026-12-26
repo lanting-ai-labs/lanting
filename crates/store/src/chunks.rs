@@ -18,11 +18,28 @@ use lanting_types::SpaceId;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::models::{ChunkId, CollectionId, DocumentId, ScoredChunkRow};
+use crate::models::{ChunkId, CitationRow, CollectionId, DocumentId, ScoredChunkRow};
 use crate::tx::TenantTx;
 
 /// The maximum number of candidates a single search call returns.
 pub const MAX_SEARCH_LIMIT: i64 = 200;
+
+/// Loads one chunk with the document metadata needed for citation jumps.
+pub async fn citation(tx: &mut TenantTx<'_>, chunk_id: ChunkId) -> Result<CitationRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, CitationRow>(
+        "SELECT c.id AS chunk_id, c.document_id, d.name AS document_name,
+                c.content, c.page, c.char_offset
+           FROM chunks AS c
+           JOIN documents AS d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
+          WHERE c.tenant_id = $1 AND c.id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(chunk_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("chunk", chunk_id))
+}
 
 /// Inserts one chunk, copying `space_id` from the document row.
 ///

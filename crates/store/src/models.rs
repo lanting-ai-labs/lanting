@@ -769,6 +769,8 @@ pub struct DocumentRow {
     pub mime: String,
     /// Size of the content in bytes.
     pub byte_size: i64,
+    /// Object-storage key for direct uploads.
+    pub object_key: Option<String>,
     /// Ingestion state.
     pub status: DocumentStatus,
     /// Why ingestion failed, when it did.
@@ -789,6 +791,7 @@ pg_row!(DocumentRow, |row| {
     name: row.try_get("name")?,
     mime: row.try_get("mime")?,
     byte_size: row.try_get("byte_size")?,
+    object_key: row.try_get("object_key")?,
     status: DocumentStatus::from_db(row.try_get("status")?)?,
     error: row.try_get("error")?,
     created_at: row.try_get("created_at")?,
@@ -836,6 +839,32 @@ pub struct ScoredChunkRow {
     /// Raw score of the ranking that produced the row.
     pub score: f64,
 }
+
+/// A citation target for one retrieved chunk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CitationRow {
+    /// Chunk identifier.
+    pub chunk_id: ChunkId,
+    /// Document identifier.
+    pub document_id: DocumentId,
+    /// Document name.
+    pub document_name: String,
+    /// Chunk text.
+    pub content: String,
+    /// Page number, when known.
+    pub page: Option<i32>,
+    /// Character offset in the source.
+    pub char_offset: i32,
+}
+
+pg_row!(CitationRow, |row| {
+    chunk_id: ChunkId::new(row.try_get("chunk_id")?),
+    document_id: DocumentId::new(row.try_get("document_id")?),
+    document_name: row.try_get("document_name")?,
+    content: row.try_get("content")?,
+    page: row.try_get("page")?,
+    char_offset: row.try_get("char_offset")?,
+});
 
 pg_row!(ScoredChunkRow, |row| {
     chunk_id: ChunkId::new(row.try_get("chunk_id")?),

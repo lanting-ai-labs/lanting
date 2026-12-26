@@ -37,8 +37,11 @@
 pub mod chunk;
 pub mod embedding;
 pub mod error;
+pub mod eval;
+pub mod extract;
 pub mod ingest;
 pub mod search;
+pub mod storage;
 
 pub use chunk::{Chunk, ChunkOptions, chunk_text};
 pub use embedding::{
@@ -46,5 +49,8 @@ pub use embedding::{
     embed_chunks, embed_chunks_with, embedding_dim, embedding_model, warn_on_dimension_mismatch,
 };
 pub use error::{KnowledgeError, Result};
+pub use eval::{EvalCase, EvalReport, evaluate};
+pub use extract::{MAX_EXTRACT_BYTES, extract_text};
 pub use ingest::{IngestOptions, IngestOutcome, ingest_document};
 pub use search::{DEFAULT_TOP_K, HYBRID_SEARCH_SQL, MAX_TOP_K, RRF_K, SearchHit, hybrid_search};
+pub use storage::{DEFAULT_PRESIGN_TTL, S3Store};

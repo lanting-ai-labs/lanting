@@ -17,6 +17,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0004_computers.sql"),
     "\n",
     include_str!("../migrations/0005_tool_approvals.sql"),
+    "\n",
+    include_str!("../migrations/0006_document_objects.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

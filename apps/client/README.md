@@ -75,8 +75,10 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `DELETE /collections/{id}` → 204（集合内文档保留）
   - `GET /documents?collection_id=` → `Document[]` = `{id,collection_id,name,mime,byte_size,status,error,created_at}`，`status` ∈ `pending|indexing|ready|failed`
   - `POST /documents` `{collection_id?, name, mime, content}` → 201 `Document`；`mime` 只接受 `text/plain` / `text/markdown` / `text/html`（其他 `400 unsupported_mime`，空名字 `empty_name`，空内容 `empty_content`）
+  - `POST /documents/uploads` `{name, mime, byte_size?}` → `{object_key, upload_url, expires_in}`，用于 S3 预签名直传
   - `DELETE /documents/{id}` → 204（连同分块删除）
   - `GET /knowledge/search?q=&collection_id=&top_k=` → `SearchHit[]` = `{chunk_id,document_id,document_name,content,page,char_offset,score}`；空 query `400 empty_query`
+  - `GET /chunks/{id}` → `Citation` = `{chunk_id,document_id,document_name,content,page,char_offset}`
   - `GET /computers` → `Computer[]` = `{id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}`
   - `POST /computers` `{name?, image?, cpu_limit?, memory_mb?}` → 201 `Computer`；超配额 `409 {"code":"computer_quota_exceeded"}`
   - `GET /computers/{id}` → `Computer`
@@ -106,6 +108,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
 - 对话页入口：`ChatPanel` 底部「知识库检索」按钮把当前输入框内容作为 query 发起检索，命中以可折叠卡片展示（默认折叠，点标题展开片段）。
+- 引用回链：展开命中后可点「打开原文位置」，通过 `GET /chunks/{id}` 显示文档名、页码/偏移与原始片段。
 - **后续接线点**：服务端目前没有 `search_knowledge` 工具，对话页的命中片段只做展示，不注入 `POST /sessions/{id}/runs` 的 run。后续加上该工具后，客户端可在发送前调用 `searchKnowledge` 把命中的 `chunk_id` / `content` 作为工具结果或提示词上下文随 run 发送。
 
 ## 云电脑与终端（M3）

@@ -21,7 +21,7 @@ use lanting_agent::{
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
-use lanting_knowledge::{IngestOptions, ingest_document};
+use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
 use lanting_store::{ComputerId, ComputerState, computers};
 use lanting_store::{DocumentWithContent, RunRow, Store, documents, provisioning, runs, usage};
@@ -145,6 +145,7 @@ async fn main() -> ExitCode {
         store.clone(),
         tenant_id,
         embedder,
+        S3Store::from_env(),
         shutdown.clone(),
     ));
 
@@ -195,6 +196,7 @@ async fn ingest_loop(
     store: Store,
     tenant_id: TenantId,
     provider: Arc<dyn ModelProvider>,
+    object_store: Option<S3Store>,
     shutdown: Arc<AtomicBool>,
 ) {
     let options = IngestOptions::default();
@@ -202,7 +204,15 @@ async fn ingest_loop(
     while !shutdown.load(Ordering::SeqCst) {
         match claim_pending(&store, tenant_id).await {
             Ok(Some(document)) => {
-                ingest_one(&store, tenant_id, &document, provider.as_ref(), &options).await;
+                ingest_one(
+                    &store,
+                    tenant_id,
+                    &document,
+                    provider.as_ref(),
+                    &options,
+                    object_store.as_ref(),
+                )
+                .await;
             }
             Ok(None) => tokio::time::sleep(IDLE_BACKOFF).await,
             Err(err) => {
@@ -232,6 +242,7 @@ async fn ingest_one(
     document: &DocumentWithContent,
     provider: &dyn ModelProvider,
     options: &IngestOptions,
+    object_store: Option<&S3Store>,
 ) {
     let document_id = document.document.id;
     tracing::info!(
@@ -243,7 +254,16 @@ async fn ingest_one(
 
     // A failure here has already been recorded in `documents.error` by
     // `ingest_document`; the loop only logs it and moves on.
-    match ingest_document(store, tenant_id, document, provider, options).await {
+    let resolved = match resolve_document(document, object_store).await {
+        Ok(document) => document,
+        Err(err) => {
+            tracing::error!(document_id = %document_id, error = %err, "document extraction failed");
+            let _ = mark_failed(store, tenant_id, document_id, &err).await;
+            return;
+        }
+    };
+
+    match ingest_document(store, tenant_id, &resolved, provider, options).await {
         Ok(outcome) => tracing::info!(
             document_id = %document_id,
             chunks = outcome.chunks,
@@ -255,6 +275,45 @@ async fn ingest_one(
             "document ingestion failed"
         ),
     }
+}
+
+async fn resolve_document(
+    document: &DocumentWithContent,
+    object_store: Option<&S3Store>,
+) -> Result<DocumentWithContent, String> {
+    if !document.content.trim().is_empty() {
+        return Ok(document.clone());
+    }
+    let key = document
+        .document
+        .object_key
+        .as_deref()
+        .ok_or_else(|| "document has neither inline content nor object_key".to_owned())?;
+    let store = object_store.ok_or_else(|| "object storage is not configured".to_owned())?;
+    let bytes = store.get(key).await.map_err(|err| err.to_string())?;
+    let content = extract_text(&document.document.mime, &bytes).map_err(|err| err.to_string())?;
+    Ok(DocumentWithContent {
+        document: document.document.clone(),
+        content,
+    })
+}
+
+async fn mark_failed(
+    store: &Store,
+    tenant_id: TenantId,
+    document_id: lanting_store::DocumentId,
+    error: &str,
+) -> Result<(), lanting_store::StoreError> {
+    let message: String = error.chars().take(500).collect();
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    documents::set_status(
+        &mut tx,
+        document_id,
+        lanting_store::DocumentStatus::Failed,
+        Some(&message),
+    )
+    .await?;
+    tx.commit().await
 }
 
 /// Whether `space_id` may still start a run today.
