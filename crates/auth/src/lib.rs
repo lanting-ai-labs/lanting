@@ -16,30 +16,20 @@
 //! constant time and, on success, the [`Principal`] is handed to the handlers
 //! through the [`Auth`] extractor.
 //!
-//! # M2: real OIDC verification (not wired up yet)
+//! # OIDC mode
 //!
-//! M1 still authenticates with the dev bearer token above: OIDC is **not**
-//! integrated yet and is deferred to M2. TODO(M2): replace the dev token check
-//! in [`AuthState::authenticate`] with real OIDC verification. The seams are
-//! already in place:
-//!
-//! * `lanting_config::Config::oidc_issuer` / `oidc_audience` carry the expected `iss`
-//!   and `aud` claims (both `None` while OIDC is unwired, so nothing is hard
-//!   coded here);
-//! * [`AuthState::authenticate`] is the single place that turns a bearer token
-//!   into a [`Principal`];
-//! * the `jsonwebtoken` crate is already in `[workspace.dependencies]` for
-//!   JWKS fetching and signature/claim validation, and the `memberships` table
-//!   (`crates/store`) is the source of `space_id` / `role` for a user.
-//!
-//! The verification flow will be: fetch the JWKS of `oidc_issuer`, verify the
-//! signature plus `exp` / `nbf` / `iss` / `aud`, resolve the `sub` claim to a
-//! `users` row, then load the `memberships` row that yields the space and the
-//! [`Role`].
+//! Set `LANTING_OIDC_ISSUER` and `LANTING_OIDC_AUDIENCE` to switch the gateway
+//! from dev tokens to OIDC bearer JWTs. Tokens are verified against the
+//! issuer's JWKS (fetched lazily and cached for five minutes), including
+//! signature, `exp`, `iss` and `aud`. Zitadel Actions must add `tenant_id`,
+//! `space_id` and `role` claims to the access token; `sub` maps
+//! deterministically to a `UserId` unless an explicit `user_id` UUID claim is
+//! present.
 
 use std::env;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::FromRequestParts;
@@ -47,8 +37,11 @@ use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
 use lanting_authz::Role;
 use lanting_types::{SpaceId, TenantId, UserId};
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -63,10 +56,29 @@ pub const ENV_DEV_SPACE_ID: &str = "LANTING_DEV_SPACE_ID";
 pub const ENV_DEV_USER_ID: &str = "LANTING_DEV_USER_ID";
 /// Environment variable holding the role of the dev principal.
 pub const ENV_DEV_ROLE: &str = "LANTING_DEV_ROLE";
+/// Expected OIDC issuer (`iss`) claim; enables OIDC mode when paired with the audience.
+pub const ENV_OIDC_ISSUER: &str = "LANTING_OIDC_ISSUER";
+/// Expected OIDC audience (`aud`) claim.
+pub const ENV_OIDC_AUDIENCE: &str = "LANTING_OIDC_AUDIENCE";
+/// Optional explicit JWKS URL; otherwise `issuer/.well-known/openid-configuration` is used.
+pub const ENV_OIDC_JWKS_URL: &str = "LANTING_OIDC_JWKS_URL";
 /// The placeholder token used when `LANTING_DEV_TOKEN` is unset. Not a secret.
 pub const DEFAULT_DEV_TOKEN: &str = "dev-token";
 /// The default role of the dev principal.
 pub const DEFAULT_DEV_ROLE: Role = Role::Owner;
+/// How long fetched JWKS are cached before a refresh.
+pub const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// OIDC resource-server settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OidcConfig {
+    /// Expected issuer.
+    pub issuer: String,
+    /// Expected audience.
+    pub audience: String,
+    /// Optional direct JWKS endpoint.
+    pub jwks_url: Option<String>,
+}
 
 /// The authenticated caller of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +129,8 @@ pub struct AuthConfig {
     pub role: Role,
     /// Which identifiers were derived from the token.
     pub generated: GeneratedIds,
+    /// OIDC settings; `Some` switches authentication from dev tokens to JWTs.
+    pub oidc: Option<OidcConfig>,
 }
 
 impl fmt::Debug for AuthConfig {
@@ -128,6 +142,7 @@ impl fmt::Debug for AuthConfig {
             .field("user_id", &self.user_id)
             .field("role", &self.role)
             .field("generated", &self.generated)
+            .field("oidc", &self.oidc)
             .finish()
     }
 }
@@ -178,6 +193,23 @@ impl AuthConfig {
             None => DEFAULT_DEV_ROLE,
         };
 
+        let oidc_issuer = var(ENV_OIDC_ISSUER);
+        let oidc_audience = var(ENV_OIDC_AUDIENCE);
+        let oidc = match (oidc_issuer, oidc_audience) {
+            (Some(issuer), Some(audience)) => Some(OidcConfig {
+                issuer,
+                audience,
+                jwks_url: var(ENV_OIDC_JWKS_URL),
+            }),
+            (None, None) => None,
+            _ => {
+                tracing::warn!(
+                    "both LANTING_OIDC_ISSUER and LANTING_OIDC_AUDIENCE are required; keeping dev authentication"
+                );
+                None
+            }
+        };
+
         Self {
             token,
             tenant_id: TenantId::new(tenant_id),
@@ -189,6 +221,7 @@ impl AuthConfig {
                 space_id: generated_space,
                 user_id: generated_user,
             },
+            oidc,
         }
     }
 
@@ -207,14 +240,22 @@ impl AuthConfig {
     /// The identifiers are logged so a developer can point a client at the
     /// right tenant; the token is never logged.
     pub fn log_startup(&self) {
-        tracing::info!(
-            tenant_id = %self.tenant_id,
-            space_id = %self.space_id,
-            user_id = %self.user_id,
-            role = %self.role,
-            generated = self.generated.any(),
-            "dev authentication principal"
-        );
+        if let Some(oidc) = &self.oidc {
+            tracing::info!(
+                issuer = %oidc.issuer,
+                audience = %oidc.audience,
+                "OIDC authentication enabled"
+            );
+        } else {
+            tracing::info!(
+                tenant_id = %self.tenant_id,
+                space_id = %self.space_id,
+                user_id = %self.user_id,
+                role = %self.role,
+                generated = self.generated.any(),
+                "dev authentication principal"
+            );
+        }
     }
 }
 
@@ -289,6 +330,8 @@ pub enum AuthError {
     InvalidToken,
     /// The router was built without an [`AuthState`] extension.
     Misconfigured,
+    /// The OIDC provider or its JWKS endpoint could not be reached or parsed.
+    ProviderUnavailable,
 }
 
 impl fmt::Display for AuthError {
@@ -297,6 +340,7 @@ impl fmt::Display for AuthError {
             Self::MissingToken => f.write_str("missing bearer token"),
             Self::InvalidToken => f.write_str("invalid bearer token"),
             Self::Misconfigured => f.write_str("authentication is not configured"),
+            Self::ProviderUnavailable => f.write_str("OIDC provider is unavailable"),
         }
     }
 }
@@ -308,10 +352,12 @@ impl IntoResponse for AuthError {
         let code = match self {
             Self::MissingToken | Self::InvalidToken => "unauthorized",
             Self::Misconfigured => "internal_error",
+            Self::ProviderUnavailable => "auth_unavailable",
         };
         let status = match self {
             Self::MissingToken | Self::InvalidToken => StatusCode::UNAUTHORIZED,
             Self::Misconfigured => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -326,6 +372,29 @@ impl IntoResponse for AuthError {
 #[derive(Clone)]
 pub struct AuthState {
     config: Arc<AuthConfig>,
+    http: reqwest::Client,
+    jwks: Arc<Mutex<Option<CachedJwks>>>,
+}
+
+#[derive(Clone)]
+struct CachedJwks {
+    fetched_at: Instant,
+    set: JwkSet,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcDiscovery {
+    jwks_uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcClaims {
+    sub: String,
+    tenant_id: String,
+    space_id: String,
+    role: Role,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 impl AuthState {
@@ -333,6 +402,8 @@ impl AuthState {
     pub fn new(config: AuthConfig) -> Self {
         Self {
             config: Arc::new(config),
+            http: reqwest::Client::new(),
+            jwks: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -347,13 +418,13 @@ impl AuthState {
     }
 
     /// Turns an `Authorization` header value into a [`Principal`].
-    ///
-    /// This is the single seam where the dev token check will be replaced by
-    /// OIDC verification in M2; OIDC is not integrated yet, see the crate
-    /// documentation.
-    pub fn authenticate(&self, authorization: Option<&str>) -> Result<Principal, AuthError> {
+    pub async fn authenticate(&self, authorization: Option<&str>) -> Result<Principal, AuthError> {
         let header = authorization.ok_or(AuthError::MissingToken)?;
         let token = bearer_token(header).ok_or(AuthError::MissingToken)?;
+
+        if let Some(oidc) = &self.config.oidc {
+            return self.authenticate_oidc(token, oidc).await;
+        }
 
         if constant_time_eq(token.as_bytes(), self.config.token.as_bytes()) {
             Ok(self.principal())
@@ -361,6 +432,106 @@ impl AuthState {
             Err(AuthError::InvalidToken)
         }
     }
+
+    async fn authenticate_oidc(
+        &self,
+        token: &str,
+        oidc: &OidcConfig,
+    ) -> Result<Principal, AuthError> {
+        let header = decode_header(token).map_err(|_| AuthError::InvalidToken)?;
+
+        let mut set = self.jwks(oidc, false).await?;
+        let mut jwk = find_jwk(&set, &header);
+        if jwk.is_none() {
+            set = self.jwks(oidc, true).await?;
+            jwk = find_jwk(&set, &header);
+        }
+        let jwk = jwk.ok_or(AuthError::InvalidToken)?;
+        let key = DecodingKey::from_jwk(jwk).map_err(|_| AuthError::InvalidToken)?;
+
+        let mut validation = Validation::new(header.alg);
+        validation.leeway = 60;
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_audience(&[oidc.audience.as_str()]);
+        validation.set_issuer(&[oidc.issuer.as_str()]);
+
+        let claims = decode::<OidcClaims>(token, &key, &validation)
+            .map_err(|_| AuthError::InvalidToken)?
+            .claims;
+        let tenant_id = Uuid::parse_str(&claims.tenant_id).map_err(|_| AuthError::InvalidToken)?;
+        let space_id = Uuid::parse_str(&claims.space_id).map_err(|_| AuthError::InvalidToken)?;
+        let user_id = match claims.user_id.as_deref() {
+            Some(raw) => Uuid::parse_str(raw).map_err(|_| AuthError::InvalidToken)?,
+            None => derive_uuid(&claims.sub, "oidc-user"),
+        };
+
+        Ok(Principal {
+            tenant_id: TenantId::new(tenant_id),
+            space_id: SpaceId::new(space_id),
+            user_id: UserId::new(user_id),
+            role: claims.role,
+        })
+    }
+
+    async fn jwks(&self, oidc: &OidcConfig, force_refresh: bool) -> Result<JwkSet, AuthError> {
+        if !force_refresh
+            && let Ok(cache) = self.jwks.lock()
+            && let Some(cached) = cache.as_ref()
+            && cached.fetched_at.elapsed() < JWKS_CACHE_TTL
+        {
+            return Ok(cached.set.clone());
+        }
+
+        let jwks_url = match &oidc.jwks_url {
+            Some(url) => url.clone(),
+            None => {
+                let discovery_url = format!(
+                    "{}/.well-known/openid-configuration",
+                    oidc.issuer.trim_end_matches('/')
+                );
+                let discovery = self
+                    .http
+                    .get(discovery_url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|_| AuthError::ProviderUnavailable)?
+                    .json::<OidcDiscovery>()
+                    .await
+                    .map_err(|_| AuthError::ProviderUnavailable)?;
+                discovery.jwks_uri
+            }
+        };
+
+        let set = self
+            .http
+            .get(jwks_url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| AuthError::ProviderUnavailable)?
+            .json::<JwkSet>()
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+
+        if let Ok(mut cache) = self.jwks.lock() {
+            *cache = Some(CachedJwks {
+                fetched_at: Instant::now(),
+                set: set.clone(),
+            });
+        }
+        Ok(set)
+    }
+}
+
+fn find_jwk<'a>(set: &'a JwkSet, header: &jsonwebtoken::Header) -> Option<&'a Jwk> {
+    if let Some(kid) = &header.kid {
+        return set
+            .keys
+            .iter()
+            .find(|jwk| jwk.common.key_id.as_deref() == Some(kid.as_str()));
+    }
+    (set.keys.len() == 1).then(|| &set.keys[0])
 }
 
 /// The authenticated caller of a request.
@@ -381,6 +552,9 @@ where
     type Rejection = AuthError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(principal) = parts.extensions.get::<Principal>().copied() {
+            return Ok(Auth(principal));
+        }
         let state = parts
             .extensions
             .get::<AuthState>()
@@ -391,7 +565,7 @@ where
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok());
 
-        let principal = state.authenticate(header)?;
+        let principal = state.authenticate(header).await?;
         parts.extensions.insert(principal);
 
         Ok(Auth(principal))
@@ -410,6 +584,24 @@ mod tests {
         move |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
+    async fn serve_jwks(body: serde_json::Value) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/jwks",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), task)
+    }
+
     #[test]
     fn defaults_use_the_placeholder_token_and_derived_ids() {
         let config = AuthConfig::from_lookup(|_| None);
@@ -420,6 +612,7 @@ mod tests {
         assert!(config.generated.tenant_id);
         assert!(config.generated.space_id);
         assert!(config.generated.user_id);
+        assert!(config.oidc.is_none());
     }
 
     #[test]
@@ -457,6 +650,9 @@ mod tests {
             (ENV_DEV_SPACE_ID, space),
             (ENV_DEV_USER_ID, user),
             (ENV_DEV_ROLE, "viewer"),
+            (ENV_OIDC_ISSUER, "https://idp.example.invalid"),
+            (ENV_OIDC_AUDIENCE, "lanting"),
+            (ENV_OIDC_JWKS_URL, "https://idp.example.invalid/keys"),
         ]));
 
         assert_eq!(config.tenant_id.to_string(), tenant);
@@ -464,6 +660,14 @@ mod tests {
         assert_eq!(config.user_id.to_string(), user);
         assert_eq!(config.role, Role::Viewer);
         assert!(!config.generated.any());
+        assert_eq!(
+            config.oidc,
+            Some(OidcConfig {
+                issuer: "https://idp.example.invalid".to_owned(),
+                audience: "lanting".to_owned(),
+                jwks_url: Some("https://idp.example.invalid/keys".to_owned()),
+            })
+        );
     }
 
     #[test]
@@ -489,29 +693,30 @@ mod tests {
         assert!(!rendered.contains("dev-token"));
     }
 
-    #[test]
-    fn the_dev_token_authenticates_and_other_tokens_do_not() {
+    #[tokio::test]
+    async fn the_dev_token_authenticates_and_other_tokens_do_not() {
         let state = AuthState::new(AuthConfig::from_lookup(|_| None));
 
         let principal = state
             .authenticate(Some("Bearer dev-token"))
+            .await
             .expect("the default dev token authenticates");
         assert_eq!(principal, state.principal());
 
         // The scheme is matched case insensitively.
-        assert!(state.authenticate(Some("bearer dev-token")).is_ok());
+        assert!(state.authenticate(Some("bearer dev-token")).await.is_ok());
 
         assert_eq!(
-            state.authenticate(Some("Bearer wrong-token")),
+            state.authenticate(Some("Bearer wrong-token")).await,
             Err(AuthError::InvalidToken)
         );
         assert_eq!(
-            state.authenticate(Some("dev-token")),
+            state.authenticate(Some("dev-token")).await,
             Err(AuthError::MissingToken)
         );
-        assert_eq!(state.authenticate(None), Err(AuthError::MissingToken));
+        assert_eq!(state.authenticate(None).await, Err(AuthError::MissingToken));
         assert_eq!(
-            state.authenticate(Some("Bearer ")),
+            state.authenticate(Some("Bearer ")).await,
             Err(AuthError::MissingToken)
         );
     }
@@ -582,5 +787,121 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let response = AuthError::MissingToken.into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = AuthError::ProviderUnavailable.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn oidc_tokens_are_verified_against_cached_jwks() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use chrono::Utc;
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+        use serde_json::json;
+
+        let secret = b"lanting-oidc-test-secret-32-bytes";
+        let jwks = json!({
+            "keys": [{
+                "kty": "oct",
+                "kid": "test-key",
+                "use": "sig",
+                "alg": "HS256",
+                "k": URL_SAFE_NO_PAD.encode(secret)
+            }]
+        });
+        let (base_url, server) = serve_jwks(jwks).await;
+
+        let config = AuthConfig {
+            oidc: Some(OidcConfig {
+                issuer: "https://idp.example.invalid".to_owned(),
+                audience: "lanting".to_owned(),
+                jwks_url: Some(format!("{base_url}/jwks")),
+            }),
+            ..AuthConfig::from_lookup(|_| None)
+        };
+        let state = AuthState::new(config);
+        let claims = json!({
+            "sub": "subject-123",
+            "iss": "https://idp.example.invalid",
+            "aud": "lanting",
+            "exp": Utc::now().timestamp() + 3600,
+            "tenant_id": "00000000-0000-0000-0000-0000000000a1",
+            "space_id": "00000000-0000-0000-0000-0000000000b2",
+            "user_id": "00000000-0000-0000-0000-0000000000c3",
+            "role": "member"
+        });
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("test-key".to_owned());
+        let token = encode(&header, &claims, &EncodingKey::from_secret(secret).unwrap()).unwrap();
+
+        let principal = state
+            .authenticate(Some(&format!("Bearer {token}")))
+            .await
+            .expect("valid OIDC token");
+        assert_eq!(
+            principal,
+            Principal {
+                tenant_id: TenantId::new(
+                    Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap()
+                ),
+                space_id: SpaceId::new(
+                    Uuid::parse_str("00000000-0000-0000-0000-0000000000b2").unwrap()
+                ),
+                user_id: UserId::new(
+                    Uuid::parse_str("00000000-0000-0000-0000-0000000000c3").unwrap()
+                ),
+                role: Role::Member,
+            }
+        );
+        state
+            .authenticate(Some(&format!("Bearer {token}")))
+            .await
+            .expect("cached JWKS authenticates the second request");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_rejects_wrong_audience() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use chrono::Utc;
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+        use serde_json::json;
+
+        let secret = b"lanting-oidc-test-secret-32-bytes";
+        let (base_url, server) = serve_jwks(json!({
+            "keys": [{
+                "kty": "oct",
+                "kid": "test-key",
+                "alg": "HS256",
+                "k": URL_SAFE_NO_PAD.encode(secret)
+            }]
+        }))
+        .await;
+        let state = AuthState::new(AuthConfig {
+            oidc: Some(OidcConfig {
+                issuer: "https://idp.example.invalid".to_owned(),
+                audience: "lanting".to_owned(),
+                jwks_url: Some(format!("{base_url}/jwks")),
+            }),
+            ..AuthConfig::from_lookup(|_| None)
+        });
+        let claims = json!({
+            "sub": "subject-123",
+            "iss": "https://idp.example.invalid",
+            "aud": "other-client",
+            "exp": Utc::now().timestamp() + 3600,
+            "tenant_id": "00000000-0000-0000-0000-0000000000a1",
+            "space_id": "00000000-0000-0000-0000-0000000000b2",
+            "role": "member"
+        });
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some("test-key".to_owned());
+        let token = encode(&header, &claims, &EncodingKey::from_secret(secret).unwrap()).unwrap();
+        assert_eq!(
+            state.authenticate(Some(&format!("Bearer {token}"))).await,
+            Err(AuthError::InvalidToken)
+        );
+        server.abort();
     }
 }

@@ -65,7 +65,7 @@ flowchart LR
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
 | `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`，`0004_computers.sql` 新增 `computers`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 策略，索引 `(tenant_id, space_id, state)` 与 `(tenant_id, owner_user_id)`））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks` / `computers`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
-| `lanting-auth` | lib | 认证：**仍是 dev bearer token**（`LANTING_DEV_TOKEN`，默认 `dev-token`；租户 / 空间 / 用户可由环境变量给出，缺省由 token 确定性派生；角色由 `LANTING_DEV_ROLE` 给出，默认 `owner`）；OIDC / JWT 校验、JWKS 拉取与缓存仍待办（`AuthState::authenticate` 是唯一接缝） | dev token 已实现；OIDC 待办 |
+| `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。配置 `LANTING_OIDC_ISSUER` + `LANTING_OIDC_AUDIENCE` 后校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 的 `tenant_id` / `space_id` / `role` 声明解析为 `Principal`。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、错误 audience 与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`），M2 扩到 12 个（新增 `ReadKnowledge`、`WriteKnowledge`），M3 扩到 14 个（新增 `ReadComputer`、`WriteComputer`：viewer 只读，member 及以上可写）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测（含 4×14 矩阵） |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message、收尾时把 token 用量写进 `usage_records`（没有 `usage` 事件则记 0）；配额 `Quota`（`LANTING_QUOTA_MAX_RUNS_PER_DAY`，`0` 为不限，见 ADR 0008）；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器 + 配额 + 用量落库；工具执行循环 / 审批尚未实现 |
@@ -97,7 +97,8 @@ flowchart LR
 | `LANTING_DATABASE_URL` | `lanting-config` | 缺省 `postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting` |
 | `LANTING_REDIS_URL` | `lanting-config` | 缺省 `redis://localhost:6379` |
 | `LANTING_BIND_ADDR` | `lanting-config` | 缺省 `127.0.0.1:8080` |
-| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` | `lanting-config` | 未配置时走本地 dev 模式 |
+| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `lanting-auth` | 同时配置 issuer 与 audience 后启用 OIDC；未显式给 JWKS URL 时走标准 discovery |
+| `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
 | `LANTING_LOG_LEVEL` | `lanting-config` | 缺省 `info` |
 | `LANTING_DEV_TOKEN` | `lanting-auth` | 缺省 `dev-token` |
@@ -145,6 +146,8 @@ flowchart LR
 │   └── adr/
 ├── images/
 │   └── computer/               # 远程电脑镜像（Dockerfile，ENTRYPOINT = computerd）
+├── packages/
+│   └── schema/                 # crates/types 生成的 TypeScript 契约
 ├── deny.toml                   # 依赖许可证允许清单（ADR 0005 的门禁）
 ├── .github/workflows/ci.yml    # fmt / clippy / 许可证 / test
 ├── Cargo.toml                  # workspace 清单与统一依赖版本
@@ -230,10 +233,10 @@ sequenceDiagram
    （ADR 0008）。
 6. **用量只在 run 收尾时落一条 `usage_records`**：`GET /usage` 的求和与配额计数
    读的是同一张表，没有第二份计数。
-7. **鉴权仍是 dev bearer token**：`crates/auth` 用常量时间比较
-   `LANTING_DEV_TOKEN`（默认 `dev-token`），租户 / 空间 / 用户缺省由 token 确定性
-   派生，角色由 `LANTING_DEV_ROLE` 给出；OIDC / JWKS 校验仍待办，接缝在
-   `AuthState::authenticate`。
+7. **鉴权双模式**：未配置 OIDC 时，`crates/auth` 用常量时间比较
+   `LANTING_DEV_TOKEN` 并派生 dev principal；配置 issuer + audience 后，校验
+   OIDC JWT 的签名、`exp` / `iss` / `aud` / `sub`，JWKS 懒加载并缓存 5 分钟。
+   所有受保护路由按用户走令牌桶限流，超限回 `429 rate_limited`。
 
 ### 4.1 知识库摄取与检索时序
 
@@ -385,7 +388,9 @@ sequenceDiagram
 `LANTING_MAX_COMPUTERS_PER_SPACE`（默认 2）；`400 invalid_computer_spec` 表示
 `cpu_limit` / `memory_mb` 非正；`503 computer_runtime_unavailable` 表示容器
 运行时不可用；终端路由在升级前完成鉴权与租户校验（401 / 403 / 404 先于
-WebSocket 升级）。两个上限是应用层的显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
+WebSocket 升级）。鉴权失败为 `401 unauthorized`，OIDC/JWKS 暂时不可用为
+`503 auth_unavailable`，每用户令牌桶超限为 `429 rate_limited`。两个上限是应用层的
+显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
 `POST /documents` 的 `content` 上限 `MAX_CONTENT_BYTES` = 1 MiB（字节，超了回
 `400 content_too_large`），保证一次摄取的分块与嵌入量有界；`GET /knowledge/search`
 的 `q` 上限 `MAX_QUERY_CHARS` = 512（字符，trim 之后计数，超了回
@@ -410,7 +415,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 不入库）。
 
 `deploy/docker-compose.yml` 里的口令是明显的占位值，仅用于本地开发；Zitadel
-（OIDC）在 M0 可先不启用，登录走本地 dev 模式。BYOK 要可用需先导出一个 32 字节的
+（OIDC）通过 `--profile sso` 可选启动，未启动时走本地 dev 模式。BYOK 要可用需先导出一个 32 字节的
 `LANTING_MASTER_KEY`（生成方式见 `README.md`），不导出时 `/credentials` 返回 503。
 
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：

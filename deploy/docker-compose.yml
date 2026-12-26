@@ -109,17 +109,52 @@ services:
     # 需要探活时在宿主机执行：curl -f http://localhost:9000/minio/health/live
 
   # ---------------------------------------------------------------- zitadel --
-  # OIDC 身份提供方（自托管）。**M0 可先不启用**：`crates/config` 未配置
-  # LANTING_OIDC_ISSUER / LANTING_OIDC_AUDIENCE 时走本地 dev 模式，登录直接用开发
-  # 身份，三端流式对话的验收不依赖 IdP。
-  #
-  # 这里刻意不写服务定义：Zitadel 的初始化需要主密钥、数据库与首个实例的
-  # 引导流程，相关环境变量随版本变化，写错比不写更糟。等 M0 工作清单里的
-  # 「Zitadel 开发实例 + realm 初始化脚本」落地时，再以 `profiles: ["sso"]`
-  # 的方式补上（例如 `docker compose --profile sso up`），并把初始化脚本
-  # 放在 deploy/ 下，由脚本自己声明所需变量。
+  # 自托管 OIDC 开发实例。默认不启动；需要真实 OIDC 登录时执行：
+  #   docker compose -f deploy/docker-compose.yml --profile sso up -d
+  # 所有口令和主密钥都是明显的本地占位值，不得用于生产。
+  zitadel-db:
+    image: postgres:17-alpine
+    profiles: ["sso"]
+    environment:
+      POSTGRES_USER: zitadel
+      POSTGRES_PASSWORD: zitadel_dev_changeme
+      POSTGRES_DB: zitadel
+    volumes:
+      - zitadeldata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zitadel -d zitadel"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:v2.71.7
+    profiles: ["sso"]
+    depends_on:
+      zitadel-db:
+        condition: service_healthy
+    command: start-from-init --masterkeyFromEnv --tlsMode disabled
+    environment:
+      ZITADEL_DATABASE_POSTGRES_HOST: zitadel-db
+      ZITADEL_DATABASE_POSTGRES_PORT: "5432"
+      ZITADEL_DATABASE_POSTGRES_DATABASE: zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_USERNAME: zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_PASSWORD: zitadel_dev_changeme
+      ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE: disable
+      ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME: zitadel
+      ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD: zitadel_dev_changeme
+      ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE: disable
+      ZITADEL_MASTERKEY: MasterkeyNeedsToHave32Characters
+      ZITADEL_EXTERNALSECURE: "false"
+      ZITADEL_FIRSTINSTANCE_ORG_NAME: lanting
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME: admin
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD: Admin123!
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORDCHANGEREQUIRED: "false"
+    ports:
+      - "8081:8080"
 
 volumes:
   pgdata:
   redisdata:
   miniodata:
+  zitadeldata:

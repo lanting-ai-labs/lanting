@@ -96,7 +96,7 @@ pub async fn list_sessions(
     Auth(principal): Auth,
     Query(query): Query<SessionQuery>,
 ) -> Result<Json<Vec<SessionView>>, ApiError> {
-    authorize(principal, Action::ReadSession)?;
+    authorize(&state, principal, Action::ReadSession)?;
 
     let sessions = state
         .backend
@@ -130,7 +130,7 @@ pub async fn create_session(
     Auth(principal): Auth,
     Json(body): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionView>), ApiError> {
-    authorize(principal, Action::CreateSession)?;
+    authorize(&state, principal, Action::CreateSession)?;
 
     let title = body.title.unwrap_or_default();
     let session = state
@@ -171,7 +171,7 @@ pub async fn update_session(
     Path(session_id): Path<SessionId>,
     Json(body): Json<UpdateSessionRequest>,
 ) -> Result<Json<SessionView>, ApiError> {
-    authorize(principal, Action::WriteSession)?;
+    authorize(&state, principal, Action::WriteSession)?;
 
     let session = state
         .backend
@@ -197,7 +197,7 @@ pub async fn delete_session(
     Auth(principal): Auth,
     Path(session_id): Path<SessionId>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteSession)?;
+    authorize(&state, principal, Action::WriteSession)?;
 
     state
         .backend
@@ -229,7 +229,7 @@ pub async fn search_sessions(
     Auth(principal): Auth,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<SessionView>>, ApiError> {
-    authorize(principal, Action::ReadSession)?;
+    authorize(&state, principal, Action::ReadSession)?;
 
     let sessions = state
         .backend
@@ -277,7 +277,7 @@ pub async fn create_run(
     Path(session_id): Path<SessionId>,
     Json(body): Json<CreateRunRequest>,
 ) -> Result<(StatusCode, Json<RunView>), ApiError> {
-    authorize(principal, Action::CreateRun)?;
+    authorize(&state, principal, Action::CreateRun)?;
 
     if body.input.kind != "text" {
         return Err(ApiError::bad_request(
@@ -348,7 +348,7 @@ pub async fn cancel_run(
     Auth(principal): Auth,
     Path(run_id): Path<RunId>,
 ) -> Result<Json<RunView>, ApiError> {
-    authorize(principal, Action::CancelRun)?;
+    authorize(&state, principal, Action::CancelRun)?;
 
     // 404 when the run does not exist in this tenant.
     let run = state.backend.get_run(principal.tenant_id, run_id).await?;
@@ -383,7 +383,7 @@ pub async fn run_events(
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authorize(principal, Action::ReadSession)?;
+    authorize(&state, principal, Action::ReadSession)?;
 
     let from_seq = resolve_from_seq(query.from_seq, last_event_id(&headers));
 
@@ -419,7 +419,7 @@ pub async fn list_projects(
     State(state): State<AppState>,
     Auth(principal): Auth,
 ) -> Result<Json<Vec<ProjectView>>, ApiError> {
-    authorize(principal, Action::ReadProject)?;
+    authorize(&state, principal, Action::ReadProject)?;
 
     let projects = state
         .backend
@@ -448,7 +448,7 @@ pub async fn create_project(
     Auth(principal): Auth,
     Json(body): Json<CreateProjectRequest>,
 ) -> Result<(StatusCode, Json<ProjectView>), ApiError> {
-    authorize(principal, Action::WriteProject)?;
+    authorize(&state, principal, Action::WriteProject)?;
 
     let name = body.name.trim();
     if name.is_empty() {
@@ -492,7 +492,7 @@ pub async fn update_project(
     Path(project_id): Path<ProjectId>,
     Json(body): Json<UpdateProjectRequest>,
 ) -> Result<Json<ProjectView>, ApiError> {
-    authorize(principal, Action::WriteProject)?;
+    authorize(&state, principal, Action::WriteProject)?;
 
     let name = match body.name {
         Some(name) => {
@@ -527,7 +527,7 @@ pub async fn delete_project(
     Auth(principal): Auth,
     Path(project_id): Path<ProjectId>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteProject)?;
+    authorize(&state, principal, Action::WriteProject)?;
 
     state
         .backend
@@ -546,12 +546,12 @@ pub async fn delete_project(
 /// The data comes from `lanting_provider::known_models()`; every entry carries
 /// `{id, provider, display_name, capabilities}`.
 pub async fn list_models(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Auth(principal): Auth,
 ) -> Result<Json<Vec<lanting_provider::ModelInfo>>, ApiError> {
     // Listing models is a read; every role that may read a session may read
     // the catalogue it picks a model from.
-    authorize(principal, Action::ReadSession)?;
+    authorize(&state, principal, Action::ReadSession)?;
 
     Ok(Json(lanting_provider::known_models()))
 }
@@ -578,7 +578,7 @@ pub async fn usage_summary(
     Auth(principal): Auth,
     Query(query): Query<UsageQuery>,
 ) -> Result<Json<UsageView>, ApiError> {
-    authorize(principal, Action::ReadUsage)?;
+    authorize(&state, principal, Action::ReadUsage)?;
 
     let to = match query.to.as_deref() {
         Some(raw) => parse_timestamp("to", raw)?,
@@ -640,7 +640,7 @@ pub async fn create_credential(
     Auth(principal): Auth,
     Json(body): Json<CreateCredentialRequest>,
 ) -> Result<(StatusCode, Json<CredentialView>), ApiError> {
-    authorize(principal, Action::WriteCredential)?;
+    authorize(&state, principal, Action::WriteCredential)?;
 
     if !state.backend.byok_enabled() {
         return Err(ApiError::new(
@@ -686,7 +686,7 @@ pub async fn list_credentials(
     State(state): State<AppState>,
     Auth(principal): Auth,
 ) -> Result<Json<Vec<CredentialView>>, ApiError> {
-    authorize(principal, Action::ReadCredential)?;
+    authorize(&state, principal, Action::ReadCredential)?;
 
     let credentials = state
         .backend
@@ -702,7 +702,7 @@ pub async fn delete_credential(
     Auth(principal): Auth,
     Path(credential_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteCredential)?;
+    authorize(&state, principal, Action::WriteCredential)?;
 
     state
         .backend
@@ -721,7 +721,7 @@ pub async fn list_collections(
     State(state): State<AppState>,
     Auth(principal): Auth,
 ) -> Result<Json<Vec<CollectionView>>, ApiError> {
-    authorize(principal, Action::ReadKnowledge)?;
+    authorize(&state, principal, Action::ReadKnowledge)?;
 
     let collections = state
         .backend
@@ -744,7 +744,7 @@ pub async fn create_collection(
     Auth(principal): Auth,
     Json(body): Json<CreateCollectionRequest>,
 ) -> Result<(StatusCode, Json<CollectionView>), ApiError> {
-    authorize(principal, Action::WriteKnowledge)?;
+    authorize(&state, principal, Action::WriteKnowledge)?;
 
     let name = body.name.trim();
     if name.is_empty() {
@@ -768,7 +768,7 @@ pub async fn delete_collection(
     Auth(principal): Auth,
     Path(collection_id): Path<CollectionId>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteKnowledge)?;
+    authorize(&state, principal, Action::WriteKnowledge)?;
 
     state
         .backend
@@ -792,7 +792,7 @@ pub async fn list_documents(
     Auth(principal): Auth,
     Query(query): Query<DocumentQuery>,
 ) -> Result<Json<Vec<DocumentView>>, ApiError> {
-    authorize(principal, Action::ReadKnowledge)?;
+    authorize(&state, principal, Action::ReadKnowledge)?;
 
     let documents = state
         .backend
@@ -852,7 +852,7 @@ pub async fn create_document(
     Auth(principal): Auth,
     Json(body): Json<CreateDocumentRequest>,
 ) -> Result<(StatusCode, Json<DocumentView>), ApiError> {
-    authorize(principal, Action::WriteKnowledge)?;
+    authorize(&state, principal, Action::WriteKnowledge)?;
 
     let name = body.name.trim();
     if name.is_empty() {
@@ -907,7 +907,7 @@ pub async fn delete_document(
     Auth(principal): Auth,
     Path(document_id): Path<DocumentId>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteKnowledge)?;
+    authorize(&state, principal, Action::WriteKnowledge)?;
 
     state
         .backend
@@ -941,7 +941,7 @@ pub async fn search_knowledge(
     Auth(principal): Auth,
     Query(query): Query<KnowledgeSearchQuery>,
 ) -> Result<Json<Vec<SearchHitView>>, ApiError> {
-    authorize(principal, Action::ReadKnowledge)?;
+    authorize(&state, principal, Action::ReadKnowledge)?;
 
     let q = query.q.trim();
     if q.is_empty() {
@@ -995,7 +995,7 @@ pub async fn list_computers(
     State(state): State<AppState>,
     Auth(principal): Auth,
 ) -> Result<Json<Vec<ComputerView>>, ApiError> {
-    authorize(principal, Action::ReadComputer)?;
+    authorize(&state, principal, Action::ReadComputer)?;
 
     let computers = state
         .backend
@@ -1031,7 +1031,7 @@ pub async fn create_computer(
     Auth(principal): Auth,
     Json(body): Json<CreateComputerRequest>,
 ) -> Result<(StatusCode, Json<ComputerView>), ApiError> {
-    authorize(principal, Action::WriteComputer)?;
+    authorize(&state, principal, Action::WriteComputer)?;
 
     let name = normalize_optional(body.name).unwrap_or_else(|| DEFAULT_NAME.to_owned());
     let image = normalize_optional(body.image).unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
@@ -1060,7 +1060,7 @@ pub async fn get_computer(
     Auth(principal): Auth,
     Path(computer_id): Path<ComputerId>,
 ) -> Result<Json<ComputerView>, ApiError> {
-    authorize(principal, Action::ReadComputer)?;
+    authorize(&state, principal, Action::ReadComputer)?;
 
     let computer = state
         .backend
@@ -1076,7 +1076,7 @@ pub async fn delete_computer(
     Auth(principal): Auth,
     Path(computer_id): Path<ComputerId>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(principal, Action::WriteComputer)?;
+    authorize(&state, principal, Action::WriteComputer)?;
 
     state
         .backend
@@ -1126,6 +1126,7 @@ pub async fn computer_terminal(
     let principal = state
         .auth
         .authenticate(authorization.as_deref())
+        .await
         .map_err(|err| match err {
             AuthError::Misconfigured => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1135,9 +1136,14 @@ pub async fn computer_terminal(
             AuthError::MissingToken | AuthError::InvalidToken => {
                 ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", err.to_string())
             }
+            AuthError::ProviderUnavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                err.to_string(),
+            ),
         })?;
 
-    authorize(principal, Action::WriteComputer)?;
+    authorize(&state, principal, Action::WriteComputer)?;
 
     let computer = state
         .backend
@@ -1165,9 +1171,21 @@ pub async fn computer_terminal(
 // ---------------------------------------------------------------------------
 
 /// Refuses the request unless the caller's role may perform `action`.
-fn authorize(principal: Principal, action: Action) -> Result<(), ApiError> {
+fn authorize(state: &AppState, principal: Principal, action: Action) -> Result<(), ApiError> {
     if lanting_authz::can(principal.role, action) {
-        Ok(())
+        state
+            .rate_limiter
+            .check(principal.user_id)
+            .map_err(|retry_after| {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    format!(
+                        "rate limit exceeded; retry after {:.2}s",
+                        retry_after.as_secs_f64()
+                    ),
+                )
+            })
     } else {
         Err(ApiError::forbidden(principal.role, action))
     }

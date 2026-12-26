@@ -8,13 +8,19 @@ publish.workspace = true
 [dependencies]
 lanting-authz = { path = "../authz" }
 axum.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 lanting-types = { path = "../types" }
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tokio.workspace = true
 
 [lints]

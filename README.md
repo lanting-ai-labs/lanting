@@ -56,7 +56,9 @@ flowchart LR
 │   └── worker/     # 后台 worker 可执行入口
 ├── apps/client/    # NSH 三端客户端
 ├── images/computer/ # 云电脑镜像构建文件
+├── packages/schema/ # 从 crates/types 生成的 TypeScript 契约
 ├── Cargo.toml      # workspace 清单与统一依赖版本
+├── justfile        # 与 Makefile 等价的快捷任务入口
 ├── deny.toml       # 依赖许可证允许清单（ADR 0005 的门禁）
 ├── Makefile        # fmt / lint / test / build / check
 └── .github/workflows/ci.yml
@@ -93,11 +95,18 @@ export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
 export LANTING_MAX_COMPUTERS_PER_SPACE=2
 # 可选（M3）：网关连接 computerd 的 WebSocket 地址；{computer_id} 会替换成电脑 id
 export LANTING_COMPUTERD_URL='ws://127.0.0.1:7777/terminal'
+# 可选（OIDC）：同时设置 issuer 与 audience 后关闭 dev token，改用 JWT + JWKS
+# export LANTING_OIDC_ISSUER='http://localhost:8081'
+# export LANTING_OIDC_AUDIENCE='lanting'
+# export LANTING_OIDC_JWKS_URL='http://localhost:8081/oauth/v2/keys'
+# 可选：每用户网关令牌桶，默认 50 req/s、burst 100
+# export LANTING_RATE_LIMIT_RPS=50
+# export LANTING_RATE_LIMIT_BURST=100
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
 会绕过 RLS，租户隔离会静默失效。`LANTING_DEV_TOKEN` 是 M0 的 dev bearer token
-（默认 `dev-token`，OIDC / JWT 校验仍待办）。
+（默认 `dev-token`）；同时配置 OIDC issuer 与 audience 后会自动切换为 JWT + JWKS 校验。
 
 `LANTING_MASTER_KEY` **不要写进仓库、不要复用别人生成的**：用 `openssl rand -hex 32`
 （或 `openssl rand -base64 32`）自己生成 32 字节，只通过环境变量注入。不设它时服务照常
@@ -160,6 +169,8 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
+| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟，未显式给 URL 时走标准 discovery。token 需携带 `tenant_id`、`space_id`、`role` 声明 |
+| `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
 
 ### BYOK 凭据与 `503 byok_disabled`
 

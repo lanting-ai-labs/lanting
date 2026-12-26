@@ -82,6 +82,7 @@ fn auth_state(role: Role) -> AuthState {
         user_id: UserId::new(Uuid::from_u128(0x0e)),
         role,
         generated: GeneratedIds::default(),
+        oidc: None,
     })
 }
 
@@ -828,6 +829,29 @@ async fn the_route_table_builds_and_healthz_needs_no_token() {
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await, json!({ "status": "ok" }));
+}
+
+#[tokio::test]
+async fn requests_over_the_per_user_bucket_are_429() {
+    let app = build_router(
+        state(Role::Owner, MockBackend::default())
+            .0
+            .with_rate_limiter(RateLimiter::new(0.001, 1.0)),
+    );
+
+    let first = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(second).await["code"], json!("rate_limited"));
 }
 
 #[tokio::test]

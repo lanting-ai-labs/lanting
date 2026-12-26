@@ -45,6 +45,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Check generated TypeScript schema
+        run: |
+          cargo run -p lanting-types --bin export_types > /tmp/lanting-schema.ts
+          cmp /tmp/lanting-schema.ts packages/schema/index.ts
+
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 

@@ -34,6 +34,7 @@ use lanting_types::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::rate_limit::RateLimiter;
 use crate::terminal::{TerminalConnector, WsTerminalConnector};
 
 /// The model runs are created against when the caller does not choose one.
@@ -1250,6 +1251,8 @@ pub struct AppState {
     pub quota: Quota,
     /// Connector to the `computerd` daemon behind `GET /computers/{id}/terminal`.
     pub terminal: Arc<dyn TerminalConnector>,
+    /// Per-user gateway rate limiter.
+    pub rate_limiter: RateLimiter,
 }
 
 impl AppState {
@@ -1267,6 +1270,7 @@ impl AppState {
             cancel,
             quota: Quota::unlimited(),
             terminal: Arc::new(WsTerminalConnector::from_env()),
+            rate_limiter: RateLimiter::from_env(),
         }
     }
 
@@ -1279,6 +1283,12 @@ impl AppState {
     /// Replaces the terminal connector (tests use a mock that never dials).
     pub fn with_terminal(mut self, terminal: Arc<dyn TerminalConnector>) -> Self {
         self.terminal = terminal;
+        self
+    }
+
+    /// Replaces the per-user gateway rate limiter.
+    pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
+        self.rate_limiter = rate_limiter;
         self
     }
 }

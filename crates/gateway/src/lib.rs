@@ -11,12 +11,14 @@
 //! `apps/client/src/sse.ts`; see [`routes`] for the route table.
 
 pub mod error;
+pub mod rate_limit;
 pub mod routes;
 pub mod sse;
 pub mod state;
 pub mod terminal;
 
 pub use error::ApiError;
+pub use rate_limit::RateLimiter;
 pub use state::{
     AppState, Backend, CollectionView, ComputerView, CredentialView, DEFAULT_MODEL, DocumentView,
     KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend, ProjectPatch,
