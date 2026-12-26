@@ -25,9 +25,10 @@ use lanting_knowledge::S3Store;
 use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow,
-    DocumentId, DocumentStatus, EventRow, Store, StoreError, approvals, collections, credentials,
-    documents, events, memories, messages, projects, runs, sessions, usage,
+    AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
+    ComputerRow, DocumentId, DocumentStatus, EventRow, Store, StoreError, agents, approvals,
+    collections, credentials, documents, events, memories, messages, projects, runs, sessions,
+    usage,
 };
 use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
@@ -189,6 +190,48 @@ pub struct MemoryPatch {
     pub content: Option<String>,
     /// New pinned flag.
     pub pinned: Option<bool>,
+}
+
+/// An agent definition as the client sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentView {
+    /// Agent identifier.
+    pub id: AgentId,
+    /// Name.
+    pub name: String,
+    /// System prompt.
+    pub system_prompt: String,
+    /// Model.
+    pub model: String,
+    /// Allowed tools.
+    pub tools: Vec<String>,
+    /// Allowed skills.
+    pub skills: Vec<String>,
+    /// Budget JSON.
+    pub budget: serde_json::Value,
+    /// Enabled flag.
+    pub enabled: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create an agent.
+#[derive(Clone, Debug)]
+pub struct NewAgentInput {
+    /// Name.
+    pub name: String,
+    /// System prompt.
+    pub system_prompt: String,
+    /// Model.
+    pub model: String,
+    /// Tool allowlist.
+    pub tools: Vec<String>,
+    /// Skill allowlist.
+    pub skills: Vec<String>,
+    /// Budget JSON.
+    pub budget: Option<serde_json::Value>,
 }
 
 /// A remote computer as the client sees it (`GET /computers`).
@@ -658,6 +701,24 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError>;
+
+    /// Lists agent definitions.
+    async fn list_agents(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<AgentView>, StoreError>;
+
+    /// Creates an agent definition.
+    async fn create_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: NewAgentInput,
+    ) -> Result<AgentView, StoreError>;
+
+    /// Deletes an agent definition.
+    async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -892,6 +953,21 @@ fn memory_view(row: lanting_store::MemoryRow) -> MemoryView {
         pinned: row.pinned,
         project_id: row.project_id,
         user_id: row.user_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn agent_view(row: lanting_store::AgentRow) -> AgentView {
+    AgentView {
+        id: row.id,
+        name: row.name,
+        system_prompt: row.system_prompt,
+        model: row.model,
+        tools: row.tools,
+        skills: row.skills,
+        budget: row.budget,
+        enabled: row.enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -1508,6 +1584,48 @@ impl Backend for PgBackend {
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         memories::delete(&mut tx, memory_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_agents(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<AgentView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = agents::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(agent_view).collect())
+    }
+
+    async fn create_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: NewAgentInput,
+    ) -> Result<AgentView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agents::create(
+            &mut tx,
+            agents::NewAgent {
+                space_id,
+                name: &input.name,
+                system_prompt: &input.system_prompt,
+                model: &input.model,
+                tools: &input.tools,
+                skills: &input.skills,
+                budget: input.budget,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        agents::delete(&mut tx, agent_id).await?;
         tx.commit().await?;
         Ok(())
     }

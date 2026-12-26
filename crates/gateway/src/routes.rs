@@ -39,6 +39,9 @@
 //! | `POST` | `/memories` | `{scope, content, pinned?, project_id?}` | `Memory` |
 //! | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` |
 //! | `DELETE` | `/memories/{id}` | — | `204` |
+//! | `GET` | `/agents` | — | `Agent[]` |
+//! | `POST` | `/agents` | `{name, system_prompt?, model, tools?, skills?, budget?}` | `Agent` |
+//! | `DELETE` | `/agents/{id}` | — | `204` |
 //! | `GET` | `/computers` | — | `Computer[]` |
 //! | `POST` | `/computers` | `{ "name"?, "image"?, "cpu_limit"?, "memory_mb"? }` | `Computer` |
 //! | `GET` | `/computers/{id}` | — | `Computer` |
@@ -81,8 +84,8 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
-    DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewDocumentInput,
+    AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
+    DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput,
     NewMemoryInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
     SessionFilter, SessionPatch, SessionView, UsageView,
 };
@@ -1413,6 +1416,82 @@ pub async fn delete_memory(
     state
         .backend
         .delete_memory(principal.tenant_id, memory_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /agents` — reusable agents of the caller's space.
+pub async fn list_agents(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<AgentView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .list_agents(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /agents`.
+#[derive(Debug, Deserialize)]
+pub struct CreateAgentRequest {
+    pub name: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    pub model: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub budget: Option<serde_json::Value>,
+}
+
+/// `POST /agents`.
+pub async fn create_agent(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateAgentRequest>,
+) -> Result<(StatusCode, Json<AgentView>), ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let name = body.name.trim();
+    let model = body.model.trim();
+    if name.is_empty() || model.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_agent",
+            "agent name and model are required",
+        ));
+    }
+    let agent = state
+        .backend
+        .create_agent(
+            principal.tenant_id,
+            principal.space_id,
+            NewAgentInput {
+                name: name.to_owned(),
+                system_prompt: body.system_prompt,
+                model: model.to_owned(),
+                tools: body.tools,
+                skills: body.skills,
+                budget: body.budget,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
+/// `DELETE /agents/{id}`.
+pub async fn delete_agent(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<lanting_store::AgentId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    state
+        .backend
+        .delete_agent(principal.tenant_id, agent_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

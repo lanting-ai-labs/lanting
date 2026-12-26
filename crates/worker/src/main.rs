@@ -107,7 +107,9 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
-    let tools = ToolRegistry::new().with_computer_tools(computerd_url);
+    let tools = ToolRegistry::new()
+        .with_computer_tools(computerd_url)
+        .with_team_tools(store.clone());
     let tools = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
         let mut skills = SkillRegistry::new();
         match skills.import_repository(directory.trim()) {

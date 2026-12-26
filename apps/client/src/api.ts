@@ -130,6 +130,19 @@ export interface Memory {
   updated_at?: string;
 }
 
+export interface Agent {
+  id: string;
+  name: string;
+  system_prompt: string;
+  model: string;
+  tools: string[];
+  skills: string[];
+  budget: unknown;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -987,6 +1000,35 @@ export function deleteMemory(memoryId: string, options: ApiOptions = {}): Promis
   return request<void>(
     "DELETE",
     `/memories/${encodeURIComponent(memoryId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List configured agents. */
+export function listAgents(options: ApiOptions = {}): Promise<Agent[]> {
+  return request<Agent[]>("GET", "/agents", undefined, options);
+}
+
+/** Create a configured agent. */
+export function createAgent(
+  input: {
+    name: string;
+    system_prompt?: string;
+    model: string;
+    tools?: string[];
+    skills?: string[];
+  },
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>("POST", "/agents", definedFields(input), options);
+}
+
+/** Delete an agent. */
+export function deleteAgent(agentId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/agents/${encodeURIComponent(agentId)}`,
     undefined,
     options,
   );

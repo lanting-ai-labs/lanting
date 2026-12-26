@@ -8,6 +8,7 @@ use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
 use lanting_provider::ToolSpec;
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
+use lanting_store::{Store, agents, messages, runs};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -149,6 +150,108 @@ impl ToolRegistry {
     pub fn with_skills(mut self, registry: Arc<SkillRegistry>) -> Self {
         self = self.register(Arc::new(SkillLoadTool::new(registry)));
         self
+    }
+
+    /// Registers `spawn_agent` and `handoff` backed by the run store.
+    pub fn with_team_tools(mut self, store: Store) -> Self {
+        self = self.register(Arc::new(TeamTool::new(store.clone(), false)));
+        self = self.register(Arc::new(TeamTool::new(store, true)));
+        self
+    }
+}
+
+struct TeamTool {
+    store: Store,
+    handoff: bool,
+}
+
+impl TeamTool {
+    fn new(store: Store, handoff: bool) -> Self {
+        Self { store, handoff }
+    }
+}
+
+#[async_trait]
+impl Tool for TeamTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: if self.handoff {
+                "handoff".to_owned()
+            } else {
+                "spawn_agent".to_owned()
+            },
+            description: if self.handoff {
+                "Hand off the current task to a configured agent as a child run".to_owned()
+            } else {
+                "Spawn a configured agent as a child run".to_owned()
+            },
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                    "prompt": {"type": "string"}
+                },
+                "required": ["agent", "prompt"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        if self.handoff {
+            ApprovalPolicy::Ask
+        } else {
+            ApprovalPolicy::Auto
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let agent_name = args
+            .get("agent")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("agent is required".to_owned()))?;
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let agent = agents::find_enabled_by_name(&mut tx, ctx.space_id, agent_name)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: ctx.session_id,
+                parent_run_id: Some(ctx.run_id),
+                model: &agent.model,
+                budget: Some(agent.budget.clone()),
+            },
+        )
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        messages::insert(
+            &mut tx,
+            messages::NewMessage {
+                session_id: ctx.session_id,
+                role: lanting_types::Role::User,
+                parts: &[lanting_types::Part::Text {
+                    text: prompt.to_owned(),
+                }],
+                run_id: Some(run.id),
+            },
+        )
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: format!("subrun_id={} agent={agent_name}", run.id),
+            is_error: false,
+        })
     }
 }
 

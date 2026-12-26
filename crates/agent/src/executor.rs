@@ -459,6 +459,11 @@ impl RunExecutor {
                 storage
                     .set_status(tenant_id, run_id, RunStatus::ToolCall, None)
                     .await?;
+                let agent_name = args
+                    .get("agent")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 let output = if denial.is_none() {
                     let context = ToolContext {
                         tenant_id,
@@ -480,6 +485,29 @@ impl RunExecutor {
                         is_error: true,
                     }
                 };
+                if !output.is_error
+                    && (name == "spawn_agent" || name == "handoff")
+                    && let Some(child_id) = output
+                        .content
+                        .split_whitespace()
+                        .find_map(|part| part.strip_prefix("subrun_id="))
+                        .and_then(|value| value.parse::<RunId>().ok())
+                {
+                    let mut child_events = vec![RunEventKind::SubrunStarted { run_id: child_id }];
+                    if name == "handoff" {
+                        child_events.insert(
+                            0,
+                            RunEventKind::AgentHandoff {
+                                from_agent: "parent".to_owned(),
+                                to_agent: agent_name,
+                            },
+                        );
+                    }
+                    appended += self
+                        .append_and_publish(storage, tenant_id, run_id, child_events)
+                        .await?
+                        .len();
+                }
                 let result = RunEventKind::ToolResult {
                     id: call_id.clone(),
                     content: output.content.clone(),

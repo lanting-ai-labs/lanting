@@ -62,6 +62,7 @@ use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+pub mod agents;
 pub mod approvals;
 pub mod chunks;
 pub mod collections;
@@ -86,10 +87,11 @@ pub mod usage;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId, CollectionRow,
-    ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
-    DocumentWithContent, EventRow, MemoryId, MemoryRow, MemoryScope, MessageRow, ProjectRow,
-    RunRow, ScoredChunkRow, SessionRow, SpaceRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
+    AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId,
+    CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
+    DocumentStatus, DocumentWithContent, EventRow, MemoryId, MemoryRow, MemoryScope, MessageRow,
+    ProjectRow, RunRow, ScoredChunkRow, SessionRow, SpaceRow, StepRow, StepStatus, TenantRow,
+    UsageRecordRow,
 };
 pub use tx::TenantTx;
 

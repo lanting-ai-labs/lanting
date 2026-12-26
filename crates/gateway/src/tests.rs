@@ -113,6 +113,7 @@ struct MockBackend {
     computers: Mutex<Vec<ComputerView>>,
     approvals: Mutex<Vec<ApprovalView>>,
     memories: Mutex<Vec<MemoryView>>,
+    agents: Mutex<Vec<AgentView>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -142,6 +143,7 @@ impl Default for MockBackend {
             computers: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
+            agents: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -899,6 +901,50 @@ impl Backend for MockBackend {
         memories.retain(|memory| memory.id != memory_id);
         if memories.len() == before {
             return Err(StoreError::not_found("memory", memory_id));
+        }
+        Ok(())
+    }
+
+    async fn list_agents(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<AgentView>, StoreError> {
+        Ok(self.agents.lock().unwrap().clone())
+    }
+
+    async fn create_agent(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        input: NewAgentInput,
+    ) -> Result<AgentView, StoreError> {
+        let view = AgentView {
+            id: lanting_store::AgentId::new(Uuid::from_u128(0xa6e17)),
+            name: input.name,
+            system_prompt: input.system_prompt,
+            model: input.model,
+            tools: input.tools,
+            skills: input.skills,
+            budget: input.budget.unwrap_or_else(|| json!({})),
+            enabled: true,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.agents.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn delete_agent(
+        &self,
+        _tenant_id: TenantId,
+        agent_id: lanting_store::AgentId,
+    ) -> Result<(), StoreError> {
+        let mut agents = self.agents.lock().unwrap();
+        let before = agents.len();
+        agents.retain(|agent| agent.id != agent_id);
+        if agents.len() == before {
+            return Err(StoreError::not_found("agent", agent_id));
         }
         Ok(())
     }

@@ -9,10 +9,11 @@ import {
 import type { Credential } from "../api";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
+import { AgentsPanel } from "./AgentsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
 
-type SettingsTab = "credentials" | "knowledge" | "computers" | "memories";
+type SettingsTab = "credentials" | "knowledge" | "computers" | "memories" | "agents";
 
 export interface SettingsPanelProps {
   onClose?: () => void;
@@ -150,6 +151,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">记忆</Text>
         </Button>
+        <Button
+          testID="settings-tab-agents"
+          onPress={() => tab.set("agents")}
+          class={
+            tab() === "agents"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">Agents</Text>
+        </Button>
       </View>
 
       <If when={tab() === "knowledge"}>
@@ -160,6 +172,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "memories"}>
         <MemoryPanel />
+      </If>
+      <If when={tab() === "agents"}>
+        <AgentsPanel />
       </If>
 
       <If when={tab() === "credentials"}>

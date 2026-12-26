@@ -25,10 +25,10 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView, CredentialView,
-    DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewDocumentInput,
-    NewMemoryInput, NewProjectInput, PgBackend, ProjectPatch, ProjectView, RunView, SearchHitView,
-    SessionFilter, SessionPatch, SessionView, UsageView,
+    AgentView, AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView,
+    CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView,
+    NewAgentInput, NewDocumentInput, NewMemoryInput, NewProjectInput, PgBackend, ProjectPatch,
+    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
@@ -79,6 +79,9 @@ use tower_http::cors::CorsLayer;
 /// POST   /memories
 /// PATCH  /memories/{id}
 /// DELETE /memories/{id}
+/// GET    /agents
+/// POST   /agents
+/// DELETE /agents/{id}
 /// POST   /mcp
 /// GET    /computers
 /// POST   /computers
@@ -148,6 +151,11 @@ pub fn build_router(state: AppState) -> Router {
             "/memories/{id}",
             patch(routes::update_memory).delete(routes::delete_memory),
         )
+        .route(
+            "/agents",
+            get(routes::list_agents).post(routes::create_agent),
+        )
+        .route("/agents/{id}", delete(routes::delete_agent))
         .route(
             "/computers",
             get(routes::list_computers).post(routes::create_computer),

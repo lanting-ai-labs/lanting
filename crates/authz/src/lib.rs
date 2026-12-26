@@ -127,11 +127,15 @@ pub enum Action {
     ReadMemory,
     /// Create, update or delete long-term memories.
     WriteMemory,
+    /// List and read agent definitions.
+    ReadAgent,
+    /// Create or delete agent definitions.
+    WriteAgent,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 18] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -148,6 +152,8 @@ impl Action {
         Action::WriteComputer,
         Action::ReadMemory,
         Action::WriteMemory,
+        Action::ReadAgent,
+        Action::WriteAgent,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -169,6 +175,8 @@ impl Action {
             Self::WriteComputer => "write_computer",
             Self::ReadMemory => "read_memory",
             Self::WriteMemory => "write_memory",
+            Self::ReadAgent => "read_agent",
+            Self::WriteAgent => "write_agent",
         }
     }
 }
@@ -198,6 +206,8 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::WriteComputer
                 | Action::ReadMemory
                 | Action::WriteMemory
+                | Action::ReadAgent
+                | Action::WriteAgent
         ),
         Role::Viewer => matches!(
             action,
@@ -207,6 +217,7 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadKnowledge
                 | Action::ReadComputer
                 | Action::ReadMemory
+                | Action::ReadAgent
         ),
     }
 }
@@ -222,23 +233,23 @@ mod tests {
     /// Columns: read_project, write_project, read_session, write_session,
     /// create_session, create_run, cancel_run, read_usage, read_credential,
     /// write_credential, read_knowledge, write_knowledge, read_computer,
-    /// write_computer, read_memory, write_memory.
-    const EXPECTED: [[bool; 16]; 4] = [
+    /// write_computer, read_memory, write_memory, read_agent, write_agent.
+    const EXPECTED: [[bool; 18]; 4] = [
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true,
+            true, true, true, true,
         ],
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true,
+            true, true, true, true,
         ],
         [
             true, true, true, true, true, true, false, true, false, false, true, true, true, true,
-            true, true,
+            true, true, true, true,
         ],
         [
             true, false, true, false, false, false, false, true, false, false, true, false, true,
-            false, true, false,
+            false, true, false, true, false,
         ],
     ];
 
@@ -319,6 +330,8 @@ mod tests {
                 "write_computer",
                 "read_memory",
                 "write_memory",
+                "read_agent",
+                "write_agent",
             ]
         );
     }

@@ -103,6 +103,10 @@ uuid_id!(
     /// Identifies one long-term memory.
     MemoryId
 );
+uuid_id!(
+    /// Identifies one reusable agent definition.
+    AgentId
+);
 
 /// Scope of a memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -651,6 +655,50 @@ pg_row!(MemoryRow, |row| {
         .ok_or_else(|| decode_error("memories.scope", "unknown"))?,
     content: row.try_get("content")?,
     pinned: row.try_get("pinned")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `agents`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRow {
+    /// Agent identifier.
+    pub id: AgentId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the agent.
+    pub space_id: SpaceId,
+    /// Unique display name inside the space.
+    pub name: String,
+    /// System prompt.
+    pub system_prompt: String,
+    /// Model used for child runs.
+    pub model: String,
+    /// Allowed tools.
+    pub tools: Vec<String>,
+    /// Allowed skills.
+    pub skills: Vec<String>,
+    /// Default budget JSON.
+    pub budget: Value,
+    /// Whether the agent can be spawned.
+    pub enabled: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(AgentRow, |row| {
+    id: AgentId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    system_prompt: row.try_get("system_prompt")?,
+    model: row.try_get("model")?,
+    tools: row.try_get("tools")?,
+    skills: row.try_get("skills")?,
+    budget: row.try_get("budget")?,
+    enabled: row.try_get("enabled")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });
