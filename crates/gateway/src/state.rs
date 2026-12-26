@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::rate_limit::RateLimiter;
-use crate::terminal::{TerminalConnector, WsTerminalConnector};
+use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
 
 /// The model runs are created against when the caller does not choose one.
 ///
@@ -1797,6 +1797,8 @@ pub struct AppState {
     pub quota: Quota,
     /// Connector to the `computerd` daemon behind `GET /computers/{id}/terminal`.
     pub terminal: Arc<dyn TerminalConnector>,
+    /// Connector to the optional Selkies sidecar behind `/stream`.
+    pub stream: Arc<dyn TerminalConnector>,
     /// Per-user gateway rate limiter.
     pub rate_limiter: RateLimiter,
     /// Command and filesystem operations on remote computers.
@@ -1820,6 +1822,10 @@ impl AppState {
             cancel,
             quota: Quota::unlimited(),
             terminal: Arc::new(WsTerminalConnector::from_env()),
+            stream: Arc::new(WsTerminalConnector::from_env_or(
+                ENV_STREAM_URL,
+                DEFAULT_STREAM_URL,
+            )),
             rate_limiter: RateLimiter::from_env(),
             computer_ops: Arc::new(HttpComputerOps::from_env()),
             object_store: S3Store::from_env(),
@@ -1835,6 +1841,12 @@ impl AppState {
     /// Replaces the terminal connector (tests use a mock that never dials).
     pub fn with_terminal(mut self, terminal: Arc<dyn TerminalConnector>) -> Self {
         self.terminal = terminal;
+        self
+    }
+
+    /// Replaces the optional desktop-stream connector.
+    pub fn with_stream_connector(mut self, stream: Arc<dyn TerminalConnector>) -> Self {
+        self.stream = stream;
         self
     }
 

@@ -23,8 +23,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Environment variable holding the daemon WebSocket URL.
 pub const ENV_COMPUTERD_URL: &str = "LANTING_COMPUTERD_URL";
+/// Environment variable holding the optional desktop-stream WebSocket URL.
+pub const ENV_STREAM_URL: &str = "LANTING_STREAM_URL";
 /// Default daemon WebSocket URL.
 pub const DEFAULT_COMPUTERD_URL: &str = "ws://127.0.0.1:7777/terminal";
+/// Default desktop-stream WebSocket URL.
+pub const DEFAULT_STREAM_URL: &str = "ws://127.0.0.1:8082/stream";
 /// The `exit` frame sent when the daemon cannot be reached.
 pub const UNAVAILABLE_FRAME: &str = r#"{"type":"exit","code":null}"#;
 
@@ -76,11 +80,16 @@ impl WsTerminalConnector {
     /// Reads `LANTING_COMPUTERD_URL`, falling back to
     /// [`DEFAULT_COMPUTERD_URL`].
     pub fn from_env() -> Self {
-        let url = std::env::var(ENV_COMPUTERD_URL)
+        Self::from_env_or(ENV_COMPUTERD_URL, DEFAULT_COMPUTERD_URL)
+    }
+
+    /// Reads an arbitrary stream URL environment variable.
+    pub fn from_env_or(env_key: &str, default: &str) -> Self {
+        let url = std::env::var(env_key)
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_COMPUTERD_URL.to_owned());
+            .unwrap_or_else(|| default.to_owned());
         Self::new(url)
     }
 

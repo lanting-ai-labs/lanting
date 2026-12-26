@@ -27,4 +27,7 @@ services. Apply all SQL migrations in filename order with a dedicated
   writable workspace image per computer.
 - Enable audit-log shipping and retention before exposing the service.
 - Build and sign NSH artifacts in CI; keep signing keys outside the repository.
+- Set `LANTING_STREAM_URL` to the Selkies sidecar WebSocket service; the
+  gateway exposes it as `/computers/{id}/stream` with the same bearer/PAT
+  authentication boundary.
 - Validate desktop/web/mobile packages and stream fallback on real devices.

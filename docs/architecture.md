@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：49 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑、审批、MCP、记忆与 Agent 管理 | 已实现：49 条路由 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：50 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、审批、MCP、记忆与 Agent 管理 | 已实现：50 条路由 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
@@ -126,6 +126,7 @@ flowchart LR
 | `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机调试回退当前目录 |
 | `LANTING_SKILLS_DIR` | `lanting-worker` | 导入 `SKILL.md` 的本地仓库目录 |
 | `LANTING_MCP_SERVERS` | `lanting-worker` | HTTP MCP server JSON 数组，元素为 `{name,url,bearer?}` |
+| `LANTING_STREAM_URL` | `lanting-gateway` | 可选 Selkies 串流 sidecar WebSocket 地址，缺省 `ws://127.0.0.1:8082/stream` |
 | `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
 
 除测试变量外，所有变量都是**可选**的：缺省即本地开发默认值，且仓库里没有任何
@@ -407,6 +408,7 @@ sequenceDiagram
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
 | `DELETE` | `/computers/{id}` | — | 204（幂等，保留卷） | `WriteComputer` |
 | `GET` | `/computers/{id}/terminal` | `?token=`（或 `Authorization: Bearer`） | WebSocket 升级，透传 `computerd` 的 JSON 文本帧 | `WriteComputer` |
+| `GET` | `/computers/{id}/stream` | `?token=`（或 `Authorization: Bearer`） | WebSocket 升级，代理可选 Selkies sidecar | `ReadComputer` |
 | `POST` | `/computers/{id}/exec` | `{command, cwd?, timeout_ms?}` | 命令输出与退出码 | `WriteComputer` |
 | `GET` | `/computers/{id}/fs` | `?path=` | 目录条目 | `ReadComputer` |
 | `GET` | `/computers/{id}/fs/read` | `?path=` | 文件文本（≤ 1 MiB） | `ReadComputer` |

@@ -1719,6 +1719,56 @@ pub async fn computer_terminal(
         .into_response())
 }
 
+/// `GET /computers/{id}/stream` — authenticated WebSocket proxy to the optional
+/// Selkies desktop-stream sidecar.
+pub async fn computer_stream(
+    State(state): State<AppState>,
+    Path(computer_id): Path<ComputerId>,
+    Query(query): Query<TerminalQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|token| format!("Bearer {token}"))
+        });
+    let principal = state
+        .auth
+        .authenticate(authorization.as_deref())
+        .await
+        .map_err(|err| match err {
+            AuthError::Misconfigured => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                err.to_string(),
+            ),
+            AuthError::MissingToken | AuthError::InvalidToken => {
+                ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", err.to_string())
+            }
+            AuthError::ProviderUnavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                err.to_string(),
+            ),
+        })?;
+    authorize(&state, principal, Action::ReadComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    let ws = ws.map_err(|rejection| {
+        let status = rejection.status();
+        ApiError::new(status, "upgrade_required", rejection.body_text())
+    })?;
+    let connector = state.stream.clone();
+    Ok(ws
+        .on_upgrade(move |socket| crate::terminal::proxy(socket, connector, computer_id))
+        .into_response())
+}
+
 fn map_computer_ops_error(err: crate::computer_ops::ComputerOpsError) -> ApiError {
     ApiError::new(
         StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),

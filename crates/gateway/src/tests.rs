@@ -3288,3 +3288,29 @@ async fn a_destroyed_computer_has_no_terminal() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn computer_stream_route_authenticates_before_upgrade() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+    let response = app
+        .clone()
+        .oneshot(ws_request(
+            &format!("/computers/{}/stream", computer_id()),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .oneshot(ws_request(
+            &format!("/computers/{}/stream", computer_id()),
+            Some(TOKEN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+}

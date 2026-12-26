@@ -32,8 +32,8 @@ pub use state::{
     UsageView,
 };
 pub use terminal::{
-    DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
-    WsTerminalConnector,
+    DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
+    TerminalConnector, TerminalError, TerminalStream, WsTerminalConnector,
 };
 
 use axum::Extension;
@@ -92,6 +92,7 @@ use tower_http::cors::CorsLayer;
 /// GET    /computers/{id}
 /// DELETE /computers/{id}
 /// GET    /computers/{id}/terminal
+/// GET    /computers/{id}/stream
 /// POST   /computers/{id}/exec
 /// GET    /computers/{id}/fs
 /// GET    /computers/{id}/fs/read
@@ -174,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_computer).delete(routes::delete_computer),
         )
         .route("/computers/{id}/terminal", get(routes::computer_terminal))
+        .route("/computers/{id}/stream", get(routes::computer_stream))
         .route("/computers/{id}/exec", post(routes::computer_exec))
         .route("/computers/{id}/fs", get(routes::computer_fs_list))
         .route("/computers/{id}/fs/read", get(routes::computer_fs_read))

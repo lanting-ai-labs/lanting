@@ -120,6 +120,8 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 # export LANTING_COMPUTER_RUNTIME=microvm
 # export LANTING_FIRECRACKER_KERNEL=/var/lib/lanting/vmlinux
 # export LANTING_FIRECRACKER_ROOTFS=/var/lib/lanting/rootfs.ext4
+# 可选：Selkies 串流 sidecar 地址
+# export LANTING_STREAM_URL='ws://127.0.0.1:8082/stream'
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
