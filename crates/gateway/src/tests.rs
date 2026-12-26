@@ -112,6 +112,7 @@ struct MockBackend {
     documents: Mutex<Vec<DocumentView>>,
     computers: Mutex<Vec<ComputerView>>,
     approvals: Mutex<Vec<ApprovalView>>,
+    memories: Mutex<Vec<MemoryView>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -140,6 +141,7 @@ impl Default for MockBackend {
             documents: Mutex::new(Vec::new()),
             computers: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
+            memories: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -837,6 +839,69 @@ impl Backend for MockBackend {
             })
             .ok_or_else(|| StoreError::not_found("chunk", chunk_id))
     }
+
+    async fn list_memories(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<MemoryView>, StoreError> {
+        Ok(self.memories.lock().unwrap().clone())
+    }
+
+    async fn create_memory(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        input: NewMemoryInput,
+    ) -> Result<MemoryView, StoreError> {
+        let view = MemoryView {
+            id: lanting_store::MemoryId::new(Uuid::from_u128(0xbeef)),
+            scope: input.scope,
+            content: input.content,
+            pinned: input.pinned,
+            project_id: input.project_id,
+            user_id: (input.scope == lanting_store::MemoryScope::User).then_some(user_id),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.memories.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_memory(
+        &self,
+        _tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+        patch: MemoryPatch,
+    ) -> Result<MemoryView, StoreError> {
+        let mut memories = self.memories.lock().unwrap();
+        let memory = memories
+            .iter_mut()
+            .find(|memory| memory.id == memory_id)
+            .ok_or_else(|| StoreError::not_found("memory", memory_id))?;
+        if let Some(content) = patch.content {
+            memory.content = content;
+        }
+        if let Some(pinned) = patch.pinned {
+            memory.pinned = pinned;
+        }
+        Ok(memory.clone())
+    }
+
+    async fn delete_memory(
+        &self,
+        _tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+    ) -> Result<(), StoreError> {
+        let mut memories = self.memories.lock().unwrap();
+        let before = memories.len();
+        memories.retain(|memory| memory.id != memory_id);
+        if memories.len() == before {
+            return Err(StoreError::not_found("memory", memory_id));
+        }
+        Ok(())
+    }
 }
 
 fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {
@@ -955,6 +1020,54 @@ async fn external_mcp_endpoint_lists_and_calls_platform_tools() {
             .unwrap()
             .contains(&session_id().to_string())
     );
+}
+
+#[tokio::test]
+async fn memories_can_be_created_pinned_and_deleted() {
+    let app = router(Role::Member, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/memories",
+            Some(TOKEN),
+            Some(json!({"scope": "user", "content": "prefer concise answers"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let memory = body_json(response).await;
+    let id = memory["id"].as_str().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/memories", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/memories/{id}"),
+            Some(TOKEN),
+            Some(json!({"pinned": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["pinned"], json!(true));
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/memories/{id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

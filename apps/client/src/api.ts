@@ -117,6 +117,19 @@ export interface Citation {
   char_offset: number;
 }
 
+export type MemoryScope = "user" | "space" | "project";
+
+export interface Memory {
+  id: string;
+  scope: MemoryScope;
+  content: string;
+  pinned: boolean;
+  project_id?: string | null;
+  user_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -937,6 +950,43 @@ export function getCitation(chunkId: string, options: ApiOptions = {}): Promise<
   return request<Citation>(
     "GET",
     `/chunks/${encodeURIComponent(chunkId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List long-term memories. */
+export function listMemories(options: ApiOptions = {}): Promise<Memory[]> {
+  return request<Memory[]>("GET", "/memories", undefined, options);
+}
+
+/** Create one long-term memory. */
+export function createMemory(
+  input: { scope: MemoryScope; content: string; pinned?: boolean; project_id?: string },
+  options: ApiOptions = {},
+): Promise<Memory> {
+  return request<Memory>("POST", "/memories", definedFields(input), options);
+}
+
+/** Update one long-term memory. */
+export function updateMemory(
+  memoryId: string,
+  patch: { content?: string; pinned?: boolean },
+  options: ApiOptions = {},
+): Promise<Memory> {
+  return request<Memory>(
+    "PATCH",
+    `/memories/${encodeURIComponent(memoryId)}`,
+    definedFields(patch),
+    options,
+  );
+}
+
+/** Delete one long-term memory. */
+export function deleteMemory(memoryId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/memories/${encodeURIComponent(memoryId)}`,
     undefined,
     options,
   );

@@ -71,6 +71,7 @@ pub mod crypto;
 pub mod documents;
 pub mod error;
 pub mod events;
+pub mod memories;
 pub mod messages;
 pub mod models;
 pub mod projects;
@@ -87,8 +88,8 @@ pub use error::{Result, StoreError};
 pub use models::{
     ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId, CollectionRow,
     ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
-    DocumentWithContent, EventRow, MessageRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow,
-    SpaceRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
+    DocumentWithContent, EventRow, MemoryId, MemoryRow, MemoryScope, MessageRow, ProjectRow,
+    RunRow, ScoredChunkRow, SessionRow, SpaceRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
 };
 pub use tx::TenantTx;
 

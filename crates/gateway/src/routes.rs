@@ -35,6 +35,10 @@
 //! | `DELETE` | `/documents/{id}` | — | `204` |
 //! | `GET` | `/knowledge/search?q=&collection_id=&top_k=` | — | `SearchHit[]` |
 //! | `GET` | `/chunks/{id}` | — | `Citation` |
+//! | `GET` | `/memories` | — | `Memory[]` |
+//! | `POST` | `/memories` | `{scope, content, pinned?, project_id?}` | `Memory` |
+//! | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` |
+//! | `DELETE` | `/memories/{id}` | — | `204` |
 //! | `GET` | `/computers` | — | `Computer[]` |
 //! | `POST` | `/computers` | `{ "name"?, "image"?, "cpu_limit"?, "memory_mb"? }` | `Computer` |
 //! | `GET` | `/computers/{id}` | — | `Computer` |
@@ -78,8 +82,9 @@ use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
-    DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, ProjectPatch,
-    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
+    DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewDocumentInput,
+    NewMemoryInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
+    SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1291,6 +1296,125 @@ pub async fn get_citation(
             .get_citation(principal.tenant_id, chunk_id)
             .await?,
     ))
+}
+
+/// `GET /memories` — long-term memories of the caller's space.
+pub async fn list_memories(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<MemoryView>>, ApiError> {
+    authorize(&state, principal, Action::ReadMemory)?;
+    Ok(Json(
+        state
+            .backend
+            .list_memories(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /memories`.
+#[derive(Debug, Deserialize)]
+pub struct CreateMemoryRequest {
+    /// Scope (`user`, `space`, or `project`).
+    pub scope: lanting_store::MemoryScope,
+    /// Memory text.
+    pub content: String,
+    /// Pinned flag.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Project scope.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+}
+
+/// `POST /memories`.
+pub async fn create_memory(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateMemoryRequest>,
+) -> Result<(StatusCode, Json<MemoryView>), ApiError> {
+    authorize(&state, principal, Action::WriteMemory)?;
+    let content = body.content.trim();
+    if content.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_content",
+            "memory content is empty",
+        ));
+    }
+    if body.scope == lanting_store::MemoryScope::Project && body.project_id.is_none() {
+        return Err(ApiError::bad_request(
+            "missing_project",
+            "project-scoped memory requires project_id",
+        ));
+    }
+    let memory = state
+        .backend
+        .create_memory(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            NewMemoryInput {
+                scope: body.scope,
+                content: content.to_owned(),
+                pinned: body.pinned,
+                project_id: body.project_id,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(memory)))
+}
+
+/// Request body of `PATCH /memories/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateMemoryRequest {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+/// `PATCH /memories/{id}`.
+pub async fn update_memory(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(memory_id): Path<lanting_store::MemoryId>,
+    Json(body): Json<UpdateMemoryRequest>,
+) -> Result<Json<MemoryView>, ApiError> {
+    authorize(&state, principal, Action::WriteMemory)?;
+    let content = body.content.map(|value| value.trim().to_owned());
+    if content.as_deref() == Some("") {
+        return Err(ApiError::bad_request(
+            "empty_content",
+            "memory content is empty",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .update_memory(
+                principal.tenant_id,
+                memory_id,
+                MemoryPatch {
+                    content,
+                    pinned: body.pinned,
+                },
+            )
+            .await?,
+    ))
+}
+
+/// `DELETE /memories/{id}`.
+pub async fn delete_memory(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(memory_id): Path<lanting_store::MemoryId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteMemory)?;
+    state
+        .backend
+        .delete_memory(principal.tenant_id, memory_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Lowercases a MIME type and drops any parameter (`; charset=utf-8`).

@@ -156,6 +156,21 @@ impl RunExecutor {
         let run = storage.load_run(tenant_id, run_id).await?;
         let stored = storage.load_messages(tenant_id, run.session_id).await?;
         let (history, input) = split_turn(stored, run_id);
+        let recalled = storage.load_memories(tenant_id, run.space_id).await?;
+        let system = (!recalled.is_empty()).then(|| {
+            format!(
+                "Long-term memories (honor unless the user changes them):\n- {}",
+                recalled.join("\n- ")
+            )
+        });
+        let input_text = input
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
         storage
             .set_status(tenant_id, run_id, RunStatus::Streaming, None)
@@ -204,7 +219,7 @@ impl RunExecutor {
             let advertised_tools = self.tools.specs();
             let request = build_chat_request(SessionContext {
                 model: run.model.clone(),
-                system: None,
+                system: system.clone(),
                 history: messages.clone(),
                 input: Vec::new(),
                 tools: advertised_tools.clone(),
@@ -342,6 +357,11 @@ impl RunExecutor {
                     .await?;
                 self.record_usage(storage, tenant_id, run_id, &run, usage)
                     .await?;
+                if is_memory_request(&input_text) {
+                    storage
+                        .insert_memory(tenant_id, run.space_id, input_text.trim())
+                        .await?;
+                }
                 return Ok(RunOutcome {
                     status: RunStatus::Completed,
                     message_id: Some(message_id),
@@ -666,6 +686,11 @@ impl RunExecutor {
     }
 }
 
+fn is_memory_request(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("remember") || text.contains("记住")
+}
+
 /// Buffers events until the delay or the byte budget is reached.
 struct EventBatcher {
     pending: Vec<RunEventKind>,
@@ -836,6 +861,7 @@ mod tests {
         usage: Mutex<Vec<NewUsageRecord>>,
         approvals: Mutex<HashMap<String, ApprovalStatus>>,
         auto_approval: Mutex<Option<ApprovalStatus>>,
+        memories: Mutex<Vec<String>>,
         next_seq: AtomicI64,
         next_message: AtomicUsize,
     }
@@ -857,6 +883,7 @@ mod tests {
                 usage: Mutex::new(Vec::new()),
                 approvals: Mutex::new(HashMap::new()),
                 auto_approval: Mutex::new(None),
+                memories: Mutex::new(Vec::new()),
                 next_seq: AtomicI64::new(0),
                 next_message: AtomicUsize::new(0),
             }
@@ -895,6 +922,10 @@ mod tests {
 
         fn approve_automatically(&self) {
             *self.auto_approval.lock().unwrap() = Some(ApprovalStatus::Approved);
+        }
+
+        fn memories(&self) -> Vec<String> {
+            self.memories.lock().unwrap().clone()
         }
     }
 
@@ -992,6 +1023,24 @@ mod tests {
             tool_call_id: &str,
         ) -> Result<Option<ApprovalStatus>, StoreError> {
             Ok(self.approvals.lock().unwrap().get(tool_call_id).copied())
+        }
+
+        async fn load_memories(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+        ) -> Result<Vec<String>, StoreError> {
+            Ok(self.memories.lock().unwrap().clone())
+        }
+
+        async fn insert_memory(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            content: &str,
+        ) -> Result<(), StoreError> {
+            self.memories.lock().unwrap().push(content.to_owned());
+            Ok(())
         }
     }
 
@@ -1515,5 +1564,26 @@ mod tests {
             RunEventKind::ToolResult { content, .. } if content == "ran pwd"
         )));
         assert_eq!(storage.inserted_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_remember_requests_are_extracted_as_memories() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "Remember that I prefer concise answers");
+        let provider = Arc::new(FixedProvider::deltas(1));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.memories(),
+            vec!["Remember that I prefer concise answers".to_owned()]
+        );
     }
 }

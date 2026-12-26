@@ -8,7 +8,9 @@
 //! instead of a database.
 
 use async_trait::async_trait;
-use lanting_store::{ApprovalStatus, MessageRow, Store, StoreError, approvals, messages, runs};
+use lanting_store::{
+    ApprovalStatus, MemoryScope, MessageRow, Store, StoreError, approvals, memories, messages, runs,
+};
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
 };
@@ -160,6 +162,21 @@ pub trait RunStorage: Send + Sync {
         run_id: RunId,
         tool_call_id: &str,
     ) -> Result<Option<ApprovalStatus>, StoreError>;
+
+    /// Recalls memories for prompt injection.
+    async fn load_memories(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Stores one automatically extracted memory.
+    async fn insert_memory(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        content: &str,
+    ) -> Result<(), StoreError>;
 }
 
 /// [`RunStorage`] backed by PostgreSQL.
@@ -312,5 +329,39 @@ impl RunStorage for PgRunStorage {
         let status = approvals::status_for_call(&mut tx, run_id, tool_call_id).await?;
         tx.commit().await?;
         Ok(status)
+    }
+
+    async fn load_memories(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = memories::recall(&mut tx, space_id, 20).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn insert_memory(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        content: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        memories::create(
+            &mut tx,
+            memories::NewMemory {
+                space_id,
+                project_id: None,
+                user_id: None,
+                scope: MemoryScope::Space,
+                content: content.to_owned(),
+                pinned: false,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }

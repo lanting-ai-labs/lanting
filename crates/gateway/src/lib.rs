@@ -26,9 +26,9 @@ pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
     AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView, CredentialView,
-    DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput,
-    PgBackend, ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch,
-    SessionView, UsageView,
+    DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewDocumentInput,
+    NewMemoryInput, NewProjectInput, PgBackend, ProjectPatch, ProjectView, RunView, SearchHitView,
+    SessionFilter, SessionPatch, SessionView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
@@ -75,6 +75,10 @@ use tower_http::cors::CorsLayer;
 /// DELETE /documents/{id}
 /// GET    /knowledge/search?q=&collection_id=&top_k=
 /// GET    /chunks/{id}
+/// GET    /memories
+/// POST   /memories
+/// PATCH  /memories/{id}
+/// DELETE /memories/{id}
 /// POST   /mcp
 /// GET    /computers
 /// POST   /computers
@@ -136,6 +140,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/documents/{id}", delete(routes::delete_document))
         .route("/knowledge/search", get(routes::search_knowledge))
         .route("/chunks/{id}", get(routes::get_citation))
+        .route(
+            "/memories",
+            get(routes::list_memories).post(routes::create_memory),
+        )
+        .route(
+            "/memories/{id}",
+            patch(routes::update_memory).delete(routes::delete_memory),
+        )
         .route(
             "/computers",
             get(routes::list_computers).post(routes::create_computer),

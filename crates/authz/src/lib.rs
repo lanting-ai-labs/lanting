@@ -123,11 +123,15 @@ pub enum Action {
     ReadComputer,
     /// Create and delete remote computers.
     WriteComputer,
+    /// List and read long-term memories.
+    ReadMemory,
+    /// Create, update or delete long-term memories.
+    WriteMemory,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 16] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -142,6 +146,8 @@ impl Action {
         Action::WriteKnowledge,
         Action::ReadComputer,
         Action::WriteComputer,
+        Action::ReadMemory,
+        Action::WriteMemory,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -161,6 +167,8 @@ impl Action {
             Self::WriteKnowledge => "write_knowledge",
             Self::ReadComputer => "read_computer",
             Self::WriteComputer => "write_computer",
+            Self::ReadMemory => "read_memory",
+            Self::WriteMemory => "write_memory",
         }
     }
 }
@@ -188,6 +196,8 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::WriteKnowledge
                 | Action::ReadComputer
                 | Action::WriteComputer
+                | Action::ReadMemory
+                | Action::WriteMemory
         ),
         Role::Viewer => matches!(
             action,
@@ -196,6 +206,7 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadUsage
                 | Action::ReadKnowledge
                 | Action::ReadComputer
+                | Action::ReadMemory
         ),
     }
 }
@@ -211,20 +222,23 @@ mod tests {
     /// Columns: read_project, write_project, read_session, write_session,
     /// create_session, create_run, cancel_run, read_usage, read_credential,
     /// write_credential, read_knowledge, write_knowledge, read_computer,
-    /// write_computer.
-    const EXPECTED: [[bool; 14]; 4] = [
+    /// write_computer, read_memory, write_memory.
+    const EXPECTED: [[bool; 16]; 4] = [
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true,
         ],
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true,
         ],
         [
             true, true, true, true, true, true, false, true, false, false, true, true, true, true,
+            true, true,
         ],
         [
             true, false, true, false, false, false, false, true, false, false, true, false, true,
-            false,
+            false, true, false,
         ],
     ];
 
@@ -303,6 +317,8 @@ mod tests {
                 "write_knowledge",
                 "read_computer",
                 "write_computer",
+                "read_memory",
+                "write_memory",
             ]
         );
     }

@@ -27,7 +27,7 @@ use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow,
     DocumentId, DocumentStatus, EventRow, Store, StoreError, approvals, collections, credentials,
-    documents, events, messages, projects, runs, sessions, usage,
+    documents, events, memories, messages, projects, runs, sessions, usage,
 };
 use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
@@ -146,6 +146,49 @@ pub struct ApprovalView {
     pub created_at: DateTime<Utc>,
     /// Decision timestamp.
     pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// A long-term memory as the client sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemoryView {
+    /// Memory identifier.
+    pub id: lanting_store::MemoryId,
+    /// Scope (`user`, `space`, or `project`).
+    pub scope: lanting_store::MemoryScope,
+    /// Memory text.
+    pub content: String,
+    /// Pinned flag.
+    pub pinned: bool,
+    /// Project scope.
+    pub project_id: Option<ProjectId>,
+    /// User scope.
+    pub user_id: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create a memory.
+#[derive(Clone, Debug)]
+pub struct NewMemoryInput {
+    /// Scope.
+    pub scope: lanting_store::MemoryScope,
+    /// Memory text.
+    pub content: String,
+    /// Pinned flag.
+    pub pinned: bool,
+    /// Project scope.
+    pub project_id: Option<ProjectId>,
+}
+
+/// Partial memory update.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryPatch {
+    /// New content.
+    pub content: Option<String>,
+    /// New pinned flag.
+    pub pinned: Option<bool>,
 }
 
 /// A remote computer as the client sees it (`GET /computers`).
@@ -584,6 +627,37 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         chunk_id: ChunkId,
     ) -> Result<CitationView, StoreError>;
+
+    /// Lists long-term memories of a space.
+    async fn list_memories(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<MemoryView>, StoreError>;
+
+    /// Creates one memory.
+    async fn create_memory(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewMemoryInput,
+    ) -> Result<MemoryView, StoreError>;
+
+    /// Updates one memory.
+    async fn update_memory(
+        &self,
+        tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+        patch: MemoryPatch,
+    ) -> Result<MemoryView, StoreError>;
+
+    /// Deletes one memory.
+    async fn delete_memory(
+        &self,
+        tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+    ) -> Result<(), StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -807,6 +881,19 @@ fn citation_view(row: CitationRow) -> CitationView {
         content: row.content,
         page: row.page,
         char_offset: row.char_offset,
+    }
+}
+
+fn memory_view(row: lanting_store::MemoryRow) -> MemoryView {
+    MemoryView {
+        id: row.id,
+        scope: row.scope,
+        content: row.content,
+        pinned: row.pinned,
+        project_id: row.project_id,
+        user_id: row.user_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -1364,6 +1451,65 @@ impl Backend for PgBackend {
         let row = lanting_store::chunks::citation(&mut tx, chunk_id).await?;
         tx.commit().await?;
         Ok(citation_view(row))
+    }
+
+    async fn list_memories(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<MemoryView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = memories::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(memory_view).collect())
+    }
+
+    async fn create_memory(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewMemoryInput,
+    ) -> Result<MemoryView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = memories::create(
+            &mut tx,
+            memories::NewMemory {
+                space_id,
+                project_id: input.project_id,
+                user_id: (input.scope == lanting_store::MemoryScope::User).then_some(user_id),
+                scope: input.scope,
+                content: input.content,
+                pinned: input.pinned,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(memory_view(row))
+    }
+
+    async fn update_memory(
+        &self,
+        tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+        patch: MemoryPatch,
+    ) -> Result<MemoryView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row =
+            memories::update(&mut tx, memory_id, patch.content.as_deref(), patch.pinned).await?;
+        tx.commit().await?;
+        Ok(memory_view(row))
+    }
+
+    async fn delete_memory(
+        &self,
+        tenant_id: TenantId,
+        memory_id: lanting_store::MemoryId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        memories::delete(&mut tx, memory_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 }
 

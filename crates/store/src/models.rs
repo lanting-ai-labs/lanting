@@ -99,6 +99,43 @@ uuid_id!(
     /// Identifies one durable tool approval request.
     ApprovalId
 );
+uuid_id!(
+    /// Identifies one long-term memory.
+    MemoryId
+);
+
+/// Scope of a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    /// Private to one user.
+    User,
+    /// Shared across a space.
+    Space,
+    /// Bound to one project.
+    Project,
+}
+
+impl MemoryScope {
+    /// Database value.
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Space => "space",
+            Self::Project => "project",
+        }
+    }
+
+    /// Parses a database value.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "space" => Some(Self::Space),
+            "project" => Some(Self::Project),
+            _ => None,
+        }
+    }
+}
 
 /// Decision state of a tool approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -577,6 +614,45 @@ pg_row!(ApprovalRow, |row| {
     decided_by: row.try_get::<Option<Uuid>, _>("decided_by")?.map(UserId::new),
     created_at: row.try_get("created_at")?,
     decided_at: row.try_get("decided_at")?,
+});
+
+/// A row of `memories`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryRow {
+    /// Memory identifier.
+    pub id: MemoryId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the memory.
+    pub space_id: SpaceId,
+    /// Project scope, when any.
+    pub project_id: Option<ProjectId>,
+    /// User scope, when any.
+    pub user_id: Option<UserId>,
+    /// Scope.
+    pub scope: MemoryScope,
+    /// Memory text.
+    pub content: String,
+    /// Pinned memories are always recalled first.
+    pub pinned: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(MemoryRow, |row| {
+    id: MemoryId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    project_id: row.try_get::<Option<Uuid>, _>("project_id")?.map(ProjectId::new),
+    user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
+    scope: MemoryScope::from_db(row.try_get("scope")?)
+        .ok_or_else(|| decode_error("memories.scope", "unknown"))?,
+    content: row.try_get("content")?,
+    pinned: row.try_get("pinned")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
 });
 
 /// A row of `messages`.
