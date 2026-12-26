@@ -1,4 +1,4 @@
-FROM rust:1.90-bookworm AS build
+FROM rust:1.101-bookworm AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git libssl-dev pkg-config \
@@ -11,7 +11,8 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release --locked -p lanting-server -p lanting-worker \
+RUN cargo build --release --locked -p lanting-server -p lanting-worker
+RUN mkdir -p /out/web \
     && mise x nsh@0.10.0 -- nsh package apps/client --target web --out /out/web
 
 FROM debian:bookworm-slim AS runtime
