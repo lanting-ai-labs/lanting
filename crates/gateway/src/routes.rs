@@ -113,14 +113,33 @@ pub struct AuthConfigView {
     pub mode: &'static str,
     /// Public OIDC settings when enabled.
     pub oidc: Option<lanting_auth::PublicOidcConfig>,
+    /// Product feature switches for the NSH client.
+    pub features: FeatureFlagsView,
+}
+
+/// Non-secret feature switches exposed to clients.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct FeatureFlagsView {
+    /// Whether experimental computer and agent-team surfaces are enabled.
+    pub experimental: bool,
 }
 
 /// `GET /auth/config` — unauthenticated client bootstrap configuration.
 pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> {
     let oidc = state.auth.public_oidc();
+    let experimental = std::env::var("LANTING_EXPERIMENTAL_FEATURES")
+        .ok()
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true);
     Json(AuthConfigView {
         mode: if oidc.is_some() { "oidc" } else { "dev" },
         oidc,
+        features: FeatureFlagsView { experimental },
     })
 }
 

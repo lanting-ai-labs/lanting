@@ -3922,7 +3922,9 @@ async fn workspace_and_invitation_routes_cover_the_team_lifecycle() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["mode"], "dev");
+    let auth_config = body_json(response).await;
+    assert_eq!(auth_config["mode"], "dev");
+    assert_eq!(auth_config["features"]["experimental"], true);
 
     let response = app
         .clone()

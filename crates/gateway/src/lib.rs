@@ -40,10 +40,13 @@ pub use terminal::{
 
 use axum::Extension;
 use axum::Router;
+use axum::http::HeaderValue;
+use axum::http::header::{CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::routing::{delete, get, patch, post, put};
 use lanting_auth::AuthState;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 /// Builds the gateway router.
 ///
@@ -236,6 +239,16 @@ pub fn build_router(state: AppState) -> Router {
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())
+        .layer(SetResponseHeaderLayer::overriding(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            ),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
         .with_state(state);
 
     if let Ok(directory) = std::env::var("LANTING_WEB_DIR") {

@@ -228,6 +228,7 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_OIDC_CLIENT_ID` | `crates/auth` | 客户端自动发现使用的公开 OIDC client id，默认 `lanting-client` |
 | `LANTING_DEFAULT_TENANT_ID` | `crates/auth` | 单租户部署的兜底 tenant UUID；多租户 IdP 仍可在 access token 中提供 `tenant_id` |
 | `LANTING_WEB_DIR` | `crates/gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
+| `LANTING_EXPERIMENTAL_FEATURES` | `crates/gateway` | 是否在 `/auth/config` 中向客户端开放云电脑与 Agent 团队入口；Compose 自托管默认 `false` |
 | `LANTING_BOOTSTRAP_*` | `lanting-bootstrap` | 首次安装时创建租户、默认空间和 owner 邀请；不设置时不参与普通 server/worker 启动 |
 | `LANTING_MAX_CONCURRENT_RUNS` | worker | 同时执行的 run 数（至少 2，保证父 run 等待子 run 时不会自锁） |
 | `LANTING_COMPUTER_RUNTIME` | `crates/computer` | `docker`（默认）或 `microvm` / `firecracker` |

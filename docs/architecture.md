@@ -110,6 +110,7 @@ flowchart LR
 | `LANTING_OIDC_CLIENT_ID` | `lanting-auth` | 客户端从 `/auth/config` 自动获取的公开 client id，缺省 `lanting-client` |
 | `LANTING_DEFAULT_TENANT_ID` | `lanting-auth` | 单租户部署在 token 未携带 `tenant_id` 时使用的 tenant UUID |
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
+| `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
 | `LANTING_LOG_LEVEL` | `lanting-config` | 缺省 `info` |

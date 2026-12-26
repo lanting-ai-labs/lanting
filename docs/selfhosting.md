@@ -66,6 +66,10 @@ fallbacks use `LANTING_OPENAI_API_KEY`, `LANTING_ANTHROPIC_API_KEY`,
 `LANTING_GEMINI_API_KEY` and `LANTING_OPENAI_COMPAT_API_KEY`; keep them in
 `deploy/selfhost.env` or an external secret manager.
 
+The Compose profile defaults `LANTING_EXPERIMENTAL_FEATURES=false`, keeping
+the core team workspace focused on chat, knowledge and approved tools. Set it
+to `true` to expose the existing cloud-computer and agent-team panels.
+
 ## Backup and restore
 
 ```bash

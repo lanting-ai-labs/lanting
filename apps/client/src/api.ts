@@ -50,6 +50,9 @@ export interface PublicOidcConfig {
 export interface AuthConfig {
   mode: "oidc" | "dev";
   oidc?: PublicOidcConfig | null;
+  features?: {
+    experimental?: boolean;
+  };
 }
 
 export interface Membership {

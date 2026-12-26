@@ -8,6 +8,7 @@ import {
   createSession,
   decideApproval,
   deleteSession,
+  getAuthConfig,
   getMe,
   getRunTree,
   getUsage,
@@ -55,6 +56,7 @@ export function App() {
   const models = signal<ModelInfo[]>([]);
   const spaces = signal<Membership[]>([]);
   const activeSpace = signal<string | null>(null);
+  const experimental = signal(true);
   const selectedModel = signal<string | null>(null);
   const usage = signal<UsageSummary | null>(null);
   const section = signal<MobileSection>("chat");
@@ -388,6 +390,8 @@ export function App() {
 
   const refreshWorkspace = async (): Promise<void> => {
     try {
+      const authConfig = await getAuthConfig();
+      experimental.set(authConfig.features?.experimental ?? true);
       const current = await getMe();
       spaces.set(current.memberships);
       let selected = await readActiveSpace();
@@ -409,6 +413,7 @@ export function App() {
       // Older gateways and offline fixtures may not expose /me yet. Fall
       // back to the legacy implicit active space so chat remains usable.
       console.warn("workspace discovery failed:", describeError(error));
+      experimental.set(true);
       spaces.set([]);
       activeSpace.set(await readActiveSpace());
       await loadWorkspaceData();
@@ -706,7 +711,7 @@ export function App() {
 
         <If when={showMobileSettings()}>
           <View class="flex-1">
-            <SettingsPanel />
+            <SettingsPanel experimental={experimental()} />
           </View>
         </If>
       </View>
@@ -728,7 +733,10 @@ export function App() {
           class="m-auto w-[560px] gap-2 rounded-(--radius) bg-background p-4"
         >
           <View style={{ height: 420 }}>
-            <SettingsPanel onClose={() => settingsOpen.set(false)} />
+            <SettingsPanel
+              experimental={experimental()}
+              onClose={() => settingsOpen.set(false)}
+            />
           </View>
         </Dialog>
       </If>

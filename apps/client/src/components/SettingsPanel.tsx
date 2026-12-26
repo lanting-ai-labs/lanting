@@ -28,6 +28,7 @@ type SettingsTab =
   | "workspace";
 
 export interface SettingsPanelProps {
+  experimental?: boolean;
   onClose?: () => void;
 }
 
@@ -195,17 +196,19 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">知识库</Text>
         </Button>
-        <Button
-          testID="settings-tab-computers"
-          onPress={() => tab.set("computers")}
-          class={
-            tab() === "computers"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">云电脑</Text>
-        </Button>
+        <If when={props.experimental ?? true}>
+          <Button
+            testID="settings-tab-computers"
+            onPress={() => tab.set("computers")}
+            class={
+              tab() === "computers"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-sm text-foreground">云电脑</Text>
+          </Button>
+        </If>
         <Button
           testID="settings-tab-memories"
           onPress={() => tab.set("memories")}
@@ -217,17 +220,19 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">记忆</Text>
         </Button>
-        <Button
-          testID="settings-tab-agents"
-          onPress={() => tab.set("agents")}
-          class={
-            tab() === "agents"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">Agents</Text>
-        </Button>
+        <If when={props.experimental ?? true}>
+          <Button
+            testID="settings-tab-agents"
+            onPress={() => tab.set("agents")}
+            class={
+              tab() === "agents"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-sm text-foreground">Agents</Text>
+          </Button>
+        </If>
         <Button
           testID="settings-tab-integrations"
           onPress={() => tab.set("integrations")}
@@ -255,13 +260,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
       <If when={tab() === "knowledge"}>
         <KnowledgePanel />
       </If>
-      <If when={tab() === "computers"}>
+      <If when={(props.experimental ?? true) && tab() === "computers"}>
         <ComputerPanel />
       </If>
       <If when={tab() === "memories"}>
         <MemoryPanel />
       </If>
-      <If when={tab() === "agents"}>
+      <If when={(props.experimental ?? true) && tab() === "agents"}>
         <AgentsPanel />
       </If>
       <If when={tab() === "integrations"}>
