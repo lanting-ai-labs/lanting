@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+out="${1:-deploy/selfhost.env}"
+if [[ -e "$out" ]]; then
+  echo "refusing to overwrite $out" >&2
+  exit 1
+fi
+
+rand() {
+  openssl rand -hex 24
+}
+
+umask 077
+cat >"$out" <<EOF
+POSTGRES_PASSWORD=$(rand)
+LANTING_APP_PASSWORD=$(rand)
+LANTING_MASTER_KEY=$(openssl rand -hex 32)
+LANTING_S3_ACCESS_KEY=lanting
+LANTING_S3_SECRET_KEY=$(rand)
+LANTING_DEV_TOKEN=$(rand)
+LANTING_PORT=8080
+LANTING_OIDC_ISSUER=
+LANTING_OIDC_AUDIENCE=lanting
+LANTING_OIDC_CLIENT_ID=lanting-client
+LANTING_DEFAULT_TENANT_ID=
+LANTING_BOOTSTRAP_TENANT_NAME=lanting
+LANTING_BOOTSTRAP_TENANT_SLUG=
+LANTING_BOOTSTRAP_SPACE_NAME=General
+LANTING_BOOTSTRAP_OWNER_EMAIL=
+LANTING_DEFAULT_MODEL=mock-model
+LANTING_OPENAI_API_KEY=
+LANTING_ANTHROPIC_API_KEY=
+LANTING_GEMINI_API_KEY=
+LANTING_OPENAI_COMPAT_API_KEY=
+LANTING_OPENAI_COMPAT_BASE_URL=
+EOF
+echo "wrote $out"

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 lanting-authz = { path = "../authz" }
+async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 jsonwebtoken.workspace = true

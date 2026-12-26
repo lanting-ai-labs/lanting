@@ -26,11 +26,12 @@ pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
     AgentView, AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView,
-    CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend, ProjectPatch, ProjectView,
-    RunTreeNodeView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView,
-    SpaceSettingsView, UsageView,
+    CreatedInvitationView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
+    NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
+    ProjectView, RunTreeNodeView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
+    SkillView, SpaceSettingsView, SpaceView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -42,6 +43,7 @@ use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use lanting_auth::AuthState;
 use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
 
 /// Builds the gateway router.
 ///
@@ -104,8 +106,33 @@ pub fn build_router(state: AppState) -> Router {
     // the extractor stays usable for any router state.
     let auth: AuthState = state.auth.clone();
 
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(routes::healthz))
+        .route("/readyz", get(routes::readyz))
+        .route("/auth/config", get(routes::auth_config))
+        .route("/me", get(routes::me))
+        .route(
+            "/spaces",
+            get(routes::list_spaces).post(routes::create_space),
+        )
+        .route(
+            "/spaces/{id}",
+            patch(routes::update_space).delete(routes::delete_space),
+        )
+        .route("/members", get(routes::list_members))
+        .route(
+            "/members/{user_id}",
+            patch(routes::update_member).delete(routes::delete_member),
+        )
+        .route(
+            "/invitations",
+            get(routes::list_invitations).post(routes::create_invitation),
+        )
+        .route("/invitations/{id}", delete(routes::revoke_invitation))
+        .route(
+            "/invitations/{token}/accept",
+            post(routes::accept_invitation),
+        )
         .route("/mcp", post(routes::mcp_rpc))
         .route(
             "/projects",
@@ -209,7 +236,18 @@ pub fn build_router(state: AppState) -> Router {
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+
+    if let Ok(directory) = std::env::var("LANTING_WEB_DIR") {
+        let directory = directory.trim();
+        if !directory.is_empty() {
+            let index = format!("{}/index.html", directory.trim_end_matches('/'));
+            return router.fallback_service(
+                ServeDir::new(directory).not_found_service(ServeFile::new(index)),
+            );
+        }
+    }
+    router
 }
 
 #[cfg(test)]

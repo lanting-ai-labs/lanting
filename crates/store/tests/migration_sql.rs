@@ -31,6 +31,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0011_integrations_agent_runtime.sql"),
     "\n",
     include_str!("../migrations/0012_memory_embeddings.sql"),
+    "\n",
+    include_str!("../migrations/0013_workspace_identity.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -59,6 +61,8 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "skills",
     "space_settings",
     "session_summaries",
+    "oidc_identities",
+    "invitations",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared.
@@ -231,7 +235,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 26, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 28, "unexpected extra table in the migration");
 }
 
 #[test]

@@ -267,6 +267,8 @@ export interface SubscribeRunOptions {
   signal?: AbortSignal;
   /** Bearer token sent as `Authorization: Bearer <token>` when non-empty. */
   token?: string | null;
+  /** Active workspace space sent as `X-Lanting-Space`. */
+  spaceId?: string | null;
   baseUrl?: string;
   fetchImpl?: FetchLike;
   minRetryDelayMs?: number;
@@ -324,6 +326,7 @@ export function subscribeRun(options: SubscribeRunOptions): RunSubscription {
     onEvent,
     signal,
     token,
+    spaceId,
     baseUrl = API_BASE_URL,
     fetchImpl = fetch,
     minRetryDelayMs = 500,
@@ -353,6 +356,7 @@ export function subscribeRun(options: SubscribeRunOptions): RunSubscription {
 
   const headers: Record<string, string> = { Accept: "text/event-stream" };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (spaceId) headers["X-Lanting-Space"] = spaceId;
 
   const done = (async () => {
     while (!closed && !controller.signal.aborted) {

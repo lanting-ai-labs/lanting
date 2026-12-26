@@ -1,0 +1,85 @@
+# Self-hosting lanting
+
+The supported single-node path is Docker Compose. It runs PostgreSQL with
+pgvector, Redis, MinIO, migrations, the Rust server and the Rust worker. The
+server image also contains the NSH Web client and serves it on the same origin
+as the API.
+
+## 1. Prepare secrets
+
+```bash
+scripts/selfhost-env.sh deploy/selfhost.env
+```
+
+The script creates random database, S3, master-key and development-token
+values with mode `0600`. Never commit `deploy/selfhost.env`.
+
+For a team deployment, configure an OIDC provider before starting:
+
+```dotenv
+LANTING_OIDC_ISSUER=https://id.example.com
+LANTING_OIDC_AUDIENCE=lanting
+LANTING_OIDC_CLIENT_ID=lanting-client
+LANTING_DEFAULT_TENANT_ID=00000000-0000-0000-0000-000000000000
+```
+
+The default tenant fallback is intended for single-tenant installations. For
+multiple tenants, configure the IdP to add a trusted `tenant_id` UUID claim to
+access tokens. Access tokens must include `sub` and `email`; `space_id` and
+`role` are deliberately ignored and resolved from the database membership on
+every request.
+
+Configure these redirect URIs on the OIDC client:
+
+- Web: `https://lanting.example.com/auth/callback`
+- Desktop loopback: `http://127.0.0.1/callback`
+- Mobile/custom scheme: `lanting://auth/callback`
+
+## 2. Start the stack
+
+```bash
+docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
+```
+
+The migration service must complete before server and worker start. The server
+exposes `/healthz` and `/readyz`; the latter verifies PostgreSQL.
+
+## 3. Bootstrap the first owner
+
+Set the tenant id and owner email in the env file, then run the one-off
+bootstrap service:
+
+```bash
+docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
+  --profile bootstrap run --rm bootstrap
+```
+
+The command creates the tenant, the `General` space and a seven-day, single-use
+owner invitation. Copy the printed `owner_invite_token` into the client under
+**Settings → Team → Accept invitation** after signing in with OIDC. Further
+members are invited from the same panel with a space and role.
+
+## 4. Provider credentials
+
+Each space can store BYOK credentials through the settings UI. Deployment-level
+fallbacks use `LANTING_OPENAI_API_KEY`, `LANTING_ANTHROPIC_API_KEY`,
+`LANTING_GEMINI_API_KEY` and `LANTING_OPENAI_COMPAT_API_KEY`; keep them in
+`deploy/selfhost.env` or an external secret manager.
+
+## Backup and restore
+
+```bash
+scripts/backup-selfhost.sh backups/2026-12-26
+scripts/restore-selfhost.sh backups/2026-12-26
+```
+
+The backup contains a PostgreSQL custom-format dump and the MinIO data volume.
+Stop server and worker before a restore, then restart them after the restore.
+
+## Upgrades
+
+1. Back up first.
+2. Set `LANTING_IMAGE` to the new pinned GHCR tag.
+3. Run `docker compose ... pull`.
+4. Run `docker compose ... up -d`; the migration service applies additive
+   migrations before the application starts.

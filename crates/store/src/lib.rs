@@ -73,7 +73,10 @@ pub mod crypto;
 pub mod documents;
 pub mod error;
 pub mod events;
+pub mod identities;
 pub mod integrations;
+pub mod invitations;
+pub mod memberships;
 pub mod memories;
 pub mod messages;
 pub mod models;
@@ -87,14 +90,16 @@ pub mod spaces;
 pub mod tenants;
 mod tx;
 pub mod usage;
+pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
     AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId,
     CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
-    DocumentStatus, DocumentWithContent, EventRow, McpServerId, McpServerRow, MemoryId, MemoryRow,
-    MemoryScope, MessageRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow, SessionSummaryRow,
-    SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
+    DocumentStatus, DocumentWithContent, EventRow, InvitationRow, McpServerId, McpServerRow,
+    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageRow, OidcIdentityRow, ProjectRow,
+    RunRow, ScoredChunkRow, SessionRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
+    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
 };
 pub use tx::TenantTx;
 
@@ -175,6 +180,14 @@ impl Store {
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
         Migrator::new(dir).await?.run(&self.pool).await?;
 
+        Ok(())
+    }
+
+    /// Checks that PostgreSQL is reachable through the application pool.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
         Ok(())
     }
 }

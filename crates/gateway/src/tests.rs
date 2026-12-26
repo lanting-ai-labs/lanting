@@ -118,6 +118,9 @@ struct MockBackend {
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
+    spaces: Mutex<Vec<MembershipView>>,
+    members: Mutex<Vec<MemberView>>,
+    invitations: Mutex<Vec<(InvitationView, String)>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -155,6 +158,20 @@ impl Default for MockBackend {
                 updated_at: timestamp(),
             }),
             pats: Mutex::new(Vec::new()),
+            spaces: Mutex::new(vec![MembershipView {
+                space_id: space_id(),
+                space_name: "Test Space".to_owned(),
+                role: Role::Owner,
+                created_at: timestamp(),
+            }]),
+            members: Mutex::new(vec![MemberView {
+                user_id: UserId::new(Uuid::from_u128(0x0e)),
+                email: "owner@example.invalid".to_owned(),
+                display_name: "Owner".to_owned(),
+                role: Role::Owner,
+                created_at: timestamp(),
+            }]),
+            invitations: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -1224,6 +1241,209 @@ impl Backend for MockBackend {
                 user_id: UserId::new(Uuid::from_u128(0x0e)),
                 role: Role::Owner,
             }))
+    }
+
+    async fn me(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+    ) -> Result<MeView, StoreError> {
+        Ok(MeView {
+            user_id: identity.user_id,
+            email: identity
+                .email
+                .clone()
+                .unwrap_or_else(|| "owner@example.invalid".to_owned()),
+            display_name: identity
+                .display_name
+                .clone()
+                .unwrap_or_else(|| "Owner".to_owned()),
+            tenant_id: identity.tenant_id,
+            memberships: self.spaces.lock().unwrap().clone(),
+        })
+    }
+
+    async fn list_spaces(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<Vec<MembershipView>, StoreError> {
+        Ok(self.spaces.lock().unwrap().clone())
+    }
+
+    async fn create_space(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        name: &str,
+    ) -> Result<MembershipView, StoreError> {
+        let view = MembershipView {
+            space_id: SpaceId::new(Uuid::new_v4()),
+            space_name: name.to_owned(),
+            role: Role::Owner,
+            created_at: timestamp(),
+        };
+        self.spaces.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_space(
+        &self,
+        _tenant_id: TenantId,
+        id: SpaceId,
+        name: &str,
+    ) -> Result<SpaceView, StoreError> {
+        let mut spaces = self.spaces.lock().unwrap();
+        let space = spaces
+            .iter_mut()
+            .find(|space| space.space_id == id)
+            .ok_or_else(|| StoreError::not_found("space", id))?;
+        space.space_name = name.to_owned();
+        Ok(SpaceView {
+            id,
+            name: name.to_owned(),
+            created_at: space.created_at,
+        })
+    }
+
+    async fn delete_space(&self, _tenant_id: TenantId, id: SpaceId) -> Result<(), StoreError> {
+        let mut spaces = self.spaces.lock().unwrap();
+        let before = spaces.len();
+        spaces.retain(|space| space.space_id != id);
+        if spaces.len() == before {
+            return Err(StoreError::not_found("space", id));
+        }
+        Ok(())
+    }
+
+    async fn list_members(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<MemberView>, StoreError> {
+        Ok(self.members.lock().unwrap().clone())
+    }
+
+    async fn update_member_role(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        role: Role,
+    ) -> Result<MemberView, StoreError> {
+        let mut members = self.members.lock().unwrap();
+        let member = members
+            .iter_mut()
+            .find(|member| member.user_id == user_id)
+            .ok_or_else(|| StoreError::not_found("membership", user_id))?;
+        member.role = role;
+        Ok(member.clone())
+    }
+
+    async fn remove_member(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let mut members = self.members.lock().unwrap();
+        let before = members.len();
+        members.retain(|member| member.user_id != user_id);
+        if members.len() == before {
+            return Err(StoreError::not_found("membership", user_id));
+        }
+        Ok(())
+    }
+
+    async fn create_invitation(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        _created_by: UserId,
+        email: &str,
+        role: Role,
+    ) -> Result<CreatedInvitationView, StoreError> {
+        let token = "lanting_invite_test_token".to_owned();
+        let invitation = InvitationView {
+            id: Uuid::new_v4(),
+            space_id,
+            email: email.to_owned(),
+            role,
+            expires_at: timestamp(),
+            accepted_at: None,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.invitations
+            .lock()
+            .unwrap()
+            .push((invitation.clone(), token.clone()));
+        Ok(CreatedInvitationView { invitation, token })
+    }
+
+    async fn list_invitations(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<InvitationView>, StoreError> {
+        Ok(self
+            .invitations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(view, _)| view.clone())
+            .collect())
+    }
+
+    async fn revoke_invitation(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        invitation_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut invitations = self.invitations.lock().unwrap();
+        let (view, _) = invitations
+            .iter_mut()
+            .find(|(view, _)| view.id == invitation_id)
+            .ok_or_else(|| StoreError::not_found("invitation", invitation_id))?;
+        view.revoked_at = Some(timestamp());
+        Ok(())
+    }
+
+    async fn accept_invitation(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+        token: &str,
+    ) -> Result<MeView, StoreError> {
+        let mut invitations = self.invitations.lock().unwrap();
+        let (view, _) = invitations
+            .iter_mut()
+            .find(|(view, plaintext)| {
+                plaintext == token && view.accepted_at.is_none() && view.revoked_at.is_none()
+            })
+            .ok_or_else(|| StoreError::not_found("invitation", token))?;
+        view.accepted_at = Some(timestamp());
+        let membership = MembershipView {
+            space_id: view.space_id,
+            space_name: "Invited Space".to_owned(),
+            role: view.role,
+            created_at: timestamp(),
+        };
+        self.spaces.lock().unwrap().push(membership.clone());
+        let memberships = self.spaces.lock().unwrap().clone();
+        Ok(MeView {
+            user_id: identity.user_id,
+            email: identity.email.clone().unwrap_or_else(|| view.email.clone()),
+            display_name: identity
+                .display_name
+                .clone()
+                .unwrap_or_else(|| "Invited Member".to_owned()),
+            tenant_id: identity.tenant_id,
+            memberships,
+        })
+    }
+
+    async fn ready(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 
@@ -3691,4 +3911,106 @@ async fn desktop_playback_page_authenticates_and_detects_webcodecs() {
     assert!(html.contains("VideoDecoder"));
     assert!(html.contains("image/jpeg"));
     assert!(html.contains(&id.to_string()));
+}
+
+#[tokio::test]
+async fn workspace_and_invitation_routes_cover_the_team_lifecycle() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/auth/config", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["mode"], "dev");
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let me = body_json(response).await;
+    assert_eq!(me["email"], "owner@example.invalid");
+    assert_eq!(me["memberships"].as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/spaces",
+            Some(TOKEN),
+            Some(json!({"name": "Research"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(body_json(response).await["role"], "owner");
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/members", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/invitations",
+            Some(TOKEN),
+            Some(json!({"email": "new.member@example.invalid", "role": "member"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["invitation"]["email"], "new.member@example.invalid");
+    let token = created["token"].as_str().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/invitations/{token}/accept"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["memberships"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn members_and_viewers_cannot_manage_workspace_members() {
+    let member = router(Role::Member, MockBackend::default());
+    let response = member
+        .oneshot(request(
+            "POST",
+            "/invitations",
+            Some(TOKEN),
+            Some(json!({"email": "member@example.invalid", "role": "member"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let admin = router(Role::Admin, MockBackend::default());
+    let response = admin
+        .oneshot(request(
+            "POST",
+            "/invitations",
+            Some(TOKEN),
+            Some(json!({"email": "owner@example.invalid", "role": "owner"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

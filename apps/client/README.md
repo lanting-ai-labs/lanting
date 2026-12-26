@@ -111,6 +111,11 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PUT /computers/{id}/fs/write` `{path, content}` → 204
   - `GET /runs/{id}/approvals` → `Approval[]`
   - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
+  - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
+  - `GET /me` → `{user_id,email,display_name,tenant_id,memberships}`
+  - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
+  - `GET /members`、`PATCH/DELETE /members/{user_id}`
+  - `GET/POST /invitations`、`DELETE /invitations/{id}`、`POST /invitations/{token}/accept`
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
@@ -120,6 +125,13 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
+
+## 团队与空间
+
+- 客户端从 `GET /auth/config` 自动发现 OIDC issuer/client id；Web 使用同源地址与 `/auth/callback`，桌面继续使用 RFC 8252 loopback。
+- `GET /me` 返回成员可访问的 spaces；顶部空间选择器把当前 `space_id` 存入本地并通过 `X-Lanting-Space` 发送。SSE 和 WebSocket 也携带同一空间，服务端每次重新校验 membership。
+- 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
+- OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。
 
 ## 知识库面板（M2）
 

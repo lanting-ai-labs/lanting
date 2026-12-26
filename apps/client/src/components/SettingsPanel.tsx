@@ -15,6 +15,7 @@ import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { PolicyPanel } from "./PolicyPanel";
+import { WorkspacePanel } from "./WorkspacePanel";
 
 type SettingsTab =
   | "credentials"
@@ -23,7 +24,8 @@ type SettingsTab =
   | "memories"
   | "agents"
   | "integrations"
-  | "policy";
+  | "policy"
+  | "workspace";
 
 export interface SettingsPanelProps {
   onClose?: () => void;
@@ -172,6 +174,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <Text class="text-sm text-foreground">凭据</Text>
         </Button>
         <Button
+          testID="settings-tab-workspace"
+          onPress={() => tab.set("workspace")}
+          class={
+            tab() === "workspace"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">团队</Text>
+        </Button>
+        <Button
           testID="settings-tab-knowledge"
           onPress={() => tab.set("knowledge")}
           class={
@@ -256,6 +269,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "policy"}>
         <PolicyPanel />
+      </If>
+      <If when={tab() === "workspace"}>
+        <WorkspacePanel />
       </If>
 
       <If when={tab() === "credentials"}>

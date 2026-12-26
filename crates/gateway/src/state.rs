@@ -14,9 +14,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use lanting_agent::{CancelRegistry, Quota};
-use lanting_auth::AuthState;
+use lanting_auth::{AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver};
 use lanting_computer::{
     ComputerError, ComputerManager, ComputerState, CreateComputer, PgComputerStore,
     max_computers_per_space_from_env, runtime_from_env,
@@ -26,10 +26,10 @@ use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
-    ComputerRow, DocumentId, DocumentStatus, EventRow, McpServerId, McpServerRow, SkillId,
-    SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals, audit, collections,
-    credentials, documents, events, integrations, memories, messages, projects, runs, sessions,
-    usage,
+    ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
+    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
+    audit, collections, credentials, documents, events, identities, integrations, invitations,
+    memberships, memories, messages, projects, runs, sessions, spaces, usage, users,
 };
 use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
@@ -516,6 +516,90 @@ pub struct KnowledgeSearchRequest {
     pub top_k: i64,
 }
 
+/// One space the authenticated user belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipView {
+    /// Space identifier.
+    pub space_id: SpaceId,
+    /// Space display name.
+    pub space_name: String,
+    /// Role inside the space.
+    pub role: lanting_authz::Role,
+    /// Membership creation time.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One space in the current tenant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceView {
+    /// Space identifier.
+    pub id: SpaceId,
+    /// Space display name.
+    pub name: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Current authenticated user and their workspace memberships.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeView {
+    /// Local user identifier.
+    pub user_id: UserId,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Tenant of the current authentication context.
+    pub tenant_id: TenantId,
+    /// Spaces available to this user.
+    pub memberships: Vec<MembershipView>,
+}
+
+/// One member of the active space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberView {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Role inside the active space.
+    pub role: lanting_authz::Role,
+    /// Membership creation time.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A space invitation safe to return to administrators.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationView {
+    /// Invitation identifier.
+    pub id: Uuid,
+    /// Target space.
+    pub space_id: SpaceId,
+    /// Invited email.
+    pub email: String,
+    /// Role granted on acceptance.
+    pub role: lanting_authz::Role,
+    /// Expiry timestamp.
+    pub expires_at: DateTime<Utc>,
+    /// Acceptance timestamp.
+    pub accepted_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Invitation plus its one-time plaintext token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedInvitationView {
+    /// Redacted invitation metadata.
+    pub invitation: InvitationView,
+    /// One-time token; returned only on creation.
+    pub token: String,
+}
+
 /// The storage operations the gateway needs.
 #[async_trait]
 pub trait Backend: Send + Sync {
@@ -939,6 +1023,98 @@ pub trait Backend: Send + Sync {
         &self,
         token: &str,
     ) -> Result<Option<lanting_auth::Principal>, StoreError>;
+
+    /// Loads the current user's workspace memberships.
+    async fn me(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+    ) -> Result<MeView, StoreError>;
+
+    /// Lists the caller's spaces.
+    async fn list_spaces(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<MembershipView>, StoreError>;
+
+    /// Creates a space and makes the caller its owner.
+    async fn create_space(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        name: &str,
+    ) -> Result<MembershipView, StoreError>;
+
+    /// Renames a space.
+    async fn update_space(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        name: &str,
+    ) -> Result<SpaceView, StoreError>;
+
+    /// Deletes a space.
+    async fn delete_space(&self, tenant_id: TenantId, space_id: SpaceId) -> Result<(), StoreError>;
+
+    /// Lists the members of one space.
+    async fn list_members(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<MemberView>, StoreError>;
+
+    /// Changes a member's role while protecting the last owner.
+    async fn update_member_role(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        role: lanting_authz::Role,
+    ) -> Result<MemberView, StoreError>;
+
+    /// Removes a member while protecting the last owner.
+    async fn remove_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<(), StoreError>;
+
+    /// Creates a one-time invitation.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_invitation(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by: UserId,
+        email: &str,
+        role: lanting_authz::Role,
+    ) -> Result<CreatedInvitationView, StoreError>;
+
+    /// Lists invitations of one space.
+    async fn list_invitations(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<InvitationView>, StoreError>;
+
+    /// Revokes one invitation.
+    async fn revoke_invitation(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        invitation_id: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// Accepts an invitation for the authenticated identity.
+    async fn accept_invitation(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+        token: &str,
+    ) -> Result<MeView, StoreError>;
+
+    /// Readiness probe for backing storage.
+    async fn ready(&self) -> Result<(), StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -1033,6 +1209,63 @@ impl PgBackend {
     pub fn with_embedder(mut self, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
         self.embedder = embedder;
         self
+    }
+}
+
+/// Database-backed OIDC membership resolver used by [`AuthState`].
+#[derive(Clone)]
+pub struct PgPrincipalResolver {
+    store: Store,
+}
+
+impl PgPrincipalResolver {
+    /// Creates a resolver over the shared database store.
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl PrincipalResolver for PgPrincipalResolver {
+    async fn resolve(
+        &self,
+        identity: &AuthenticatedIdentity,
+        requested_space: Option<SpaceId>,
+    ) -> Result<Principal, AuthError> {
+        if identity.is_dev {
+            return Err(AuthError::Misconfigured);
+        }
+        let mut tx = self
+            .store
+            .begin_tenant(identity.tenant_id)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        let user = identities::find_user(&mut tx, &identity.issuer, &identity.subject)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?
+            .ok_or(AuthError::MembershipRequired)?;
+        let rows = memberships::list_for_user(&mut tx, user.id)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        let membership = match requested_space {
+            Some(space_id) => rows
+                .into_iter()
+                .find(|row| row.space_id == space_id)
+                .ok_or(AuthError::Forbidden)?,
+            None => rows
+                .into_iter()
+                .next()
+                .ok_or(AuthError::MembershipRequired)?,
+        };
+        tx.commit()
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        Ok(Principal {
+            tenant_id: identity.tenant_id,
+            space_id: membership.space_id,
+            user_id: user.id,
+            role: membership.role,
+        })
     }
 }
 
@@ -1231,6 +1464,46 @@ fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
     SpaceSettingsView {
         allowed_models: row.allowed_models,
         updated_at: row.updated_at,
+    }
+}
+
+fn membership_view(row: MembershipRow) -> MembershipView {
+    MembershipView {
+        space_id: row.space_id,
+        space_name: row.space_name,
+        role: row.role,
+        created_at: row.created_at,
+    }
+}
+
+fn space_view(row: lanting_store::SpaceRow) -> SpaceView {
+    SpaceView {
+        id: row.id,
+        name: row.name,
+        created_at: row.created_at,
+    }
+}
+
+fn member_view(row: MembershipRow) -> MemberView {
+    MemberView {
+        user_id: row.user_id,
+        email: row.email,
+        display_name: row.display_name,
+        role: row.role,
+        created_at: row.created_at,
+    }
+}
+
+fn invitation_view(row: InvitationRow) -> InvitationView {
+    InvitationView {
+        id: row.id,
+        space_id: row.space_id,
+        email: row.email,
+        role: row.role,
+        expires_at: row.expires_at,
+        accepted_at: row.accepted_at,
+        revoked_at: row.revoked_at,
+        created_at: row.created_at,
     }
 }
 
@@ -2211,6 +2484,259 @@ impl Backend for PgBackend {
                 user_id: p.user_id,
                 role: p.role,
             }))
+    }
+
+    async fn me(&self, identity: &AuthenticatedIdentity) -> Result<MeView, StoreError> {
+        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let user = if identity.is_dev {
+            users::get(&mut tx, identity.user_id).await?
+        } else {
+            match identities::find_user(&mut tx, &identity.issuer, &identity.subject).await? {
+                Some(user) => user,
+                None => {
+                    tx.commit().await?;
+                    return Ok(MeView {
+                        user_id: identity.user_id,
+                        email: identity.email.clone().unwrap_or_default(),
+                        display_name: identity
+                            .display_name
+                            .clone()
+                            .or_else(|| identity.email.clone())
+                            .unwrap_or_default(),
+                        tenant_id: identity.tenant_id,
+                        memberships: Vec::new(),
+                    });
+                }
+            }
+        };
+        let memberships = memberships::list_for_user(&mut tx, user.id).await?;
+        tx.commit().await?;
+        Ok(MeView {
+            user_id: user.id,
+            email: user.email,
+            display_name: user.display_name,
+            tenant_id: identity.tenant_id,
+            memberships: memberships.into_iter().map(membership_view).collect(),
+        })
+    }
+
+    async fn list_spaces(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<MembershipView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = memberships::list_for_user(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(membership_view).collect())
+    }
+
+    async fn create_space(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        name: &str,
+    ) -> Result<MembershipView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let space = spaces::create(&mut tx, name).await?;
+        let membership =
+            memberships::upsert(&mut tx, space.id, user_id, lanting_authz::Role::Owner).await?;
+        tx.commit().await?;
+        Ok(membership_view(membership))
+    }
+
+    async fn update_space(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        name: &str,
+    ) -> Result<SpaceView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = spaces::update(&mut tx, space_id, name).await?;
+        tx.commit().await?;
+        Ok(space_view(row))
+    }
+
+    async fn delete_space(&self, tenant_id: TenantId, space_id: SpaceId) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        spaces::delete(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_members(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<MemberView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = memberships::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(member_view).collect())
+    }
+
+    async fn update_member_role(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        role: lanting_authz::Role,
+    ) -> Result<MemberView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let current = memberships::get(&mut tx, space_id, user_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("membership", user_id))?;
+        if current.role == lanting_authz::Role::Owner
+            && role != lanting_authz::Role::Owner
+            && memberships::owner_count(&mut tx, space_id).await? <= 1
+        {
+            return Err(StoreError::Conflict(
+                "the last owner of a space cannot be demoted".to_owned(),
+            ));
+        }
+        let row = memberships::update_role(&mut tx, space_id, user_id, role).await?;
+        tx.commit().await?;
+        Ok(member_view(row))
+    }
+
+    async fn remove_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let current = memberships::get(&mut tx, space_id, user_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("membership", user_id))?;
+        if current.role == lanting_authz::Role::Owner
+            && memberships::owner_count(&mut tx, space_id).await? <= 1
+        {
+            return Err(StoreError::Conflict(
+                "the last owner of a space cannot be removed".to_owned(),
+            ));
+        }
+        memberships::delete(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_invitation(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by: UserId,
+        email: &str,
+        role: lanting_authz::Role,
+    ) -> Result<CreatedInvitationView, StoreError> {
+        let token = format!(
+            "lanting_invite_{}_{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = invitations::create(
+            &mut tx,
+            invitations::NewInvitation {
+                space_id,
+                email,
+                role,
+                token_hash: &token_hash,
+                created_by: Some(created_by),
+                expires_at: Utc::now() + Duration::days(7),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(CreatedInvitationView {
+            invitation: invitation_view(row),
+            token,
+        })
+    }
+
+    async fn list_invitations(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<InvitationView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = invitations::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(invitation_view).collect())
+    }
+
+    async fn revoke_invitation(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        invitation_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = invitations::revoke(&mut tx, invitation_id).await?;
+        if row.space_id != space_id {
+            return Err(StoreError::not_found("invitation", invitation_id));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn accept_invitation(
+        &self,
+        identity: &AuthenticatedIdentity,
+        token: &str,
+    ) -> Result<MeView, StoreError> {
+        let email = identity
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| StoreError::Conflict("OIDC email claim is required".to_owned()))?;
+        let email = email.to_ascii_lowercase();
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let now = Utc::now();
+        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let invitation = invitations::find_live_for_update(&mut tx, &token_hash, now)
+            .await?
+            .ok_or_else(|| StoreError::Conflict("invitation is invalid or expired".to_owned()))?;
+        if invitation.email != email {
+            return Err(StoreError::Conflict(
+                "the authenticated email does not match the invitation".to_owned(),
+            ));
+        }
+        if let Some(existing) =
+            identities::find_user(&mut tx, &identity.issuer, &identity.subject).await?
+            && existing.email != email
+        {
+            return Err(StoreError::Conflict(
+                "this OIDC identity is already bound to another user".to_owned(),
+            ));
+        }
+        let display_name = identity.display_name.as_deref().unwrap_or(email.as_str());
+        let user = users::upsert_by_email(&mut tx, &email, display_name).await?;
+        identities::upsert(
+            &mut tx,
+            user.id,
+            &identity.issuer,
+            &identity.subject,
+            Some(&email),
+        )
+        .await?;
+        memberships::upsert(&mut tx, invitation.space_id, user.id, invitation.role).await?;
+        invitations::accept(&mut tx, invitation.id, user.id, now).await?;
+        let rows = memberships::list_for_user(&mut tx, user.id).await?;
+        tx.commit().await?;
+        Ok(MeView {
+            user_id: user.id,
+            email: user.email,
+            display_name: user.display_name,
+            tenant_id: identity.tenant_id,
+            memberships: rows.into_iter().map(membership_view).collect(),
+        })
+    }
+
+    async fn ready(&self) -> Result<(), StoreError> {
+        self.store.ping().await
     }
 }
 

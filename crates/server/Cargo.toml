@@ -8,14 +8,20 @@ publish.workspace = true
 [dependencies]
 lanting-agent = { path = "../agent" }
 lanting-auth = { path = "../auth" }
+lanting-authz = { path = "../authz" }
 axum.workspace = true
+chrono.workspace = true
+hex.workspace = true
 lanting-config = { path = "../config" }
 lanting-gateway = { path = "../gateway" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 lanting-store = { path = "../store" }
+lanting-types = { path = "../types" }
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

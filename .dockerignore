@@ -1,0 +1,7 @@
+.git
+target
+dist
+apps/client/.nsh
+apps/client/target
+apps/client/ext/client-native/target
+.openbitfun

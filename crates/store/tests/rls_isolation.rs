@@ -17,7 +17,10 @@
 //! `deploy/docker-compose.yml`, not secrets.
 
 use chrono::{Duration, Utc};
-use lanting_store::{Store, credentials, events, messages, runs, sessions, spaces, tenants, usage};
+use lanting_store::{
+    Store, credentials, events, identities, invitations, memberships, messages, runs, sessions,
+    spaces, tenants, usage, users,
+};
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -632,4 +635,94 @@ async fn quota_claim_skips_an_exhausted_space_and_claims_another_space() {
         .expect("unlimited mode claims the remaining run");
     assert_eq!(unlimited.id, seeded.run);
     tx.commit().await.expect("commit claim");
+}
+
+#[tokio::test]
+async fn identities_memberships_and_invitations_are_tenant_scoped() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let user = users::upsert_by_email(&mut tx, "member@example.invalid", "Member")
+        .await
+        .expect("create user");
+    identities::upsert(
+        &mut tx,
+        user.id,
+        "https://idp.example.invalid",
+        "subject-a",
+        Some("member@example.invalid"),
+    )
+    .await
+    .expect("bind identity");
+    memberships::upsert(&mut tx, a.space, user.id, lanting_authz::Role::Owner)
+        .await
+        .expect("create membership");
+    invitations::create(
+        &mut tx,
+        invitations::NewInvitation {
+            space_id: a.space,
+            email: "invitee@example.invalid",
+            role: lanting_authz::Role::Member,
+            token_hash: "tenant-a-token-hash",
+            created_by: Some(user.id),
+            expires_at: Utc::now() + Duration::days(1),
+        },
+    )
+    .await
+    .expect("create invitation");
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a read");
+    assert!(
+        identities::find_user(&mut tx, "https://idp.example.invalid", "subject-a")
+            .await
+            .expect("find identity")
+            .is_some()
+    );
+    assert_eq!(
+        memberships::list_for_user(&mut tx, user.id)
+            .await
+            .expect("list memberships")
+            .len(),
+        1
+    );
+    assert_eq!(
+        invitations::list(&mut tx, a.space)
+            .await
+            .expect("list invitations")
+            .len(),
+        1
+    );
+    tx.commit().await.expect("commit tenant a read");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        identities::find_user(&mut tx, "https://idp.example.invalid", "subject-a")
+            .await
+            .expect("find foreign identity")
+            .is_none()
+    );
+    assert!(
+        invitations::list(&mut tx, a.space)
+            .await
+            .expect("list foreign invitations")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit tenant b");
 }

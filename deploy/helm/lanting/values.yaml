@@ -24,6 +24,8 @@ config:
   s3Bucket: lanting
   oidcIssuer: ""
   oidcAudience: lanting
+  oidcClientId: lanting-client
+  defaultTenantId: ""
   computerdUrl: ws://computerd:7777/terminal
   computerdHttpUrl: http://computerd:7777
   streamUrl: ws://selkies:8080/stream

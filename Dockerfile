@@ -1,0 +1,34 @@
+FROM rust:1.90-bookworm AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl https://mise.run | sh
+ENV PATH="/root/.local/bin:${PATH}"
+RUN rustup target add wasm32-unknown-unknown \
+    && mise install nsh@0.10.0
+
+WORKDIR /src
+COPY . .
+
+RUN cargo build --release --locked -p lanting-server -p lanting-worker \
+    && mise x nsh@0.10.0 -- nsh package apps/client --target web --out /out/web
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home lanting
+
+COPY --from=build /src/target/release/lanting-server /usr/local/bin/lanting-server
+COPY --from=build /src/target/release/lanting-worker /usr/local/bin/lanting-worker
+COPY --from=build /src/target/release/lanting-migrate /usr/local/bin/lanting-migrate
+COPY --from=build /src/target/release/lanting-bootstrap /usr/local/bin/lanting-bootstrap
+COPY --from=build /out/web /usr/share/lanting/web
+
+ENV LANTING_WEB_DIR=/usr/share/lanting/web
+USER lanting
+
+EXPOSE 8080
+CMD ["lanting-server"]

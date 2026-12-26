@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+app_password="${LANTING_APP_PASSWORD:?set LANTING_APP_PASSWORD}"
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+DO \$\$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lanting_owner') THEN
+        CREATE ROLE lanting_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lanting_app') THEN
+        CREATE ROLE lanting_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+\$\$;
+ALTER ROLE lanting_app PASSWORD '${app_password//\'/\'\'}';
+GRANT USAGE, CREATE ON SCHEMA public TO lanting_owner;
+GRANT USAGE ON SCHEMA public TO lanting_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lanting_app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO lanting_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO lanting_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO lanting_app;
+SQL

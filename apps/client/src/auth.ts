@@ -9,9 +9,11 @@ import {
   OIDC_ISSUER_STORAGE_KEY,
   OIDC_REDIRECT_URI_STORAGE_KEY,
   OIDC_SCOPES,
+  RUNTIME_ORIGIN,
   TOKEN_EXPIRES_AT_STORAGE_KEY,
 } from "./config";
-import { writeToken } from "./api";
+import { clearToken, getAuthConfig, writeToken } from "./api";
+import { removeRefreshToken, storeRefreshToken } from "./vault";
 
 const VERIFIER_KEY = "auth.oidc.pkce.verifier";
 const STATE_KEY = "auth.oidc.state";
@@ -93,6 +95,24 @@ export async function pkceChallenge(verifier: string): Promise<PkcePair> {
 
 /** Reads the runtime OIDC configuration from Storage with placeholder defaults. */
 export async function getOidcConfig(): Promise<OidcConfig> {
+  try {
+    const publicConfig = await getAuthConfig();
+    if (publicConfig.oidc) {
+      const runtimeRedirect =
+        RUNTIME_ORIGIN && /^https?:\/\//.test(RUNTIME_ORIGIN)
+          ? `${RUNTIME_ORIGIN.replace(/\/+$/, "")}/auth/callback`
+          : DEFAULT_OIDC_REDIRECT_URI;
+      return {
+        issuer: publicConfig.oidc.issuer,
+        clientId: publicConfig.oidc.client_id,
+        redirectUri:
+          (await Storage.getItem(OIDC_REDIRECT_URI_STORAGE_KEY))?.trim() || runtimeRedirect,
+        scopes: publicConfig.oidc.scopes,
+      };
+    }
+  } catch {
+    // Offline/dev fallback keeps the locally configured OIDC settings usable.
+  }
   const [issuer, clientId, redirectUri] = await Promise.all([
     Storage.getItem(OIDC_ISSUER_STORAGE_KEY),
     Storage.getItem(OIDC_CLIENT_ID_STORAGE_KEY),
@@ -272,6 +292,9 @@ export async function completeOidcLogin(
     if (claims?.nonce !== nonce) throw new Error("OIDC ID token nonce mismatch");
   }
   await writeToken(token.access_token);
+  if (token.refresh_token) {
+    await storeRefreshToken(token.refresh_token);
+  }
   if (token.expires_in) {
     await Storage.setItem(
       TOKEN_EXPIRES_AT_STORAGE_KEY,
@@ -296,4 +319,15 @@ export function watchOidcCallbacks(
       onError(error);
     }
   });
+}
+
+/** Clears the local OIDC session material. */
+export async function clearOidcSession(): Promise<void> {
+  await Promise.all([clearToken(), removeRefreshToken()]);
+  await Promise.all([
+    Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY),
+    Storage.removeItem("auth.oidc.pkce.verifier"),
+    Storage.removeItem("auth.oidc.state"),
+    Storage.removeItem("auth.oidc.nonce"),
+  ]);
 }

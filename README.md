@@ -85,7 +85,7 @@ docker compose -f deploy/docker-compose.yml up -d
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
 `0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
-`0012_memory_embeddings.sql`）→
+`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -165,6 +165,23 @@ mise x nsh@0.10.0 -- nsh run apps/client --target macos
 `nsh` 需通过 `mise x nsh@0.10.0 --` 调用；其它目标（`web` / `windows` / `linux` /
 `ios` / `android`）同理，详见 `apps/client/README.md`。
 
+## 自托管团队部署
+
+单机团队版使用仓库根目录的 `Dockerfile` 和 `deploy/compose.yaml`：
+
+```bash
+scripts/selfhost-env.sh deploy/selfhost.env
+# 编辑 deploy/selfhost.env，至少填写 OIDC 配置与 owner 邮箱
+docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
+docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
+  --profile bootstrap run --rm bootstrap
+```
+
+镜像同时包含 `lanting-server`、`lanting-worker`、`lanting-migrate`、`lanting-bootstrap`
+和 NSH Web 客户端；网关在 `/` 提供静态 Web，在 `/auth/config`、`/me`、`/spaces`、
+`/members`、`/invitations` 提供团队引导 API。完整步骤、OIDC claim 要求、备份恢复
+与升级见 [`docs/selfhosting.md`](docs/selfhosting.md)。
+
 常用开发命令（或直接 `make <target>`）：
 
 ```bash
@@ -207,7 +224,11 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
 | `LANTING_COMPUTERD_HTTP_URL` | `crates/gateway` | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`；支持 `{computer_id}` 模板 |
 | `LANTING_COMPUTERD_WORKSPACE` | `crates/computerd` | 文件与命令操作的工作区根目录；容器内默认 `/workspace`，本机调试回退到当前目录 |
-| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟，未显式给 URL 时走标准 discovery。token 需携带 `tenant_id`、`space_id`、`role` 声明 |
+| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟。token 需要 `sub`、`email`，多租户时再提供 `tenant_id`；`space_id`/`role` 由数据库 membership 解析，不信任令牌中的这两个值 |
+| `LANTING_OIDC_CLIENT_ID` | `crates/auth` | 客户端自动发现使用的公开 OIDC client id，默认 `lanting-client` |
+| `LANTING_DEFAULT_TENANT_ID` | `crates/auth` | 单租户部署的兜底 tenant UUID；多租户 IdP 仍可在 access token 中提供 `tenant_id` |
+| `LANTING_WEB_DIR` | `crates/gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
+| `LANTING_BOOTSTRAP_*` | `lanting-bootstrap` | 首次安装时创建租户、默认空间和 owner 邀请；不设置时不参与普通 server/worker 启动 |
 | `LANTING_MAX_CONCURRENT_RUNS` | worker | 同时执行的 run 数（至少 2，保证父 run 等待子 run 时不会自锁） |
 | `LANTING_COMPUTER_RUNTIME` | `crates/computer` | `docker`（默认）或 `microvm` / `firecracker` |
 | `LANTING_FIRECRACKER_*` | `crates/computer` | Firecracker 二进制、kernel、rootfs 与 VM 工作目录 |

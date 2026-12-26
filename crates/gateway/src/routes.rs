@@ -68,8 +68,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use lanting_agent::Quota;
-use lanting_auth::{Auth, AuthError, Principal};
-use lanting_authz::Action;
+use lanting_auth::{Auth, AuthError, IdentityAuth, Principal};
+use lanting_authz::{Action, Role};
 use lanting_computer::{
     ComputerState, CreateComputer, DEFAULT_CPU_LIMIT, DEFAULT_IMAGE, DEFAULT_MEMORY_MB,
     DEFAULT_NAME,
@@ -80,23 +80,352 @@ use lanting_store::{
     ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
 use lanting_types::{ProjectId, RunId, SessionId};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
-    DocumentView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MemoryPatch,
+    AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView,
+    CreatedInvitationView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView, MemoryPatch,
     MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
     NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunTreeNodeView, RunView,
     SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
-    UsageView,
+    SpaceView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
 pub async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// `GET /readyz` — verifies the database dependency before receiving traffic.
+pub async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    state.backend.ready().await?;
+    Ok(Json(serde_json::json!({ "status": "ready" })))
+}
+
+/// Public, non-secret OIDC configuration consumed by the NSH client.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuthConfigView {
+    /// `oidc` when an external provider is enabled, otherwise `dev`.
+    pub mode: &'static str,
+    /// Public OIDC settings when enabled.
+    pub oidc: Option<lanting_auth::PublicOidcConfig>,
+}
+
+/// `GET /auth/config` — unauthenticated client bootstrap configuration.
+pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> {
+    let oidc = state.auth.public_oidc();
+    Json(AuthConfigView {
+        mode: if oidc.is_some() { "oidc" } else { "dev" },
+        oidc,
+    })
+}
+
+/// `GET /me` — current identity and workspace memberships.
+pub async fn me(
+    State(state): State<AppState>,
+    IdentityAuth(identity): IdentityAuth,
+) -> Result<Json<MeView>, ApiError> {
+    Ok(Json(state.backend.me(&identity).await?))
+}
+
+/// Request body of `POST /spaces` and `PATCH /spaces/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct SpaceRequest {
+    pub name: String,
+}
+
+/// `GET /spaces` — spaces available to the caller.
+pub async fn list_spaces(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<MembershipView>>, ApiError> {
+    authorize(&state, principal, Action::ReadWorkspace)?;
+    Ok(Json(
+        state
+            .backend
+            .list_spaces(principal.tenant_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// `POST /spaces` — creates a space owned by the caller.
+pub async fn create_space(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<SpaceRequest>,
+) -> Result<(StatusCode, Json<MembershipView>), ApiError> {
+    authorize(&state, principal, Action::WriteWorkspace)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_space",
+            "space name is empty",
+        ));
+    }
+    let membership = state
+        .backend
+        .create_space(principal.tenant_id, principal.user_id, name)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            membership.space_id,
+            principal.user_id,
+            "space.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(membership)))
+}
+
+/// `PATCH /spaces/{id}` — renames the active space.
+pub async fn update_space(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(space_id): Path<lanting_types::SpaceId>,
+    Json(body): Json<SpaceRequest>,
+) -> Result<Json<SpaceView>, ApiError> {
+    authorize(&state, principal, Action::WriteWorkspace)?;
+    if principal.space_id != space_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "space_mismatch",
+            "select the target space before updating it",
+        ));
+    }
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_space",
+            "space name is empty",
+        ));
+    }
+    let view = state
+        .backend
+        .update_space(principal.tenant_id, space_id, name)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            space_id,
+            principal.user_id,
+            "space.update",
+        )
+        .await;
+    Ok(Json(view))
+}
+
+/// `DELETE /spaces/{id}` — deletes the active space.
+pub async fn delete_space(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(space_id): Path<lanting_types::SpaceId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteWorkspace)?;
+    if principal.space_id != space_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "space_mismatch",
+            "select the target space before deleting it",
+        ));
+    }
+    state
+        .backend
+        .delete_space(principal.tenant_id, space_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /members` — members of the active space.
+pub async fn list_members(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<MemberView>>, ApiError> {
+    authorize(&state, principal, Action::ReadMember)?;
+    Ok(Json(
+        state
+            .backend
+            .list_members(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PATCH /members/{user_id}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateMemberRequest {
+    pub role: Role,
+}
+
+/// `PATCH /members/{user_id}` — changes a member role.
+pub async fn update_member(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(user_id): Path<lanting_types::UserId>,
+    Json(body): Json<UpdateMemberRequest>,
+) -> Result<Json<MemberView>, ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    let members = state
+        .backend
+        .list_members(principal.tenant_id, principal.space_id)
+        .await?;
+    let target = members
+        .into_iter()
+        .find(|member| member.user_id == user_id)
+        .ok_or_else(|| ApiError::not_found("member not found"))?;
+    if principal.role != Role::Owner && (target.role == Role::Owner || body.role == Role::Owner) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "only an owner may grant or change an owner role",
+        ));
+    }
+    let view = state
+        .backend
+        .update_member_role(principal.tenant_id, principal.space_id, user_id, body.role)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "member.update_role",
+        )
+        .await;
+    Ok(Json(view))
+}
+
+/// `DELETE /members/{user_id}` — removes a member from the active space.
+pub async fn delete_member(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(user_id): Path<lanting_types::UserId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    let members = state
+        .backend
+        .list_members(principal.tenant_id, principal.space_id)
+        .await?;
+    let target = members
+        .into_iter()
+        .find(|member| member.user_id == user_id)
+        .ok_or_else(|| ApiError::not_found("member not found"))?;
+    if principal.role != Role::Owner && target.role == Role::Owner {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "only an owner may remove another owner",
+        ));
+    }
+    state
+        .backend
+        .remove_member(principal.tenant_id, principal.space_id, user_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "member.remove",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body of `POST /invitations`.
+#[derive(Debug, Deserialize)]
+pub struct CreateInvitationRequest {
+    pub email: String,
+    pub role: Role,
+}
+
+/// `GET /invitations` — invitations of the active space.
+pub async fn list_invitations(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<InvitationView>>, ApiError> {
+    authorize(&state, principal, Action::InviteMember)?;
+    Ok(Json(
+        state
+            .backend
+            .list_invitations(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// `POST /invitations` — creates a one-time invitation token.
+pub async fn create_invitation(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateInvitationRequest>,
+) -> Result<(StatusCode, Json<CreatedInvitationView>), ApiError> {
+    authorize(&state, principal, Action::InviteMember)?;
+    let email = body.email.trim().to_ascii_lowercase();
+    if !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
+        return Err(ApiError::bad_request(
+            "invalid_invitation",
+            "a valid email address is required",
+        ));
+    }
+    if principal.role != Role::Owner && body.role == Role::Owner {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "only an owner may invite another owner",
+        ));
+    }
+    let created = state
+        .backend
+        .create_invitation(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &email,
+            body.role,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "invitation.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `DELETE /invitations/{id}` — revokes an invitation.
+pub async fn revoke_invitation(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(invitation_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::InviteMember)?;
+    state
+        .backend
+        .revoke_invitation(principal.tenant_id, principal.space_id, invitation_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /invitations/{token}/accept` — redeems an invitation for the
+/// authenticated OIDC identity.
+pub async fn accept_invitation(
+    State(state): State<AppState>,
+    IdentityAuth(identity): IdentityAuth,
+    Path(token): Path<String>,
+) -> Result<Json<MeView>, ApiError> {
+    Ok(Json(
+        state.backend.accept_invitation(&identity, &token).await?,
+    ))
 }
 
 /// `POST /mcp` — minimal streamable-HTTP JSON-RPC endpoint exposing platform
@@ -2253,6 +2582,9 @@ pub struct TerminalQuery {
     /// (browsers opening a WebSocket).
     #[serde(default)]
     pub token: Option<String>,
+    /// Active workspace space for token-query WebSocket clients.
+    #[serde(default)]
+    pub space: Option<lanting_types::SpaceId>,
 }
 
 /// `GET /computers/{id}/terminal` — upgrades to a WebSocket proxying the
@@ -2285,7 +2617,7 @@ pub async fn computer_terminal(
 
     let principal = state
         .auth
-        .authenticate(authorization.as_deref())
+        .authenticate_with_space(authorization.as_deref(), query.space)
         .await
         .map_err(|err| match err {
             AuthError::Misconfigured => ApiError::new(
@@ -2301,6 +2633,9 @@ pub async fn computer_terminal(
                 "auth_unavailable",
                 err.to_string(),
             ),
+            AuthError::MembershipRequired | AuthError::Forbidden => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
         })?;
 
     authorize(&state, principal, Action::WriteComputer)?;
@@ -2347,7 +2682,7 @@ pub async fn computer_stream(
         });
     let principal = state
         .auth
-        .authenticate(authorization.as_deref())
+        .authenticate_with_space(authorization.as_deref(), query.space)
         .await
         .map_err(|err| match err {
             AuthError::Misconfigured => ApiError::new(
@@ -2363,6 +2698,9 @@ pub async fn computer_stream(
                 "auth_unavailable",
                 err.to_string(),
             ),
+            AuthError::MembershipRequired | AuthError::Forbidden => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
         })?;
     authorize(&state, principal, Action::ReadComputer)?;
     ensure_live_computer(&state, principal, computer_id).await?;

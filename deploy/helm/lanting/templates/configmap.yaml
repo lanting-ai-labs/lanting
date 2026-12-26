@@ -10,6 +10,8 @@ data:
   LANTING_S3_BUCKET: {{ .Values.config.s3Bucket | quote }}
   LANTING_OIDC_ISSUER: {{ .Values.config.oidcIssuer | quote }}
   LANTING_OIDC_AUDIENCE: {{ .Values.config.oidcAudience | quote }}
+  LANTING_OIDC_CLIENT_ID: {{ .Values.config.oidcClientId | quote }}
+  LANTING_DEFAULT_TENANT_ID: {{ .Values.config.defaultTenantId | quote }}
   LANTING_COMPUTERD_URL: {{ .Values.config.computerdUrl | quote }}
   LANTING_COMPUTERD_HTTP_URL: {{ .Values.config.computerdHttpUrl | quote }}
   LANTING_STREAM_URL: {{ .Values.config.streamUrl | quote }}

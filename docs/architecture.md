@@ -65,7 +65,7 @@ flowchart LR
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
 | `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`，`0004_computers.sql` 新增 `computers`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 策略，索引 `(tenant_id, space_id, state)` 与 `(tenant_id, owner_user_id)`））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks` / `computers`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
-| `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。配置 `LANTING_OIDC_ISSUER` + `LANTING_OIDC_AUDIENCE` 后校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 的 `tenant_id` / `space_id` / `role` 声明解析为 `Principal`。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、错误 audience 与 JWKS 缓存测试 |
+| `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 只证明 OIDC 身份，空间和角色通过数据库 membership resolver 解析。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、空间选择与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；按置顶优先注入长期记忆，并抽取显式 `remember` / “记住”请求 | 已实现，带 provider 解析、工具循环、审批与记忆抽取测试 |
@@ -107,6 +107,9 @@ flowchart LR
 | `LANTING_REDIS_URL` | `lanting-config` | 缺省 `redis://localhost:6379` |
 | `LANTING_BIND_ADDR` | `lanting-config` | 缺省 `127.0.0.1:8080` |
 | `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `lanting-auth` | 同时配置 issuer 与 audience 后启用 OIDC；未显式给 JWKS URL 时走标准 discovery |
+| `LANTING_OIDC_CLIENT_ID` | `lanting-auth` | 客户端从 `/auth/config` 自动获取的公开 client id，缺省 `lanting-client` |
+| `LANTING_DEFAULT_TENANT_ID` | `lanting-auth` | 单租户部署在 token 未携带 `tenant_id` 时使用的 tenant UUID |
+| `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
 | `LANTING_LOG_LEVEL` | `lanting-config` | 缺省 `info` |
@@ -367,7 +370,17 @@ sequenceDiagram
 
 | 方法 | 路径 | 请求体 / 查询 | 响应 | authz |
 |---|---|---|---|---|
-| `GET` | `/healthz` | — | `{"status":"ok"}` | 无（唯一免鉴权的路由） |
+| `GET` | `/healthz` | — | `{"status":"ok"}` | 无 |
+| `GET` | `/readyz` | — | `{"status":"ready"}` | 无 |
+| `GET` | `/auth/config` | — | `{mode, oidc?}` | 无 |
+| `GET` | `/me` | — | `{user_id,email,display_name,tenant_id,memberships}` | OIDC/dev identity |
+| `GET` / `POST` | `/spaces` | `{name}` | membership / membership list | `ReadWorkspace` / `WriteWorkspace` |
+| `PATCH` / `DELETE` | `/spaces/{id}` | `{name}` | space / 204 | `WriteWorkspace` |
+| `GET` | `/members` | — | `Member[]` | `ReadMember` |
+| `PATCH` / `DELETE` | `/members/{user_id}` | `{role}` | member / 204 | `WriteMember` |
+| `GET` / `POST` | `/invitations` | `{email,role}` | invitation list / one-time token | `InviteMember` |
+| `DELETE` | `/invitations/{id}` | — | 204 | `InviteMember` |
+| `POST` | `/invitations/{token}/accept` | — | `Me` | authenticated identity |
 | `GET` | `/projects` | — | `Project[]` | `ReadProject` |
 | `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
@@ -462,7 +475,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
 `0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
-`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`，
+`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

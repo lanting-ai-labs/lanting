@@ -1,10 +1,21 @@
 import { Storage } from "nsh";
 
-import { API_BASE_URL, TOKEN_EXPIRES_AT_STORAGE_KEY } from "./config";
+import {
+  ACTIVE_SPACE_STORAGE_KEY,
+  API_BASE_URL,
+  TOKEN_EXPIRES_AT_STORAGE_KEY,
+} from "./config";
 import type { FetchLike } from "./sse";
 import { decodeTerminalFrame, encodeTerminalFrame } from "./terminal-frames";
 import type { TerminalFrame } from "./terminal-frames";
-import { loadAccessToken, removeAccessToken, storeAccessToken } from "./vault";
+import {
+  loadAccessToken,
+  loadRefreshToken,
+  removeAccessToken,
+  removeRefreshToken,
+  storeAccessToken,
+  storeRefreshToken,
+} from "./vault";
 
 export interface ApiOptions {
   signal?: AbortSignal;
@@ -28,6 +39,62 @@ export interface Project {
   instructions?: string;
   default_model?: string | null;
   created_at?: string;
+}
+
+export interface PublicOidcConfig {
+  issuer: string;
+  client_id: string;
+  scopes: string;
+}
+
+export interface AuthConfig {
+  mode: "oidc" | "dev";
+  oidc?: PublicOidcConfig | null;
+}
+
+export interface Membership {
+  space_id: string;
+  space_name: string;
+  role: "owner" | "admin" | "member" | "viewer";
+  created_at?: string;
+}
+
+export interface Me {
+  user_id: string;
+  email: string;
+  display_name: string;
+  tenant_id: string;
+  memberships: Membership[];
+}
+
+export interface Space {
+  id: string;
+  name: string;
+  created_at?: string;
+}
+
+export interface Member {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: Membership["role"];
+  created_at?: string;
+}
+
+export interface Invitation {
+  id: string;
+  space_id: string;
+  email: string;
+  role: Membership["role"];
+  expires_at: string;
+  accepted_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedInvitation {
+  invitation: Invitation;
+  token: string;
 }
 
 export interface ModelCapabilities {
@@ -419,7 +486,7 @@ export function isComputerQuotaExceeded(error: unknown): boolean {
 /** Read the bearer token from the platform vault. */
 export async function readToken(): Promise<string | null> {
   const token = await loadAccessToken();
-  if (!token) return null;
+  if (!token) return refreshAccessToken();
   const rawExpiry = await Storage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
   if (rawExpiry) {
     const expiresAt = Number(rawExpiry);
@@ -428,10 +495,59 @@ export async function readToken(): Promise<string | null> {
         removeAccessToken(),
         Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY),
       ]);
-      return null;
+      return refreshAccessToken();
     }
   }
   return token;
+}
+
+async function refreshAccessToken(): Promise<string | null> {
+  const refreshToken = await loadRefreshToken();
+  if (!refreshToken) return null;
+  try {
+    const config = await getAuthConfig();
+    if (!config.oidc) return null;
+    const issuer = config.oidc.issuer.replace(/\/+$/, "");
+    const discoveryResponse = await fetch(`${issuer}/.well-known/openid-configuration`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!discoveryResponse.ok) throw new Error("OIDC discovery failed");
+    const discovery = (await discoveryResponse.json()) as { token_endpoint?: string };
+    if (!discovery.token_endpoint) throw new Error("OIDC token endpoint is missing");
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      client_id: config.oidc.client_id,
+      refresh_token: refreshToken,
+    });
+    const response = await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+    });
+    if (!response.ok) throw new Error(`OIDC refresh failed (HTTP ${response.status})`);
+    const token = (await response.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!token.access_token) throw new Error("OIDC refresh omitted access_token");
+    await storeAccessToken(token.access_token);
+    if (token.refresh_token) await storeRefreshToken(token.refresh_token);
+    if (token.expires_in) {
+      await Storage.setItem(
+        TOKEN_EXPIRES_AT_STORAGE_KEY,
+        String(Date.now() + token.expires_in * 1000),
+      );
+    }
+    return token.access_token;
+  } catch {
+    await Promise.all([removeAccessToken(), removeRefreshToken()]);
+    await Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+    return null;
+  }
 }
 
 /** Store the bearer token in the platform vault. */
@@ -499,6 +615,10 @@ async function request<T>(
     Accept: "application/json",
     Authorization: `Bearer ${token}`,
   };
+  const activeSpace = await Storage.getItem(ACTIVE_SPACE_STORAGE_KEY);
+  if (activeSpace?.trim()) {
+    headers["X-Lanting-Space"] = activeSpace.trim();
+  }
   let payload: string | undefined;
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -523,6 +643,136 @@ async function request<T>(
   const text = await response.text();
   if (!text) return undefined as T;
   return JSON.parse(text) as T;
+}
+
+async function publicRequest<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    const { code, detail } = await readError(response);
+    throw new ApiError(
+      `GET ${path} 失败（HTTP ${response.status} ${code}）：${detail}`,
+      response.status,
+      code,
+    );
+  }
+  return (await response.json()) as T;
+}
+
+/** Public client authentication configuration. */
+export function getAuthConfig(options: ApiOptions = {}): Promise<AuthConfig> {
+  return publicRequest<AuthConfig>("/auth/config", options);
+}
+
+/** Read the selected workspace space id. */
+export async function readActiveSpace(): Promise<string | null> {
+  return (await Storage.getItem(ACTIVE_SPACE_STORAGE_KEY))?.trim() || null;
+}
+
+/** Persist or clear the selected workspace space id. */
+export async function writeActiveSpace(spaceId: string | null): Promise<void> {
+  if (spaceId) {
+    await Storage.setItem(ACTIVE_SPACE_STORAGE_KEY, spaceId);
+  } else {
+    await Storage.removeItem(ACTIVE_SPACE_STORAGE_KEY);
+  }
+}
+
+/** Current identity and workspace memberships. */
+export function getMe(options: ApiOptions = {}): Promise<Me> {
+  return request<Me>("GET", "/me", undefined, options);
+}
+
+/** List spaces available to the current user. */
+export function listSpaces(options: ApiOptions = {}): Promise<Membership[]> {
+  return request<Membership[]>("GET", "/spaces", undefined, options);
+}
+
+/** Create a space owned by the current user. */
+export function createSpace(name: string, options: ApiOptions = {}): Promise<Membership> {
+  return request<Membership>("POST", "/spaces", { name }, options);
+}
+
+/** Rename the selected space. */
+export function updateSpace(id: string, name: string, options: ApiOptions = {}): Promise<Space> {
+  return request<Space>(
+    "PATCH",
+    `/spaces/${encodeURIComponent(id)}`,
+    { name },
+    options,
+  );
+}
+
+/** Delete the selected space. */
+export function deleteSpace(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>("DELETE", `/spaces/${encodeURIComponent(id)}`, undefined, options);
+}
+
+/** List members of the selected space. */
+export function listMembers(options: ApiOptions = {}): Promise<Member[]> {
+  return request<Member[]>("GET", "/members", undefined, options);
+}
+
+/** Change one member's role. */
+export function updateMember(
+  userId: string,
+  role: Membership["role"],
+  options: ApiOptions = {},
+): Promise<Member> {
+  return request<Member>(
+    "PATCH",
+    `/members/${encodeURIComponent(userId)}`,
+    { role },
+    options,
+  );
+}
+
+/** Remove one member from the selected space. */
+export function deleteMember(userId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/members/${encodeURIComponent(userId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List invitations for the selected space. */
+export function listInvitations(options: ApiOptions = {}): Promise<Invitation[]> {
+  return request<Invitation[]>("GET", "/invitations", undefined, options);
+}
+
+/** Create a one-time invitation. */
+export function createInvitation(
+  email: string,
+  role: Membership["role"],
+  options: ApiOptions = {},
+): Promise<CreatedInvitation> {
+  return request<CreatedInvitation>("POST", "/invitations", { email, role }, options);
+}
+
+/** Revoke an invitation. */
+export function revokeInvitation(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/invitations/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Accept an invitation for the currently authenticated identity. */
+export function acceptInvitation(token: string, options: ApiOptions = {}): Promise<Me> {
+  return request<Me>(
+    "POST",
+    `/invitations/${encodeURIComponent(token)}/accept`,
+    {},
+    options,
+  );
 }
 
 /** Drop keys whose value is `undefined`, keeping an explicit `null`. */
@@ -906,10 +1156,12 @@ export function computerTerminalUrl(
   computerId: string,
   token: string,
   baseUrl: string = API_BASE_URL,
+  spaceId: string | null = null,
 ): string {
   const base = baseUrl.replace(/\/+$/, "");
   const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
-  return `${wsBase}/computers/${encodeURIComponent(computerId)}/terminal?token=${encodeURIComponent(token)}`;
+  const space = spaceId ? `&space=${encodeURIComponent(spaceId)}` : "";
+  return `${wsBase}/computers/${encodeURIComponent(computerId)}/terminal?token=${encodeURIComponent(token)}${space}`;
 }
 
 /**
@@ -927,7 +1179,12 @@ export async function openComputerTerminal(
   if (!token) {
     throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
   }
-  const url = computerTerminalUrl(computerId, token, options.baseUrl ?? API_BASE_URL);
+  const url = computerTerminalUrl(
+    computerId,
+    token,
+    options.baseUrl ?? API_BASE_URL,
+    await readActiveSpace(),
+  );
   const factory = options.socketFactory ?? ((target: string) => new WebSocket(target));
   const socket = factory(url);
   socket.onopen = () => {

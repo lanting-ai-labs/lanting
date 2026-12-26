@@ -6,6 +6,7 @@
 //! offline without a database).
 
 use chrono::{DateTime, Utc};
+use lanting_authz::Role as MembershipRole;
 use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
     TenantId, UserId,
@@ -238,6 +239,10 @@ fn role_from_db(value: &str) -> Result<Role, sqlx::Error> {
     }
 }
 
+fn membership_role_from_db(value: &str) -> Result<MembershipRole, sqlx::Error> {
+    MembershipRole::from_db(value).ok_or_else(|| decode_error("memberships.role", value))
+}
+
 /// Maps a [`RunStatus`] to the value stored in `runs.status`.
 pub(crate) fn run_status_to_db(status: RunStatus) -> &'static str {
     match status {
@@ -401,6 +406,131 @@ pg_row!(SpaceRow, |row| {
     id: SpaceId::new(row.try_get("id")?),
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     name: row.try_get("name")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A global user account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRow {
+    /// User identifier.
+    pub id: UserId,
+    /// Unique email address.
+    pub email: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(UserRow, |row| {
+    id: UserId::new(row.try_get("id")?),
+    email: row.try_get("email")?,
+    display_name: row.try_get("display_name")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A membership joined with its user and space display fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembershipRow {
+    /// Tenant of the membership.
+    pub tenant_id: TenantId,
+    /// Space of the membership.
+    pub space_id: SpaceId,
+    /// Space display name.
+    pub space_name: String,
+    /// Member user identifier.
+    pub user_id: UserId,
+    /// Member email.
+    pub email: String,
+    /// Member display name.
+    pub display_name: String,
+    /// Role inside the space.
+    pub role: MembershipRole,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(MembershipRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    space_name: row.try_get("space_name")?,
+    user_id: UserId::new(row.try_get("user_id")?),
+    email: row.try_get("email")?,
+    display_name: row.try_get("display_name")?,
+    role: membership_role_from_db(row.try_get("role")?)?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// An external OIDC identity bound to a user in one tenant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OidcIdentityRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Local user identifier.
+    pub user_id: UserId,
+    /// OIDC issuer.
+    pub issuer: String,
+    /// Stable OIDC subject.
+    pub subject: String,
+    /// Last known email.
+    pub email: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(OidcIdentityRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    issuer: row.try_get("issuer")?,
+    subject: row.try_get("subject")?,
+    email: row.try_get("email")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// An email invitation to one space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvitationRow {
+    /// Invitation identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the invitee joins.
+    pub space_id: SpaceId,
+    /// Invited email.
+    pub email: String,
+    /// Role granted on acceptance.
+    pub role: MembershipRole,
+    /// SHA-256 hash of the one-time token.
+    pub token_hash: String,
+    /// User that created the invitation.
+    pub created_by: Option<UserId>,
+    /// User that accepted it.
+    pub accepted_by: Option<UserId>,
+    /// Expiry timestamp.
+    pub expires_at: DateTime<Utc>,
+    /// Acceptance timestamp.
+    pub accepted_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(InvitationRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    email: row.try_get("email")?,
+    role: membership_role_from_db(row.try_get("role")?)?,
+    token_hash: row.try_get("token_hash")?,
+    created_by: row.try_get::<Option<Uuid>, _>("created_by")?.map(UserId::new),
+    accepted_by: row.try_get::<Option<Uuid>, _>("accepted_by")?.map(UserId::new),
+    expires_at: row.try_get("expires_at")?,
+    accepted_at: row.try_get("accepted_at")?,
+    revoked_at: row.try_get("revoked_at")?,
     created_at: row.try_get("created_at")?,
 });
 

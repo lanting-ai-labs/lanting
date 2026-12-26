@@ -135,11 +135,21 @@ pub enum Action {
     ReadTooling,
     /// Manage MCP servers, skills and space policy.
     WriteTooling,
+    /// List and read spaces in the current tenant.
+    ReadWorkspace,
+    /// Create, rename or delete spaces.
+    WriteWorkspace,
+    /// List and read workspace members.
+    ReadMember,
+    /// Change roles or remove members.
+    WriteMember,
+    /// Create and revoke invitations.
+    InviteMember,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 20] = [
+    pub const ALL: [Action; 25] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -160,6 +170,11 @@ impl Action {
         Action::WriteAgent,
         Action::ReadTooling,
         Action::WriteTooling,
+        Action::ReadWorkspace,
+        Action::WriteWorkspace,
+        Action::ReadMember,
+        Action::WriteMember,
+        Action::InviteMember,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -185,6 +200,11 @@ impl Action {
             Self::WriteAgent => "write_agent",
             Self::ReadTooling => "read_tooling",
             Self::WriteTooling => "write_tooling",
+            Self::ReadWorkspace => "read_workspace",
+            Self::WriteWorkspace => "write_workspace",
+            Self::ReadMember => "read_member",
+            Self::WriteMember => "write_member",
+            Self::InviteMember => "invite_member",
         }
     }
 }
@@ -217,6 +237,8 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadAgent
                 | Action::WriteAgent
                 | Action::ReadTooling
+                | Action::ReadWorkspace
+                | Action::ReadMember
         ),
         Role::Viewer => matches!(
             action,
@@ -228,6 +250,8 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadMemory
                 | Action::ReadAgent
                 | Action::ReadTooling
+                | Action::ReadWorkspace
+                | Action::ReadMember
         ),
     }
 }
@@ -243,23 +267,25 @@ mod tests {
     /// Columns: read_project, write_project, read_session, write_session,
     /// create_session, create_run, cancel_run, read_usage, read_credential,
     /// write_credential, read_knowledge, write_knowledge, read_computer,
-    /// write_computer, read_memory, write_memory, read_agent, write_agent.
-    const EXPECTED: [[bool; 20]; 4] = [
+    /// write_computer, read_memory, write_memory, read_agent, write_agent,
+    /// read_tooling, write_tooling, read_workspace, write_workspace,
+    /// read_member, write_member, invite_member.
+    const EXPECTED: [[bool; 25]; 4] = [
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, false, true, false, false, true, true, true, true,
-            true, true, true, true, true, false,
+            true, true, true, true, true, false, true, false, true, false, false,
         ],
         [
             true, false, true, false, false, false, false, true, false, false, true, false, true,
-            false, true, false, true, false, true, false,
+            false, true, false, true, false, true, false, true, false, true, false, false,
         ],
     ];
 
@@ -344,6 +370,11 @@ mod tests {
                 "write_agent",
                 "read_tooling",
                 "write_tooling",
+                "read_workspace",
+                "write_workspace",
+                "read_member",
+                "write_member",
+                "invite_member",
             ]
         );
     }

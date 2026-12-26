@@ -10,7 +10,7 @@ use std::sync::Arc;
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState};
 use lanting_config::Config;
-use lanting_gateway::{AppState, PgBackend, build_router};
+use lanting_gateway::{AppState, PgBackend, PgPrincipalResolver, build_router};
 use lanting_store::{Store, provisioning};
 use tracing_subscriber::EnvFilter;
 
@@ -39,38 +39,46 @@ async fn main() -> ExitCode {
     // The dev principal is derived from the token, so the rows it points at
     // have to exist before the first `POST /sessions` hits the foreign key on
     // `sessions.space_id`. Provisioning is idempotent and never logs the token.
-    if let Err(err) = provisioning::ensure_dev_scope(
-        &store,
-        principal.tenant_id,
-        principal.space_id,
-        principal.user_id,
-        principal.role,
-    )
-    .await
-    {
-        eprintln!(
-            "lanting server: could not ensure the dev tenant, space and membership exist: {err}"
+    if auth_config.oidc.is_none() {
+        if let Err(err) = provisioning::ensure_dev_scope(
+            &store,
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            principal.role,
+        )
+        .await
+        {
+            eprintln!(
+                "lanting server: could not ensure the dev tenant, space and membership exist: {err}"
+            );
+            return ExitCode::from(1);
+        }
+        tracing::info!(
+            tenant_id = %principal.tenant_id,
+            space_id = %principal.space_id,
+            user_id = %principal.user_id,
+            role = %principal.role,
+            "ensured the dev tenant, space and membership exist"
         );
-        return ExitCode::from(1);
     }
-    tracing::info!(
-        tenant_id = %principal.tenant_id,
-        space_id = %principal.space_id,
-        user_id = %principal.user_id,
-        role = %principal.role,
-        "ensured the dev tenant, space and membership exist"
-    );
 
     let redis = open_redis(&config.redis_url).await;
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
+    let resolver = Arc::new(PgPrincipalResolver::new(store.clone()));
     let backend = Arc::new(PgBackend::new(store).with_model(default_model()));
     let quota = Quota::from_env();
     tracing::info!(
         max_runs_per_day = quota.max_runs_per_day(),
         "daily run quota"
     );
-    let state =
-        AppState::new(backend, AuthState::new(auth_config), redis, cancel).with_quota(quota);
+    let state = AppState::new(
+        backend,
+        AuthState::new(auth_config).with_principal_resolver(resolver),
+        redis,
+        cancel,
+    )
+    .with_quota(quota);
     let router = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(&config.bind_addr).await {

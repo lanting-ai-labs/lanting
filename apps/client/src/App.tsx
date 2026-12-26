@@ -8,18 +8,22 @@ import {
   createSession,
   decideApproval,
   deleteSession,
+  getMe,
   getRunTree,
   getUsage,
   listRunApprovals,
   listModels,
   listProjects,
   listSessions,
+  readActiveSpace,
   readToken,
   searchSessions,
   updateSession,
+  writeActiveSpace,
 } from "./api";
 import type {
   Approval,
+  Membership,
   ModelInfo,
   Project,
   RunTreeNode,
@@ -49,6 +53,8 @@ export function App() {
   const showArchived = signal(false);
   const searchQuery = signal("");
   const models = signal<ModelInfo[]>([]);
+  const spaces = signal<Membership[]>([]);
+  const activeSpace = signal<string | null>(null);
   const selectedModel = signal<string | null>(null);
   const usage = signal<UsageSummary | null>(null);
   const section = signal<MobileSection>("chat");
@@ -260,6 +266,7 @@ export function App() {
       runId,
       fromSeq: 0,
       token,
+      spaceId: activeSpace(),
       onEvent: handleEvent,
       onError: (error) => console.warn("SSE error:", describeError(error)),
       onReconnect: ({ delayMs }) => {
@@ -373,6 +380,53 @@ export function App() {
     } catch (error) {
       console.warn("read model failed:", describeError(error));
     }
+  };
+
+  const loadWorkspaceData = async (): Promise<void> => {
+    await Promise.all([loadSessions(), loadProjects(), loadModels(), refreshUsage()]);
+  };
+
+  const refreshWorkspace = async (): Promise<void> => {
+    try {
+      const current = await getMe();
+      spaces.set(current.memberships);
+      let selected = await readActiveSpace();
+      if (!selected || !current.memberships.some((item) => item.space_id === selected)) {
+        selected = current.memberships[0]?.space_id ?? null;
+        await writeActiveSpace(selected);
+      }
+      activeSpace.set(selected);
+      if (selected) {
+        await loadWorkspaceData();
+      } else {
+        sessions.set([]);
+        projects.set([]);
+        models.set([]);
+        usage.set(null);
+        statusText.set("请先在“设置 → 团队”接受空间邀请");
+      }
+    } catch (error) {
+      // Older gateways and offline fixtures may not expose /me yet. Fall
+      // back to the legacy implicit active space so chat remains usable.
+      console.warn("workspace discovery failed:", describeError(error));
+      spaces.set([]);
+      activeSpace.set(await readActiveSpace());
+      await loadWorkspaceData();
+    }
+  };
+
+  const selectSpace = (spaceId: string): void => {
+    if (spaceId === activeSpace()) return;
+    stop();
+    activeSpace.set(spaceId);
+    void writeActiveSpace(spaceId).then(() => {
+      activeSessionId.set(null);
+      activeProjectId.set(null);
+      messages.set([]);
+      errorText.set(null);
+      statusText.set(null);
+      void loadWorkspaceData();
+    });
   };
 
   const selectModel = (value: string | null): void => {
@@ -547,18 +601,12 @@ export function App() {
   const showMain = (): boolean => !narrow() || section() === "chat";
   const showMobileSettings = (): boolean => narrow() && section() === "settings";
 
-  loadSessions();
-  void loadProjects();
-  void loadModels();
-  void refreshUsage();
+  void refreshWorkspace();
   void loadStoredModel();
   const stopTokenListener = subscribeAuthToken(() => {
     statusText.set("登录成功");
     errorText.set(null);
-    void loadSessions();
-    void loadProjects();
-    void loadModels();
-    void refreshUsage();
+    void refreshWorkspace();
   });
   const stopAuthCallbacks = watchOidcCallbacks((error) =>
     errorText.set(describeError(error)),
@@ -626,10 +674,13 @@ export function App() {
           <View class="flex-1">
             <TopBar
               models={models}
+              spaces={spaces}
+              activeSpace={activeSpace}
               selectedModel={selectedModel}
               usage={usage}
               narrow={narrow}
               onSelectModel={selectModel}
+              onSelectSpace={selectSpace}
               onOpenSettings={() => settingsOpen.set(true)}
             />
             <ChatPanel

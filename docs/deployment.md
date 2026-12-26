@@ -1,5 +1,9 @@
 # Production deployment
 
+For a single-node installation, start with
+[`docs/selfhosting.md`](selfhosting.md). The Helm chart remains the Kubernetes
+option and uses the same application image.
+
 The Helm chart lives at `deploy/helm/lanting` and renders separate API and
 worker deployments. Supply secrets out-of-band; do not commit real keys.
 
