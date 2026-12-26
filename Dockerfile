@@ -1,7 +1,7 @@
 FROM rust:1.100.1-bookworm AS build
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN curl https://mise.run | sh
 ENV PATH="/root/.local/bin:${PATH}"

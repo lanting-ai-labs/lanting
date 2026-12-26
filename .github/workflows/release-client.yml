@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
+      - run: sudo apt-get update && sudo apt-get install -y clang
       - run: rustup target add wasm32-unknown-unknown
       - run: mise install nsh@0.10.0
       - run: scripts/build-client-release.sh web
