@@ -33,7 +33,11 @@ const fieldStyle = {
   borderRadius: 8,
 };
 
-export function WorkspacePanel() {
+export interface WorkspacePanelProps {
+  onLogout?: () => void;
+}
+
+export function WorkspacePanel(props: WorkspacePanelProps = {}) {
   const me = signal<Me | null>(null);
   const activeSpace = signal<string | null>(null);
   const members = signal<Member[]>([]);
@@ -194,6 +198,15 @@ export function WorkspacePanel() {
           {" · "}
           {currentMembership()?.role ?? "—"}
         </Text>
+        <If when={props.onLogout}>
+          <Button
+            testID="logout-button"
+            onPress={() => props.onLogout?.()}
+            class="self-start rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+          >
+            <Text class="text-sm text-destructive">退出登录</Text>
+          </Button>
+        </If>
       </View>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">

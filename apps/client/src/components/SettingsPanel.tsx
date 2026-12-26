@@ -29,6 +29,7 @@ type SettingsTab =
 
 export interface SettingsPanelProps {
   experimental?: boolean;
+  onLogout?: () => void;
   onClose?: () => void;
 }
 
@@ -276,7 +277,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <PolicyPanel />
       </If>
       <If when={tab() === "workspace"}>
-        <WorkspacePanel />
+        <WorkspacePanel onLogout={props.onLogout} />
       </If>
 
       <If when={tab() === "credentials"}>

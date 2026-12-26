@@ -127,20 +127,31 @@ pub struct FeatureFlagsView {
 /// `GET /auth/config` — unauthenticated client bootstrap configuration.
 pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> {
     let oidc = state.auth.public_oidc();
-    let experimental = std::env::var("LANTING_EXPERIMENTAL_FEATURES")
-        .ok()
-        .map(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-        .unwrap_or(true);
     Json(AuthConfigView {
         mode: if oidc.is_some() { "oidc" } else { "dev" },
         oidc,
-        features: FeatureFlagsView { experimental },
+        features: FeatureFlagsView {
+            experimental: experimental_features_enabled(),
+        },
     })
+}
+
+pub(crate) fn experimental_features_enabled() -> bool {
+    parse_feature_flag(
+        std::env::var("LANTING_EXPERIMENTAL_FEATURES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(crate) fn parse_feature_flag(raw: Option<&str>) -> bool {
+    raw.map(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+    .unwrap_or(true)
 }
 
 /// `GET /me` — current identity and workspace memberships.

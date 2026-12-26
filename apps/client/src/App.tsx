@@ -31,7 +31,7 @@ import type {
   Session,
   UsageSummary,
 } from "./api";
-import { subscribeAuthToken, watchOidcCallbacks } from "./auth";
+import { clearOidcSession, subscribeAuthToken, watchOidcCallbacks } from "./auth";
 import { MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatMessage } from "./format";
@@ -434,6 +434,23 @@ export function App() {
     });
   };
 
+  const logout = async (): Promise<void> => {
+    stop();
+    await clearOidcSession();
+    await writeActiveSpace(null);
+    spaces.set([]);
+    activeSpace.set(null);
+    sessions.set([]);
+    projects.set([]);
+    models.set([]);
+    usage.set(null);
+    messages.set([]);
+    activeSessionId.set(null);
+    activeProjectId.set(null);
+    settingsOpen.set(false);
+    statusText.set("已退出登录");
+  };
+
   const selectModel = (value: string | null): void => {
     selectedModel.set(value);
     if (value) {
@@ -711,7 +728,7 @@ export function App() {
 
         <If when={showMobileSettings()}>
           <View class="flex-1">
-            <SettingsPanel experimental={experimental()} />
+            <SettingsPanel experimental={experimental()} onLogout={() => void logout()} />
           </View>
         </If>
       </View>
@@ -735,6 +752,9 @@ export function App() {
           <View style={{ height: 420 }}>
             <SettingsPanel
               experimental={experimental()}
+              onLogout={() => {
+                void logout();
+              }}
               onClose={() => settingsOpen.set(false)}
             />
           </View>

@@ -109,7 +109,7 @@ pub fn build_router(state: AppState) -> Router {
     // the extractor stays usable for any router state.
     let auth: AuthState = state.auth.clone();
 
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(routes::healthz))
         .route("/readyz", get(routes::readyz))
         .route("/auth/config", get(routes::auth_config))
@@ -189,11 +189,6 @@ pub fn build_router(state: AppState) -> Router {
             patch(routes::update_memory).delete(routes::delete_memory),
         )
         .route(
-            "/agents",
-            get(routes::list_agents).post(routes::create_agent),
-        )
-        .route("/agents/{id}", delete(routes::delete_agent))
-        .route(
             "/mcp-servers",
             get(routes::list_mcp_servers).post(routes::create_mcp_server),
         )
@@ -208,34 +203,45 @@ pub fn build_router(state: AppState) -> Router {
             "/space/settings",
             get(routes::get_space_settings).patch(routes::update_space_settings),
         )
-        .route("/agent-templates", get(routes::list_agent_templates))
-        .route(
-            "/agent-templates/{id}/install",
-            post(routes::install_agent_template),
-        )
         .route(
             "/api-keys",
             get(routes::list_api_keys).post(routes::create_api_key),
         )
-        .route("/api-keys/{id}", delete(routes::delete_api_key))
-        .route(
-            "/computers",
-            get(routes::list_computers).post(routes::create_computer),
-        )
-        .route(
-            "/computers/{id}",
-            get(routes::get_computer).delete(routes::delete_computer),
-        )
-        .route("/computers/{id}/terminal", get(routes::computer_terminal))
-        .route("/computers/{id}/stream", get(routes::computer_stream))
-        .route(
-            "/computers/{id}/desktop",
-            get(routes::computer_desktop_page),
-        )
-        .route("/computers/{id}/exec", post(routes::computer_exec))
-        .route("/computers/{id}/fs", get(routes::computer_fs_list))
-        .route("/computers/{id}/fs/read", get(routes::computer_fs_read))
-        .route("/computers/{id}/fs/write", put(routes::computer_fs_write))
+        .route("/api-keys/{id}", delete(routes::delete_api_key));
+
+    if routes::experimental_features_enabled() {
+        router = router
+            .route(
+                "/agents",
+                get(routes::list_agents).post(routes::create_agent),
+            )
+            .route("/agents/{id}", delete(routes::delete_agent))
+            .route("/agent-templates", get(routes::list_agent_templates))
+            .route(
+                "/agent-templates/{id}/install",
+                post(routes::install_agent_template),
+            )
+            .route(
+                "/computers",
+                get(routes::list_computers).post(routes::create_computer),
+            )
+            .route(
+                "/computers/{id}",
+                get(routes::get_computer).delete(routes::delete_computer),
+            )
+            .route("/computers/{id}/terminal", get(routes::computer_terminal))
+            .route("/computers/{id}/stream", get(routes::computer_stream))
+            .route(
+                "/computers/{id}/desktop",
+                get(routes::computer_desktop_page),
+            )
+            .route("/computers/{id}/exec", post(routes::computer_exec))
+            .route("/computers/{id}/fs", get(routes::computer_fs_list))
+            .route("/computers/{id}/fs/read", get(routes::computer_fs_read))
+            .route("/computers/{id}/fs/write", put(routes::computer_fs_write));
+    }
+
+    let router = router
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())

@@ -4016,3 +4016,14 @@ async fn members_and_viewers_cannot_manage_workspace_members() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn experimental_feature_flag_defaults_on_and_parses_false_values() {
+    use crate::routes::parse_feature_flag;
+
+    assert!(parse_feature_flag(None));
+    assert!(parse_feature_flag(Some("true")));
+    assert!(!parse_feature_flag(Some("false")));
+    assert!(!parse_feature_flag(Some("0")));
+    assert!(!parse_feature_flag(Some(" off ")));
+}
