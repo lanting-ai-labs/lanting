@@ -3,7 +3,7 @@ FROM rust:1.100.1-trixie AS build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev lld pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev lld llvm pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN curl https://mise.run | sh
 ENV PATH="/root/.local/bin:${PATH}"
