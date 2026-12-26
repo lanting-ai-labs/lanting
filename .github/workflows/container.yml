@@ -32,11 +32,10 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
             type=sha
-      - name: Build and push
+      - name: Build image
         shell: bash
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-          PUSH_IMAGE: ${{ github.event_name != 'pull_request' }}
         run: |
           set -euo pipefail
           primary="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
@@ -44,10 +43,18 @@ jobs:
             grep '::error::' /tmp/docker-build.log | tail -n 10 | sed 's/^.*::error::/::error::/'
             exit 1
           fi
-          if [[ "$PUSH_IMAGE" == "true" ]]; then
-            while IFS= read -r tag; do
-              [[ -n "$tag" ]] || continue
-              docker tag "$primary" "$tag"
-              docker push "$tag"
-            done <<< "$IMAGE_TAGS"
-          fi
+      - name: Publish image
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          primary="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            if ! { docker tag "$primary" "$tag" && docker push "$tag"; } 2>&1 | tee /tmp/docker-push.log; then
+              tail -n 10 /tmp/docker-push.log | sed 's/^/::error::/'
+              exit 1
+            fi
+          done <<< "$IMAGE_TAGS"
