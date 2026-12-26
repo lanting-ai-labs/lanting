@@ -1,5 +1,7 @@
 FROM rust:1.100.1-bookworm AS build
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev lld pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -13,7 +15,10 @@ COPY . .
 
 RUN cargo build --release --locked -p lanting-server -p lanting-worker
 RUN mkdir -p /out/web \
-    && /root/.local/share/mise/installs/nsh/0.10.0/bin/nsh package apps/client --target web --out /out/web
+    && if ! /root/.local/share/mise/installs/nsh/0.10.0/bin/nsh package apps/client --target web --out /out/web 2>&1 | tee /tmp/nsh-web.log; then \
+        tail -80 /tmp/nsh-web.log | sed 's/^/::error::/'; \
+        exit 1; \
+    fi
 
 FROM debian:bookworm-slim AS runtime
 
@@ -26,7 +31,7 @@ COPY --from=build /src/target/release/lanting-server /usr/local/bin/lanting-serv
 COPY --from=build /src/target/release/lanting-worker /usr/local/bin/lanting-worker
 COPY --from=build /src/target/release/lanting-migrate /usr/local/bin/lanting-migrate
 COPY --from=build /src/target/release/lanting-bootstrap /usr/local/bin/lanting-bootstrap
-COPY --from=build /out/web /usr/share/lanting/web
+COPY --from=build /out/web/client /usr/share/lanting/web
 
 ENV LANTING_WEB_DIR=/usr/share/lanting/web
 USER lanting
