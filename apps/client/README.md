@@ -1,6 +1,6 @@
-# lanting NSH 客户端（M2）
+# lanting NSH 客户端（M3）
 
-`apps/client` 是 lanting 的 NSH 客户端。M0 实现最小会话页（左侧会话列表、右侧 Markdown 消息流、底部输入框与发送/停止按钮）；M1 补齐会话管理（重命名、置顶、归档、删除、搜索）、项目、模型选择、用量徽标、BYOK 设置与移动端三栏适配；M2 补齐知识库界面（集合、文档上传与状态、混合检索结果，以及对话页的「知识库检索」入口）。
+`apps/client` 是 lanting 的 NSH 客户端。M0 实现最小会话页（左侧会话列表、右侧 Markdown 消息流、底部输入框与发送/停止按钮）；M1 补齐会话管理（重命名、置顶、归档、删除、搜索）、项目、模型选择、用量徽标、BYOK 设置与移动端三栏适配；M2 补齐知识库界面；M3 补齐云电脑列表、创建、删除、终端连接与重连。
 
 ## 运行与检查
 
@@ -18,23 +18,26 @@ mise x nsh@0.10.0 -- nsh build apps/client
 
 ## 目录说明
 
-- `nsh.json`：应用清单与 `capabilities` 白名单（M1/M2 均未新增 capability）。
+- `nsh.json`：应用清单与 `capabilities` 白名单（M1/M2/M3 均未新增 capability）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
-- `src/components/SettingsPanel.tsx`：设置面板，分「凭据」与「知识库」两个页签。凭据页签是 BYOK 凭据列表、新增、删除（`POST/GET/DELETE /credentials`；`503 byok_disabled` 在面板内显示错误）；知识库页签挂载 `KnowledgePanel`。桌面端在设置 Dialog 内，窄屏在「设置」标签下。
+- `src/components/SettingsPanel.tsx`：设置面板，分「凭据」「知识库」「云电脑」三个页签。凭据页签是 BYOK 凭据列表、新增、删除（`POST/GET/DELETE /credentials`；`503 byok_disabled` 在面板内显示错误）；知识库页签挂载 `KnowledgePanel`；云电脑页签挂载 `ComputerPanel`。桌面端在设置 Dialog 内，窄屏在「设置」标签下。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
+- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
-- `src/api.ts`：REST 封装。token 从 `Storage` 的 `auth.token` 读取，所有请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`，并提供 `isUnauthorized` / `isForbidden` / `isNotFound` / `isQuotaExceeded`。M2 新增集合、文档与知识库检索封装。
-- `src/format.ts`：错误文案（400/401/403/404/429/503 分别提示，400 透出 `unsupported_mime` 等码，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
+- `src/api.ts`：REST 与 WebSocket 封装。token 从 `Storage` 的 `auth.token` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`，并提供 `isUnauthorized` / `isForbidden` / `isNotFound` / `isQuotaExceeded` / `isComputerQuotaExceeded`。M2 新增知识库封装，M3 新增云电脑 CRUD 与终端连接。
+- `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
 - `src/config.ts`：占位 API 地址 `https://api.lanting.example`、token 键 `auth.token`、模型键 `ui.model`。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
+- `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
+- `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：`App.test.tsx`（2）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6），共 23 个用例。
+- 测试：`App.test.tsx`（2）、`Computer.test.tsx`（4）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 28 个用例。
 
 ## capabilities 白名单
 
@@ -44,11 +47,11 @@ mise x nsh@0.10.0 -- nsh build apps/client
 "capabilities": { "network": { "hosts": ["api.lanting.example"] } }
 ```
 
-声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。M1 的会话管理、模型、用量与 BYOK，以及 M2 的集合、文档与知识库检索，全部走同一个网关，因此都没有新增 capability（未申请 `clipboard` 等）。
+声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关，因此都没有新增 capability（未申请 `clipboard` 等）。
 
 ## 认证与接口约定
 
-- M2 仍没有登录页；token 存放在 `Storage` 的 `auth.token` 键，缺失时发送消息会在错误条提示。
+- M3 仍没有登录页；token 存放在 `Storage` 的 `auth.token` 键，缺失时发送消息会在错误条提示。
 - 接口（占位基址 `https://api.lanting.example`）：
   - `GET /sessions`（可选 `?project_id=&archived=`）→ `Session[]` = `{id,title,pinned,archived,project_id,created_at,updated_at}`；不带 query 时只返回未归档会话
   - `POST /sessions` `{title?, project_id?}` → 201 `Session`
@@ -74,7 +77,12 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /documents` `{collection_id?, name, mime, content}` → 201 `Document`；`mime` 只接受 `text/plain` / `text/markdown` / `text/html`（其他 `400 unsupported_mime`，空名字 `empty_name`，空内容 `empty_content`）
   - `DELETE /documents/{id}` → 204（连同分块删除）
   - `GET /knowledge/search?q=&collection_id=&top_k=` → `SearchHit[]` = `{chunk_id,document_id,document_name,content,page,char_offset,score}`；空 query `400 empty_query`
-- 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`（如 `unsupported_mime`、`empty_name`、`empty_content`、`empty_query` 会出现在错误条文本里），对 401/403/404 分别提示，对 429 显示 `配额已用完（<code>）：...`（`quota_exceeded` 会出现在错误条文本里），对 503 显示 `byok_disabled`。
+  - `GET /computers` → `Computer[]` = `{id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}`
+  - `POST /computers` `{name?, image?, cpu_limit?, memory_mb?}` → 201 `Computer`；超配额 `409 {"code":"computer_quota_exceeded"}`
+  - `GET /computers/{id}` → `Computer`
+  - `DELETE /computers/{id}` → 204（幂等）
+  - `GET /computers/{id}/terminal?token=<token>` → WebSocket，透传 `stdin` / `stdout` / `resize` / `exit` 文本帧
+- 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
 ## 会话管理、项目与模型选择
@@ -92,7 +100,14 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
 - 对话页入口：`ChatPanel` 底部「知识库检索」按钮把当前输入框内容作为 query 发起检索，命中以可折叠卡片展示（默认折叠，点标题展开片段）。
-- **M3 接线点**：服务端目前没有 `search_knowledge` 工具，对话页的命中片段只做展示，不注入 `POST /sessions/{id}/runs` 的 run。M3 加上 `search_knowledge` 工具后，客户端可在发送前调用 `searchKnowledge` 把命中的 `chunk_id` / `content` 作为工具结果或提示词上下文随 run 发送；当前实现已把 `searchKnowledge` 封装在 `src/api.ts`，并在 `ChatPanel` 保留了 query 与命中状态，接线时不需要再改接口层。
+- **后续接线点**：服务端目前没有 `search_knowledge` 工具，对话页的命中片段只做展示，不注入 `POST /sessions/{id}/runs` 的 run。后续加上该工具后，客户端可在发送前调用 `searchKnowledge` 把命中的 `chunk_id` / `content` 作为工具结果或提示词上下文随 run 发送。
+
+## 云电脑与终端（M3）
+
+- 入口：设置面板切到「云电脑」页签。面板加载 `GET /computers`，展示名称、状态、CPU/内存/镜像与到期时间；创建成功后重新拉取列表，`409 computer_quota_exceeded` 在面板错误条中显示。
+- 删除：先弹二次确认，再调用幂等的 `DELETE /computers/{id}`；若删除的是当前终端对应的电脑，会先关闭本地终端连接。
+- 终端：连接 `GET /computers/{id}/terminal` WebSocket，用户输入编码为 `stdin`，PTY 输出以 base64 字节流解码为 `stdout`，尺寸变化发送 `resize`。`exit` 或连接关闭后显示状态与重连按钮。
+- 安全：WebSocket URL 通过同源 API 基址派生，token 作为查询参数传给网关；网关先完成鉴权和租户校验，再连接内部 `computerd`。测试夹具只使用零 UUID 和占位名称。
 
 ## 移动端适配
 
@@ -110,4 +125,4 @@ mise x nsh@0.10.0 -- nsh build apps/client
 
 ## 无敏感信息
 
-代码与文档只使用占位主机 `api.lanting.example`、零 UUID 夹具和相对路径，不包含真实用户名、主机名、绝对路径或邮箱。
+代码与文档只使用占位主机 `api.lanting.example`、`.invalid` 占位邮箱、零 UUID 夹具和相对路径，不包含真实用户名、主机名、设备标识、绝对路径或邮箱。

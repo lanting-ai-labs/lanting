@@ -14,12 +14,17 @@ pub mod error;
 pub mod routes;
 pub mod sse;
 pub mod state;
+pub mod terminal;
 
 pub use error::ApiError;
 pub use state::{
-    AppState, Backend, CollectionView, CredentialView, DEFAULT_MODEL, DocumentView,
+    AppState, Backend, CollectionView, ComputerView, CredentialView, DEFAULT_MODEL, DocumentView,
     KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend, ProjectPatch,
     ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
+};
+pub use terminal::{
+    DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
+    WsTerminalConnector,
 };
 
 use axum::Extension;
@@ -58,6 +63,11 @@ use tower_http::cors::CorsLayer;
 /// POST   /documents
 /// DELETE /documents/{id}
 /// GET    /knowledge/search?q=&collection_id=&top_k=
+/// GET    /computers
+/// POST   /computers
+/// GET    /computers/{id}
+/// DELETE /computers/{id}
+/// GET    /computers/{id}/terminal
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -104,6 +114,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/documents/{id}", delete(routes::delete_document))
         .route("/knowledge/search", get(routes::search_knowledge))
+        .route(
+            "/computers",
+            get(routes::list_computers).post(routes::create_computer),
+        )
+        .route(
+            "/computers/{id}",
+            get(routes::get_computer).delete(routes::delete_computer),
+        )
+        .route("/computers/{id}/terminal", get(routes::computer_terminal))
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())

@@ -31,6 +31,11 @@
 //! | `POST` | `/documents` | `{ "collection_id"?, "name", "mime", "content" }` | `Document` |
 //! | `DELETE` | `/documents/{id}` | — | `204` |
 //! | `GET` | `/knowledge/search?q=&collection_id=&top_k=` | — | `SearchHit[]` |
+//! | `GET` | `/computers` | — | `Computer[]` |
+//! | `POST` | `/computers` | `{ "name"?, "image"?, "cpu_limit"?, "memory_mb"? }` | `Computer` |
+//! | `GET` | `/computers/{id}` | — | `Computer` |
+//! | `DELETE` | `/computers/{id}` | — | `204` |
+//! | `GET` | `/computers/{id}/terminal` | `?token=` or bearer header | WebSocket upgrade |
 //!
 //! Every handler except `/healthz` takes the [`Auth`] extractor and checks
 //! `lanting_authz::can` before touching storage.
@@ -40,15 +45,22 @@
 //! names and types, so the existing client keeps working unchanged.
 
 use axum::Json;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use lanting_agent::Quota;
-use lanting_auth::{Auth, Principal};
+use lanting_auth::{Auth, AuthError, Principal};
 use lanting_authz::Action;
+use lanting_computer::{
+    ComputerState, CreateComputer, DEFAULT_CPU_LIMIT, DEFAULT_IMAGE, DEFAULT_MEMORY_MB,
+    DEFAULT_NAME,
+};
 use lanting_knowledge::{DEFAULT_TOP_K, MAX_TOP_K};
-use lanting_store::{CollectionId, DocumentId};
+use lanting_store::{CollectionId, ComputerId, DocumentId};
 use lanting_types::{ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
@@ -56,7 +68,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AppState, CollectionView, CredentialView, DocumentView, KnowledgeSearchRequest,
+    AppState, CollectionView, ComputerView, CredentialView, DocumentView, KnowledgeSearchRequest,
     NewDocumentInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
     SessionFilter, SessionPatch, SessionView, UsageView,
 };
@@ -972,6 +984,180 @@ fn normalize_mime(value: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
+}
+
+// ---------------------------------------------------------------------------
+// Remote computers
+// ---------------------------------------------------------------------------
+
+/// `GET /computers` — the live computers of the caller's space.
+pub async fn list_computers(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ComputerView>>, ApiError> {
+    authorize(principal, Action::ReadComputer)?;
+
+    let computers = state
+        .backend
+        .list_computers(principal.tenant_id, principal.space_id)
+        .await?;
+
+    Ok(Json(computers))
+}
+
+/// Request body of `POST /computers`; every field is optional.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateComputerRequest {
+    /// Human readable name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Container image.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// CPU limit in whole cores.
+    #[serde(default)]
+    pub cpu_limit: Option<i32>,
+    /// Memory limit in MiB.
+    #[serde(default)]
+    pub memory_mb: Option<i32>,
+}
+
+/// `POST /computers` — creates a computer in the caller's space.
+///
+/// A space that already has `LANTING_MAX_COMPUTERS_PER_SPACE` live computers
+/// answers `409 computer_quota_exceeded`.
+pub async fn create_computer(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateComputerRequest>,
+) -> Result<(StatusCode, Json<ComputerView>), ApiError> {
+    authorize(principal, Action::WriteComputer)?;
+
+    let name = normalize_optional(body.name).unwrap_or_else(|| DEFAULT_NAME.to_owned());
+    let image = normalize_optional(body.image).unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
+
+    let computer = state
+        .backend
+        .create_computer(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            CreateComputer {
+                name,
+                image,
+                cpu_limit: body.cpu_limit.unwrap_or(DEFAULT_CPU_LIMIT),
+                memory_mb: body.memory_mb.unwrap_or(DEFAULT_MEMORY_MB),
+            },
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(computer)))
+}
+
+/// `GET /computers/{id}` — one computer of the caller's tenant.
+pub async fn get_computer(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+) -> Result<Json<ComputerView>, ApiError> {
+    authorize(principal, Action::ReadComputer)?;
+
+    let computer = state
+        .backend
+        .get_computer(principal.tenant_id, computer_id)
+        .await?;
+
+    Ok(Json(computer))
+}
+
+/// `DELETE /computers/{id}` — deletes a computer; idempotent.
+pub async fn delete_computer(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteComputer)?;
+
+    state
+        .backend
+        .delete_computer(principal.tenant_id, computer_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query string of `GET /computers/{id}/terminal`.
+#[derive(Debug, Default, Deserialize)]
+pub struct TerminalQuery {
+    /// Bearer token for clients that cannot set an `Authorization` header
+    /// (browsers opening a WebSocket).
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// `GET /computers/{id}/terminal` — upgrades to a WebSocket proxying the
+/// `computerd` frame protocol.
+///
+/// Authentication accepts either `Authorization: Bearer <token>` or
+/// `?token=<token>`. The computer is loaded inside the caller's tenant before
+/// the upgrade, so a computer of another tenant (or a destroyed one) is a
+/// plain 404 instead of an empty stream.
+pub async fn computer_terminal(
+    State(state): State<AppState>,
+    Path(computer_id): Path<ComputerId>,
+    Query(query): Query<TerminalQuery>,
+    headers: HeaderMap,
+    // Taken as a `Result` so authentication and the tenant check run before
+    // the upgrade rejection: a bad token or a foreign computer is a 401/403/404
+    // rather than a generic "upgrade required".
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|token| format!("Bearer {token}"))
+        });
+
+    let principal = state
+        .auth
+        .authenticate(authorization.as_deref())
+        .map_err(|err| match err {
+            AuthError::Misconfigured => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                err.to_string(),
+            ),
+            AuthError::MissingToken | AuthError::InvalidToken => {
+                ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", err.to_string())
+            }
+        })?;
+
+    authorize(principal, Action::WriteComputer)?;
+
+    let computer = state
+        .backend
+        .get_computer(principal.tenant_id, computer_id)
+        .await?;
+    if computer.state == ComputerState::Destroyed {
+        return Err(ApiError::not_found(format!(
+            "computer {computer_id} is destroyed"
+        )));
+    }
+
+    let ws = ws.map_err(|rejection| {
+        let status = rejection.status();
+        ApiError::new(status, "upgrade_required", rejection.body_text())
+    })?;
+
+    let connector = state.terminal.clone();
+    Ok(ws
+        .on_upgrade(move |socket| crate::terminal::proxy(socket, connector, computer_id))
+        .into_response())
 }
 
 // ---------------------------------------------------------------------------

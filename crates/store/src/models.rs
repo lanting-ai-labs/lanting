@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
-    TenantId,
+    TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +90,10 @@ uuid_id!(
 uuid_id!(
     /// Identifies one chunk of a document.
     ChunkId
+);
+uuid_id!(
+    /// Identifies a remote computer (a cloud desktop container).
+    ComputerId
 );
 
 /// Lifecycle state of one document (`documents.status`).
@@ -215,6 +219,59 @@ impl StepStatus {
 
 fn decode_error(column: &str, value: &str) -> sqlx::Error {
     sqlx::Error::Decode(format!("unexpected value {value:?} in {column}").into())
+}
+
+/// Lifecycle state of one remote computer (`computers.state`).
+///
+/// The transition rules live in `lanting-computer` (`can_transition`); this
+/// enum only mirrors the `CHECK` constraint of the column, like
+/// [`DocumentStatus`] does for `documents.status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerState {
+    /// Container requested, not ready to serve a terminal yet.
+    Provisioning,
+    /// Container is running and accepts a terminal.
+    Ready,
+    /// Container is running but nobody is connected.
+    Idle,
+    /// Container stopped, the workspace volume is kept.
+    Suspended,
+    /// Container stopped and the computer deleted; the row is kept for
+    /// idempotent deletes and audit.
+    Destroyed,
+}
+
+impl ComputerState {
+    /// The value stored in `computers.state`.
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Ready => "ready",
+            Self::Idle => "idle",
+            Self::Suspended => "suspended",
+            Self::Destroyed => "destroyed",
+        }
+    }
+
+    /// Parses a `computers.state` value, returning `None` for anything the
+    /// schema would reject.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "provisioning" => Some(Self::Provisioning),
+            "ready" => Some(Self::Ready),
+            "idle" => Some(Self::Idle),
+            "suspended" => Some(Self::Suspended),
+            "destroyed" => Some(Self::Destroyed),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes `computers.state` for the row mapping, mirroring
+/// `documents.status`.
+fn computer_state_from_db(value: &str) -> Result<ComputerState, sqlx::Error> {
+    ComputerState::from_db(value).ok_or_else(|| decode_error("computers.state", value))
 }
 
 /// A row of `tenants`.
@@ -391,6 +448,53 @@ pg_row!(CredentialRow, |row| {
     label: row.try_get("label")?,
     created_at: row.try_get("created_at")?,
     revoked_at: row.try_get("revoked_at")?,
+});
+
+/// A row of `computers`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputerRow {
+    /// Computer identifier.
+    pub id: ComputerId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the computer lives in.
+    pub space_id: SpaceId,
+    /// User that owns the computer.
+    pub owner_user_id: UserId,
+    /// Human readable name.
+    pub name: String,
+    /// Container image the computer runs.
+    pub image: String,
+    /// Lifecycle state.
+    pub state: ComputerState,
+    /// CPU limit in whole cores.
+    pub cpu_limit: i32,
+    /// Memory limit in MiB.
+    pub memory_mb: i32,
+    /// Key of the persistent workspace volume.
+    pub volume_key: String,
+    /// Lease deadline, when the computer expires on its own.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+    /// Last modification timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ComputerRow, |row| {
+    id: ComputerId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    owner_user_id: UserId::new(row.try_get("owner_user_id")?),
+    name: row.try_get("name")?,
+    image: row.try_get("image")?,
+    state: computer_state_from_db(row.try_get("state")?)?,
+    cpu_limit: row.try_get("cpu_limit")?,
+    memory_mb: row.try_get("memory_mb")?,
+    volume_key: row.try_get("volume_key")?,
+    expires_at: row.try_get("expires_at")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
 });
 
 /// A row of `messages`.

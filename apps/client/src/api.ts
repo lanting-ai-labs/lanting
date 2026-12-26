@@ -2,6 +2,8 @@ import { Storage } from "nsh";
 
 import { API_BASE_URL, TOKEN_STORAGE_KEY } from "./config";
 import type { FetchLike } from "./sse";
+import { decodeTerminalFrame, encodeTerminalFrame } from "./terminal-frames";
+import type { TerminalFrame } from "./terminal-frames";
 
 export interface ApiOptions {
   signal?: AbortSignal;
@@ -90,6 +92,44 @@ export interface SearchHit {
   page?: number | null;
   char_offset: number;
   score: number;
+}
+
+export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
+
+export interface Computer {
+  id: string;
+  name: string;
+  state: ComputerState;
+  image: string;
+  cpu_limit: number;
+  memory_mb: number;
+  expires_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreateComputerInput {
+  name?: string;
+  image?: string;
+  cpu_limit?: number;
+  memory_mb?: number;
+}
+
+export interface ComputerTerminalHandlers {
+  onFrame: (frame: TerminalFrame) => void;
+  onOpen?: () => void;
+  onClose?: (info: { code: number; reason: string; clean: boolean }) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface ComputerTerminalConnection {
+  readonly url: string;
+  send(frame: TerminalFrame): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface ComputerTerminalOptions extends ApiOptions {
+  /** Overrides the global `WebSocket` constructor (tests). */
+  socketFactory?: (url: string) => WebSocket;
 }
 
 export interface ListSessionsOptions extends ApiOptions {
@@ -195,6 +235,15 @@ export function isNotFound(error: unknown): boolean {
 /** Whether `error` is the daily-quota 429 (`code: "quota_exceeded"`). */
 export function isQuotaExceeded(error: unknown): boolean {
   return error instanceof ApiError && error.status === 429 && error.code === "quota_exceeded";
+}
+
+/** Whether `error` is the computer-quota 409 (`code: "computer_quota_exceeded"`). */
+export function isComputerQuotaExceeded(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.code === "computer_quota_exceeded"
+  );
 }
 
 /** Read the bearer token from `Storage` (key `auth.token`). */
@@ -523,6 +572,119 @@ export function cancelRun(runId: string, options: ApiOptions = {}): Promise<Run 
     {},
     options,
   );
+}
+
+/** List the user's cloud computers (`GET /computers`). */
+export async function listComputers(options: ApiOptions = {}): Promise<Computer[]> {
+  const data = await request<Computer[] | { computers?: Computer[] }>(
+    "GET",
+    "/computers",
+    undefined,
+    options,
+  );
+  if (Array.isArray(data)) return data;
+  return data?.computers ?? [];
+}
+
+/** Create a cloud computer (`POST /computers`); over quota is 409 `computer_quota_exceeded`. */
+export function createComputer(
+  input: CreateComputerInput = {},
+  options: ApiOptions = {},
+): Promise<Computer> {
+  const body = definedFields({
+    name: input.name && input.name.length > 0 ? input.name : undefined,
+    image: input.image && input.image.length > 0 ? input.image : undefined,
+    cpu_limit: input.cpu_limit,
+    memory_mb: input.memory_mb,
+  });
+  return request<Computer>("POST", "/computers", body, options);
+}
+
+/** Read one cloud computer (`GET /computers/{id}`). */
+export function getComputer(computerId: string, options: ApiOptions = {}): Promise<Computer> {
+  return request<Computer>(
+    "GET",
+    `/computers/${encodeURIComponent(computerId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Delete a cloud computer (`DELETE /computers/{id}`); idempotent 204. */
+export function deleteComputer(computerId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/computers/${encodeURIComponent(computerId)}`,
+    undefined,
+    options,
+  );
+}
+
+/**
+ * The WebSocket URL of a computer's terminal. The bearer token travels as
+ * `?token=` because the global `WebSocket` constructor takes no headers.
+ * `https://` maps to `wss://` and `http://` to `ws://`.
+ */
+export function computerTerminalUrl(
+  computerId: string,
+  token: string,
+  baseUrl: string = API_BASE_URL,
+): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+  return `${wsBase}/computers/${encodeURIComponent(computerId)}/terminal?token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Open the terminal WebSocket for a computer and forward decoded frames.
+ * The global `WebSocket` is checked against the same `network.hosts` grant
+ * as `fetch` (`wss` is checked as `https` GET), so `api.lanting.example`
+ * covers it without a new capability.
+ */
+export async function openComputerTerminal(
+  computerId: string,
+  handlers: ComputerTerminalHandlers,
+  options: ComputerTerminalOptions = {},
+): Promise<ComputerTerminalConnection> {
+  const token = await readToken();
+  if (!token) {
+    throw new ApiError("未登录：Storage 中没有 auth.token", 0, "ERR_NO_TOKEN");
+  }
+  const url = computerTerminalUrl(computerId, token, options.baseUrl ?? API_BASE_URL);
+  const factory = options.socketFactory ?? ((target: string) => new WebSocket(target));
+  const socket = factory(url);
+  socket.onopen = () => {
+    handlers.onOpen?.();
+  };
+  socket.onmessage = (event) => {
+    if (typeof event.data !== "string") return;
+    const frame = decodeTerminalFrame(event.data);
+    if (frame) handlers.onFrame(frame);
+  };
+  socket.onerror = (event) => {
+    handlers.onError?.(new ApiError(event.message || "终端连接失败", 0, "ERR_TERMINAL_SOCKET"));
+  };
+  socket.onclose = (event) => {
+    handlers.onClose?.({
+      code: event.code,
+      reason: event.reason,
+      clean: event.wasClean,
+    });
+  };
+  return {
+    url,
+    send(frame: TerminalFrame): void {
+      if (socket.readyState !== 1) return;
+      socket.send(encodeTerminalFrame(frame));
+    },
+    close(code?: number, reason?: string): void {
+      try {
+        socket.close(code, reason);
+      } catch {
+        // Already closed.
+      }
+    },
+  };
 }
 
 /** List the user's collections (`GET /collections`). */

@@ -1,0 +1,226 @@
+//! `computerd` binary: the daemon that runs inside a remote computer.
+//!
+//! It listens on `LANTING_COMPUTERD_ADDR` (default `0.0.0.0:7777`), answers
+//! `GET /healthz` and serves the terminal on `GET /terminal` as a WebSocket
+//! carrying the JSON text frame protocol of `lanting_computerd::frame`.
+//!
+//! The gateway proxies `GET /computers/{id}/terminal` to this endpoint, so the
+//! protocol is the only contract between the two processes.
+
+use std::io::Read;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use lanting_computerd::frame::Frame;
+use lanting_computerd::pty::PtySession;
+use lanting_computerd::shell::select_shell;
+use serde_json::json;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+/// Environment variable overriding the listen address.
+const ENV_ADDR: &str = "LANTING_COMPUTERD_ADDR";
+/// Default listen address.
+const DEFAULT_ADDR: &str = "0.0.0.0:7777";
+/// Default terminal size of a fresh session.
+const DEFAULT_COLS: u16 = 80;
+/// Default terminal rows of a fresh session.
+const DEFAULT_ROWS: u16 = 24;
+
+/// Shared state of the daemon.
+#[derive(Clone, Default)]
+struct DaemonState;
+
+/// One event produced by the PTY reader thread.
+enum PtyEvent {
+    /// Bytes read from the shell.
+    Data(Vec<u8>),
+    /// The shell exited with this status.
+    Exit(Option<i32>),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let filter = EnvFilter::try_new("info").unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+
+    let addr = std::env::var(ENV_ADDR)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
+
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/terminal", get(terminal))
+        .with_state(DaemonState);
+
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("computerd: could not bind {addr}: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    tracing::info!(addr = %addr, "computerd listening");
+
+    match axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("computerd: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `GET /healthz` — liveness probe.
+async fn healthz(State(_state): State<DaemonState>) -> impl IntoResponse {
+    Json(json!({ "status": "ok" }))
+}
+
+/// `GET /terminal` — upgrades to a WebSocket carrying the PTY frame protocol.
+async fn terminal(State(_state): State<DaemonState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(handle_terminal)
+}
+
+/// Runs one terminal session until the client disconnects or the shell exits.
+async fn handle_terminal(socket: WebSocket) {
+    let shell = select_shell();
+
+    let session = match PtySession::spawn(&shell, DEFAULT_COLS, DEFAULT_ROWS) {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::warn!(shell = %shell, error = %err, "could not start the shell");
+            let (mut sink, _stream) = socket.split();
+            let frame = Frame::Exit { code: Some(1) };
+            let _ = sink.send(Message::Text(frame.encode().into())).await;
+            let _ = sink.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
+    let mut reader = match session.take_reader() {
+        Ok(reader) => reader,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not take the pty reader");
+            let _ = session.kill();
+            return;
+        }
+    };
+    let session = Arc::new(session);
+
+    let (event_tx, mut event_rx) = mpsc::channel::<PtyEvent>(64);
+    {
+        let session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if event_tx
+                            .blocking_send(PtyEvent::Data(buffer[..read].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let code = session.wait().ok().flatten();
+            let _ = event_tx.blocking_send(PtyEvent::Exit(code));
+        });
+    }
+
+    let (mut sink, mut stream) = socket.split();
+
+    loop {
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        match Frame::decode(text.as_str()) {
+                            Ok(Frame::Stdin { data }) => {
+                                match Frame::decode_data(&data) {
+                                    Ok(bytes) => {
+                                        if session.write(&bytes).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "invalid stdin payload");
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Frame::Resize { cols, rows }) => {
+                                if session.resize(cols, rows).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Frame::Exit { .. }) => {
+                                let _ = session.kill();
+                                break;
+                            }
+                            // The daemon never expects stdout frames from the client.
+                            Ok(Frame::Stdout { .. }) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "invalid frame from the client");
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        let _ = session.kill();
+                        break;
+                    }
+                    Some(Ok(Message::Ping(_)))
+                    | Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Binary(_))) => {}
+                    Some(Err(_)) => {
+                        let _ = session.kill();
+                        break;
+                    }
+                }
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Some(PtyEvent::Data(bytes)) => {
+                        let frame = Frame::Stdout {
+                            data: Frame::encode_data(&bytes),
+                        };
+                        if sink.send(Message::Text(frame.encode().into())).await.is_err() {
+                            let _ = session.kill();
+                            break;
+                        }
+                    }
+                    Some(PtyEvent::Exit(code)) => {
+                        let frame = Frame::Exit { code };
+                        let _ = sink.send(Message::Text(frame.encode().into())).await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let _ = session.kill();
+}
+
+/// Resolves when the process receives Ctrl-C.
+async fn shutdown_signal() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(error = %err, "could not listen for Ctrl-C");
+    }
+}

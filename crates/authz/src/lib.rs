@@ -119,11 +119,15 @@ pub enum Action {
     ReadKnowledge,
     /// Create or delete collections, upload or delete documents.
     WriteKnowledge,
+    /// List and read remote computers.
+    ReadComputer,
+    /// Create and delete remote computers.
+    WriteComputer,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 14] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -136,6 +140,8 @@ impl Action {
         Action::WriteCredential,
         Action::ReadKnowledge,
         Action::WriteKnowledge,
+        Action::ReadComputer,
+        Action::WriteComputer,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -153,6 +159,8 @@ impl Action {
             Self::WriteCredential => "write_credential",
             Self::ReadKnowledge => "read_knowledge",
             Self::WriteKnowledge => "write_knowledge",
+            Self::ReadComputer => "read_computer",
+            Self::WriteComputer => "write_computer",
         }
     }
 }
@@ -178,10 +186,16 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadUsage
                 | Action::ReadKnowledge
                 | Action::WriteKnowledge
+                | Action::ReadComputer
+                | Action::WriteComputer
         ),
         Role::Viewer => matches!(
             action,
-            Action::ReadProject | Action::ReadSession | Action::ReadUsage | Action::ReadKnowledge
+            Action::ReadProject
+                | Action::ReadSession
+                | Action::ReadUsage
+                | Action::ReadKnowledge
+                | Action::ReadComputer
         ),
     }
 }
@@ -196,19 +210,21 @@ mod tests {
     /// Rows: owner, admin, member, viewer.
     /// Columns: read_project, write_project, read_session, write_session,
     /// create_session, create_run, cancel_run, read_usage, read_credential,
-    /// write_credential, read_knowledge, write_knowledge.
-    const EXPECTED: [[bool; 12]; 4] = [
+    /// write_credential, read_knowledge, write_knowledge, read_computer,
+    /// write_computer.
+    const EXPECTED: [[bool; 14]; 4] = [
         [
-            true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
-            true, true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
-            true, true, true, true, true, true, false, true, false, false, true, true,
+            true, true, true, true, true, true, false, true, false, false, true, true, true, true,
         ],
         [
-            true, false, true, false, false, false, false, true, false, false, true, false,
+            true, false, true, false, false, false, false, true, false, false, true, false, true,
+            false,
         ],
     ];
 
@@ -285,8 +301,22 @@ mod tests {
                 "write_credential",
                 "read_knowledge",
                 "write_knowledge",
+                "read_computer",
+                "write_computer",
             ]
         );
+    }
+
+    #[test]
+    fn viewers_read_computers_but_do_not_write_them() {
+        assert!(can(Role::Viewer, Action::ReadComputer));
+        assert!(!can(Role::Viewer, Action::WriteComputer));
+        assert!(can(Role::Member, Action::ReadComputer));
+        assert!(can(Role::Member, Action::WriteComputer));
+        for role in [Role::Owner, Role::Admin] {
+            assert!(can(role, Action::ReadComputer));
+            assert!(can(role, Action::WriteComputer));
+        }
     }
 
     #[test]

@@ -13,7 +13,10 @@ use chrono::{DateTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
-use lanting_store::{ChunkId, CollectionId, DocumentId, DocumentStatus, EventRow, StoreError};
+use lanting_computer::{ComputerError, ComputerState, CreateComputer};
+use lanting_store::{
+    ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus, EventRow, StoreError,
+};
 use lanting_types::{
     EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
     UserId,
@@ -63,6 +66,10 @@ fn document_id() -> DocumentId {
     DocumentId::new(Uuid::from_u128(0xd0c))
 }
 
+fn computer_id() -> ComputerId {
+    ComputerId::new(Uuid::from_u128(0xc0_0001))
+}
+
 fn chunk_id() -> ChunkId {
     ChunkId::new(Uuid::from_u128(0xc4))
 }
@@ -97,6 +104,9 @@ struct MockBackend {
     credentials: Mutex<Vec<StoredCredential>>,
     collections: Mutex<Vec<CollectionView>>,
     documents: Mutex<Vec<DocumentView>>,
+    computers: Mutex<Vec<ComputerView>>,
+    /// When set, `create_computer` reports the space quota as exhausted.
+    computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
     usage: Mutex<UsageView>,
     /// What `count_runs_between` reports, i.e. the runs already used today.
@@ -121,6 +131,8 @@ impl Default for MockBackend {
             credentials: Mutex::new(Vec::new()),
             collections: Mutex::new(Vec::new()),
             documents: Mutex::new(Vec::new()),
+            computers: Mutex::new(Vec::new()),
+            computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
             runs_today: Mutex::new(0),
@@ -224,6 +236,27 @@ impl MockBackend {
             created_at: timestamp(),
         });
         self
+    }
+
+    fn with_computer(self, id: ComputerId, name: &str, state: ComputerState) -> Self {
+        self.computers.lock().unwrap().push(ComputerView {
+            id,
+            name: name.to_owned(),
+            state,
+            image: lanting_computer::DEFAULT_IMAGE.to_owned(),
+            cpu_limit: 2,
+            memory_mb: 2048,
+            expires_at: Some(timestamp()),
+            created_at: timestamp(),
+        });
+        self
+    }
+
+    fn with_computer_quota_reached(self) -> Self {
+        Self {
+            computer_quota_reached: true,
+            ..self
+        }
     }
 
     fn with_hit(self, hit: SearchHitView) -> Self {
@@ -642,6 +675,77 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn list_computers(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<ComputerView>, ComputerError> {
+        Ok(self
+            .computers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|computer| computer.state != ComputerState::Destroyed)
+            .cloned()
+            .collect())
+    }
+
+    async fn create_computer(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _owner_user_id: UserId,
+        input: CreateComputer,
+    ) -> Result<ComputerView, ComputerError> {
+        if self.computer_quota_reached {
+            return Err(ComputerError::QuotaExceeded { limit: 2 });
+        }
+        let mut computers = self.computers.lock().unwrap();
+        let view = ComputerView {
+            id: ComputerId::new(Uuid::from_u128(0xc0_0000 + computers.len() as u128 + 1)),
+            name: input.name,
+            state: ComputerState::Ready,
+            image: input.image,
+            cpu_limit: input.cpu_limit,
+            memory_mb: input.memory_mb,
+            expires_at: Some(timestamp()),
+            created_at: timestamp(),
+        };
+        computers.push(view.clone());
+        Ok(view)
+    }
+
+    async fn get_computer(
+        &self,
+        _tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<ComputerView, ComputerError> {
+        self.computers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|computer| computer.id == computer_id)
+            .cloned()
+            .ok_or(ComputerError::NotFound(computer_id))
+    }
+
+    async fn delete_computer(
+        &self,
+        _tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<(), ComputerError> {
+        if let Some(computer) = self
+            .computers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|computer| computer.id == computer_id)
+        {
+            computer.state = ComputerState::Destroyed;
+        }
+        Ok(())
+    }
+
     async fn search_knowledge(
         &self,
         _tenant_id: TenantId,
@@ -684,6 +788,21 @@ fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) ->
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     }
+}
+
+/// A request carrying the WebSocket upgrade headers.
+fn ws_request(uri: &str, token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder.body(Body::empty()).unwrap()
 }
 
 async fn body_json(response: axum::response::Response) -> Value {
@@ -2338,4 +2457,260 @@ async fn knowledge_routes_require_a_token() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn computers_list_create_get_delete_roundtrip() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/computers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    for field in [
+        "id",
+        "name",
+        "state",
+        "image",
+        "cpu_limit",
+        "memory_mb",
+        "expires_at",
+        "created_at",
+    ] {
+        assert!(
+            listed[0].as_object().unwrap().contains_key(field),
+            "Computer must carry `{field}`"
+        );
+    }
+    assert_eq!(listed[0]["state"], json!("ready"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/computers",
+            Some(TOKEN),
+            Some(json!({ "name": "demo", "cpu_limit": 1, "memory_mb": 512 })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["name"], json!("demo"));
+    assert_eq!(created["image"], json!(lanting_computer::DEFAULT_IMAGE));
+    assert_eq!(created["cpu_limit"], json!(1));
+    assert_eq!(created["memory_mb"], json!(512));
+    assert_eq!(created["state"], json!("ready"));
+    let created_id = created["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/computers/{created_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["id"], json!(created_id));
+
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                &format!("/computers/{created_id}"),
+                Some(TOKEN),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/computers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn creating_a_computer_over_quota_is_409() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer_quota_reached(),
+    );
+
+    let response = app
+        .oneshot(request("POST", "/computers", Some(TOKEN), Some(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("computer_quota_exceeded")
+    );
+}
+
+#[tokio::test]
+async fn a_viewer_may_read_computers_but_not_create_them() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/computers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/computers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/computers", Some(TOKEN), Some(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn computer_routes_require_a_token() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+
+    for uri in ["/computers", &format!("/computers/{}", computer_id())] {
+        let response = app
+            .clone()
+            .oneshot(request("GET", uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/computers", None, Some(json!({}))))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/computers/{}", computer_id()),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_terminal_route_authenticates_and_checks_tenant_membership() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+
+    // No token at all: 401 even with valid upgrade headers.
+    let response = app
+        .clone()
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal", computer_id()),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Unknown computer in this tenant: 404.
+    let response = app
+        .clone()
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal", Uuid::from_u128(0xdead)),
+            Some(TOKEN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A known computer of the tenant passes auth and the tenant check; the
+    // router-level test has no hyper upgrade state, so the upgrade itself is
+    // rejected with 426 (not 401/403/404).
+    let response = app
+        .clone()
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal", computer_id()),
+            Some(TOKEN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+
+    // `?token=` is accepted for clients that cannot set a header.
+    let response = app
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal?token={TOKEN}", computer_id()),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+}
+
+#[tokio::test]
+async fn a_viewer_cannot_open_a_terminal() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+    );
+
+    let response = app
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal", computer_id()),
+            Some(TOKEN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_destroyed_computer_has_no_terminal() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_computer(computer_id(), "gone", ComputerState::Destroyed),
+    );
+
+    let response = app
+        .oneshot(ws_request(
+            &format!("/computers/{}/terminal", computer_id()),
+            Some(TOKEN),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

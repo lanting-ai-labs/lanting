@@ -1,0 +1,142 @@
+import { expect, open, test } from "nsh/test";
+import type { StubRequest, StubResponse } from "nsh/test";
+
+import {
+  COMPUTER_CREATED,
+  COMPUTER_ID,
+  COMPUTER_ID_CREATED,
+  COMPUTER_QUOTA_EXCEEDED_BODY,
+  COMPUTERS,
+  COMPUTER_READY,
+  COMPUTER_SUSPENDED,
+} from "./src/computer-fixtures";
+import { MODELS, PROJECT_ALPHA, SESSION_ALPHA, USAGE_SUMMARY } from "./src/api-fixtures";
+import type { Computer } from "./src/api";
+
+const BASE = "https://api.lanting.example";
+
+type Routes = Record<
+  string,
+  StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
+>;
+
+function baseRoutes(overrides: Routes = {}): Routes {
+  return {
+    [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+    [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
+    [`GET ${BASE}/models`]: { body: MODELS },
+    [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+    [`GET ${BASE}/computers`]: { body: COMPUTERS },
+    ...overrides,
+  };
+}
+
+async function openComputers(overrides: Routes = {}) {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: { "auth.token": "test-token" },
+    network: baseRoutes(overrides),
+  });
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-computers");
+  await app.press("id:settings-tab-computers");
+  await app.waitFor("id:computer-panel");
+  return app;
+}
+
+test("云电脑列表渲染名称、状态徽标、规格与到期时间", async () => {
+  const app = await openComputers();
+  await app.waitFor(`id:computer-row-${COMPUTER_ID}`);
+  await app.waitFor(`id:computer-row-${COMPUTER_SUSPENDED.id}`);
+
+  expect(app.shows(`id:computer-status-${COMPUTER_ID}`)).toBe(true);
+  expect(app.shows(`id:computer-status-${COMPUTER_SUSPENDED.id}`)).toBe(true);
+
+  const texts = app.texts();
+  expect(texts).toContain("dev-box");
+  expect(texts).toContain("build-box");
+  expect(texts).toContain("ready");
+  expect(texts).toContain("suspended");
+  expect(texts.some((text) => text.includes("2 vCPU"))).toBe(true);
+  expect(texts.some((text) => text.includes("4096 MB"))).toBe(true);
+  expect(texts.some((text) => text.includes("ubuntu-24.04"))).toBe(true);
+  expect(texts.some((text) => text.includes("2023-11-15T22:13:20Z"))).toBe(true);
+});
+
+test("创建云电脑后刷新列表", async () => {
+  const computers: Computer[] = [COMPUTER_READY];
+  const app = await openComputers({
+    [`GET ${BASE}/computers`]: () => ({ body: computers }),
+    [`POST ${BASE}/computers`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name?: string;
+        image?: string;
+        cpu_limit?: number;
+        memory_mb?: number;
+      };
+      const created: Computer = {
+        ...COMPUTER_CREATED,
+        name: body.name ?? COMPUTER_CREATED.name,
+        image: body.image ?? COMPUTER_CREATED.image,
+        cpu_limit: body.cpu_limit ?? COMPUTER_CREATED.cpu_limit,
+        memory_mb: body.memory_mb ?? COMPUTER_CREATED.memory_mb,
+      };
+      computers.push(created);
+      return { status: 201, body: created };
+    },
+  });
+  await app.waitFor(`id:computer-row-${COMPUTER_ID}`);
+
+  await app.type("id:computer-name-input", "new-box");
+  await app.type("id:computer-image-input", "ubuntu-24.04");
+  await app.type("id:computer-cpu-input", "4");
+  await app.type("id:computer-memory-input", "8192");
+  await app.press("id:computer-create");
+  await app.waitFor(`id:computer-row-${COMPUTER_ID_CREATED}`);
+
+  expect(app.texts()).toContain("new-box");
+  expect(app.texts()).toContain("provisioning");
+
+  const post = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/computers`);
+  expect(JSON.parse(post?.body ?? "{}")).toEqual({
+    name: "new-box",
+    image: "ubuntu-24.04",
+    cpu_limit: 4,
+    memory_mb: 8192,
+  });
+  const listRequests = app
+    .requests()
+    .filter((request) => request.method === "GET" && request.url === `${BASE}/computers`);
+  expect(listRequests.length).toBeGreaterThanOrEqual(2);
+});
+
+test("打开终端挂载终端视图并在断开后显示重连提示", async () => {
+  const app = await openComputers();
+  await app.waitFor(`id:computer-terminal-${COMPUTER_ID}`);
+
+  await app.press(`id:computer-terminal-${COMPUTER_ID}`);
+  await app.waitFor("id:computer-terminal-panel");
+  await app.waitFor("id:computer-terminal-closed");
+  expect(app.shows("id:computer-terminal-reconnect")).toBe(true);
+  expect(app.shows("id:computer-terminal-close")).toBe(true);
+});
+
+test("409 computer_quota_exceeded 在面板内显示为错误条", async () => {
+  const app = await openComputers({
+    [`POST ${BASE}/computers`]: { status: 409, body: COMPUTER_QUOTA_EXCEEDED_BODY },
+  });
+  await app.waitFor(`id:computer-row-${COMPUTER_ID}`);
+
+  await app.type("id:computer-name-input", "third-box");
+  await app.press("id:computer-create");
+  await app.waitFor("id:computer-error");
+
+  const errorTexts = app.texts();
+  expect(errorTexts.some((text) => text.includes("computer_quota_exceeded"))).toBe(true);
+  expect(errorTexts.some((text) => text.includes("配额"))).toBe(true);
+  expect(app.shows(`id:computer-row-${COMPUTER_ID}`)).toBe(true);
+});

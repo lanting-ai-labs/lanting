@@ -8,6 +8,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lanting_authz::{Action, Role};
+use lanting_computer::ComputerError;
 use lanting_store::StoreError;
 use serde_json::json;
 
@@ -66,6 +67,34 @@ impl From<StoreError> for ApiError {
         } else {
             tracing::error!(error = %err, "storage failure while serving a request");
             Self::internal("storage failure")
+        }
+    }
+}
+
+impl From<ComputerError> for ApiError {
+    fn from(err: ComputerError) -> Self {
+        match err {
+            ComputerError::Store(store_err) => Self::from(store_err),
+            other => {
+                let (status, code) = match &other {
+                    ComputerError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+                    ComputerError::QuotaExceeded { .. } => {
+                        (StatusCode::CONFLICT, "computer_quota_exceeded")
+                    }
+                    ComputerError::IllegalTransition { .. } => {
+                        (StatusCode::CONFLICT, "invalid_state")
+                    }
+                    ComputerError::InvalidSpec(_) => {
+                        (StatusCode::BAD_REQUEST, "invalid_computer_spec")
+                    }
+                    ComputerError::Runtime(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "computer_runtime_unavailable",
+                    ),
+                    ComputerError::Store(_) => unreachable!("handled above"),
+                };
+                Self::new(status, code, other.to_string())
+            }
         }
     }
 }

@@ -17,15 +17,24 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::AuthState;
+use lanting_computer::{
+    ComputerError, ComputerManager, ComputerState, CreateComputer, DockerRuntime, PgComputerStore,
+    max_computers_per_space_from_env,
+};
 use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    ChunkId, CollectionId, DocumentId, DocumentStatus, EventRow, Store, StoreError, collections,
-    credentials, documents, events, messages, projects, runs, sessions, usage,
+    ChunkId, CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus, EventRow, Store,
+    StoreError, collections, credentials, documents, events, messages, projects, runs, sessions,
+    usage,
 };
-use lanting_types::{Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId};
+use lanting_types::{
+    Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::terminal::{TerminalConnector, WsTerminalConnector};
 
 /// The model runs are created against when the caller does not choose one.
 ///
@@ -111,6 +120,31 @@ pub struct RunView {
     pub session_id: SessionId,
     /// Lifecycle state.
     pub status: RunStatus,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// A remote computer as the client sees it (`GET /computers`).
+///
+/// The field names and types are the M3 contract:
+/// `{id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComputerView {
+    /// Computer identifier.
+    pub id: ComputerId,
+    /// Human readable name.
+    pub name: String,
+    /// Lifecycle state (`provisioning` / `ready` / `idle` / `suspended` /
+    /// `destroyed`).
+    pub state: ComputerState,
+    /// Container image.
+    pub image: String,
+    /// CPU limit in whole cores.
+    pub cpu_limit: i32,
+    /// Memory limit in MiB.
+    pub memory_mb: i32,
+    /// Lease deadline, when the computer expires on its own.
+    pub expires_at: Option<DateTime<Utc>>,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
 }
@@ -443,6 +477,36 @@ pub trait Backend: Send + Sync {
         document_id: DocumentId,
     ) -> Result<(), StoreError>;
 
+    /// Lists the live computers of one space, newest first.
+    async fn list_computers(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ComputerView>, ComputerError>;
+
+    /// Creates a computer for the caller's space and user.
+    async fn create_computer(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        owner_user_id: UserId,
+        input: CreateComputer,
+    ) -> Result<ComputerView, ComputerError>;
+
+    /// Loads one computer, hiding computers of other tenants.
+    async fn get_computer(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<ComputerView, ComputerError>;
+
+    /// Deletes a computer; idempotent.
+    async fn delete_computer(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<(), ComputerError>;
+
     /// Runs the hybrid (dense + lexical, RRF fused) search of one space.
     async fn search_knowledge(
         &self,
@@ -460,6 +524,7 @@ pub struct PgBackend {
     cipher: Option<Cipher>,
     embedder: Option<Arc<dyn ModelProvider>>,
     embedding_model: String,
+    computers: Arc<ComputerManager>,
 }
 
 impl PgBackend {
@@ -501,12 +566,28 @@ impl PgBackend {
         }
         lanting_knowledge::warn_on_dimension_mismatch();
 
+        // The Docker runtime is constructed lazily: without a daemon socket
+        // the gateway still starts and `POST /computers` answers a runtime
+        // error instead of refusing to boot.
+        let computers = Arc::new(
+            ComputerManager::new(
+                Arc::new(PgComputerStore::new(store.clone())),
+                Arc::new(DockerRuntime::connect()),
+            )
+            .with_quota(max_computers_per_space_from_env()),
+        );
+        tracing::info!(
+            max_computers_per_space = max_computers_per_space_from_env(),
+            "remote computer quota"
+        );
+
         Self {
             store,
             model: DEFAULT_MODEL.to_owned(),
             cipher,
             embedder,
             embedding_model: lanting_knowledge::embedding_model(),
+            computers,
         }
     }
 
@@ -584,6 +665,19 @@ fn run_view(row: lanting_store::RunRow) -> RunView {
         id: row.id,
         session_id: row.session_id,
         status: row.status,
+        created_at: row.created_at,
+    }
+}
+
+fn computer_view(row: ComputerRow) -> ComputerView {
+    ComputerView {
+        id: row.id,
+        name: row.name,
+        state: row.state,
+        image: row.image,
+        cpu_limit: row.cpu_limit,
+        memory_mb: row.memory_mb,
+        expires_at: row.expires_at,
         created_at: row.created_at,
     }
 }
@@ -1057,6 +1151,46 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn list_computers(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ComputerView>, ComputerError> {
+        let rows = self.computers.list(tenant_id, space_id).await?;
+        Ok(rows.into_iter().map(computer_view).collect())
+    }
+
+    async fn create_computer(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        owner_user_id: UserId,
+        input: CreateComputer,
+    ) -> Result<ComputerView, ComputerError> {
+        let row = self
+            .computers
+            .create(tenant_id, space_id, owner_user_id, input, Utc::now())
+            .await?;
+        Ok(computer_view(row))
+    }
+
+    async fn get_computer(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<ComputerView, ComputerError> {
+        let row = self.computers.get(tenant_id, computer_id).await?;
+        Ok(computer_view(row))
+    }
+
+    async fn delete_computer(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+    ) -> Result<(), ComputerError> {
+        self.computers.delete(tenant_id, computer_id).await
+    }
+
     async fn search_knowledge(
         &self,
         tenant_id: TenantId,
@@ -1114,6 +1248,8 @@ pub struct AppState {
     pub cancel: Arc<CancelRegistry>,
     /// Daily run quota (`LANTING_QUOTA_MAX_RUNS_PER_DAY`); unlimited by default.
     pub quota: Quota,
+    /// Connector to the `computerd` daemon behind `GET /computers/{id}/terminal`.
+    pub terminal: Arc<dyn TerminalConnector>,
 }
 
 impl AppState {
@@ -1130,12 +1266,19 @@ impl AppState {
             redis,
             cancel,
             quota: Quota::unlimited(),
+            terminal: Arc::new(WsTerminalConnector::from_env()),
         }
     }
 
     /// Sets the daily run quota enforced by `POST /sessions/{id}/runs`.
     pub fn with_quota(mut self, quota: Quota) -> Self {
         self.quota = quota;
+        self
+    }
+
+    /// Replaces the terminal connector (tests use a mock that never dials).
+    pub fn with_terminal(mut self, terminal: Arc<dyn TerminalConnector>) -> Self {
+        self.terminal = terminal;
         self
     }
 }

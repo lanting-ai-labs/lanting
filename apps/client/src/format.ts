@@ -24,6 +24,13 @@ export function describeError(error: unknown): string {
       const code = e.code ?? "bad_request";
       return `请求无效（${code}）：${e.message ?? ""}`;
     }
+    if (e.status === 409) {
+      const code = e.code ?? "conflict";
+      if (code === "computer_quota_exceeded") {
+        return `云电脑配额已用尽（${code}）：${e.message ?? ""}`;
+      }
+      return `请求冲突（${code}）：${e.message ?? ""}`;
+    }
     if (e.status === 401) return `未认证（401）：${e.message ?? ""}`;
     if (e.status === 403) return `无权限（403）：${e.message ?? ""}`;
     if (e.status === 404) return `资源不存在（404）：${e.message ?? ""}`;

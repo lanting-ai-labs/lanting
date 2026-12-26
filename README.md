@@ -48,9 +48,14 @@ flowchart LR
 │   ├── authz/      # 授权（租户 / 空间 / 项目权限）
 │   ├── provider/   # 上游模型提供方适配
 │   ├── agent/      # agent 运行时（运行循环、工具调用、审批）
-│   ├── gateway/    # NSH 网关（HTTP / SSE）
+│   ├── knowledge/  # 知识库摄取、分块、嵌入与混合检索
+│   ├── computer/   # 云电脑生命周期、配额与 Docker 运行时
+│   ├── computerd/  # 云电脑容器内的 PTY 终端 daemon
+│   ├── gateway/    # NSH 网关（HTTP / SSE / WebSocket）
 │   ├── server/     # 服务端可执行入口
 │   └── worker/     # 后台 worker 可执行入口
+├── apps/client/    # NSH 三端客户端
+├── images/computer/ # 云电脑镜像构建文件
 ├── Cargo.toml      # workspace 清单与统一依赖版本
 ├── deny.toml       # 依赖许可证允许清单（ADR 0005 的门禁）
 ├── Makefile        # fmt / lint / test / build / check
@@ -68,7 +73,8 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
-（按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`）→
+（按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
+`0003_knowledge.sql`、`0004_computers.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -83,6 +89,10 @@ export LANTING_DEV_TOKEN='dev-token'
 export LANTING_MASTER_KEY="$(openssl rand -hex 32)"
 # 可选（M1）：每个 space 每 UTC 日的 run 上限；不设或 0 表示不限
 export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
+# 可选（M3）：每个 space 同时存活的云电脑上限，默认 2
+export LANTING_MAX_COMPUTERS_PER_SPACE=2
+# 可选（M3）：网关连接 computerd 的 WebSocket 地址；{computer_id} 会替换成电脑 id
+export LANTING_COMPUTERD_URL='ws://127.0.0.1:7777/terminal'
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
@@ -94,11 +104,12 @@ export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
 启动，但 **BYOK 被禁用**——`POST /credentials` 返回 `503 byok_disabled`，而不是把 API key
 明文存表。换了主密钥，已存的凭据就无法解密，需要用户重新录入。
 
-3. 起服务端与 worker（各占一个终端）：
+3. 起服务端、worker 与本地终端 daemon（各占一个终端；云电脑功能可选）：
 
 ```bash
 cargo run -p lanting-server
 cargo run -p lanting-worker
+cargo run -p lanting-computerd
 ```
 
 未配置 `LANTING_OPENAI_API_KEY` 时 worker 用离线 mock provider，run 会返回一条占位
@@ -138,14 +149,17 @@ cargo build --workspace
 确定性派生）、`LANTING_DEV_ROLE`（默认 `owner`）。worker 还读 `LANTING_OPENAI_API_KEY`
 与 `LANTING_OPENAI_BASE_URL`。
 
-M1 新增的变量由各自的 crate 直接读（不在 `crates/config` 里）：
+M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里）：
 
 | 变量 | 读取方 | 语义 |
 |---|---|---|
 | `LANTING_MASTER_KEY` | `crates/store`（`crypto`） | BYOK 主密钥，32 字节，写成 64 位 hex 或 base64。用 `openssl rand -hex 32` 生成，只通过环境变量注入。缺失或格式非法时 **BYOK 被禁用** |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `crates/agent`（`quota`），网关与 worker 都读 | 每个 space 每个 UTC 日允许的 run 数；不设或 `0` 表示不限（默认）。超限时 `POST /sessions/{id}/runs` 返回 `429 quota_exceeded` |
 | `LANTING_DEFAULT_MODEL` | `crates/server` | 新建 run 使用的模型，缺省 `mock-model` |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker` | 不设 key 时 worker 用离线 mock provider |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker`、`crates/gateway` | worker 用它对话与嵌入；网关用它做知识库查询嵌入。未配时分别退化为 mock provider 与纯全文检索 |
+| `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
+| `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
+| `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
 
 ### BYOK 凭据与 `503 byok_disabled`
 
@@ -169,6 +183,26 @@ export LANTING_MASTER_KEY="$(openssl rand -hex 32)"   # 本地开发用；生产
 网关在建 run 之前查一次并回 `429 quota_exceeded`，worker 在领取下一个 run 之前再查
 一次。计数只统计已经跑完并落库的 run，所以并发高峰期允许短时间轻微超出，详见
 `docs/adr/0008-run-quota.md`。
+
+### 云电脑与终端
+
+云电脑是租户和空间内的一等对象，生命周期为 `provisioning → ready → idle →
+suspended → destroyed`。删除会停止容器但保留工作卷，重复删除保持幂等。网关提供
+`/computers` 的创建、查询、删除，以及 `/computers/{id}/terminal` 的 WebSocket
+终端透传。
+
+`computerd` 是运行在云电脑镜像里的 PTY daemon，默认只提供 `/healthz` 与
+`/terminal`。构建镜像前先把二进制复制到镜像目录（该构建产物已加入 `.gitignore`）：
+
+```bash
+cargo build -p lanting-computerd --release
+cp target/release/computerd images/computer/computerd
+docker build -t lanting-computer:dev images/computer
+```
+
+容器默认施加非 root、只读 rootfs、无网络、cgroup 限额、`cap_drop ALL` 与
+`no-new-privileges`。容器不是强安全边界，正式处理不可信代码前仍需按
+`docs/adr/0010-remote-computer.md` 切换到 microVM 隔离。
 
 ## 许可证
 

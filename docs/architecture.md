@@ -64,13 +64,15 @@ flowchart LR
 |---|---|---|---|
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
-| `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，两张表同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`，`chunks.embedding` 建 HNSW、`chunks.tsv` 建 GIN））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
+| `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`，`0004_computers.sql` 新增 `computers`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 策略，索引 `(tenant_id, space_id, state)` 与 `(tenant_id, owner_user_id)`））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks` / `computers`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
 | `lanting-auth` | lib | 认证：**仍是 dev bearer token**（`LANTING_DEV_TOKEN`，默认 `dev-token`；租户 / 空间 / 用户可由环境变量给出，缺省由 token 确定性派生；角色由 `LANTING_DEV_ROLE` 给出，默认 `owner`）；OIDC / JWT 校验、JWKS 拉取与缓存仍待办（`AuthState::authenticate` 是唯一接缝） | dev token 已实现；OIDC 待办 |
-| `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`），M2 扩到 12 个（新增 `ReadKnowledge`、`WriteKnowledge`：viewer 只读，member 及以上可写）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测（含 4×12 矩阵） |
+| `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`），M2 扩到 12 个（新增 `ReadKnowledge`、`WriteKnowledge`），M3 扩到 14 个（新增 `ReadComputer`、`WriteComputer`：viewer 只读，member 及以上可写）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测（含 4×14 矩阵） |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message、收尾时把 token 用量写进 `usage_records`（没有 `usage` 事件则记 0）；配额 `Quota`（`LANTING_QUOTA_MAX_RUNS_PER_DAY`，`0` 为不限，见 ADR 0008）；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器 + 配额 + 用量落库；工具执行循环 / 审批尚未实现 |
 | `lanting-knowledge` | lib | 知识库：结构感知分块 `chunk_text`（Markdown 标题 / 空行 / 代码块边界 + 重叠窗口，纯函数）、`embed_chunks` 批量嵌入（复用 `lanting_provider::ModelProvider::embed`）、混合检索 `hybrid_search`（pgvector 余弦 + `tsv` 全文，RRF `k=60` 融合）、摄取流水线 `ingest_document`（分块 → 嵌入 → 写 `chunks` → 置 `ready`，失败置 `failed` 并记 `error`）；`LANTING_EMBEDDING_DIM` 必须与迁移里的 `vector(1536)` 一致，不一致时启动告警 | 已实现，带单测 + 静态 SQL 断言 |
-| `lanting-gateway` | lib | NSH 网关：25 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`）、M2 的 `/collections` / `/documents` / `/knowledge/search`（`content` ≤ 1 MiB 否则 `400 content_too_large`，`q` ≤ 512 字符否则 `400 query_too_long`） | 已实现：25 条路由 + SSE + 配额 + BYOK + 知识库 |
+| `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait（`DockerRuntime` 用 `bollard` 起容器：非 root、只读 rootfs、`--network none`、cgroup 限额；`MemoryRuntime` 是测试假实现，记录调用）、`ComputerStore` trait（`PgComputerStore` 每次调用走 `Store::begin_tenant`）、`ComputerManager`（`create/list/get/delete/suspend/mark_idle/reap_expired`，状态机 `provisioning → ready → idle → suspended → destroyed`，每 space 配额 `LANTING_MAX_COMPUTERS_PER_SPACE` 默认 2，删除保留卷且幂等，租约 `expires_at` 与空闲回收） | 已实现，带单测（用 `MemoryRuntime`，不依赖 Docker） |
+| `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：`portable-pty` 提供 PTY 会话（`spawn` / `write` / `resize` / `kill`，输出是字节流；shell 取 `$SHELL`，缺失回退 `/bin/sh`），axum 提供 `GET /healthz` 与 `GET /terminal` WebSocket（JSON 文本帧 `stdin` / `stdout` / `resize` / `exit`，字节用 base64，resize 维度校验 1..=1000）；默认监听 `0.0.0.0:7777`（`LANTING_COMPUTERD_ADDR` 覆盖） | 已实现，带单测（帧编解码 / resize 校验 / shell 选择；不依赖真实 PTY） |
+| `lanting-gateway` | lib | NSH 网关：30 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`）、M2 的 `/collections` / `/documents` / `/knowledge/search`（`content` ≤ 1 MiB 否则 `400 content_too_large`，`q` ≤ 512 字符否则 `400 query_too_long`）、M3 的 `/computers`（`POST` 超配额 `409 computer_quota_exceeded`，`DELETE` 幂等 204）与 `GET /computers/{id}/terminal` WebSocket 透传（`Authorization: Bearer` 或 `?token=`） | 已实现：30 条路由 + SSE + 配额 + BYOK + 知识库 + 云电脑 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
@@ -83,6 +85,7 @@ flowchart LR
 | `0001_init.sql` | `tenants` / `users` / `spaces` / `memberships` / `api_keys` / `projects` / `sessions` / `runs` / `messages` / `run_steps` / `run_events` 共 11 张表 + 索引 + RLS 策略 |
 | `0002_projects_usage_credentials.sql` | `usage_records`（每完成一个 run 一行，`/usage` 求和与配额计数都读它）、`provider_credentials`（只存密文 + nonce，见 ADR 0007），两张表都带 `tenant_id` 与 RLS 策略 |
 | `0003_knowledge.sql` | `CREATE EXTENSION IF NOT EXISTS vector`，`collections`（同一 space 内 `name` 唯一）、`documents`（`status` ∈ `pending` / `indexing` / `ready` / `failed`，`error` 记失败原因，`content` 存待摄取的纯文本）、`chunks`（`chunk_index` 唯一、`embedding vector(1536)` 可空、`tsv` 生成列 `to_tsvector('english', content)`）；索引 `chunks_embedding_hnsw_idx`（HNSW，`vector_cosine_ops`）、`chunks_tsv_gin_idx`（GIN）、`documents_tenant_space_status_idx`；三张表 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 与 `0002` 相同的策略谓词 |
+| `0004_computers.sql` | `computers`（`id` / `tenant_id` / `space_id` / `owner_user_id` / `name` / `image` / `state` ∈ `provisioning` / `ready` / `idle` / `suspended` / `destroyed` / `cpu_limit` / `memory_mb` / `volume_key` / `expires_at` / `created_at` / `updated_at`）；索引 `computers_tenant_space_state_idx`（`tenant_id, space_id, state`）与 `computers_tenant_owner_idx`（`tenant_id, owner_user_id`）；`ENABLE` + `FORCE ROW LEVEL SECURITY` + 与 `0002` 相同的策略谓词 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -106,6 +109,9 @@ flowchart LR
 | `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（run 与摄取都用）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 用离线 `MockProvider`（其 `embed` 返回不支持，文档会落 `failed`），网关的 `/knowledge/search` 退化为纯全文检索 |
 | `LANTING_EMBEDDING_MODEL` | `lanting-knowledge`（worker 与网关都读） | 嵌入模型名，缺省 `text-embedding-3-small`；worker 写 `chunks` 与网关查查询向量必须用同一个模型 |
 | `LANTING_EMBEDDING_DIM` | `lanting-knowledge`（worker 与网关都读） | 查询嵌入维度，缺省 `1536`，**必须与 `0003_knowledge.sql` 里的 `vector(1536)` 一致**；不一致时启动打 `warn` 日志（见 ADR 0009 的维度耦合代价） |
+| `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
+| `LANTING_COMPUTERD_ADDR` | `lanting-computerd` | daemon 监听地址，缺省 `0.0.0.0:7777` |
+| `LANTING_COMPUTERD_URL` | `lanting-gateway`（`WsTerminalConnector`） | 终端代理连接 `computerd` 的 WebSocket URL，缺省 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
 | `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
 
 除测试变量外，所有变量都是**可选**的：缺省即本地开发默认值，且仓库里没有任何
@@ -125,8 +131,10 @@ flowchart LR
 │   ├── authz/                  # 授权
 │   ├── provider/               # 模型提供方适配
 │   ├── knowledge/              # 知识库：分块 / 嵌入 / 混合检索 / 摄取流水线
+│   ├── computer/               # 云电脑生命周期（ComputerRuntime / ComputerManager）
+│   ├── computerd/              # 远程电脑内的 PTY daemon 二进制
 │   ├── agent/                  # agent 运行时
-│   ├── gateway/                # NSH 网关（HTTP / SSE）
+│   ├── gateway/                # NSH 网关（HTTP / SSE / 终端 WebSocket 代理）
 │   ├── server/                 # API 进程二进制
 │   └── worker/                 # worker 进程二进制
 ├── apps/
@@ -136,7 +144,7 @@ flowchart LR
 │   ├── architecture.md
 │   └── adr/
 ├── images/
-│   └── computer/               # 远程电脑镜像（Dockerfile，M3 启用）
+│   └── computer/               # 远程电脑镜像（Dockerfile，ENTRYPOINT = computerd）
 ├── deny.toml                   # 依赖许可证允许清单（ADR 0005 的门禁）
 ├── .github/workflows/ci.yml    # fmt / clippy / 许可证 / test
 ├── Cargo.toml                  # workspace 清单与统一依赖版本
@@ -277,6 +285,63 @@ sequenceDiagram
 4. **`chunks` 与业务表同一层 RLS**：两条 CTE 都带 `tenant_id` + `space_id` 过滤，
    租户上下文由 `store.begin_tenant` 设定，没有绕过 RLS 的检索通道。
 
+### 4.2 云电脑时序（创建 → 终端连接 → 回收）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as NSH 客户端 (TSX)
+    participant G as gateway (axum)
+    participant P as PostgreSQL
+    participant M as ComputerManager
+    participant R as ComputerRuntime（Docker / Memory）
+    participant D as computerd（电脑容器内）
+
+    C->>G: POST /computers {name?, image?, cpu_limit?, memory_mb?}
+    G->>G: auth → authz::can(role, Action::WriteComputer)
+    G->>M: create(tenant, space, owner, input, now)
+    M->>P: BEGIN; set_config('app.tenant_id', …)<br/>COUNT(*) FROM computers WHERE space_id = ? AND state <> 'destroyed'
+    alt 已达到 LANTING_MAX_COMPUTERS_PER_SPACE（默认 2）
+        M-->>G: ComputerError::QuotaExceeded
+        G-->>C: 409 computer_quota_exceeded
+    else 未超限
+        M->>P: INSERT computers（state = 'provisioning'，volume_key，expires_at）
+        M->>R: start(Spec{id, image, cpu_limit, memory_mb, volume_key})
+        R-->>M: Handle（容器名 = 电脑 id）
+        M->>P: UPDATE computers SET state = 'ready'
+        G-->>C: 201 Computer = {id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}
+    end
+
+    C->>G: GET /computers/{id}/terminal（Authorization: Bearer 或 ?token=）
+    G->>G: auth → authz::can(role, Action::WriteComputer)
+    G->>P: 租户上下文内 SELECT computers（RLS 下查不到即 404）
+    G->>D: WebSocket 连接 LANTING_COMPUTERD_URL（代理 LANTING_COMPUTERD_ADDR）
+    D->>D: spawn($SHELL 或 /bin/sh, cols, rows)，portable-pty
+    C<->>G: {"type":"stdin"/"resize", ...} 文本帧
+    G<->>D: 原样透传文本帧
+    D-->>G: {"type":"stdout","data":"<base64 字节>"}
+    G-->>C: 原样透传
+    D-->>G: {"type":"exit","code":N}（shell 退出）
+
+    Note over M,R: 回收：reap_expired(now) 扫描 space 的电脑<br/>expires_at <= now → 运行中的先 stop(keep_volume=true)，再置 destroyed<br/>state = idle 且超过空闲阈值 → stop(keep_volume=true) 并置 suspended
+    Note over C,G: DELETE /computers/{id}：stop(handle, keep_volume=true) 并置 destroyed，<br/>保留 volume_key；重复删除是 no-op，恒回 204
+```
+
+云电脑链路的硬约束：
+
+1. **电脑是一等对象**：状态机与配额在 `computers` 表上，不依附于 run；
+   `destroyed` 是终态，行保留（幂等删除 + 审计），卷键 `volume_key` 保留。
+2. **每次数据库访问都在租户事务里**：`PgComputerStore` 与其它仓储一样走
+   `Store::begin_tenant`，`computers` 的 RLS 策略照常生效；终端连接前先用
+   `get_computer` 在当前租户内确认归属，跨租户 id 是 404。
+3. **容器运行时是 trait**：`DockerRuntime` 施加非 root / 只读 rootfs /
+   `--network none` / cgroup 限额 / `cap_drop ALL`；`MemoryRuntime` 让生命周期
+   单测不依赖 Docker daemon。容器**不是**安全边界，M7 换 microVM
+   （ADR 0010）。
+4. **终端是 PTY 字节流 + JSON 文本帧**：`stdin` / `stdout` 的 `data` 是
+   base64 字节（控制序列与跨读 UTF-8 不截断），`resize` 校验 1..=1000；
+   网关只透传不解析，服务端不渲染终端。
+
 ## 5. 网关路由（`crates/gateway`）
 
 | 方法 | 路径 | 请求体 / 查询 | 响应 | authz |
@@ -306,12 +371,21 @@ sequenceDiagram
 | `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
 | `DELETE` | `/documents/{id}` | — | 204（连带删 `chunks`） | `WriteKnowledge` |
 | `GET` | `/knowledge/search` | `?q=&collection_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
+| `GET` | `/computers` | — | `Computer[]` = `{id, name, state, image, cpu_limit, memory_mb, expires_at, created_at}` | `ReadComputer` |
+| `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?}` | `Computer`（201）／`409 computer_quota_exceeded` | `WriteComputer` |
+| `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
+| `DELETE` | `/computers/{id}` | — | 204（幂等，保留卷） | `WriteComputer` |
+| `GET` | `/computers/{id}/terminal` | `?token=`（或 `Authorization: Bearer`） | WebSocket 升级，透传 `computerd` 的 JSON 文本帧 | `WriteComputer` |
 
 失败统一回 `{"code": "...", "message": "..."}`：`429 quota_exceeded` 表示本 space
 今日配额用尽，`503 byok_disabled` 表示部署没有配 `LANTING_MASTER_KEY`（BYOK 被禁用
 而不是降级存明文，见 ADR 0007）。知识库路由的 400 码是 `empty_name` /
 `unsupported_mime` / `empty_content` / `content_too_large` / `empty_query` /
-`query_too_long`。两个上限是应用层的显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
+`query_too_long`。云电脑路由的 `409 computer_quota_exceeded` 表示该 space 已达
+`LANTING_MAX_COMPUTERS_PER_SPACE`（默认 2）；`400 invalid_computer_spec` 表示
+`cpu_limit` / `memory_mb` 非正；`503 computer_runtime_unavailable` 表示容器
+运行时不可用；终端路由在升级前完成鉴权与租户校验（401 / 403 / 404 先于
+WebSocket 升级）。两个上限是应用层的显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
 `POST /documents` 的 `content` 上限 `MAX_CONTENT_BYTES` = 1 MiB（字节，超了回
 `400 content_too_large`），保证一次摄取的分块与嵌入量有界；`GET /knowledge/search`
 的 `q` 上限 `MAX_QUERY_CHARS` = 512（字符，trim 之后计数，超了回
@@ -326,7 +400,14 @@ sequenceDiagram
 docker compose -f deploy/docker-compose.yml up -d   # postgres + redis + minio
 cargo run -p lanting-server                         # 需要另一个终端再起 worker
 cargo run -p lanting-worker
+cargo run -p lanting-computerd                      # 远程电脑内的 PTY daemon（本机调试终端）
 ```
+
+`images/computer/Dockerfile` 的 `ENTRYPOINT` 是 `computerd`：构建镜像前先在仓库
+根目录 `cargo build -p lanting-computerd --release`，把
+`target/release/computerd` 拷到 `images/computer/computerd`，再
+`docker build -t lanting-computer:dev images/computer`（该二进制是构建产物，
+不入库）。
 
 `deploy/docker-compose.yml` 里的口令是明显的占位值，仅用于本地开发；Zitadel
 （OIDC）在 M0 可先不启用，登录走本地 dev 模式。BYOK 要可用需先导出一个 32 字节的
@@ -335,8 +416,9 @@ cargo run -p lanting-worker
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
-`0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`，
-建表 + 索引 + RLS 策略；`0003` 还会 `CREATE EXTENSION IF NOT EXISTS vector`）→
+`0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
+`0004_computers.sql`，建表 + 索引 + RLS 策略；`0003` 还会
+`CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后
 才不是空操作）。迁移目录是整目录挂载，新增迁移不需要改 compose。服务端与 worker
 默认连 `lanting_app`（`LANTING_DATABASE_URL` 的默认值），**不要改成超级用户

@@ -9,6 +9,7 @@ publish.workspace = true
 lanting-agent = { path = "../agent" }
 async-trait.workspace = true
 lanting-auth = { path = "../auth" }
+lanting-computer = { path = "../computer" }
 lanting-authz = { path = "../authz" }
 axum.workspace = true
 bytes.workspace = true
@@ -26,6 +27,7 @@ tower-http.workspace = true
 tracing.workspace = true
 lanting-types = { path = "../types" }
 uuid.workspace = true
+tokio-tungstenite = "0.30.0"
 
 [dev-dependencies]
 tokio.workspace = true

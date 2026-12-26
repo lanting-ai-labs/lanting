@@ -13,6 +13,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0002_projects_usage_credentials.sql"),
     "\n",
     include_str!("../migrations/0003_knowledge.sql"),
+    "\n",
+    include_str!("../migrations/0004_computers.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -32,6 +34,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "collections",
     "documents",
     "chunks",
+    "computers",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared.
@@ -200,7 +203,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 16, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 17, "unexpected extra table in the migration");
 }
 
 #[test]
@@ -491,6 +494,82 @@ fn knowledge_indexes_exist() {
     assert!(
         has_statement("CREATE EXTENSION IF NOT EXISTS vector"),
         "the knowledge migration must enable pgvector"
+    );
+}
+
+#[test]
+fn computers_carry_the_expected_columns_and_state_machine() {
+    let bodies: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+    let body_of = |table: &str| -> String {
+        bodies
+            .iter()
+            .find(|(created, _)| created == table)
+            .unwrap_or_else(|| panic!("{table} must be created"))
+            .1
+            .clone()
+    };
+
+    let computers = body_of("computers");
+    for column in [
+        "id uuid PRIMARY KEY",
+        "space_id uuid NOT NULL",
+        "owner_user_id uuid NOT NULL",
+        "name text NOT NULL",
+        "image text NOT NULL",
+        "state text NOT NULL",
+        "cpu_limit integer NOT NULL",
+        "memory_mb integer NOT NULL",
+        "volume_key text NOT NULL",
+        "expires_at timestamptz",
+        "created_at timestamptz NOT NULL",
+        "updated_at timestamptz NOT NULL",
+    ] {
+        assert!(
+            computers.contains(column),
+            "computers must carry `{column}`; body was: {computers}"
+        );
+    }
+    for state in [
+        "'provisioning'",
+        "'ready'",
+        "'idle'",
+        "'suspended'",
+        "'destroyed'",
+    ] {
+        assert!(
+            computers.contains(state),
+            "computers.state must accept {state}"
+        );
+    }
+}
+
+#[test]
+fn computer_indexes_exist() {
+    let indexes: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+    let columns_of = |name: &str| -> String {
+        indexes
+            .iter()
+            .find(|(index, _)| index == name)
+            .unwrap_or_else(|| panic!("index {name} must exist"))
+            .1
+            .clone()
+    };
+
+    assert_eq!(
+        columns_of("computers_tenant_space_state_idx"),
+        "tenant_id, space_id, state",
+        "listing and quota count need (space_id, state) under tenant_id"
+    );
+    assert_eq!(
+        columns_of("computers_tenant_owner_idx"),
+        "tenant_id, owner_user_id",
+        "listing a user's computers needs (owner_user_id) under tenant_id"
     );
 }
 

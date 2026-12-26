@@ -8,9 +8,10 @@ import {
 } from "../api";
 import type { Credential } from "../api";
 import { describeError } from "../format";
+import { ComputerPanel } from "./ComputerPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 
-type SettingsTab = "credentials" | "knowledge";
+type SettingsTab = "credentials" | "knowledge" | "computers";
 
 export interface SettingsPanelProps {
   onClose?: () => void;
@@ -126,12 +127,27 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">知识库</Text>
         </Button>
+        <Button
+          testID="settings-tab-computers"
+          onPress={() => tab.set("computers")}
+          class={
+            tab() === "computers"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">云电脑</Text>
+        </Button>
       </View>
 
-      <If
-        when={tab() === "credentials"}
-        else={<KnowledgePanel />}
-      >
+      <If when={tab() === "knowledge"}>
+        <KnowledgePanel />
+      </If>
+      <If when={tab() === "computers"}>
+        <ComputerPanel />
+      </If>
+
+      <If when={tab() === "credentials"}>
         <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
           <View class="gap-1">
             <Text class="text-sm font-medium text-foreground">模型</Text>
