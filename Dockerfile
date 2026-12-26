@@ -1,7 +1,7 @@
 FROM rust:1.100.1-bookworm AS build
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl git libssl-dev lld pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN curl https://mise.run | sh
 ENV PATH="/root/.local/bin:${PATH}"
@@ -13,7 +13,7 @@ COPY . .
 
 RUN cargo build --release --locked -p lanting-server -p lanting-worker
 RUN mkdir -p /out/web \
-    && mise x nsh@0.10.0 -- nsh package apps/client --target web --out /out/web
+    && /root/.local/share/mise/installs/nsh/0.10.0/bin/nsh package apps/client --target web --out /out/web
 
 FROM debian:bookworm-slim AS runtime
 
