@@ -10,11 +10,16 @@ async-trait.workspace = true
 lanting-computerd = { path = "../computerd" }
 lanting-provider = { path = "../provider" }
 lanting-store = { path = "../store" }
+lanting-skills = { path = "../skills" }
 lanting-types = { path = "../types" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

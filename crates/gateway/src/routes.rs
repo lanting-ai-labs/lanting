@@ -87,6 +87,146 @@ pub async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// `POST /mcp` — minimal streamable-HTTP JSON-RPC endpoint exposing platform
+/// session and knowledge tools to external agents.
+pub async fn mcp_rpc(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(request): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = request
+        .get("id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let method = request
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let params = request
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let result = match method {
+        "initialize" => serde_json::json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "lanting", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        "tools/list" => {
+            authorize(&state, principal, Action::ReadSession)?;
+            serde_json::json!({
+                "tools": [
+                    {
+                        "name": "list_sessions",
+                        "description": "List sessions in the caller's space",
+                        "inputSchema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "search_knowledge",
+                        "description": "Search the caller's knowledge base",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "collection_id": {"type": "string"},
+                                "top_k": {"type": "integer"}
+                            },
+                            "required": ["query"]
+                        }
+                    }
+                ]
+            })
+        }
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let text = match name {
+                "list_sessions" => {
+                    authorize(&state, principal, Action::ReadSession)?;
+                    let sessions = state
+                        .backend
+                        .list_sessions(
+                            principal.tenant_id,
+                            principal.space_id,
+                            SessionFilter::default(),
+                        )
+                        .await?;
+                    serde_json::to_string(&sessions)
+                        .map_err(|err| ApiError::internal(err.to_string()))?
+                }
+                "search_knowledge" => {
+                    authorize(&state, principal, Action::ReadKnowledge)?;
+                    let query = arguments
+                        .get("query")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    if query.is_empty() {
+                        return Err(ApiError::bad_request(
+                            "empty_query",
+                            "search query must not be empty",
+                        ));
+                    }
+                    let collection_id = arguments
+                        .get("collection_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| value.parse().ok());
+                    let top_k = arguments
+                        .get("top_k")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(DEFAULT_TOP_K)
+                        .clamp(1, MAX_TOP_K);
+                    let hits = state
+                        .backend
+                        .search_knowledge(
+                            principal.tenant_id,
+                            principal.space_id,
+                            KnowledgeSearchRequest {
+                                query,
+                                collection_id,
+                                top_k,
+                            },
+                        )
+                        .await?;
+                    serde_json::to_string(&hits)
+                        .map_err(|err| ApiError::internal(err.to_string()))?
+                }
+                _ => {
+                    return Ok(Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32601, "message": format!("unknown tool {name}")}
+                    })));
+                }
+            };
+            serde_json::json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false
+            })
+        }
+        _ => {
+            return Ok(Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": format!("unknown method {method}")}
+            })));
+        }
+    };
+    Ok(Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })))
+}
+
 /// Query parameters of `GET /sessions`.
 #[derive(Debug, Default, Deserialize)]
 pub struct SessionQuery {

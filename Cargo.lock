@@ -1520,6 +1520,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanting-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "lanting-provider",
+ "lanting-tools",
+ "lanting-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "lanting-provider"
 version = "0.1.0"
 dependencies = [
@@ -1552,6 +1569,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanting-skills"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "lanting-store"
 version = "0.1.0"
 dependencies = [
@@ -1577,12 +1603,15 @@ dependencies = [
  "async-trait",
  "lanting-computerd",
  "lanting-provider",
+ "lanting-skills",
  "lanting-store",
  "lanting-types",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1603,11 +1632,15 @@ dependencies = [
  "lanting-auth",
  "lanting-config",
  "lanting-knowledge",
+ "lanting-mcp",
  "lanting-provider",
+ "lanting-skills",
  "lanting-store",
  "lanting-tools",
  "lanting-types",
  "redis",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

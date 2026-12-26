@@ -75,6 +75,7 @@ use tower_http::cors::CorsLayer;
 /// DELETE /documents/{id}
 /// GET    /knowledge/search?q=&collection_id=&top_k=
 /// GET    /chunks/{id}
+/// POST   /mcp
 /// GET    /computers
 /// POST   /computers
 /// GET    /computers/{id}
@@ -92,6 +93,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(routes::healthz))
+        .route("/mcp", post(routes::mcp_rpc))
         .route(
             "/projects",
             get(routes::list_projects).post(routes::create_project),

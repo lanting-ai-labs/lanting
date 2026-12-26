@@ -10,10 +10,14 @@ lanting-agent = { path = "../agent" }
 lanting-auth = { path = "../auth" }
 lanting-config = { path = "../config" }
 lanting-knowledge = { path = "../knowledge" }
+lanting-mcp = { path = "../mcp" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 lanting-store = { path = "../store" }
 lanting-tools = { path = "../tools" }
+lanting-skills = { path = "../skills" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -22,11 +22,14 @@ use lanting_agent::{
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
+use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset};
 use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
+use lanting_skills::SkillRegistry;
 use lanting_store::{ComputerId, ComputerState, computers};
 use lanting_store::{DocumentWithContent, RunRow, Store, documents, provisioning, runs, usage};
-use lanting_tools::ToolRegistry;
+use lanting_tools::{ToolExecutor, ToolRegistry};
 use lanting_types::{SpaceId, TenantId};
+use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
 /// How long the worker idles when the queue is empty.
@@ -104,7 +107,23 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
-    let tools = Arc::new(ToolRegistry::new().with_computer_tools(computerd_url));
+    let tools = ToolRegistry::new().with_computer_tools(computerd_url);
+    let tools = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
+        let mut skills = SkillRegistry::new();
+        match skills.import_repository(directory.trim()) {
+            Ok(count) => {
+                tracing::info!(count, "loaded skills");
+                tools.with_skills(Arc::new(skills))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not import skills directory");
+                tools
+            }
+        }
+    } else {
+        tools
+    };
+    let tools = build_tool_executor(Arc::new(tools)).await;
     let executor = RunExecutor::new(provider, publisher, cancel)
         .with_tools(tools)
         .with_computer_id(computer_id);
@@ -180,6 +199,44 @@ async fn main() -> ExitCode {
 
     tracing::info!("lanting worker stopped");
     ExitCode::SUCCESS
+}
+
+#[derive(Debug, Deserialize)]
+struct McpServerConfig {
+    name: String,
+    url: String,
+    #[serde(default)]
+    bearer: Option<String>,
+}
+
+async fn build_tool_executor(local: Arc<ToolRegistry>) -> Arc<dyn ToolExecutor> {
+    let mut executors: Vec<Arc<dyn ToolExecutor>> = vec![local];
+    let Ok(raw) = std::env::var("LANTING_MCP_SERVERS") else {
+        return executors.remove(0);
+    };
+    let servers: Vec<McpServerConfig> = match serde_json::from_str(&raw) {
+        Ok(servers) => servers,
+        Err(err) => {
+            tracing::warn!(error = %err, "ignoring invalid LANTING_MCP_SERVERS JSON");
+            return executors.remove(0);
+        }
+    };
+    for server in servers {
+        let client = Arc::new(HttpMcpClient::new(server.url, server.bearer));
+        let set = Arc::new(McpToolset::new(server.name, client));
+        match set.tools().await {
+            Ok(tools) => {
+                tracing::info!(server = %set.specs().len(), count = tools.len(), "connected MCP server");
+                executors.push(set);
+            }
+            Err(err) => tracing::warn!(error = %err, "could not load MCP tools"),
+        }
+    }
+    if executors.len() == 1 {
+        executors.remove(0)
+    } else {
+        Arc::new(CompositeTools::new(executors))
+    }
 }
 
 /// Polls `documents.status = 'pending'` and ingests them until `shutdown` is

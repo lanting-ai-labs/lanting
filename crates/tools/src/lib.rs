@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
 use lanting_provider::ToolSpec;
+use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
@@ -142,6 +143,69 @@ impl ToolRegistry {
         self = self.register(Arc::new(ComputerExecTool::new(template.clone())));
         self = self.register(Arc::new(ComputerFsTool::new(template)));
         self
+    }
+
+    /// Registers the progressive-disclosure `skill_load` tool.
+    pub fn with_skills(mut self, registry: Arc<SkillRegistry>) -> Self {
+        self = self.register(Arc::new(SkillLoadTool::new(registry)));
+        self
+    }
+}
+
+struct SkillLoadTool {
+    registry: Arc<SkillRegistry>,
+}
+
+impl SkillLoadTool {
+    fn new(registry: Arc<SkillRegistry>) -> Self {
+        Self { registry }
+    }
+}
+
+#[async_trait]
+impl Tool for SkillLoadTool {
+    fn spec(&self) -> ToolSpec {
+        let catalog = self
+            .registry
+            .catalog()
+            .into_iter()
+            .map(|skill| format!("{}: {}", skill.name, skill.description))
+            .collect::<Vec<_>>()
+            .join("; ");
+        ToolSpec {
+            name: "skill_load".to_owned(),
+            description: format!("Load the full instructions for one skill. Catalog: {catalog}"),
+            schema: json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("name is required".to_owned()))?;
+        let skill = self
+            .registry
+            .load(name)
+            .ok_or_else(|| ToolError::InvalidArguments(format!("unknown skill: {name}")))?;
+        Ok(ToolOutput {
+            content: format!(
+                "{}\n\nscripts={:?}\nassets={:?}\nui_package={:?}",
+                skill.body,
+                skill.metadata.scripts,
+                skill.metadata.assets,
+                skill.metadata.ui_package
+            ),
+            is_error: false,
+        })
     }
 }
 
@@ -353,5 +417,36 @@ mod tests {
         assert_eq!(names, vec!["computer_exec", "computer_fs"]);
         assert_eq!(registry.approval("computer_exec"), ApprovalPolicy::Ask);
         assert_eq!(registry.approval("unknown"), ApprovalPolicy::Deny);
+    }
+
+    #[tokio::test]
+    async fn skill_load_uses_progressive_disclosure() {
+        let mut skills = SkillRegistry::new();
+        skills
+            .register_markdown("---\nname: demo\ndescription: Demo skill\n---\nFull body")
+            .unwrap();
+        let registry = ToolRegistry::new().with_skills(Arc::new(skills));
+        let spec = registry
+            .specs()
+            .into_iter()
+            .find(|spec| spec.name == "skill_load")
+            .unwrap();
+        assert!(spec.description.contains("demo: Demo skill"));
+        assert_eq!(registry.approval("skill_load"), ApprovalPolicy::Auto);
+        let output = registry
+            .execute(
+                &ToolContext {
+                    tenant_id: TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    computer_id: None,
+                },
+                "skill_load",
+                json!({"name": "demo"}),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("Full body"));
     }
 }

@@ -10,6 +10,8 @@ members = [
     "crates/agent",
     "crates/knowledge",
     "crates/tools",
+    "crates/skills",
+    "crates/mcp",
     "crates/computer",
     "crates/computerd",
     "crates/gateway",

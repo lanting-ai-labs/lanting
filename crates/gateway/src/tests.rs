@@ -908,6 +908,56 @@ async fn the_route_table_builds_and_healthz_needs_no_token() {
 }
 
 #[tokio::test]
+async fn external_mcp_endpoint_lists_and_calls_platform_tools() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            Some(TOKEN),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 2);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            Some(TOKEN),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "list_sessions", "arguments": {}}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["result"]["isError"], json!(false));
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&session_id().to_string())
+    );
+}
+
+#[tokio::test]
 async fn requests_over_the_per_user_bucket_are_429() {
     let app = build_router(
         state(Role::Owner, MockBackend::default())

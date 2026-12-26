@@ -50,6 +50,8 @@ flowchart LR
 │   ├── agent/      # agent 运行时（运行循环、工具调用、审批）
 │   ├── knowledge/  # 知识库摄取、分块、嵌入与混合检索
 │   ├── tools/      # 工具规范、审批策略与远程电脑工具
+│   ├── skills/     # SKILL.md 解析与渐进披露
+│   ├── mcp/        # MCP stdio/HTTP 客户端与工具命名空间桥接
 │   ├── computer/   # 云电脑生命周期、配额与 Docker 运行时
 │   ├── computerd/  # 云电脑容器内的 PTY 终端 daemon
 │   ├── gateway/    # NSH 网关（HTTP / SSE / WebSocket）
@@ -107,6 +109,9 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 # 可选：每用户网关令牌桶，默认 50 req/s、burst 100
 # export LANTING_RATE_LIMIT_RPS=50
 # export LANTING_RATE_LIMIT_BURST=100
+# 可选：从目录导入 SKILL.md；或配置 HTTP MCP server 数组
+# export LANTING_SKILLS_DIR='./skills'
+# export LANTING_MCP_SERVERS='[{"name":"docs","url":"https://mcp.lanting.example/mcp"}]'
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
@@ -229,6 +234,11 @@ Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要�
 知识库支持 `POST /documents/uploads` 生成 S3 SigV4 预签名 PUT URL，再以
 `object_key` 登记文档；worker 下载对象并提取 PDF、DOCX、PPTX、XLSX、HTML 或纯文本，
 随后进入分块、嵌入和 RRF 检索。`GET /chunks/{id}` 返回命中片段的原文位置与文本。
+
+M4 工具能力：`LANTING_SKILLS_DIR` 下的 `SKILL.md` 会进入渐进披露目录并暴露
+`skill_load`；`LANTING_MCP_SERVERS` 中的 HTTP MCP server 会以
+`mcp:<server>:<tool>` 命名空间接入 agent 工具循环。网关 `POST /mcp` 提供外部
+JSON-RPC MCP 入口，可列会话和检索知识库。
 
 ## 许可证
 
