@@ -510,6 +510,15 @@ pub async fn cancel_run(
     // 404 when the run does not exist in this tenant.
     let run = state.backend.get_run(principal.tenant_id, run_id).await?;
     state.cancel.mark(run_id).await;
+    if let Ok(descendants) = state
+        .backend
+        .cancel_descendants(principal.tenant_id, run_id)
+        .await
+    {
+        for descendant in descendants {
+            state.cancel.mark(descendant).await;
+        }
+    }
 
     match state.backend.get_run(principal.tenant_id, run_id).await {
         Ok(cancelled) => Ok(Json(cancelled)),
@@ -1799,7 +1808,7 @@ pub async fn computer_fs_write(
 /// Refuses the request unless the caller's role may perform `action`.
 fn authorize(state: &AppState, principal: Principal, action: Action) -> Result<(), ApiError> {
     if lanting_authz::can(principal.role, action) {
-        state
+        let result = state
             .rate_limiter
             .check(principal.user_id)
             .map_err(|retry_after| {
@@ -1811,7 +1820,22 @@ fn authorize(state: &AppState, principal: Principal, action: Action) -> Result<(
                         retry_after.as_secs_f64()
                     ),
                 )
-            })
+            });
+        if result.is_ok() {
+            let backend = state.backend.clone();
+            let action = action.as_str().to_owned();
+            tokio::spawn(async move {
+                let _ = backend
+                    .record_audit(
+                        principal.tenant_id,
+                        principal.space_id,
+                        principal.user_id,
+                        &action,
+                    )
+                    .await;
+            });
+        }
+        result
     } else {
         Err(ApiError::forbidden(principal.role, action))
     }

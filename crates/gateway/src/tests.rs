@@ -948,6 +948,24 @@ impl Backend for MockBackend {
         }
         Ok(())
     }
+
+    async fn record_audit(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _action: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn cancel_descendants(
+        &self,
+        _tenant_id: TenantId,
+        _run_id: RunId,
+    ) -> Result<Vec<RunId>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {

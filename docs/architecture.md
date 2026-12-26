@@ -93,6 +93,7 @@ flowchart LR
 | `0006_document_objects.sql` | `documents.object_key` 与 `(tenant_id, object_key)` 唯一索引，用于 S3 直传对象登记 |
 | `0007_memories.sql` | `memories`（user/space/project scope、content、pinned）；置顶/更新时间、项目、用户索引；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 | `0008_agents.sql` | `agents`（name、system_prompt、model、tools、skills、budget、enabled）；空间内名称唯一；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
+| `0009_audit_events.sql` | `audit_events`（action、resource、metadata）；按 tenant/space/time 与 tenant/user 建索引；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -450,7 +451,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
-`0008_agents.sql`，
+`0008_agents.sql`、`0009_audit_events.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

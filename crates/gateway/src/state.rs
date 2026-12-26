@@ -26,7 +26,7 @@ use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
-    ComputerRow, DocumentId, DocumentStatus, EventRow, Store, StoreError, agents, approvals,
+    ComputerRow, DocumentId, DocumentStatus, EventRow, Store, StoreError, agents, approvals, audit,
     collections, credentials, documents, events, memories, messages, projects, runs, sessions,
     usage,
 };
@@ -719,6 +719,22 @@ pub trait Backend: Send + Sync {
 
     /// Deletes an agent definition.
     async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError>;
+
+    /// Records one authorized action in the audit trail.
+    async fn record_audit(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        action: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Cancels all non-terminal descendants of a run.
+    async fn cancel_descendants(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<RunId>, StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -1628,6 +1644,30 @@ impl Backend for PgBackend {
         agents::delete(&mut tx, agent_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn record_audit(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        action: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        audit::record(&mut tx, space_id, user_id, action, "", None).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn cancel_descendants(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<RunId>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let ids = runs::cancel_descendants(&mut tx, run_id).await?;
+        tx.commit().await?;
+        Ok(ids)
     }
 }
 

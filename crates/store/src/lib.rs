@@ -64,6 +64,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 pub mod agents;
 pub mod approvals;
+pub mod audit;
 pub mod chunks;
 pub mod collections;
 pub mod computers;

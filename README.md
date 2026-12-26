@@ -81,7 +81,8 @@ docker compose -f deploy/docker-compose.yml up -d
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
 （按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
-`0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`）→
+`0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
+`0009_audit_events.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -247,6 +248,9 @@ run 上下文按置顶优先召回，用户消息含 `remember` 或“记住”�
 M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `handoff` 工具在
 同一 session 下创建带 `parent_run_id` 的子 run，并发出 `subrun.started` / `agent.handoff`
 事件。子 run 继承 Agent 的模型和预算 JSON，由现有队列按创建顺序执行。
+
+运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
+子 run 并同步取消标记。
 
 ## 许可证
 

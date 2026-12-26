@@ -180,3 +180,33 @@ pub async fn append_event(
 
     Ok(EventSeq::new(seq))
 }
+
+/// Cancels all non-terminal descendants of `parent_run_id` and returns their ids.
+pub async fn cancel_descendants(tx: &mut TenantTx<'_>, parent_run_id: RunId) -> Result<Vec<RunId>> {
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "WITH RECURSIVE descendants AS (
+             SELECT id
+               FROM runs
+              WHERE tenant_id = $1 AND parent_run_id = $2
+             UNION ALL
+             SELECT r.id
+               FROM runs AS r
+               JOIN descendants AS d ON r.parent_run_id = d.id
+              WHERE r.tenant_id = $1
+         )
+         UPDATE runs
+            SET status = 'cancelled',
+                error = '{\"code\":\"cancelled\"}'::jsonb,
+                finished_at = COALESCE(finished_at, now())
+          WHERE tenant_id = $1
+            AND id IN (SELECT id FROM descendants)
+            AND status IN ('queued', 'streaming', 'tool_call', 'waiting_approval')
+         RETURNING id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(parent_run_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows.into_iter().map(RunId::new).collect())
+}
