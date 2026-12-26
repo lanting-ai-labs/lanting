@@ -33,9 +33,21 @@ jobs:
             type=ref,event=tag
             type=sha
       - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          PUSH_IMAGE: ${{ github.event_name != 'pull_request' }}
+        run: |
+          set -euo pipefail
+          primary="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
+          if ! docker build --progress=plain -t "$primary" . 2>&1 | tee /tmp/docker-build.log; then
+            tail -n 120 /tmp/docker-build.log | sed 's/^/::error::/'
+            exit 1
+          fi
+          if [[ "$PUSH_IMAGE" == "true" ]]; then
+            while IFS= read -r tag; do
+              [[ -n "$tag" ]] || continue
+              docker tag "$primary" "$tag"
+              docker push "$tag"
+            done <<< "$IMAGE_TAGS"
+          fi

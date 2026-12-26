@@ -1,4 +1,4 @@
-FROM rust:1.100.1-bookworm AS build
+FROM rust:1.100.1-trixie AS build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -20,10 +20,10 @@ RUN mkdir -p /out/web \
         exit 1; \
     fi
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home lanting
 
