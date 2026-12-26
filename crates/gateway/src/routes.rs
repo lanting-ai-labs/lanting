@@ -86,7 +86,7 @@ use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
     DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput,
-    NewMemoryInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
+    NewMemoryInput, NewProjectInput, PatView, ProjectPatch, ProjectView, RunView, SearchHitView,
     SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
@@ -99,9 +99,10 @@ pub async fn healthz() -> impl IntoResponse {
 /// session and knowledge tools to external agents.
 pub async fn mcp_rpc(
     State(state): State<AppState>,
-    Auth(principal): Auth,
+    headers: HeaderMap,
     Json(request): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = mcp_principal(&state, &headers).await?;
     let id = request
         .get("id")
         .cloned()
@@ -233,6 +234,29 @@ pub async fn mcp_rpc(
         "id": id,
         "result": result
     })))
+}
+
+async fn mcp_principal(state: &AppState, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let header = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if let Ok(principal) = state.auth.authenticate(header).await {
+        return Ok(principal);
+    }
+    let token = header
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing token"))?;
+    state
+        .backend
+        .authenticate_pat(token)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid PAT"))
 }
 
 /// Query parameters of `GET /sessions`.
@@ -1798,6 +1822,64 @@ pub async fn computer_fs_write(
         .write(computer_id, request)
         .await
         .map_err(map_computer_ops_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api-keys` — PAT metadata without plaintext tokens.
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<PatView>>, ApiError> {
+    authorize(&state, principal, Action::ReadCredential)?;
+    Ok(Json(
+        state
+            .backend
+            .list_pats(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /api-keys`.
+#[derive(Debug, Deserialize)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// `POST /api-keys` — creates a PAT and returns its plaintext once.
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateApiKeyRequest>,
+) -> Result<(StatusCode, Json<PatView>), ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("empty_name", "PAT name is empty"));
+    }
+    let token = state
+        .backend
+        .create_pat(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            principal.role,
+            name,
+            body.scopes,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(token)))
+}
+
+/// `DELETE /api-keys/{id}` — revokes a PAT.
+pub async fn delete_api_key(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    state.backend.revoke_pat(principal.tenant_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -34,6 +34,7 @@ use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
@@ -215,6 +216,18 @@ pub struct AgentView {
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// A personal access token view; plaintext is returned only on creation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PatView {
+    pub id: Uuid,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// Fields required to create an agent.
@@ -735,6 +748,33 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         run_id: RunId,
     ) -> Result<Vec<RunId>, StoreError>;
+
+    /// Creates a PAT and returns its plaintext once.
+    async fn create_pat(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        role: lanting_authz::Role,
+        name: &str,
+        scopes: Vec<String>,
+    ) -> Result<PatView, StoreError>;
+
+    /// Lists PATs of a space.
+    async fn list_pats(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<PatView>, StoreError>;
+
+    /// Revokes one PAT.
+    async fn revoke_pat(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError>;
+
+    /// Authenticates a plaintext PAT.
+    async fn authenticate_pat(
+        &self,
+        token: &str,
+    ) -> Result<Option<lanting_auth::Principal>, StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -1668,6 +1708,77 @@ impl Backend for PgBackend {
         let ids = runs::cancel_descendants(&mut tx, run_id).await?;
         tx.commit().await?;
         Ok(ids)
+    }
+
+    async fn create_pat(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        role: lanting_authz::Role,
+        name: &str,
+        scopes: Vec<String>,
+    ) -> Result<PatView, StoreError> {
+        let token = format!(
+            "lanting_{}_{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let row = self
+            .store
+            .create_pat(tenant_id, space_id, user_id, name, &hash, role, &scopes)
+            .await?;
+        Ok(PatView {
+            id: row.id,
+            name: row.name,
+            scopes: row.scopes,
+            created_at: row.created_at,
+            revoked_at: row.revoked_at,
+            token: Some(token),
+        })
+    }
+
+    async fn list_pats(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<PatView>, StoreError> {
+        Ok(self
+            .store
+            .list_pats(tenant_id, space_id)
+            .await?
+            .into_iter()
+            .map(|row| PatView {
+                id: row.id,
+                name: row.name,
+                scopes: row.scopes,
+                created_at: row.created_at,
+                revoked_at: row.revoked_at,
+                token: None,
+            })
+            .collect())
+    }
+
+    async fn revoke_pat(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError> {
+        self.store.revoke_pat(tenant_id, id).await
+    }
+
+    async fn authenticate_pat(
+        &self,
+        token: &str,
+    ) -> Result<Option<lanting_auth::Principal>, StoreError> {
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        Ok(self
+            .store
+            .lookup_pat(&hash)
+            .await?
+            .map(|p| lanting_auth::Principal {
+                tenant_id: p.tenant_id,
+                space_id: p.space_id,
+                user_id: p.user_id,
+                role: p.role,
+            }))
     }
 }
 

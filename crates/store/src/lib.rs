@@ -76,6 +76,7 @@ pub mod events;
 pub mod memories;
 pub mod messages;
 pub mod models;
+pub mod pats;
 pub mod projects;
 pub mod provisioning;
 pub mod run_steps;

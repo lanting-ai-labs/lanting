@@ -114,6 +114,7 @@ struct MockBackend {
     approvals: Mutex<Vec<ApprovalView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
+    pats: Mutex<Vec<(PatView, String)>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -144,6 +145,7 @@ impl Default for MockBackend {
             approvals: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
+            pats: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -966,6 +968,72 @@ impl Backend for MockBackend {
     ) -> Result<Vec<RunId>, StoreError> {
         Ok(Vec::new())
     }
+
+    async fn create_pat(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        role: lanting_authz::Role,
+        name: &str,
+        scopes: Vec<String>,
+    ) -> Result<PatView, StoreError> {
+        let token = format!("lanting_test_{}", Uuid::new_v4().simple());
+        let view = PatView {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            scopes,
+            created_at: timestamp(),
+            revoked_at: None,
+            token: Some(token.clone()),
+        };
+        self.pats.lock().unwrap().push((view.clone(), token));
+        let _ = (tenant_id, space_id, user_id, role);
+        Ok(view)
+    }
+
+    async fn list_pats(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<PatView>, StoreError> {
+        Ok(self
+            .pats
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(view, _)| {
+                let mut view = view.clone();
+                view.token = None;
+                view
+            })
+            .collect())
+    }
+
+    async fn revoke_pat(&self, _tenant_id: TenantId, id: Uuid) -> Result<(), StoreError> {
+        let mut pats = self.pats.lock().unwrap();
+        let Some((view, _)) = pats.iter_mut().find(|(view, _)| view.id == id) else {
+            return Err(StoreError::not_found("pat", id));
+        };
+        view.revoked_at = Some(timestamp());
+        Ok(())
+    }
+
+    async fn authenticate_pat(
+        &self,
+        token: &str,
+    ) -> Result<Option<lanting_auth::Principal>, StoreError> {
+        let pats = self.pats.lock().unwrap();
+        Ok(pats
+            .iter()
+            .find(|(view, plaintext)| plaintext == token && view.revoked_at.is_none())
+            .map(|_| lanting_auth::Principal {
+                tenant_id: tenant_id(),
+                space_id: space_id(),
+                user_id: UserId::new(Uuid::from_u128(0x0e)),
+                role: Role::Owner,
+            }))
+    }
 }
 
 fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {
@@ -1084,6 +1152,60 @@ async fn external_mcp_endpoint_lists_and_calls_platform_tools() {
             .unwrap()
             .contains(&session_id().to_string())
     );
+}
+
+#[tokio::test]
+async fn personal_access_tokens_authenticate_mcp_and_can_be_revoked() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api-keys",
+            Some(TOKEN),
+            Some(json!({"name": "ci", "scopes": ["read_session"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let pat = created["token"].as_str().unwrap().to_owned();
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            Some(&pat),
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/api-keys/{id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/mcp",
+            Some(&pat),
+            Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

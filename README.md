@@ -82,7 +82,7 @@ docker compose -f deploy/docker-compose.yml up -d
 （按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
-`0009_audit_events.sql`）→
+`0009_audit_events.sql`、`0010_pat_tokens.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -251,6 +251,9 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。
+
+PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌；`/mcp`
+同时接受 OIDC/dev bearer 和未撤销 PAT。
 
 ## 许可证
 

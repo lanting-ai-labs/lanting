@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait（`DockerRuntime` 用 `bollard` 起容器：非 root、只读 rootfs、`--network none`、cgroup 限额；`MemoryRuntime` 是测试假实现，记录调用）、`ComputerStore` trait（`PgComputerStore` 每次调用走 `Store::begin_tenant`）、`ComputerManager`（`create/list/get/delete/suspend/mark_idle/reap_expired`，状态机 `provisioning → ready → idle → suspended → destroyed`，每 space 配额 `LANTING_MAX_COMPUTERS_PER_SPACE` 默认 2，删除保留卷且幂等，租约 `expires_at` 与空闲回收） | 已实现，带单测（用 `MemoryRuntime`，不依赖 Docker） |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：46 条路由（见 §5）、auth/authz、限流、SSE、配额、BYOK、知识库、云电脑、审批、MCP、记忆与 Agent 管理 | 已实现：46 条路由 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：49 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑、审批、MCP、记忆与 Agent 管理 | 已实现：49 条路由 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
@@ -94,6 +94,7 @@ flowchart LR
 | `0007_memories.sql` | `memories`（user/space/project scope、content、pinned）；置顶/更新时间、项目、用户索引；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 | `0008_agents.sql` | `agents`（name、system_prompt、model、tools、skills、budget、enabled）；空间内名称唯一；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 | `0009_audit_events.sql` | `audit_events`（action、resource、metadata）；按 tenant/space/time 与 tenant/user 建索引；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
+| `0010_pat_tokens.sql` | 全局 `pat_tokens`（token_hash 唯一、tenant/space/user、role、scopes、revoked_at），供外部 MCP 的 space 级机器身份查找 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -398,6 +399,9 @@ sequenceDiagram
 | `GET` | `/agents` | — | `Agent[]` | `ReadAgent` |
 | `POST` | `/agents` | `{name, system_prompt?, model, tools?, skills?, budget?}` | `Agent`（201） | `WriteAgent` |
 | `DELETE` | `/agents/{id}` | — | 204 | `WriteAgent` |
+| `GET` | `/api-keys` | — | `Pat[]`（无明文） | `ReadCredential` |
+| `POST` | `/api-keys` | `{name, scopes?}` | `Pat`（明文 token 仅此一次） | `WriteCredential` |
+| `DELETE` | `/api-keys/{id}` | — | 204 | `WriteCredential` |
 | `GET` | `/computers` | — | `Computer[]` = `{id, name, state, image, cpu_limit, memory_mb, expires_at, created_at}` | `ReadComputer` |
 | `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?}` | `Computer`（201）／`409 computer_quota_exceeded` | `WriteComputer` |
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
@@ -451,7 +455,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
-`0008_agents.sql`、`0009_audit_events.sql`，
+`0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

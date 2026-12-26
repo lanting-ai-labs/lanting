@@ -27,8 +27,9 @@ pub use rate_limit::RateLimiter;
 pub use state::{
     AgentView, AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView,
     CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView,
-    NewAgentInput, NewDocumentInput, NewMemoryInput, NewProjectInput, PgBackend, ProjectPatch,
-    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
+    NewAgentInput, NewDocumentInput, NewMemoryInput, NewProjectInput, PatView, PgBackend,
+    ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
+    UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
@@ -82,6 +83,9 @@ use tower_http::cors::CorsLayer;
 /// GET    /agents
 /// POST   /agents
 /// DELETE /agents/{id}
+/// GET    /api-keys
+/// POST   /api-keys
+/// DELETE /api-keys/{id}
 /// POST   /mcp
 /// GET    /computers
 /// POST   /computers
@@ -156,6 +160,11 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_agents).post(routes::create_agent),
         )
         .route("/agents/{id}", delete(routes::delete_agent))
+        .route(
+            "/api-keys",
+            get(routes::list_api_keys).post(routes::create_api_key),
+        )
+        .route("/api-keys/{id}", delete(routes::delete_api_key))
         .route(
             "/computers",
             get(routes::list_computers).post(routes::create_computer),
