@@ -84,7 +84,8 @@ docker compose -f deploy/docker-compose.yml up -d
 （按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
-`0009_audit_events.sql`、`0010_pat_tokens.sql`）→
+`0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
+`0012_memory_embeddings.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -120,6 +121,15 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 # export LANTING_COMPUTER_RUNTIME=microvm
 # export LANTING_FIRECRACKER_KERNEL=/var/lib/lanting/vmlinux
 # export LANTING_FIRECRACKER_ROOTFS=/var/lib/lanting/rootfs.ext4
+# 可选：一个 worker 处理的租户 UUID（逗号分隔）；不设时使用 dev principal 的租户
+# export LANTING_WORKER_TENANT_IDS='tenant-a-uuid,tenant-b-uuid'
+# 可选：目录外模型选择 provider；已知模型自动按目录选择
+# export LANTING_DEFAULT_PROVIDER=openai
+# 可选：space 没有 BYOK 时使用的部署级 provider 凭据
+# export LANTING_ANTHROPIC_API_KEY='...'
+# export LANTING_GEMINI_API_KEY='...'
+# export LANTING_OPENAI_COMPAT_API_KEY='...'
+# export LANTING_OPENAI_COMPAT_BASE_URL='http://localhost:11434/v1'
 # 可选：Selkies 串流 sidecar 地址
 # export LANTING_STREAM_URL='ws://127.0.0.1:8082/stream'
 ```
@@ -175,10 +185,11 @@ cargo build --workspace
 `LANTING_OIDC_AUDIENCE`、`LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、
 `LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY`、`LANTING_LOG_LEVEL`。
 
-`crates/auth` 另外读取 M0 的 dev 登录变量：`LANTING_DEV_TOKEN`（默认 `dev-token`）、
+`crates/auth` 另外读取 dev 登录变量：`LANTING_DEV_TOKEN`（默认 `dev-token`）、
 `LANTING_DEV_TENANT_ID` / `LANTING_DEV_SPACE_ID` / `LANTING_DEV_USER_ID`（缺省由 token
-确定性派生）、`LANTING_DEV_ROLE`（默认 `owner`）。worker 还读 `LANTING_OPENAI_API_KEY`
-与 `LANTING_OPENAI_BASE_URL`。
+确定性派生）、`LANTING_DEV_ROLE`（默认 `owner`）。worker 按模型选择 provider；没有
+space BYOK 时分别回退到 `LANTING_OPENAI_API_KEY`、`LANTING_ANTHROPIC_API_KEY`、
+`LANTING_GEMINI_API_KEY` 或 `LANTING_OPENAI_COMPAT_API_KEY`（及各自的 `*_BASE_URL`）。
 
 M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里）：
 
@@ -187,7 +198,10 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MASTER_KEY` | `crates/store`（`crypto`） | BYOK 主密钥，32 字节，写成 64 位 hex 或 base64。用 `openssl rand -hex 32` 生成，只通过环境变量注入。缺失或格式非法时 **BYOK 被禁用** |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `crates/agent`（`quota`），网关与 worker 都读 | 每个 space 每个 UTC 日允许的 run 数；不设或 `0` 表示不限（默认）。超限时 `POST /sessions/{id}/runs` 返回 `429 quota_exceeded` |
 | `LANTING_DEFAULT_MODEL` | `crates/server` | 新建 run 使用的模型，缺省 `mock-model` |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker`、`crates/gateway` | worker 用它对话与嵌入；网关用它做知识库查询嵌入。未配时分别退化为 mock provider 与纯全文检索 |
+| `LANTING_WORKER_TENANT_IDS` | `crates/worker` | 逗号分隔的租户 UUID；worker 按轮询顺序处理所有列出的租户。未设置时沿用 dev principal 的租户 |
+| `LANTING_DEFAULT_PROVIDER` | `crates/worker` | 模型不在目录中时使用的 provider；已知模型自动按目录选择 |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker`、`crates/gateway` | worker 的 OpenAI 聊天/摄取与嵌入、网关知识库查询嵌入；space BYOK 优先于部署级 key |
+| `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `crates/worker` | 对应 provider 的部署级默认凭据与可选 base URL；space 没有 BYOK 时使用 |
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |

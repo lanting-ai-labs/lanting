@@ -28,6 +28,12 @@ config:
   computerdHttpUrl: http://computerd:7777
   streamUrl: ws://selkies:8080/stream
   maxConcurrentRuns: "2"
+  workerTenantIds: ""
+  defaultProvider: ""
+  openaiBaseUrl: ""
+  anthropicBaseUrl: ""
+  geminiBaseUrl: ""
+  openaiCompatBaseUrl: ""
   computerRuntime: docker
   firecrackerBin: firecracker
   firecrackerKernel: /var/lib/lanting/vmlinux
@@ -38,6 +44,10 @@ config:
 secrets:
   devToken: change-me
   masterKey: ""
+  openaiApiKey: ""
+  anthropicApiKey: ""
+  geminiApiKey: ""
+  openaiCompatApiKey: ""
   s3AccessKey: ""
   s3SecretKey: ""
 

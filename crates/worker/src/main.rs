@@ -1,6 +1,6 @@
 //! Entry point of the lanting worker.
 //!
-//! The worker runs two independent loops over the dev tenant:
+//! The worker runs two independent loops over its configured tenant allowlist:
 //!
 //! * the **run loop** claims queued runs, executes them through
 //!   [`RunExecutor`] and backs off for 500 ms whenever the queue is empty;
@@ -11,14 +11,16 @@
 //! The two loops are separate tasks sharing one shutdown flag: Ctrl-C finishes
 //! the run and the document in flight and then stops both loops.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use lanting_agent::{
-    CancelRegistry, EventPublisher, MemoryPublisher, Quota, RedisPublisher, RunExecutor,
+    CancelRegistry, EventPublisher, MemoryPublisher, ModelProviderResolver, Quota, RedisPublisher,
+    RunExecutor,
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
@@ -26,17 +28,20 @@ use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn,
-    StreamEvent,
+    StreamEvent, ToolSpec,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
-    ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, documents,
-    integrations, messages, provisioning, runs, usage,
+    ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
+    documents, integrations, messages, provisioning, runs,
 };
-use lanting_tools::{ApprovalPolicy, ToolExecutor, ToolRegistry};
+use lanting_tools::{
+    ApprovalPolicy, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
+};
 use lanting_types::{Role, SpaceId, TenantId};
 use serde::Deserialize;
+use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
 /// How long the worker idles when the queue is empty.
@@ -53,6 +58,35 @@ const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
 const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
 const ENV_MAX_CONCURRENT_RUNS: &str = "LANTING_MAX_CONCURRENT_RUNS";
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
+const ENV_WORKER_TENANT_IDS: &str = "LANTING_WORKER_TENANT_IDS";
+const ENV_DEFAULT_PROVIDER: &str = "LANTING_DEFAULT_PROVIDER";
+const ENV_ANTHROPIC_API_KEY: &str = "LANTING_ANTHROPIC_API_KEY";
+const ENV_ANTHROPIC_BASE_URL: &str = "LANTING_ANTHROPIC_BASE_URL";
+const ENV_GEMINI_API_KEY: &str = "LANTING_GEMINI_API_KEY";
+const ENV_GEMINI_BASE_URL: &str = "LANTING_GEMINI_BASE_URL";
+const ENV_OPENAI_COMPAT_API_KEY: &str = "LANTING_OPENAI_COMPAT_API_KEY";
+const ENV_OPENAI_COMPAT_BASE_URL: &str = "LANTING_OPENAI_COMPAT_BASE_URL";
+const TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn worker_tenant_ids(default: TenantId, raw: Option<&str>) -> Result<Vec<TenantId>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(vec![default]);
+    };
+    let mut tenants = Vec::new();
+    for value in raw.split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("tenant list contains an empty entry".to_owned());
+        }
+        let tenant_id = value
+            .parse::<TenantId>()
+            .map_err(|_| format!("{value:?} is not a UUID"))?;
+        if !tenants.contains(&tenant_id) {
+            tenants.push(tenant_id);
+        }
+    }
+    Ok(tenants)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -62,8 +96,16 @@ async fn main() -> ExitCode {
     let auth_config = AuthConfig::from_env();
     auth_config.log_startup();
     let principal = auth_config.principal();
-    // M0 has a single dev tenant; queue sharding across tenants is M1.
-    let tenant_id = principal.tenant_id;
+    let configured_tenants = std::env::var(ENV_WORKER_TENANT_IDS)
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let tenant_ids = match worker_tenant_ids(principal.tenant_id, configured_tenants.as_deref()) {
+        Ok(ids) => ids,
+        Err(message) => {
+            eprintln!("lanting worker: invalid {ENV_WORKER_TENANT_IDS}: {message}");
+            return ExitCode::from(1);
+        }
+    };
 
     let store = match Store::connect(&config.database_url).await {
         Ok(store) => store,
@@ -75,30 +117,33 @@ async fn main() -> ExitCode {
         }
     };
 
-    // The worker executes runs of the dev tenant, so it makes sure the scope
-    // exists before claiming the first run. The call is idempotent and safe to
-    // race with the server's.
-    if let Err(err) = provisioning::ensure_dev_scope(
-        &store,
-        principal.tenant_id,
-        principal.space_id,
-        principal.user_id,
-        principal.role,
-    )
-    .await
-    {
-        eprintln!(
-            "lanting worker: could not ensure the dev tenant, space and membership exist: {err}"
+    if configured_tenants.is_none() {
+        // Local dev mode derives a deterministic scope from the dev token.
+        // Explicit tenant lists are provisioned by the identity/deployment
+        // control plane, so the worker must not create placeholder users in
+        // production tenants.
+        if let Err(err) = provisioning::ensure_dev_scope(
+            &store,
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            principal.role,
+        )
+        .await
+        {
+            eprintln!(
+                "lanting worker: could not ensure the dev tenant, space and membership exist: {err}"
+            );
+            return ExitCode::from(1);
+        }
+        tracing::info!(
+            tenant_id = %principal.tenant_id,
+            space_id = %principal.space_id,
+            user_id = %principal.user_id,
+            role = %principal.role,
+            "ensured the dev tenant, space and membership exist"
         );
-        return ExitCode::from(1);
     }
-    tracing::info!(
-        tenant_id = %principal.tenant_id,
-        space_id = %principal.space_id,
-        user_id = %principal.user_id,
-        role = %principal.role,
-        "ensured the dev tenant, space and membership exist"
-    );
 
     let redis = open_redis(&config.redis_url).await;
     let publisher: Arc<dyn EventPublisher> = match &redis {
@@ -108,43 +153,23 @@ async fn main() -> ExitCode {
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let provider = build_provider();
     let provider_name = provider.name();
-    // The ingestion loop embeds through the same provider the run loop chats
-    // with, so the handle is cloned before it is moved into the executor.
+    // Ingestion and knowledge retrieval use the deployment embedding provider;
+    // chat runs resolve their provider and BYOK credential per run.
     let embedder = provider.clone();
-    let computer_id = find_ready_computer(&store, tenant_id, principal.space_id).await;
     let computerd_url = std::env::var(ENV_COMPUTERD_HTTP_URL)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
-    let skills = load_persisted_skills(&store, tenant_id, principal.space_id).await;
-    let tools = ToolRegistry::new()
-        .with_computer_tools(computerd_url)
-        .with_team_tools(store.clone())
-        .with_knowledge_search(store.clone(), Some(embedder.clone()));
-    let tools = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
-        let mut registry = skills;
-        match registry.import_repository(directory.trim()) {
-            Ok(count) => {
-                tracing::info!(count, "loaded skills");
-                tools.with_skills(Arc::new(registry))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "could not import skills directory");
-                tools
-            }
-        }
-    } else {
-        if skills.is_empty() {
-            tools
-        } else {
-            tools.with_skills(Arc::new(skills))
-        }
-    };
-    let tools = build_tool_executor(Arc::new(tools), &store, tenant_id, principal.space_id).await;
+    let tools = Arc::new(SpaceScopedTools::new(
+        store.clone(),
+        embedder.clone(),
+        computerd_url,
+    ));
+    let provider_resolver = Arc::new(WorkerProviderResolver::new(store.clone()));
     let executor = Arc::new(
         RunExecutor::new(provider, publisher, cancel)
             .with_tools(tools)
-            .with_computer_id(computer_id),
+            .with_provider_resolver(provider_resolver.clone()),
     );
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
     // refuses to create a run over the limit, the worker refuses to claim one.
@@ -156,8 +181,8 @@ async fn main() -> ExitCode {
     let embedding_dim = lanting_knowledge::warn_on_dimension_mismatch();
 
     tracing::info!(
-        tenant_id = %tenant_id,
-        provider = provider_name,
+        tenant_count = tenant_ids.len(),
+        embedding_provider = provider_name,
         max_runs_per_day = quota.max_runs_per_day(),
         embedding_dim,
         embedding_model = %lanting_knowledge::embedding_model(),
@@ -181,7 +206,7 @@ async fn main() -> ExitCode {
     // queue must not delay a run either.
     let ingest = tokio::spawn(ingest_loop(
         store.clone(),
-        tenant_id,
+        tenant_ids.clone(),
         embedder.clone(),
         S3Store::from_env(),
         shutdown.clone(),
@@ -194,6 +219,7 @@ async fn main() -> ExitCode {
         .max(2);
     let permits = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     let mut tasks = tokio::task::JoinSet::new();
+    let mut next_tenant = 0usize;
 
     while !shutdown.load(Ordering::SeqCst) {
         while let Some(result) = tasks.try_join_next() {
@@ -201,31 +227,29 @@ async fn main() -> ExitCode {
                 tracing::error!(error = %err, "run task panicked");
             }
         }
-        // M0: one space per tenant, so the space of the principal is the space
-        // of every run `claim_next` can return (see `quota_allows`).
-        if !quota.is_unlimited()
-            && !quota_allows(&store, tenant_id, principal.space_id, quota).await
-        {
-            tracing::warn!(
-                limit = quota.max_runs_per_day(),
-                "daily run quota reached; not claiming a run"
-            );
-            tokio::time::sleep(IDLE_BACKOFF).await;
-            continue;
-        }
-
         let permit = match permits.clone().acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => break,
         };
-        match claim_next(&store, tenant_id).await {
-            Ok(Some(run)) => {
+        let (quota_from, quota_to) = Quota::today();
+        let max_runs_per_day = quota.max_runs_per_day().min(i64::MAX as u64) as i64;
+        match claim_next_round_robin(
+            &store,
+            &tenant_ids,
+            &mut next_tenant,
+            quota_from,
+            quota_to,
+            max_runs_per_day,
+        )
+        .await
+        {
+            Ok(Some((run_tenant, run))) => {
                 let executor = executor.clone();
                 let store = store.clone();
-                let provider = embedder.clone();
+                let provider_resolver = provider_resolver.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let outcome = execute(executor.as_ref(), &store, &run, tenant_id).await;
+                    let outcome = execute(executor.as_ref(), &store, &run, run_tenant).await;
                     if outcome.is_some_and(|status| {
                         matches!(
                             status,
@@ -236,8 +260,8 @@ async fn main() -> ExitCode {
                     }) {
                         refresh_summary(
                             &store,
-                            provider.as_ref(),
-                            tenant_id,
+                            provider_resolver.as_ref(),
+                            run_tenant,
                             run.space_id,
                             run.session_id,
                             &run.model,
@@ -270,6 +294,138 @@ async fn main() -> ExitCode {
 
     tracing::info!("lanting worker stopped");
     ExitCode::SUCCESS
+}
+
+struct CachedTools {
+    loaded_at: Instant,
+    executor: Arc<dyn ToolExecutor>,
+}
+
+/// Resolves tools and the ready computer from each run's own space.
+///
+/// Tool construction can connect MCP servers and start stdio children, so the
+/// result is cached briefly per space. Computer selection is intentionally not
+/// cached: a computer may be created, suspended or destroyed between runs.
+struct SpaceScopedTools {
+    store: Store,
+    embedder: Arc<dyn ModelProvider>,
+    computerd_url: String,
+    cache: RwLock<HashMap<(TenantId, SpaceId), CachedTools>>,
+}
+
+impl SpaceScopedTools {
+    fn new(store: Store, embedder: Arc<dyn ModelProvider>, computerd_url: String) -> Self {
+        Self {
+            store,
+            embedder,
+            computerd_url,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    async fn tools_for(&self, tenant_id: TenantId, space_id: SpaceId) -> Arc<dyn ToolExecutor> {
+        let key = (tenant_id, space_id);
+        let cached = {
+            let cache = self.cache.read().await;
+            cache
+                .get(&key)
+                .filter(|entry| entry.loaded_at.elapsed() < TOOL_CACHE_TTL)
+                .map(|entry| entry.executor.clone())
+        };
+        if let Some(executor) = cached {
+            return executor;
+        }
+
+        let executor = build_space_tool_executor(
+            &self.store,
+            self.embedder.clone(),
+            &self.computerd_url,
+            tenant_id,
+            space_id,
+        )
+        .await;
+        let mut cache = self.cache.write().await;
+        cache.retain(|_, entry| entry.loaded_at.elapsed() < TOOL_CACHE_TTL);
+        cache.insert(
+            key,
+            CachedTools {
+                loaded_at: Instant::now(),
+                executor: executor.clone(),
+            },
+        );
+        executor
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolExecutor for SpaceScopedTools {
+    fn specs(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+
+    fn approval(&self, _name: &str) -> ApprovalPolicy {
+        ApprovalPolicy::Deny
+    }
+
+    async fn context_for(&self, mut ctx: ToolContext) -> ToolContext {
+        if ctx.computer_id.is_none() {
+            ctx.computer_id = find_ready_computer(&self.store, ctx.tenant_id, ctx.space_id).await;
+        }
+        ctx
+    }
+
+    async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
+        self.tools_for(ctx.tenant_id, ctx.space_id).await.specs()
+    }
+
+    async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
+        self.tools_for(ctx.tenant_id, ctx.space_id)
+            .await
+            .approval(name)
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        self.tools_for(ctx.tenant_id, ctx.space_id)
+            .await
+            .execute(ctx, name, args)
+            .await
+    }
+}
+
+async fn build_space_tool_executor(
+    store: &Store,
+    embedder: Arc<dyn ModelProvider>,
+    computerd_url: &str,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> Arc<dyn ToolExecutor> {
+    let mut skills = load_persisted_skills(store, tenant_id, space_id).await;
+    let local = ToolRegistry::new()
+        .with_computer_tools(computerd_url)
+        .with_team_tools(store.clone())
+        .with_knowledge_search(store.clone(), Some(embedder));
+    let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
+        match skills.import_repository(directory.trim()) {
+            Ok(count) => {
+                tracing::info!(count, "loaded skills");
+                local.with_skills(Arc::new(skills))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not import skills directory");
+                local
+            }
+        }
+    } else if skills.is_empty() {
+        local
+    } else {
+        local.with_skills(Arc::new(skills))
+    };
+    build_tool_executor(Arc::new(local), store, tenant_id, space_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,7 +608,7 @@ async fn load_persisted_skills(
 
 async fn refresh_summary(
     store: &Store,
-    provider: &dyn ModelProvider,
+    provider_resolver: &dyn ModelProviderResolver,
     tenant_id: TenantId,
     space_id: SpaceId,
     session_id: lanting_types::SessionId,
@@ -509,8 +665,15 @@ async fn refresh_summary(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    let provider = match provider_resolver.resolve(tenant_id, space_id, model).await {
+        Ok(provider) => provider,
+        Err(err) => {
+            tracing::warn!(error = %err, "summary provider resolution failed");
+            return;
+        }
+    };
     let request = ChatRequest {
-        model: model.to_owned(),
+        model: lanting_provider::upstream_model_id(model).to_owned(),
         system: Some(
             "Update the rolling conversation summary. Keep durable facts, decisions and open tasks; omit chatter."
                 .to_owned(),
@@ -582,16 +745,17 @@ async fn refresh_summary(
 /// cheap and a broken upstream cannot spin the loop.
 async fn ingest_loop(
     store: Store,
-    tenant_id: TenantId,
+    tenant_ids: Vec<TenantId>,
     provider: Arc<dyn ModelProvider>,
     object_store: Option<S3Store>,
     shutdown: Arc<AtomicBool>,
 ) {
     let options = IngestOptions::default();
+    let mut next_tenant = 0usize;
 
     while !shutdown.load(Ordering::SeqCst) {
-        match claim_pending(&store, tenant_id).await {
-            Ok(Some(document)) => {
+        match claim_pending_round_robin(&store, &tenant_ids, &mut next_tenant).await {
+            Ok(Some((tenant_id, document))) => {
                 ingest_one(
                     &store,
                     tenant_id,
@@ -609,6 +773,27 @@ async fn ingest_loop(
             }
         }
     }
+}
+
+async fn claim_pending_round_robin(
+    store: &Store,
+    tenant_ids: &[TenantId],
+    next_tenant: &mut usize,
+) -> Result<Option<(TenantId, DocumentWithContent)>, lanting_store::StoreError> {
+    if tenant_ids.is_empty() {
+        return Ok(None);
+    }
+    let start = *next_tenant % tenant_ids.len();
+    for offset in 0..tenant_ids.len() {
+        let index = (start + offset) % tenant_ids.len();
+        let tenant_id = tenant_ids[index];
+        if let Some(document) = claim_pending(store, tenant_id).await? {
+            *next_tenant = (index + 1) % tenant_ids.len();
+            return Ok(Some((tenant_id, document)));
+        }
+    }
+    *next_tenant = start;
+    Ok(None)
 }
 
 /// Claims the oldest `pending` document of `tenant_id`, if any.
@@ -704,40 +889,6 @@ async fn mark_failed(
     tx.commit().await
 }
 
-/// Whether `space_id` may still start a run today.
-///
-/// M0 assumption: a tenant owns a single space, so counting the runs of
-/// `principal.space_id` counts exactly the runs [`claim_next`] hands out. Once
-/// a tenant can own several spaces the quota has to be resolved per run
-/// (run → session → space) instead; see the `TODO(M2)` on [`claim_next`].
-///
-/// A storage failure is treated as "allowed" with a warning: the gateway is
-/// the primary quota gate, and a transient database error must not stall the
-/// worker loop.
-async fn quota_allows(store: &Store, tenant_id: TenantId, space_id: SpaceId, quota: Quota) -> bool {
-    let (from, to) = Quota::today();
-    let mut tx = match store.begin_tenant(tenant_id).await {
-        Ok(tx) => tx,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not open a transaction for the quota check");
-            return true;
-        }
-    };
-
-    match usage::count_runs(&mut tx, space_id, from, to).await {
-        Ok(runs) => {
-            if let Err(err) = tx.commit().await {
-                tracing::warn!(error = %err, "could not commit the quota check");
-            }
-            !quota.exceeded(runs)
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "could not count the runs of today for the quota check");
-            true
-        }
-    }
-}
-
 async fn find_ready_computer(
     store: &Store,
     tenant_id: TenantId,
@@ -763,22 +914,47 @@ async fn find_ready_computer(
         .map(|row| row.id)
 }
 
-/// Claims the oldest queued run of `tenant_id`, if any.
-///
-/// The claim is tenant wide while [`quota_allows`] counts the runs of one
-/// space; the two only agree under the M0 assumption of one space per tenant.
-/// TODO(M2): resolve the quota per run (run → session → space) — claim per
-/// space, or look up the space of the claimed run and requeue it when that
-/// space is over quota — before a tenant can own more than one space.
+/// Claims the oldest queued run whose own space is still under the daily quota.
 async fn claim_next(
     store: &Store,
     tenant_id: TenantId,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    max_runs_per_day: i64,
 ) -> Result<Option<RunRow>, lanting_store::StoreError> {
     let mut tx = store.begin_tenant(tenant_id).await?;
-    let run = runs::claim_next(&mut tx).await?;
+    let run = runs::claim_next_with_quota(&mut tx, from, to, max_runs_per_day).await?;
     tx.commit().await?;
 
     Ok(run)
+}
+
+/// Claims from the configured tenants in round-robin order.
+///
+/// The cursor advances after every successful claim so a busy tenant cannot
+/// starve the queues of the other tenants.
+async fn claim_next_round_robin(
+    store: &Store,
+    tenant_ids: &[TenantId],
+    next_tenant: &mut usize,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    max_runs_per_day: i64,
+) -> Result<Option<(TenantId, RunRow)>, lanting_store::StoreError> {
+    if tenant_ids.is_empty() {
+        return Ok(None);
+    }
+    let start = *next_tenant % tenant_ids.len();
+    for offset in 0..tenant_ids.len() {
+        let index = (start + offset) % tenant_ids.len();
+        let tenant_id = tenant_ids[index];
+        if let Some(run) = claim_next(store, tenant_id, from, to, max_runs_per_day).await? {
+            *next_tenant = (index + 1) % tenant_ids.len();
+            return Ok(Some((tenant_id, run)));
+        }
+    }
+    *next_tenant = start;
+    Ok(None)
 }
 
 /// Executes one claimed run and logs its outcome.
@@ -836,18 +1012,174 @@ async fn open_redis(redis_url: &str) -> Option<redis::Client> {
     }
 }
 
+struct WorkerProviderResolver {
+    store: Store,
+    cipher: Option<Cipher>,
+}
+
+impl WorkerProviderResolver {
+    fn new(store: Store) -> Self {
+        let cipher = match Cipher::from_env() {
+            Ok(cipher) => Some(cipher),
+            Err(lanting_store::crypto::CryptoError::MissingKey) => {
+                tracing::info!(
+                    "LANTING_MASTER_KEY is unset; worker BYOK lookup falls back to provider environment variables"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "invalid LANTING_MASTER_KEY; worker BYOK is disabled");
+                None
+            }
+        };
+        Self { store, cipher }
+    }
+
+    async fn byok_key(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        provider: &str,
+    ) -> Result<Option<String>, String> {
+        let aliases = provider_aliases(provider)
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>();
+        let mut tx = self.store.begin_tenant(tenant_id).await.map_err(|err| {
+            format!("could not open tenant transaction for provider credential: {err}")
+        })?;
+        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases)
+            .await
+            .map_err(|err| format!("could not load provider credential: {err}"))?;
+        tx.commit()
+            .await
+            .map_err(|err| format!("could not commit provider credential lookup: {err}"))?;
+        let Some(secret) = secret else {
+            return Ok(None);
+        };
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            format!(
+                "space has a BYOK credential for {provider}, but LANTING_MASTER_KEY is unavailable"
+            )
+        })?;
+        let plaintext = cipher
+            .decrypt(&secret.ciphertext, &secret.nonce)
+            .map_err(|err| format!("could not decrypt BYOK credential: {err}"))?;
+        let key = String::from_utf8(plaintext)
+            .map_err(|_| "decrypted BYOK credential is not UTF-8".to_owned())?;
+        Ok(Some(key))
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProviderResolver for WorkerProviderResolver {
+    async fn resolve(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        model: &str,
+    ) -> Result<Arc<dyn ModelProvider>, String> {
+        let provider = select_provider(model, |key| std::env::var(key).ok())?;
+        if provider == "mock" {
+            return Ok(mock_provider());
+        }
+        if provider_api_key_env(&provider).is_empty() {
+            return Err(format!(
+                "unsupported provider {provider}; use openai, anthropic, gemini, openai-compat or mock"
+            ));
+        }
+        let api_key = match self.byok_key(tenant_id, space_id, &provider).await? {
+            Some(key) => key,
+            None => std::env::var(provider_api_key_env(&provider))
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "no API key configured for provider {provider} in space {space_id}; add a BYOK credential or set {}",
+                        provider_api_key_env(&provider)
+                    )
+                })?,
+        };
+        let base_url = provider_base_url_env(&provider)
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|value| !value.trim().is_empty());
+        lanting_provider::build_provider(&provider, api_key, base_url)
+            .map_err(|err| format!("could not build provider {provider}: {err}"))
+    }
+}
+
+fn select_provider(model: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    if model.trim() == "mock-model" {
+        return Ok("mock".to_owned());
+    }
+    match lanting_provider::provider_for_model(model) {
+        Some(provider) => Ok(provider.to_owned()),
+        None => lookup(ENV_DEFAULT_PROVIDER)
+            .map(|value| normalize_provider(&value))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "model {model:?} is not in the catalogue; set {ENV_DEFAULT_PROVIDER} to select a provider"
+                )
+            }),
+    }
+}
+
+fn provider_aliases(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "anthropic" => &["anthropic", "claude"],
+        "gemini" => &["gemini", "google"],
+        "openai-compat" => &[
+            "openai-compat",
+            "openai_compat",
+            "openai-compatible",
+            "compat",
+        ],
+        "openai" => &["openai"],
+        _ => &[],
+    }
+}
+
+fn normalize_provider(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => "anthropic".to_owned(),
+        "google" => "gemini".to_owned(),
+        "compat" | "openai_compat" | "openai-compatible" => "openai-compat".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn provider_api_key_env(provider: &str) -> &'static str {
+    match provider {
+        "openai" => ENV_OPENAI_API_KEY,
+        "anthropic" => ENV_ANTHROPIC_API_KEY,
+        "gemini" => ENV_GEMINI_API_KEY,
+        "openai-compat" => ENV_OPENAI_COMPAT_API_KEY,
+        _ => "",
+    }
+}
+
+fn provider_base_url_env(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some(ENV_OPENAI_BASE_URL),
+        "anthropic" => Some(ENV_ANTHROPIC_BASE_URL),
+        "gemini" => Some(ENV_GEMINI_BASE_URL),
+        "openai-compat" => Some(ENV_OPENAI_COMPAT_BASE_URL),
+        _ => None,
+    }
+}
+
+fn mock_provider() -> Arc<dyn ModelProvider> {
+    Arc::new(MockProvider::new(vec![ScriptedTurn::text(
+        "lanting dev worker: mock-model is selected.",
+    )]))
+}
+
 /// Builds the model provider.
 ///
-/// `LANTING_OPENAI_API_KEY` (plus an optional `LANTING_OPENAI_BASE_URL`) selects the
-/// OpenAI adapter. Without it the worker uses the offline [`MockProvider`], so
-/// the whole pipeline can be exercised on a machine with no upstream access;
-/// note that its script holds a single turn, so only the first run of such a
-/// process succeeds.
-///
-/// TODO(M2): move the provider settings into `lanting_config::Config` and pick
-/// the provider per run from the run's model. Today the provider is chosen once
-/// at startup from the environment: model selection only lives in the client
-/// (`ui.model`) and `POST /sessions/{id}/runs` does not accept a `model` yet.
+/// This startup provider serves embeddings/ingestion and acts as the
+/// `RunExecutor` fallback. Production runs are resolved per model, space and
+/// BYOK credential by [`WorkerProviderResolver`].
 fn build_provider() -> Arc<dyn ModelProvider> {
     let api_key = std::env::var(ENV_OPENAI_API_KEY)
         .ok()
@@ -865,8 +1197,70 @@ fn build_provider() -> Arc<dyn ModelProvider> {
         None => {
             tracing::info!("LANTING_OPENAI_API_KEY is not set; using the offline mock provider");
             Arc::new(MockProvider::new(vec![ScriptedTurn::text(
-                "lanting M0 dev worker: no upstream model is configured.",
+                "lanting dev worker: no upstream model is configured.",
             )]))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenant_id(value: u128) -> TenantId {
+        format!("00000000-0000-0000-0000-{value:012x}")
+            .parse()
+            .expect("valid test tenant id")
+    }
+
+    #[test]
+    fn worker_tenant_list_defaults_and_deduplicates() {
+        let default = tenant_id(1);
+        assert_eq!(worker_tenant_ids(default, None).unwrap(), vec![default]);
+
+        let first = tenant_id(2);
+        let second = tenant_id(3);
+        let raw = format!("{first}, {second}, {first}");
+        assert_eq!(
+            worker_tenant_ids(default, Some(&raw)).unwrap(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn worker_tenant_list_rejects_invalid_entries() {
+        let default = tenant_id(1);
+        assert!(worker_tenant_ids(default, Some("not-a-uuid")).is_err());
+        assert!(worker_tenant_ids(default, Some("")).is_ok());
+        assert!(worker_tenant_ids(default, Some(&format!("{default},"))).is_err());
+    }
+
+    #[test]
+    fn provider_selection_uses_the_catalogue_then_the_default() {
+        let none = |_key: &str| None;
+        assert_eq!(select_provider("mock-model", none).unwrap(), "mock");
+        assert_eq!(
+            select_provider("claude-sonnet-4-5", none).unwrap(),
+            "anthropic"
+        );
+        assert_eq!(
+            select_provider("anthropic:custom-model", none).unwrap(),
+            "anthropic"
+        );
+        assert_eq!(
+            select_provider("custom-model", |key| {
+                (key == ENV_DEFAULT_PROVIDER).then(|| "openai-compatible".to_owned())
+            })
+            .unwrap(),
+            "openai-compat"
+        );
+        assert!(select_provider("custom-model", none).is_err());
+    }
+
+    #[test]
+    fn provider_aliases_cover_credential_spellings() {
+        assert!(provider_aliases("anthropic").contains(&"claude"));
+        assert!(provider_aliases("gemini").contains(&"google"));
+        assert!(provider_aliases("openai-compat").contains(&"openai_compat"));
     }
 }

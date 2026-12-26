@@ -58,27 +58,7 @@ pub fn capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
 /// Every entry's [`ModelInfo::capabilities`] is exactly what
 /// [`capabilities_for`] returns for its `(provider, id)` pair.
 pub fn known_models() -> Vec<ModelInfo> {
-    const ENTRIES: &[(&str, &str, &str)] = &[
-        ("openai", "gpt-4o", "GPT-4o"),
-        ("openai", "gpt-4o-mini", "GPT-4o mini"),
-        ("openai", "gpt-4.1", "GPT-4.1"),
-        ("openai", "gpt-4.1-mini", "GPT-4.1 mini"),
-        ("openai", "o3", "o3"),
-        ("openai", "o4-mini", "o4-mini"),
-        ("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
-        ("anthropic", "claude-opus-4-1", "Claude Opus 4.1"),
-        ("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5"),
-        ("anthropic", "claude-3-5-haiku-latest", "Claude 3.5 Haiku"),
-        ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
-        ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
-        ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
-        ("openai-compat", "llama3.1:8b", "Llama 3.1 8B (local)"),
-        ("openai-compat", "qwen2.5:7b", "Qwen 2.5 7B (local)"),
-        ("openai-compat", "deepseek-chat", "DeepSeek Chat"),
-        ("openai-compat", "deepseek-reasoner", "DeepSeek Reasoner"),
-    ];
-
-    ENTRIES
+    KNOWN_MODELS
         .iter()
         .map(|(provider, id, display_name)| ModelInfo {
             id: (*id).to_owned(),
@@ -87,6 +67,70 @@ pub fn known_models() -> Vec<ModelInfo> {
             capabilities: capabilities_for(provider, id),
         })
         .collect()
+}
+
+const KNOWN_MODELS: &[(&str, &str, &str)] = &[
+    ("openai", "gpt-4o", "GPT-4o"),
+    ("openai", "gpt-4o-mini", "GPT-4o mini"),
+    ("openai", "gpt-4.1", "GPT-4.1"),
+    ("openai", "gpt-4.1-mini", "GPT-4.1 mini"),
+    ("openai", "o3", "o3"),
+    ("openai", "o4-mini", "o4-mini"),
+    ("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    ("anthropic", "claude-opus-4-1", "Claude Opus 4.1"),
+    ("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5"),
+    ("anthropic", "claude-3-5-haiku-latest", "Claude 3.5 Haiku"),
+    ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
+    ("openai-compat", "llama3.1:8b", "Llama 3.1 8B (local)"),
+    ("openai-compat", "qwen2.5:7b", "Qwen 2.5 7B (local)"),
+    ("openai-compat", "deepseek-chat", "DeepSeek Chat"),
+    ("openai-compat", "deepseek-reasoner", "DeepSeek Reasoner"),
+];
+
+/// Resolves the provider that serves a model identifier.
+///
+/// Accepts a plain model id, or an explicit `<provider>:<model>` selector when
+/// the prefix names a supported provider. Model tags such as
+/// `llama3.1:8b` remain intact because `llama3.1` is not a provider name.
+pub fn provider_for_model(model: &str) -> Option<&'static str> {
+    let model = model.trim();
+    if let Some((provider, _)) = split_model_selector(model) {
+        return Some(provider);
+    }
+    KNOWN_MODELS
+        .iter()
+        .find(|(_, id, _)| *id == model)
+        .map(|(provider, _, _)| *provider)
+}
+
+/// Returns the model identifier sent to the upstream adapter.
+///
+/// An explicit `<provider>:<model>` selector is stripped after its prefix is
+/// recognised. Ollama-style tags such as `llama3.1:8b` stay intact because
+/// `llama3.1` is not a provider name.
+pub fn upstream_model_id(model: &str) -> &str {
+    let model = model.trim();
+    split_model_selector(model)
+        .map(|(_, model_id)| model_id)
+        .unwrap_or(model)
+}
+
+fn split_model_selector(model: &str) -> Option<(&'static str, &str)> {
+    let (prefix, rest) = model.split_once(':')?;
+    let provider = canonical_provider(prefix)?;
+    (!rest.is_empty()).then_some((provider, rest))
+}
+
+fn canonical_provider(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("openai"),
+        "anthropic" | "claude" => Some("anthropic"),
+        "gemini" | "google" => Some("gemini"),
+        "openai-compat" | "openai-compatible" | "compat" => Some("openai-compat"),
+        _ => None,
+    }
 }
 
 /// Normalises a model id for family matching.
@@ -528,6 +572,18 @@ mod tests {
                 "no model listed for {provider}"
             );
         }
+    }
+
+    #[test]
+    fn provider_for_model_keeps_ollama_tags_and_accepts_explicit_prefixes() {
+        assert_eq!(provider_for_model("gpt-4o"), Some("openai"));
+        assert_eq!(provider_for_model("claude-sonnet-4-5"), Some("anthropic"));
+        assert_eq!(provider_for_model("gemini-2.5-pro"), Some("gemini"));
+        assert_eq!(provider_for_model("llama3.1:8b"), Some("openai-compat"));
+        assert_eq!(provider_for_model("anthropic:gpt-4o"), Some("anthropic"));
+        assert_eq!(provider_for_model("unknown-model"), None);
+        assert_eq!(upstream_model_id("anthropic:gpt-4o"), "gpt-4o");
+        assert_eq!(upstream_model_id("llama3.1:8b"), "llama3.1:8b");
     }
 
     #[test]

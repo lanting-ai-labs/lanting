@@ -82,6 +82,7 @@ impl RunStorage for BenchStorage {
             parent_run_id: None,
             model: "mock-model".to_owned(),
             status: RunStatus::Streaming,
+            provider: None,
             budget: json!({}),
             project_instructions: String::new(),
             summary: None,

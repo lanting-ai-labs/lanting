@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use lanting_provider::{ChatMessage, ModelProvider};
+use lanting_provider::{ChatMessage, ModelProvider, upstream_model_id};
 use lanting_store::{ApprovalStatus, ComputerId, Store};
 use lanting_tools::{ApprovalPolicy, NoTools, ToolContext, ToolExecutor, ToolOutput};
 use lanting_types::{
@@ -31,6 +31,7 @@ use crate::cancel::CancelCheck;
 use crate::error::AgentError;
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 use crate::publisher::EventPublisher;
+use crate::resolver::ModelProviderResolver;
 use crate::storage::{
     NewApprovalRecord, NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage,
     StoredMessage,
@@ -74,6 +75,7 @@ pub struct RunOutcome {
 /// Executes runs against a [`ModelProvider`].
 pub struct RunExecutor {
     provider: Arc<dyn ModelProvider>,
+    provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
     publisher: Arc<dyn EventPublisher>,
     cancel: Arc<dyn CancelCheck>,
     tools: Arc<dyn ToolExecutor>,
@@ -91,6 +93,7 @@ impl RunExecutor {
     ) -> Self {
         Self {
             provider,
+            provider_resolver: None,
             publisher,
             cancel,
             tools: Arc::new(NoTools),
@@ -110,6 +113,12 @@ impl RunExecutor {
     /// Installs the tool executor used by the run loop.
     pub fn with_tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Installs a per-run provider/credential resolver.
+    pub fn with_provider_resolver(mut self, resolver: Arc<dyn ModelProviderResolver>) -> Self {
+        self.provider_resolver = Some(resolver);
         self
     }
 
@@ -157,7 +166,7 @@ impl RunExecutor {
         run_id: RunId,
         tenant_id: TenantId,
     ) -> Result<RunOutcome, AgentError> {
-        let run = storage.load_run(tenant_id, run_id).await?;
+        let mut run = storage.load_run(tenant_id, run_id).await?;
         let budget = RunBudget::from_value(&run.budget);
         let started_at = Instant::now();
         let stored = storage.load_messages(tenant_id, run.session_id).await?;
@@ -190,6 +199,54 @@ impl RunExecutor {
             )
             .await?
             .len();
+
+        let provider = match &self.provider_resolver {
+            Some(resolver) => match resolver.resolve(tenant_id, run.space_id, &run.model).await {
+                Ok(provider) => provider,
+                Err(message) => {
+                    run.provider = Some("unavailable".to_owned());
+                    return self
+                        .fail(
+                            storage,
+                            tenant_id,
+                            run_id,
+                            &run,
+                            CODE_PROVIDER_ERROR,
+                            message,
+                            appended,
+                            None,
+                        )
+                        .await;
+                }
+            },
+            None => self.provider.clone(),
+        };
+        run.provider = Some(provider.name().to_owned());
+        run.model = upstream_model_id(&run.model).to_owned();
+
+        let tool_context = self
+            .tools
+            .context_for(ToolContext {
+                tenant_id,
+                space_id: run.space_id,
+                session_id: run.session_id,
+                run_id,
+                computer_id: self.computer_id,
+            })
+            .await;
+        if let Some(computer_id) = tool_context.computer_id {
+            appended += self
+                .append_and_publish(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    vec![RunEventKind::ComputerAttached {
+                        computer_id: computer_id.to_string(),
+                    }],
+                )
+                .await?
+                .len();
+        }
 
         let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
         let mut kinds: Vec<RunEventKind> = Vec::new();
@@ -235,7 +292,8 @@ impl RunExecutor {
             }
             let advertised_tools: Vec<_> = self
                 .tools
-                .specs()
+                .specs_for(&tool_context)
+                .await
                 .into_iter()
                 .filter(|tool| run_tool_allowed(&run, &tool.name))
                 .collect();
@@ -247,7 +305,7 @@ impl RunExecutor {
                 tools: advertised_tools.clone(),
             });
 
-            let mut stream = match self.provider.stream_chat(request).await {
+            let mut stream = match provider.stream_chat(request).await {
                 Ok(stream) => stream,
                 Err(err) => {
                     return self
@@ -457,7 +515,7 @@ impl RunExecutor {
                 let policy = if denied_reason.is_some() {
                     ApprovalPolicy::Deny
                 } else {
-                    self.tools.approval(&name)
+                    self.tools.approval_for(&tool_context, &name).await
                 };
                 if policy == ApprovalPolicy::Ask {
                     storage
@@ -537,14 +595,7 @@ impl RunExecutor {
                     .unwrap_or_default()
                     .to_owned();
                 let mut output = if denial.is_none() {
-                    let context = ToolContext {
-                        tenant_id,
-                        space_id: run.space_id,
-                        session_id: run.session_id,
-                        run_id,
-                        computer_id: self.computer_id,
-                    };
-                    match self.tools.execute(&context, &name, args).await {
+                    match self.tools.execute(&tool_context, &name, args).await {
                         Ok(output) => output,
                         Err(err) => ToolOutput {
                             content: err.to_string(),
@@ -703,7 +754,10 @@ impl RunExecutor {
                 NewUsageRecord {
                     session_id: run.session_id,
                     run_id,
-                    provider: self.provider.name().to_owned(),
+                    provider: run
+                        .provider
+                        .clone()
+                        .unwrap_or_else(|| self.provider.name().to_owned()),
                     model: run.model.clone(),
                     input_tokens,
                     output_tokens,
@@ -1157,11 +1211,26 @@ mod tests {
     /// reasoning, text, tool calls and usage in one turn.
     struct FixedProvider {
         events: Vec<StreamEvent>,
+        requests: Option<Arc<Mutex<Vec<ChatRequest>>>>,
     }
 
     impl FixedProvider {
         fn new(events: Vec<StreamEvent>) -> Self {
-            Self { events }
+            Self {
+                events,
+                requests: None,
+            }
+        }
+
+        fn capturing(events: Vec<StreamEvent>) -> (Self, Arc<Mutex<Vec<ChatRequest>>>) {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    events,
+                    requests: Some(requests.clone()),
+                },
+                requests,
+            )
         }
 
         fn deltas(count: usize) -> Self {
@@ -1190,7 +1259,10 @@ mod tests {
             ModelCapabilities::conservative()
         }
 
-        async fn stream_chat(&self, _req: ChatRequest) -> Result<EventStream, ProviderError> {
+        async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, ProviderError> {
+            if let Some(requests) = &self.requests {
+                requests.lock().unwrap().push(req);
+            }
             let events = self.events.clone();
             Ok(Box::pin(futures_util::stream::iter(
                 events.into_iter().map(Ok),
@@ -1198,7 +1270,9 @@ mod tests {
         }
 
         async fn embed(&self, _req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError> {
-            Err(ProviderError::Unsupported("not implemented".to_owned()))
+            Err(ProviderError::Unsupported(
+                "the fixed test provider has no embedding support".to_owned(),
+            ))
         }
     }
 
@@ -1227,6 +1301,7 @@ mod tests {
                     parent_run_id: None,
                     model: model.to_owned(),
                     status: RunStatus::Streaming,
+                    provider: None,
                     budget: json!({}),
                     project_instructions: String::new(),
                     summary: None,
@@ -1909,6 +1984,161 @@ mod tests {
                 is_error: false,
             })
         }
+    }
+
+    struct ResolvedProvider {
+        provider: Arc<dyn ModelProvider>,
+        seen: Mutex<Vec<(TenantId, SpaceId, String)>>,
+    }
+
+    #[async_trait]
+    impl ModelProviderResolver for ResolvedProvider {
+        async fn resolve(
+            &self,
+            tenant_id: TenantId,
+            space_id: SpaceId,
+            model: &str,
+        ) -> Result<Arc<dyn ModelProvider>, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((tenant_id, space_id, model.to_owned()));
+            Ok(self.provider.clone())
+        }
+    }
+
+    struct ContextualTools {
+        expected_space: SpaceId,
+        computer_id: ComputerId,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for ContextualTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Deny
+        }
+
+        async fn context_for(&self, mut ctx: ToolContext) -> ToolContext {
+            ctx.computer_id = Some(self.computer_id);
+            ctx
+        }
+
+        async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
+            if ctx.space_id != self.expected_space {
+                return Vec::new();
+            }
+            vec![ToolSpec {
+                name: "computer_exec".to_owned(),
+                description: "run a command".to_owned(),
+                schema: json!({"type": "object"}),
+            }]
+        }
+
+        async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
+            if ctx.space_id == self.expected_space && name == "computer_exec" {
+                ApprovalPolicy::Auto
+            } else {
+                ApprovalPolicy::Deny
+            }
+        }
+
+        async fn execute(
+            &self,
+            ctx: &ToolContext,
+            name: &str,
+            _args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            if name != "computer_exec" || ctx.space_id != self.expected_space {
+                return Err(lanting_tools::ToolError::Unknown(name.to_owned()));
+            }
+            Ok(ToolOutput {
+                content: format!("computer={}", ctx.computer_id.unwrap_or(self.computer_id)),
+                is_error: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_and_tools_are_resolved_for_the_runs_own_space() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "anthropic:claude-sonnet-4-5")
+            .with_user_message(run_id, "run");
+        let (fixed, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let provider: Arc<dyn ModelProvider> = Arc::new(fixed);
+        let resolver = Arc::new(ResolvedProvider {
+            provider,
+            seen: Mutex::new(Vec::new()),
+        });
+        let executor = RunExecutor::new(
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_provider_resolver(resolver.clone());
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(
+            resolver.seen.lock().unwrap().as_slice(),
+            &[(
+                tenant_id(),
+                storage.run.lock().unwrap().space_id,
+                "anthropic:claude-sonnet-4-5".to_owned()
+            )]
+        );
+        assert_eq!(requests.lock().unwrap()[0].model, "claude-sonnet-4-5");
+        assert!(matches!(
+            storage.event_kinds().first(),
+            Some(RunEventKind::RunStarted { model })
+                if model == "anthropic:claude-sonnet-4-5"
+        ));
+        assert_eq!(storage.usage_records()[0].provider, "fixed");
+        assert_eq!(storage.usage_records()[0].model, "claude-sonnet-4-5");
+    }
+
+    #[tokio::test]
+    async fn contextual_tools_receive_the_space_and_attached_computer() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})),
+            ScriptedTurn::text("done"),
+        ]));
+        let computer_id = ComputerId::new(Uuid::from_u128(0x55));
+        let space_id = storage.run.lock().unwrap().space_id;
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(ContextualTools {
+            expected_space: space_id,
+            computer_id,
+        }));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let events = storage.event_kinds();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ComputerAttached { computer_id: id } if id == &computer_id.to_string()
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolResult { content, .. } if content == &format!("computer={computer_id}")
+        )));
     }
 
     #[tokio::test]

@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 lanting-agent = { path = "../agent" }
 futures-util.workspace = true
 lanting-auth = { path = "../auth" }

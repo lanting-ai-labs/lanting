@@ -30,6 +30,8 @@ pub struct RunRecord {
     pub model: String,
     /// Current lifecycle state.
     pub status: RunStatus,
+    /// Provider adapter selected for this execution (runtime only).
+    pub provider: Option<String>,
     /// Hard budget limits stored as JSON.
     pub budget: Value,
     /// Instructions inherited from the session's project.
@@ -250,6 +252,7 @@ impl RunStorage for PgRunStorage {
             parent_run_id: row.parent_run_id,
             model: row.model,
             status: row.status,
+            provider: None,
             budget: row.budget,
             project_instructions,
             summary,

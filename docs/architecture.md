@@ -60,7 +60,7 @@ flowchart LR
 
 包名统一带 `lanting-` 前缀，目录名仍是 `crates/<name>`（如 `crates/types` → 包 `lanting-types`）。
 
-| crate | 类型 | 职责 | 当前状态（M2） |
+| crate | 类型 | 职责 | 当前状态 |
 |---|---|---|---|
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
@@ -68,7 +68,7 @@ flowchart LR
 | `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。配置 `LANTING_OIDC_ISSUER` + `LANTING_OIDC_AUDIENCE` 后校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 的 `tenant_id` / `space_id` / `role` 声明解析为 `Principal`。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、错误 audience 与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
-| `lanting-agent` | lib | run 执行器：多步工具循环、审批等待、取消/预算、用量落库；按置顶优先注入长期记忆，并抽取显式 `remember` / “记住”请求 | 已实现，带工具循环、审批与记忆抽取测试 |
+| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；按置顶优先注入长期记忆，并抽取显式 `remember` / “记住”请求 | 已实现，带 provider 解析、工具循环、审批与记忆抽取测试 |
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
 | `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`skill_load`、`spawn_agent`、`handoff`；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
@@ -77,9 +77,9 @@ flowchart LR
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
 | `lanting-gateway` | lib | NSH 网关：50 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、审批、MCP、记忆与 Agent 管理 | 已实现：50 条路由 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 |
 
-上表只列**已存在**的 crate。后续里程碑新增的 crate 落地时再补进来。
+上表与 `Cargo.toml` 的 workspace 成员一一对应。
 
 ### 2.1 数据表（`crates/store/migrations/`）
 
@@ -116,7 +116,10 @@ flowchart LR
 | `LANTING_MASTER_KEY` | `lanting-store::crypto` | 32 字节（64 位 hex 或 base64）；缺失 / 非法时 **BYOK 禁用**，`POST /credentials` 返回 `503 byok_disabled` |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `lanting-agent::quota`（网关与 worker 都读） | 每 space 每 UTC 日的 run 上限；未设 / `0` 为不限 |
 | `LANTING_DEFAULT_MODEL` | `lanting-server` | 新 run 的模型；缺省 `mock-model` |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（run 与摄取都用）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 用离线 `MockProvider`（其 `embed` 返回不支持，文档会落 `failed`），网关的 `/knowledge/search` 退化为纯全文检索 |
+| `LANTING_WORKER_TENANT_IDS` | `lanting-worker` | 逗号分隔的租户 UUID 白名单；一个 worker 按轮询顺序处理这些租户的 run 与文档。未设置时沿用 dev principal 的单个租户 |
+| `LANTING_DEFAULT_PROVIDER` | `lanting-worker` | 模型不在目录中时使用的 provider；已知模型按模型目录自动选择 |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（摄取/嵌入与 OpenAI 回退）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 的嵌入用离线 `MockProvider`，网关的 `/knowledge/search` 退化为纯全文检索；聊天 run 优先使用 space BYOK |
+| `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `lanting-worker` | 对应 provider 的部署级默认凭据与可选 base URL；space 没有 BYOK 时回退到这些变量 |
 | `LANTING_EMBEDDING_MODEL` | `lanting-knowledge`（worker 与网关都读） | 嵌入模型名，缺省 `text-embedding-3-small`；worker 写 `chunks` 与网关查查询向量必须用同一个模型 |
 | `LANTING_EMBEDDING_DIM` | `lanting-knowledge`（worker 与网关都读） | 查询嵌入维度，缺省 `1536`，**必须与 `0003_knowledge.sql` 里的 `vector(1536)` 一致**；不一致时启动打 `warn` 日志（见 ADR 0009 的维度耦合代价） |
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
@@ -206,9 +209,10 @@ sequenceDiagram
     C->>G: GET /runs/{run_id}/events?from_seq=0
     G-->>C: SSE 流：先重放 run_events 历史，再 tail（心跳 + 事件，id = seq）
 
-    W->>P: 领取前再查一次配额（网关之外的第二道防线，超限则不 claim）
-    W->>P: claim：FOR UPDATE SKIP LOCKED 选中 queued 并置 streaming
+    W->>P: claim：FOR UPDATE SKIP LOCKED 按候选 run 自己的 space 检查今日配额<br/>选中 eligible queued 并置 streaming
     W->>P: 写 run.started
+    W->>P: 按 run 的 space 加载 MCP/Skill 与 ready 电脑
+    W->>P: 解析模型对应 provider；优先解密该 space 最新 BYOK，否则回退部署环境变量
     W->>M: stream_chat（规范 parts，按模型能力降级）
     loop 每个增量
         M-->>W: delta chunk
@@ -219,7 +223,7 @@ sequenceDiagram
         G-->>C: SSE event（id: seq）
         C->>C: 帧节流合并后 set，渲染增量
     end
-    Note over W,P: 仍不执行工具：tool call 只落一条 tool.call 事件；<br/>工具循环 / 审批 / 远程电脑在后续里程碑
+    Note over W,P: 有 tool call 时进入持久化审批与工具循环；<br/>工具结果写 tool.result 后回灌模型，直到完成或触达预算
     W->>P: 折叠增量写入 assistant message，run 置 completed，写 run.completed
     W->>P: 写 usage_records（provider / model / input_tokens / output_tokens）
     W->>R: PUBLISH run:{run_id}
@@ -457,7 +461,8 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
-`0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`，
+`0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
+`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

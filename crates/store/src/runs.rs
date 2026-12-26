@@ -1,5 +1,6 @@
 //! Repository for `runs` and the append only event log.
 
+use chrono::{DateTime, Utc};
 use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId};
 use serde_json::Value;
 use uuid::Uuid;
@@ -134,6 +135,64 @@ pub async fn claim_next(tx: &mut TenantTx<'_>) -> Result<Option<RunRow>> {
     Ok(row)
 }
 
+/// SQL for claiming the oldest queued run whose space is still under quota.
+///
+/// The quota count is evaluated per candidate run's space in the same
+/// statement, so a tenant with multiple spaces cannot let one exhausted space
+/// block or consume another space's quota.
+pub const CLAIM_NEXT_WITH_QUOTA_SQL: &str = "
+WITH queued AS (
+    SELECT r.id,
+           r.space_id,
+           r.created_at,
+           (
+               SELECT COUNT(DISTINCT u.run_id)::bigint
+                 FROM usage_records AS u
+                WHERE u.tenant_id = r.tenant_id
+                  AND u.space_id = r.space_id
+                  AND u.created_at >= $2
+                  AND u.created_at < $3
+           ) AS used_today
+      FROM runs AS r
+     WHERE r.tenant_id = $1
+       AND r.status = 'queued'
+     ORDER BY r.created_at, r.id
+     FOR UPDATE OF r SKIP LOCKED
+),
+eligible AS (
+    SELECT id
+      FROM queued
+     WHERE $4::bigint = 0 OR used_today < $4
+     ORDER BY created_at, id
+     LIMIT 1
+)
+UPDATE runs AS r
+   SET status = 'streaming',
+       started_at = COALESCE(r.started_at, now())
+  FROM eligible
+ WHERE r.tenant_id = $1 AND r.id = eligible.id
+RETURNING r.*
+";
+
+/// Claims the oldest eligible queued run, enforcing the per-space daily quota
+/// atomically before the run leaves `queued`.
+pub async fn claim_next_with_quota(
+    tx: &mut TenantTx<'_>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    max_runs_per_day: i64,
+) -> Result<Option<RunRow>> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, RunRow>(CLAIM_NEXT_WITH_QUOTA_SQL)
+        .bind(tenant_id.into_inner())
+        .bind(from)
+        .bind(to)
+        .bind(max_runs_per_day.max(0))
+        .fetch_optional(tx.conn())
+        .await?;
+    Ok(row)
+}
+
 /// Appends an event to the log of a run and returns its sequence number.
 ///
 /// The run row is locked first, which serialises concurrent appends on the
@@ -240,4 +299,16 @@ pub async fn tree(tx: &mut TenantTx<'_>, root_run_id: RunId) -> Result<Vec<RunRo
         return Err(StoreError::not_found("run", root_run_id));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CLAIM_NEXT_WITH_QUOTA_SQL;
+
+    #[test]
+    fn quota_claim_counts_usage_for_each_candidates_own_space() {
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("u.space_id = r.space_id"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("FOR UPDATE OF r SKIP LOCKED"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("used_today < $4"));
+    }
 }

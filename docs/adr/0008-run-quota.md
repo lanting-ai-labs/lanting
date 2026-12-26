@@ -22,8 +22,9 @@ run」。没有上限时，一个泄漏的 dev token 或一个写错的客户端
 2. **时间窗口是 UTC 日**：`Quota::day_window(now)` 给出 `[当日 00:00, 次日
    00:00)`，网关与 worker 共用这一个函数，两边对「今天」的理解永远一致。
 3. **两道检查**：网关在 `POST /sessions/{id}/runs` 里、建 run 之前查，超限直接回
-   `429 quota_exceeded`（客户端立刻知道原因，不用等 SSE）；worker 在每次 claim
-   之前再查一次，超限就不领，这样挤过网关那一关的 run 也不会被执行。
+   `429 quota_exceeded`（客户端立刻知道原因，不用等 SSE）；worker 在 claim SQL
+   内按候选 run 自己的 `space_id` 统计并过滤，超限 space 的 queued run 不会被领，
+   也不会阻塞同租户其他 space 的队列。
 4. **默认不限**：未设置或 `0` 表示不限，行为与 M0 完全一致；解析不了的字符串打
    一条 warning 后按不限处理，**不**让进程起不来。
 5. **超限时拒绝新建，不打断在跑的**：已经在 streaming 的 run 跑完，只拦新的。

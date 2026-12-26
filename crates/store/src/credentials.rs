@@ -127,6 +127,39 @@ pub async fn get_ciphertext(tx: &mut TenantTx<'_>, id: Uuid) -> Result<Credentia
     })
 }
 
+/// Loads the newest live credential for one provider in a space.
+///
+/// The worker uses this to resolve BYOK credentials per run without exposing
+/// ciphertext through the gateway.
+pub async fn find_live_by_providers(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    providers: &[String],
+) -> Result<Option<CredentialSecret>> {
+    let tenant_id = tx.tenant_id();
+    let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT provider, ciphertext, nonce
+           FROM provider_credentials
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND provider = ANY($3)
+            AND revoked_at IS NULL
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(providers)
+    .fetch_optional(tx.conn())
+    .await?;
+
+    Ok(row.map(|(provider, ciphertext, nonce)| CredentialSecret {
+        provider,
+        ciphertext,
+        nonce,
+    }))
+}
+
 /// Revokes a credential by stamping `revoked_at`, keeping the row for audit.
 ///
 /// Revoking twice is a no-op: the original `revoked_at` is kept. A credential

@@ -88,6 +88,28 @@ pub trait ToolExecutor: Send + Sync {
     /// Approval policy for `name`.
     fn approval(&self, name: &str) -> ApprovalPolicy;
 
+    /// Enriches the run context before tool selection.
+    ///
+    /// Stateless executors use the default implementation. Space-scoped
+    /// executors can attach the remote computer selected for this run.
+    async fn context_for(&self, ctx: ToolContext) -> ToolContext {
+        ctx
+    }
+
+    /// Tool specifications for one run context.
+    ///
+    /// The default preserves the original process-wide behaviour. Dynamic
+    /// executors override this to expose only the tools configured for
+    /// `ctx.space_id`.
+    async fn specs_for(&self, _ctx: &ToolContext) -> Vec<ToolSpec> {
+        self.specs()
+    }
+
+    /// Approval policy for `name` in one run context.
+    async fn approval_for(&self, _ctx: &ToolContext, name: &str) -> ApprovalPolicy {
+        self.approval(name)
+    }
+
     /// Executes one tool call.
     async fn execute(
         &self,

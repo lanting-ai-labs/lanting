@@ -44,11 +44,9 @@ use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsT
 
 /// The model runs are created against when the caller does not choose one.
 ///
-/// Every run is created against this single default: the model picker in the
-/// client only remembers its choice locally (`ui.model`), and `POST
-/// /sessions/{id}/runs` does not accept a `model` yet. Per-session and
-/// per-project model selection on the server is deferred to M2, together with
-/// the provider settings.
+/// `POST /sessions/{id}/runs` accepts a per-run model override, and sessions
+/// inside a project inherit that project's `default_model`. The worker resolves
+/// the provider and BYOK credential from the selected model for each run.
 pub const DEFAULT_MODEL: &str = "mock-model";
 
 /// A session as the client sees it (`apps/client/src/api.ts` `Session`).
@@ -1240,7 +1238,7 @@ fn model_is_allowed(allowed: &[String], model: &str) -> bool {
     allowed.is_empty()
         || allowed
             .iter()
-            .any(|entry| entry == model || entry.rsplit(':').next() == Some(model))
+            .any(|entry| entry == model || lanting_provider::upstream_model_id(entry) == model)
 }
 
 async fn embed_text(
@@ -2300,5 +2298,23 @@ impl AppState {
     pub fn with_object_store(mut self, object_store: Option<S3Store>) -> Self {
         self.object_store = object_store;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_is_allowed;
+
+    #[test]
+    fn model_allowlist_handles_provider_prefixes_and_model_tags() {
+        let allowed = vec![
+            "openai:gpt-4o".to_owned(),
+            "openai-compat:llama3.1:8b".to_owned(),
+        ];
+        assert!(model_is_allowed(&allowed, "gpt-4o"));
+        assert!(model_is_allowed(&allowed, "llama3.1:8b"));
+        assert!(!model_is_allowed(&allowed, "8b"));
+        assert!(!model_is_allowed(&allowed, "gpt-4.1"));
+        assert!(model_is_allowed(&[], "anything"));
     }
 }

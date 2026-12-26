@@ -445,6 +445,15 @@ async fn the_m1_tables_hide_the_rows_of_another_tenant() {
         1,
         "tenant A must see its own credential"
     );
+    let secret = credentials::find_live_by_providers(
+        &mut tx,
+        a.space,
+        &["claude".to_owned(), "openai".to_owned()],
+    )
+    .await
+    .expect("find credential by provider alias")
+    .expect("credential exists");
+    assert_eq!(secret.provider, "openai");
     tx.commit().await.expect("commit tenant a");
 
     // The same rows are invisible in tenant B, both through the explicit
@@ -554,4 +563,73 @@ async fn with_check_rejects_cross_tenant_writes_to_the_m1_tables() {
     .await;
     assert_rls_violation(credential_insert, "provider_credentials");
     tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn quota_claim_skips_an_exhausted_space_and_claims_another_space() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    seed_m1_rows(&db, &seeded).await;
+
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let other_space = spaces::create(&mut tx, "other space")
+        .await
+        .expect("create second space");
+    let other_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: other_space.id,
+            project_id: None,
+            title: "second space",
+        },
+    )
+    .await
+    .expect("create second session");
+    let other_run = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: other_session.id,
+            parent_run_id: None,
+            agent_id: None,
+            model: "demo-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create second run");
+    tx.commit().await.expect("commit");
+
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin claim transaction");
+    let claimed = runs::claim_next_with_quota(&mut tx, from, to, 1)
+        .await
+        .expect("claim under quota")
+        .expect("second space is still eligible");
+    assert_eq!(claimed.id, other_run.id);
+    assert_eq!(claimed.space_id, other_space.id);
+    assert!(
+        runs::claim_next_with_quota(&mut tx, from, to, 1)
+            .await
+            .expect("second claim")
+            .is_none(),
+        "the exhausted first space must not be claimed"
+    );
+    let unlimited = runs::claim_next_with_quota(&mut tx, from, to, 0)
+        .await
+        .expect("unlimited claim")
+        .expect("unlimited mode claims the remaining run");
+    assert_eq!(unlimited.id, seeded.run);
+    tx.commit().await.expect("commit claim");
 }

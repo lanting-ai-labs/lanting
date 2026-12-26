@@ -25,6 +25,7 @@ mod executor;
 pub mod map;
 pub mod publisher;
 pub mod quota;
+pub mod resolver;
 pub mod storage;
 
 pub use cancel::{
@@ -38,6 +39,7 @@ pub use executor::{
 pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
 pub use quota::{ENV_QUOTA_MAX_RUNS_PER_DAY, Quota};
+pub use resolver::ModelProviderResolver;
 pub use storage::{
     NewAssistantMessage, NewUsageRecord, PgRunStorage, RunAgentRecord, RunRecord, RunStorage,
     StoredMessage,

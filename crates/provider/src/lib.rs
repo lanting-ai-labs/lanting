@@ -38,7 +38,9 @@ pub mod sse;
 mod transport;
 
 pub use anthropic::AnthropicProvider;
-pub use capabilities::{ModelInfo, capabilities_for, known_models};
+pub use capabilities::{
+    ModelInfo, capabilities_for, known_models, provider_for_model, upstream_model_id,
+};
 pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedTurn};
 pub use openai::OpenAiProvider;

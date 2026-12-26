@@ -7,12 +7,25 @@ worker deployments. Supply secrets out-of-band; do not commit real keys.
 helm upgrade --install lanting deploy/helm/lanting \
   --set config.databaseUrl="$LANTING_DATABASE_URL" \
   --set secrets.masterKey="$LANTING_MASTER_KEY" \
-  --set config.oidcIssuer="$LANTING_OIDC_ISSUER"
+  --set config.oidcIssuer="$LANTING_OIDC_ISSUER" \
+  --set config.workerTenantIds="tenant-a-uuid,tenant-b-uuid"
 ```
 
 Run PostgreSQL with pgvector, Redis and S3-compatible storage as managed
 services. Apply all SQL migrations in filename order with a dedicated
 `lanting_owner` migration job; application pods connect as `lanting_app`.
+
+Because the application role is subject to row level security, the worker
+cannot discover tenants by scanning global tables. Set
+`config.workerTenantIds` to the comma-separated tenant UUIDs this deployment
+serves. The worker rotates across that allowlist for both run claims and
+document ingestion. Leave it empty only for the single-tenant local dev mode.
+
+Provider credentials can be supplied per space through BYOK. Deployment-level
+fallbacks are `secrets.openaiApiKey`, `secrets.anthropicApiKey`,
+`secrets.geminiApiKey` and `secrets.openaiCompatApiKey`, with the matching
+`config.*BaseUrl` overrides. `config.defaultProvider` selects the provider for
+models outside the built-in catalogue.
 
 ## Client release and OTA
 
