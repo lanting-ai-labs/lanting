@@ -171,6 +171,42 @@ export function App() {
           collapsed: true,
         });
         break;
+      case "subrun.started": {
+        const child = String(event.subrunRunId ?? event.run_id ?? event.runId ?? localId("subrun"));
+        appendMessage({
+          id: `subrun-${child}`,
+          role: "tool",
+          text: "",
+          streaming: false,
+          title: `subrun.started · ${child}`,
+          detail: "子 run 已排队",
+          collapsed: true,
+        });
+        break;
+      }
+      case "subrun.finished": {
+        const child = String(event.subrunRunId ?? event.run_id ?? event.runId ?? localId("subrun"));
+        const status = typeof event.status === "string" ? event.status : "finished";
+        const id = `subrun-${child}`;
+        if (messages().some((message) => message.id === id)) {
+          updateMessage(id, (message) => ({
+            ...message,
+            title: `subrun.finished · ${child} · ${status}`,
+            detail: `最终状态：${status}`,
+          }));
+        } else {
+          appendMessage({
+            id,
+            role: "tool",
+            text: "",
+            streaming: false,
+            title: `subrun.finished · ${child} · ${status}`,
+            detail: `最终状态：${status}`,
+            collapsed: true,
+          });
+        }
+        break;
+      }
       default:
         break;
     }
@@ -244,7 +280,7 @@ export function App() {
         activeSessionId.set(created.id);
       }
       appendMessage({ id: localId("user"), role: "user", text, streaming: false });
-      const run = await createRun(sessionId, text);
+      const run = await createRun(sessionId, text, { model: selectedModel() });
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
       appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
@@ -296,7 +332,12 @@ export function App() {
 
   const loadModels = async (): Promise<void> => {
     try {
-      models.set(await listModels());
+      const catalogue = await listModels();
+      models.set(catalogue);
+      const selected = selectedModel();
+      if (selected && !catalogue.some((model) => `${model.provider}:${model.id}` === selected)) {
+        selectModel(null);
+      }
     } catch {
       // The model picker stays empty; the local choice still shows.
     }

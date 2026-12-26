@@ -225,6 +225,8 @@ pub struct McpToolset {
     client: Arc<dyn McpClient>,
     cache_ttl: Duration,
     cache: Mutex<Option<(Instant, Vec<McpTool>)>>,
+    allowed_tools: Vec<String>,
+    approval_policy: ApprovalPolicy,
 }
 
 impl McpToolset {
@@ -235,12 +237,32 @@ impl McpToolset {
             client,
             cache_ttl: Duration::from_secs(60),
             cache: Mutex::new(None),
+            allowed_tools: Vec::new(),
+            approval_policy: ApprovalPolicy::Ask,
         }
+    }
+
+    /// Applies the space's tool allowlist and approval policy. An empty
+    /// allowlist exposes every tool advertised by the server.
+    pub fn with_policy(mut self, allowed_tools: Vec<String>, approval: ApprovalPolicy) -> Self {
+        self.allowed_tools = allowed_tools;
+        self.approval_policy = approval;
+        self
     }
 
     /// Invalidates the manifest cache, e.g. after `notifications/tools/list_changed`.
     pub fn invalidate(&self) {
         *self.cache.lock().unwrap() = None;
+    }
+
+    /// Applies an MCP `notifications/tools/list_changed` notification.
+    pub fn handle_notification(&self, method: &str) -> bool {
+        if method == "notifications/tools/list_changed" {
+            self.invalidate();
+            true
+        } else {
+            false
+        }
     }
 
     /// Lists MCP tools with caching.
@@ -269,6 +291,10 @@ impl McpToolset {
         let prefix = format!("mcp:{}:", self.server_name);
         name.strip_prefix(&prefix)
     }
+
+    fn is_allowed(&self, tool: &str) -> bool {
+        self.allowed_tools.is_empty() || self.allowed_tools.iter().any(|item| item == tool)
+    }
 }
 
 #[async_trait]
@@ -281,6 +307,7 @@ impl ToolExecutor for McpToolset {
             .map(|(_, tools)| {
                 tools
                     .into_iter()
+                    .filter(|tool| self.is_allowed(&tool.name))
                     .map(|tool| ToolSpec {
                         name: self.namespaced(&tool.name),
                         description: tool.description,
@@ -294,11 +321,9 @@ impl ToolExecutor for McpToolset {
     }
 
     fn approval(&self, name: &str) -> ApprovalPolicy {
-        if self.local_name(name).is_some() {
-            ApprovalPolicy::Ask
-        } else {
-            ApprovalPolicy::Deny
-        }
+        self.local_name(name)
+            .filter(|local| self.is_allowed(local))
+            .map_or(ApprovalPolicy::Deny, |_| self.approval_policy)
     }
 
     async fn execute(
@@ -309,6 +334,7 @@ impl ToolExecutor for McpToolset {
     ) -> Result<ToolOutput, ToolError> {
         let local = self
             .local_name(name)
+            .filter(|local| self.is_allowed(local))
             .ok_or_else(|| ToolError::Unknown(name.to_owned()))?;
         let result = self
             .client
@@ -501,5 +527,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.content, "called search");
+    }
+
+    #[tokio::test]
+    async fn allowlist_and_notification_policy_are_enforced() {
+        let client = Arc::new(MemoryMcpClient::with_tools(vec![
+            McpTool {
+                name: "search".to_owned(),
+                description: "Search".to_owned(),
+                input_schema: json!({"type":"object"}),
+            },
+            McpTool {
+                name: "delete".to_owned(),
+                description: "Delete".to_owned(),
+                input_schema: json!({"type":"object"}),
+            },
+        ]));
+        let set = McpToolset::new("docs", client)
+            .with_policy(vec!["search".to_owned()], ApprovalPolicy::Auto);
+        set.tools().await.unwrap();
+        assert_eq!(set.specs().len(), 1);
+        assert_eq!(set.approval("mcp:docs:search"), ApprovalPolicy::Auto);
+        assert_eq!(set.approval("mcp:docs:delete"), ApprovalPolicy::Deny);
+        assert!(set.handle_notification("notifications/tools/list_changed"));
+        assert!(!set.handle_notification("notifications/resources/list_changed"));
     }
 }

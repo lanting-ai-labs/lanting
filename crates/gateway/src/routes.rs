@@ -76,7 +76,9 @@ use lanting_computer::{
 };
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
-use lanting_store::{ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId};
+use lanting_store::{
+    ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
+};
 use lanting_types::{ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
@@ -85,9 +87,10 @@ use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
-    DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput,
-    NewMemoryInput, NewProjectInput, PatView, ProjectPatch, ProjectView, RunView, SearchHitView,
-    SessionFilter, SessionPatch, SessionView, UsageView,
+    DocumentView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MemoryPatch,
+    MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
+    NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunView, SearchHitView,
+    SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -444,6 +447,9 @@ pub struct RunInput {
 pub struct CreateRunRequest {
     /// The user's input for this turn.
     pub input: RunInput,
+    /// Optional model selected from `GET /models` (`provider:id` or plain id).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// `POST /sessions/{id}/runs` — queues a run and stores its user message.
@@ -472,6 +478,7 @@ pub async fn create_run(
 
     enforce_quota(&state, principal).await?;
 
+    let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
         .backend
         .create_run(
@@ -479,10 +486,42 @@ pub async fn create_run(
             principal.space_id,
             session_id,
             &body.input.text,
+            selected_model.as_deref(),
         )
         .await?;
 
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+async fn resolve_run_model(
+    state: &AppState,
+    principal: Principal,
+    requested: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let catalogue = lanting_provider::known_models();
+    let selected = catalogue
+        .iter()
+        .find(|model| model.id == raw || format!("{}:{}", model.provider, model.id) == raw)
+        .ok_or_else(|| ApiError::bad_request("unknown_model", format!("unknown model {raw}")))?;
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    if !settings.allowed_models.is_empty()
+        && !settings.allowed_models.iter().any(|allowed| {
+            allowed == &selected.id || allowed == &format!("{}:{}", selected.provider, selected.id)
+        })
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "model_not_allowed",
+            format!("model {} is not allowed in this space", selected.id),
+        ));
+    }
+    Ok(Some(selected.id.clone()))
 }
 
 /// Refuses the run when the space already used its daily quota.
@@ -792,7 +831,20 @@ pub async fn list_models(
     // the catalogue it picks a model from.
     authorize(&state, principal, Action::ReadSession)?;
 
-    Ok(Json(lanting_provider::known_models()))
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    let models = lanting_provider::known_models()
+        .into_iter()
+        .filter(|model| {
+            settings.allowed_models.is_empty()
+                || settings.allowed_models.iter().any(|allowed| {
+                    allowed == &model.id || allowed == &format!("{}:{}", model.provider, model.id)
+                })
+        })
+        .collect();
+    Ok(Json(models))
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1579,548 @@ pub async fn delete_agent(
         .delete_agent(principal.tenant_id, agent_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /mcp-servers` — MCP registrations of the caller's space.
+pub async fn list_mcp_servers(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<McpServerView>>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .list_mcp_servers(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /mcp-servers`.
+#[derive(Debug, Deserialize)]
+pub struct CreateMcpServerRequest {
+    pub name: String,
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bearer: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default = "default_mcp_approval")]
+    pub approval_policy: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_mcp_transport() -> String {
+    "http".to_owned()
+}
+
+fn default_mcp_approval() -> String {
+    "ask".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /mcp-servers` — registers an HTTP or stdio MCP server.
+pub async fn create_mcp_server(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateMcpServerRequest>,
+) -> Result<(StatusCode, Json<McpServerView>), ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_name",
+            "MCP server name is empty",
+        ));
+    }
+    let transport = body.transport.trim().to_ascii_lowercase();
+    if !matches!(transport.as_str(), "http" | "stdio") {
+        return Err(ApiError::bad_request(
+            "invalid_transport",
+            "MCP transport must be http or stdio",
+        ));
+    }
+    let endpoint = body
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let command = body
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if transport == "http" {
+        let endpoint = endpoint.as_deref().ok_or_else(|| {
+            ApiError::bad_request("missing_endpoint", "HTTP MCP requires an endpoint")
+        })?;
+        validate_http_endpoint(endpoint)?;
+        if command.is_some() {
+            return Err(ApiError::bad_request(
+                "invalid_mcp_config",
+                "HTTP MCP must not set command",
+            ));
+        }
+    } else {
+        if endpoint.is_some() || command.is_none() {
+            return Err(ApiError::bad_request(
+                "invalid_mcp_config",
+                "stdio MCP requires command and must not set endpoint",
+            ));
+        }
+    }
+    let approval_policy = body.approval_policy.trim().to_ascii_lowercase();
+    validate_approval_policy(&approval_policy)?;
+    let args = body.args.unwrap_or_else(|| serde_json::json!([]));
+    if !args.is_array() {
+        return Err(ApiError::bad_request(
+            "invalid_mcp_args",
+            "stdio args must be a JSON array",
+        ));
+    }
+    let allowed_tools = normalize_names(body.allowed_tools);
+    let view = state
+        .backend
+        .create_mcp_server(
+            principal.tenant_id,
+            principal.space_id,
+            NewMcpServerInput {
+                name: name.to_owned(),
+                transport,
+                endpoint,
+                command,
+                args,
+                bearer: body.bearer,
+                allowed_tools,
+                approval_policy,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Request body of `PATCH /mcp-servers/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateMcpServerRequest {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<serde_json::Value>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub approval_policy: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /mcp-servers/{id}`.
+pub async fn update_mcp_server(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<McpServerId>,
+    Json(body): Json<UpdateMcpServerRequest>,
+) -> Result<Json<McpServerView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    if let Some(endpoint) = body.endpoint.as_deref() {
+        validate_http_endpoint(endpoint)?;
+    }
+    let approval_policy = match body.approval_policy {
+        Some(value) => {
+            let normalized = value.trim().to_ascii_lowercase();
+            validate_approval_policy(&normalized)?;
+            Some(normalized)
+        }
+        None => None,
+    };
+    if body.args.as_ref().is_some_and(|args| !args.is_array()) {
+        return Err(ApiError::bad_request(
+            "invalid_mcp_args",
+            "stdio args must be a JSON array",
+        ));
+    }
+    let view = state
+        .backend
+        .update_mcp_server(
+            principal.tenant_id,
+            id,
+            McpServerPatchInput {
+                endpoint: body.endpoint,
+                command: body.command,
+                args: body.args,
+                allowed_tools: body.allowed_tools.map(normalize_names),
+                approval_policy,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(view))
+}
+
+/// `DELETE /mcp-servers/{id}`.
+pub async fn delete_mcp_server(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<McpServerId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    state
+        .backend
+        .delete_mcp_server(principal.tenant_id, id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_approval_policy(value: &str) -> Result<(), ApiError> {
+    if matches!(value, "auto" | "ask" | "deny") {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_approval_policy",
+            "approval_policy must be auto, ask or deny",
+        ))
+    }
+}
+
+fn validate_http_endpoint(raw: &str) -> Result<(), ApiError> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        ApiError::bad_request("invalid_endpoint", "MCP endpoint is not a valid URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_endpoint",
+            "MCP endpoint must be an http(s) URL without embedded credentials",
+        ));
+    }
+    if let Some(host) = parsed.host_str()
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        return Err(ApiError::bad_request(
+            "invalid_endpoint",
+            "MCP endpoint must not target localhost",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_names(values: Vec<String>) -> Vec<String> {
+    let mut output = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !value.is_empty() && !output.iter().any(|existing| existing == value) {
+            output.push(value.to_owned());
+        }
+    }
+    output
+}
+
+/// `GET /skills` — imported skills of the caller's space.
+pub async fn list_skills(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<SkillView>>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .list_skills(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /skills/import`.
+#[derive(Debug, Deserialize)]
+pub struct ImportSkillsRequest {
+    #[serde(default)]
+    pub repository_url: Option<String>,
+    #[serde(default)]
+    pub markdown: Option<String>,
+}
+
+/// `POST /skills/import` — imports a Git repository or one SKILL.md payload.
+pub async fn import_skills(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ImportSkillsRequest>,
+) -> Result<(StatusCode, Json<Vec<SkillView>>), ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let inputs = if let Some(markdown) = body.markdown {
+        let skill = lanting_skills::parse_skill_md(&markdown)
+            .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
+        vec![skill_to_input(skill, None)]
+    } else if let Some(repository_url) = body.repository_url {
+        import_skill_repository(repository_url.trim()).await?
+    } else {
+        return Err(ApiError::bad_request(
+            "missing_skill_source",
+            "provide repository_url or markdown",
+        ));
+    };
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request(
+            "no_skills_found",
+            "repository contains no SKILL.md",
+        ));
+    }
+    let views = state
+        .backend
+        .import_skills(principal.tenant_id, principal.space_id, inputs)
+        .await?;
+    Ok((StatusCode::CREATED, Json(views)))
+}
+
+fn skill_to_input(skill: lanting_skills::Skill, source_url: Option<String>) -> NewSkillInput {
+    NewSkillInput {
+        name: skill.metadata.name,
+        description: skill.metadata.description,
+        version: skill.metadata.version,
+        body: skill.body,
+        scripts: skill.metadata.scripts,
+        assets: skill.metadata.assets,
+        ui_package: skill.metadata.ui_package,
+        source_url,
+    }
+}
+
+async fn import_skill_repository(url: &str) -> Result<Vec<NewSkillInput>, ApiError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| ApiError::bad_request("invalid_repository", "invalid repository URL"))?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_repository",
+            "skill repositories must use an https URL without embedded credentials",
+        ));
+    }
+    let temp = tempfile::tempdir().map_err(|err| {
+        ApiError::internal(format!("could not create temporary directory: {err}"))
+    })?;
+    let target = temp.path().join("repository");
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new("git")
+            .args(["clone", "--depth", "1", "--filter=blob:none"])
+            .arg(url)
+            .arg(&target)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "import_timeout",
+            "skill repository clone timed out",
+        )
+    })?
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "repository_unavailable",
+            format!("could not run git: {err}"),
+        )
+    })?;
+    if !status.success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "repository_unavailable",
+            "skill repository clone failed",
+        ));
+    }
+    let skills = lanting_skills::parse_repository(&target)
+        .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
+    Ok(skills
+        .into_iter()
+        .map(|skill| skill_to_input(skill, Some(url.to_owned())))
+        .collect())
+}
+
+/// `DELETE /skills/{id}`.
+pub async fn delete_skill(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<SkillId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    state.backend.delete_skill(principal.tenant_id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /space/settings` — model allowlist and other space policy.
+pub async fn get_space_settings(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<SpaceSettingsView>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .get_space_settings(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PATCH /space/settings`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateSpaceSettingsRequest {
+    pub allowed_models: Vec<String>,
+}
+
+/// `PATCH /space/settings`.
+pub async fn update_space_settings(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<UpdateSpaceSettingsRequest>,
+) -> Result<Json<SpaceSettingsView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let allowed = normalize_names(body.allowed_models);
+    for model in &allowed {
+        if !lanting_provider::known_models().iter().any(|candidate| {
+            candidate.id == *model || format!("{}:{}", candidate.provider, candidate.id) == *model
+        }) {
+            return Err(ApiError::bad_request(
+                "unknown_model",
+                format!("unknown model {model}"),
+            ));
+        }
+    }
+    let view = state
+        .backend
+        .update_space_settings(principal.tenant_id, principal.space_id, allowed)
+        .await?;
+    Ok(Json(view))
+}
+
+/// One built-in team template.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentTemplateView {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub agents: Vec<TemplateAgentView>,
+}
+
+/// One agent definition inside a team template.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TemplateAgentView {
+    pub name: &'static str,
+    pub role: &'static str,
+    pub model: &'static str,
+    pub system_prompt: &'static str,
+    pub tools: Vec<&'static str>,
+}
+
+fn agent_templates() -> Vec<AgentTemplateView> {
+    vec![AgentTemplateView {
+        id: "research-team",
+        name: "Research team",
+        description: "A lead delegates research, implementation and review to three specialists.",
+        agents: vec![
+            TemplateAgentView {
+                name: "team-lead",
+                role: "lead",
+                model: "mock-model",
+                system_prompt: "Plan the task, spawn the researcher, engineer and reviewer in order, then synthesize their results with citations.",
+                tools: vec!["spawn_agent", "handoff", "skill_load", "search_knowledge"],
+            },
+            TemplateAgentView {
+                name: "researcher",
+                role: "expert",
+                model: "mock-model",
+                system_prompt: "Gather evidence from the knowledge base and return concise findings with citations.",
+                tools: vec!["search_knowledge", "skill_load"],
+            },
+            TemplateAgentView {
+                name: "engineer",
+                role: "expert",
+                model: "mock-model",
+                system_prompt: "Implement the requested change in the attached cloud computer and report verification.",
+                tools: vec!["computer_exec", "computer_fs", "skill_load"],
+            },
+            TemplateAgentView {
+                name: "reviewer",
+                role: "expert",
+                model: "mock-model",
+                system_prompt: "Review the result for correctness, security and missing tests, then report concrete findings.",
+                tools: vec!["search_knowledge", "skill_load"],
+            },
+        ],
+    }]
+}
+
+/// `GET /agent-templates` — built-in lead + expert teams.
+pub async fn list_agent_templates(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<AgentTemplateView>>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(agent_templates()))
+}
+
+/// `POST /agent-templates/{id}/install`.
+pub async fn install_agent_template(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(template_id): Path<String>,
+) -> Result<(StatusCode, Json<Vec<AgentView>>), ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let template = agent_templates()
+        .into_iter()
+        .find(|template| template.id == template_id)
+        .ok_or_else(|| ApiError::not_found(format!("agent template {template_id}")))?;
+    let budget = serde_json::json!({
+        "max_steps": 8,
+        "max_tool_calls": 16,
+        "max_tokens": 32000,
+        "max_wall_time_secs": 300
+    });
+    let mut installed = Vec::with_capacity(template.agents.len());
+    for agent in template.agents {
+        let created = state
+            .backend
+            .create_agent(
+                principal.tenant_id,
+                principal.space_id,
+                NewAgentInput {
+                    name: agent.name.to_owned(),
+                    system_prompt: agent.system_prompt.to_owned(),
+                    model: agent.model.to_owned(),
+                    tools: agent.tools.into_iter().map(str::to_owned).collect(),
+                    skills: Vec::new(),
+                    budget: Some(budget.clone()),
+                },
+            )
+            .await?;
+        installed.push(created);
+    }
+    state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &format!("agent_template.install:{template_id}"),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(installed)))
 }
 
 /// Lowercases a MIME type and drops any parameter (`; charset=utf-8`).

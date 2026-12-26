@@ -71,6 +71,11 @@ impl SkillRegistry {
     /// Parses and registers one `SKILL.md`.
     pub fn register_markdown(&mut self, markdown: &str) -> Result<&SkillMetadata, SkillError> {
         let skill = parse_skill_md(markdown)?;
+        self.register_skill(skill)
+    }
+
+    /// Registers an already parsed skill.
+    pub fn register_skill(&mut self, skill: Skill) -> Result<&SkillMetadata, SkillError> {
         let name = skill.metadata.name.clone();
         if self.skills.contains_key(&name) {
             return Err(SkillError::Duplicate(name));
@@ -81,28 +86,10 @@ impl SkillRegistry {
 
     /// Imports every `SKILL.md` below `root`.
     pub fn import_repository(&mut self, root: impl AsRef<Path>) -> Result<usize, SkillError> {
-        let root = root.as_ref();
-        let mut files = Vec::new();
-        collect_skill_files(root, &mut files).map_err(|err| SkillError::Io(err.to_string()))?;
-        files.sort();
-        let mut imported = 0;
-        for file in files {
-            let markdown =
-                std::fs::read_to_string(&file).map_err(|err| SkillError::Io(err.to_string()))?;
-            let mut skill = parse_skill_md(&markdown)?;
-            let directory = file.parent().unwrap_or(root);
-            skill.metadata.path = directory.to_string_lossy().into_owned();
-            skill.metadata.scripts = list_files(directory.join("scripts"));
-            skill.metadata.assets = list_files(directory.join("assets"));
-            if directory.join("ui.nshpkg").is_file() {
-                skill.metadata.ui_package =
-                    Some(directory.join("ui.nshpkg").to_string_lossy().into_owned());
-            }
-            if self.skills.contains_key(&skill.metadata.name) {
-                return Err(SkillError::Duplicate(skill.metadata.name));
-            }
-            self.skills.insert(skill.metadata.name.clone(), skill);
-            imported += 1;
+        let skills = parse_repository(root)?;
+        let imported = skills.len();
+        for skill in skills {
+            self.register_skill(skill)?;
         }
         Ok(imported)
     }
@@ -140,6 +127,43 @@ impl SkillRegistry {
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty()
     }
+}
+
+/// Parses every `SKILL.md` below `root` without retaining absolute host paths.
+///
+/// This is the import primitive used by the gateway: it can persist the
+/// metadata while the temporary clone directory is discarded.
+pub fn parse_repository(root: impl AsRef<Path>) -> Result<Vec<Skill>, SkillError> {
+    let root = root.as_ref();
+    let mut files = Vec::new();
+    collect_skill_files(root, &mut files).map_err(|err| SkillError::Io(err.to_string()))?;
+    files.sort();
+    let mut skills = Vec::with_capacity(files.len());
+    for file in files {
+        let markdown =
+            std::fs::read_to_string(&file).map_err(|err| SkillError::Io(err.to_string()))?;
+        let mut skill = parse_skill_md(&markdown)?;
+        let directory = file.parent().unwrap_or(root);
+        skill.metadata.path = directory
+            .strip_prefix(root)
+            .unwrap_or(directory)
+            .to_string_lossy()
+            .into_owned();
+        skill.metadata.scripts = list_files(directory.join("scripts"));
+        skill.metadata.assets = list_files(directory.join("assets"));
+        if directory.join("ui.nshpkg").is_file() {
+            skill.metadata.ui_package = Some(
+                directory
+                    .strip_prefix(root)
+                    .unwrap_or(directory)
+                    .join("ui.nshpkg")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        skills.push(skill);
+    }
+    Ok(skills)
 }
 
 /// Parses `SKILL.md` frontmatter and body.

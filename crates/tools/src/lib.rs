@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
-use lanting_provider::ToolSpec;
+use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
+use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
 use lanting_store::{Store, agents, messages, runs};
@@ -158,6 +159,120 @@ impl ToolRegistry {
         self = self.register(Arc::new(TeamTool::new(store, true)));
         self
     }
+
+    /// Registers the hybrid-retrieval `search_knowledge` tool.
+    pub fn with_knowledge_search(
+        mut self,
+        store: Store,
+        embedder: Option<Arc<dyn ModelProvider>>,
+    ) -> Self {
+        self = self.register(Arc::new(KnowledgeSearchTool::new(store, embedder)));
+        self
+    }
+}
+
+struct KnowledgeSearchTool {
+    store: Store,
+    embedder: Option<Arc<dyn ModelProvider>>,
+}
+
+impl KnowledgeSearchTool {
+    fn new(store: Store, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
+        Self { store, embedder }
+    }
+}
+
+#[async_trait]
+impl Tool for KnowledgeSearchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "search_knowledge".to_owned(),
+            description: "Search the space knowledge base and return citations with doc_id, chunk_id and page".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "collection_id": {"type": "string"},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 50}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?;
+        let collection_id = args
+            .get("collection_id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse().ok());
+        let top_k = args
+            .get("top_k")
+            .and_then(Value::as_i64)
+            .unwrap_or(lanting_knowledge::DEFAULT_TOP_K)
+            .clamp(1, lanting_knowledge::MAX_TOP_K);
+
+        let embedding = match &self.embedder {
+            Some(provider) => provider
+                .embed(EmbedRequest {
+                    model: embedding_model(),
+                    input: vec![query.to_owned()],
+                })
+                .await
+                .ok()
+                .and_then(|mut vectors| vectors.pop())
+                .filter(|vector| vector.len() == SCHEMA_EMBEDDING_DIM),
+            None => None,
+        };
+
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let hits = hybrid_search(
+            &mut tx,
+            ctx.space_id,
+            query,
+            embedding.as_deref(),
+            collection_id,
+            top_k,
+        )
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+
+        let citations: Vec<Value> = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "doc_id": hit.document_id,
+                    "document_name": hit.document_name,
+                    "chunk_id": hit.chunk_id,
+                    "page": hit.page,
+                    "char_offset": hit.char_offset,
+                    "content": hit.content,
+                    "score": hit.score
+                })
+            })
+            .collect();
+        Ok(ToolOutput {
+            content: serde_json::to_string(&citations)
+                .map_err(|err| ToolError::Daemon(err.to_string()))?,
+            is_error: false,
+        })
+    }
 }
 
 struct TeamTool {
@@ -221,13 +336,17 @@ impl Tool for TeamTool {
         let agent = agents::find_enabled_by_name(&mut tx, ctx.space_id, agent_name)
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let parent = runs::get(&mut tx, ctx.run_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
         let run = runs::create(
             &mut tx,
             runs::NewRun {
                 session_id: ctx.session_id,
                 parent_run_id: Some(ctx.run_id),
+                agent_id: Some(agent.id),
                 model: &agent.model,
-                budget: Some(agent.budget.clone()),
+                budget: Some(inherit_budget(parent.budget, agent.budget.clone())),
             },
         )
         .await
@@ -253,6 +372,28 @@ impl Tool for TeamTool {
             is_error: false,
         })
     }
+}
+
+fn inherit_budget(parent: Value, child: Value) -> Value {
+    let mut merged = child.as_object().cloned().unwrap_or_default();
+    let Some(parent) = parent.as_object() else {
+        return Value::Object(merged);
+    };
+    for key in [
+        "max_steps",
+        "max_tokens",
+        "max_wall_time_secs",
+        "max_tool_calls",
+    ] {
+        if let Some(parent_limit) = parent.get(key).and_then(Value::as_u64) {
+            let limit = merged
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or(parent_limit, |child_limit| child_limit.min(parent_limit));
+            merged.insert(key.to_owned(), Value::from(limit));
+        }
+    }
+    Value::Object(merged)
 }
 
 struct SkillLoadTool {

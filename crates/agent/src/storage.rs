@@ -9,7 +9,8 @@
 
 use async_trait::async_trait;
 use lanting_store::{
-    ApprovalStatus, MemoryScope, MessageRow, Store, StoreError, approvals, memories, messages, runs,
+    ApprovalStatus, MemoryScope, MessageRow, Store, StoreError, agents, approvals, integrations,
+    memories, messages, projects, runs, sessions,
 };
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -23,10 +24,33 @@ pub struct RunRecord {
     pub space_id: SpaceId,
     /// Session the run belongs to.
     pub session_id: SessionId,
+    /// Parent run, when this is a spawned teammate.
+    pub parent_run_id: Option<RunId>,
     /// Model the run executes against.
     pub model: String,
     /// Current lifecycle state.
     pub status: RunStatus,
+    /// Hard budget limits stored as JSON.
+    pub budget: Value,
+    /// Instructions inherited from the session's project.
+    pub project_instructions: String,
+    /// Rolling summary of earlier turns in this session.
+    pub summary: Option<String>,
+    /// Attached agent definition, when this is a teammate run.
+    pub agent: Option<RunAgentRecord>,
+}
+
+/// Agent definition fields needed by the run loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunAgentRecord {
+    /// Agent name.
+    pub name: String,
+    /// System prompt.
+    pub system_prompt: String,
+    /// Tool allowlist.
+    pub tools: Vec<String>,
+    /// Skill allowlist.
+    pub skills: Vec<String>,
 }
 
 /// One durable approval request.
@@ -197,13 +221,38 @@ impl RunStorage for PgRunStorage {
     async fn load_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunRecord, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = runs::get(&mut tx, run_id).await?;
+        let session = sessions::get(&mut tx, row.session_id).await?;
+        let project_instructions = match session.project_id {
+            Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
+            None => String::new(),
+        };
+        let summary = integrations::get_summary(&mut tx, row.session_id)
+            .await?
+            .map(|row| row.summary);
+        let agent = match row.agent_id {
+            Some(agent_id) => {
+                let agent = agents::get(&mut tx, agent_id).await?;
+                Some(RunAgentRecord {
+                    name: agent.name,
+                    system_prompt: agent.system_prompt,
+                    tools: agent.tools,
+                    skills: agent.skills,
+                })
+            }
+            None => None,
+        };
         tx.commit().await?;
 
         Ok(RunRecord {
             space_id: row.space_id,
             session_id: row.session_id,
+            parent_run_id: row.parent_run_id,
             model: row.model,
             status: row.status,
+            budget: row.budget,
+            project_instructions,
+            summary,
+            agent,
         })
     }
 

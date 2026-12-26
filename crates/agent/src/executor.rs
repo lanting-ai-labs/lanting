@@ -154,15 +154,12 @@ impl RunExecutor {
         tenant_id: TenantId,
     ) -> Result<RunOutcome, AgentError> {
         let run = storage.load_run(tenant_id, run_id).await?;
+        let budget = RunBudget::from_value(&run.budget);
+        let started_at = Instant::now();
         let stored = storage.load_messages(tenant_id, run.session_id).await?;
         let (history, input) = split_turn(stored, run_id);
         let recalled = storage.load_memories(tenant_id, run.space_id).await?;
-        let system = (!recalled.is_empty()).then(|| {
-            format!(
-                "Long-term memories (honor unless the user changes them):\n- {}",
-                recalled.join("\n- ")
-            )
-        });
+        let system = build_system_prompt(&run, &recalled);
         let input_text = input
             .iter()
             .filter_map(|part| match part {
@@ -215,8 +212,27 @@ impl RunExecutor {
                 .await;
         }
 
-        for _step in 0..MAX_TOOL_STEPS {
-            let advertised_tools = self.tools.specs();
+        for _step in 0..budget.max_steps {
+            if budget.wall_time_exceeded(started_at) {
+                return self
+                    .fail(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        &run,
+                        CODE_BUDGET_EXCEEDED,
+                        "wall time budget exceeded".to_owned(),
+                        appended,
+                        usage,
+                    )
+                    .await;
+            }
+            let advertised_tools: Vec<_> = self
+                .tools
+                .specs()
+                .into_iter()
+                .filter(|tool| run_tool_allowed(&run, &tool.name))
+                .collect();
             let request = build_chat_request(SessionContext {
                 model: run.model.clone(),
                 system: system.clone(),
@@ -299,6 +315,27 @@ impl RunExecutor {
                                     previous.0.saturating_add(*input_tokens),
                                     previous.1.saturating_add(*output_tokens),
                                 ));
+                                if budget.tokens_exceeded(usage.unwrap_or((0, 0))) {
+                                    appended += self
+                                        .flush(storage, tenant_id, run_id, &mut batcher)
+                                        .await?
+                                        .len();
+                                    return self
+                                        .fail(
+                                            storage,
+                                            tenant_id,
+                                            run_id,
+                                            &run,
+                                            CODE_BUDGET_EXCEEDED,
+                                            format!(
+                                                "token budget of {} exceeded",
+                                                budget.max_tokens.unwrap_or_default()
+                                            ),
+                                            appended,
+                                            usage,
+                                        )
+                                        .await;
+                                }
                             }
                             if !is_tool_call {
                                 batcher.push(kind.clone());
@@ -310,6 +347,24 @@ impl RunExecutor {
                                     .flush(storage, tenant_id, run_id, &mut batcher)
                                     .await?
                                     .len();
+                            }
+                            if budget.wall_time_exceeded(started_at) {
+                                appended += self
+                                    .flush(storage, tenant_id, run_id, &mut batcher)
+                                    .await?
+                                    .len();
+                                return self
+                                    .fail(
+                                        storage,
+                                        tenant_id,
+                                        run_id,
+                                        &run,
+                                        CODE_BUDGET_EXCEEDED,
+                                        "wall time budget exceeded".to_owned(),
+                                        appended,
+                                        usage,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -362,6 +417,8 @@ impl RunExecutor {
                         .insert_memory(tenant_id, run.space_id, input_text.trim())
                         .await?;
                 }
+                self.emit_subrun_finished(storage, tenant_id, &run, run_id, RunStatus::Completed)
+                    .await;
                 return Ok(RunOutcome {
                     status: RunStatus::Completed,
                     message_id: Some(message_id),
@@ -375,7 +432,7 @@ impl RunExecutor {
             messages.push(ChatMessage::new(Role::Assistant, step_parts));
             for (call_id, name, args) in calls {
                 tool_calls += 1;
-                if tool_calls > MAX_TOOL_CALLS {
+                if tool_calls > budget.max_tool_calls {
                     return self
                         .fail(
                             storage,
@@ -383,14 +440,19 @@ impl RunExecutor {
                             run_id,
                             &run,
                             CODE_BUDGET_EXCEEDED,
-                            format!("tool call budget of {MAX_TOOL_CALLS} exceeded"),
+                            format!("tool call budget of {} exceeded", budget.max_tool_calls),
                             appended,
                             usage,
                         )
                         .await;
                 }
 
-                let policy = self.tools.approval(&name);
+                let denied_reason = tool_denial_reason(&run, &name, &args);
+                let policy = if denied_reason.is_some() {
+                    ApprovalPolicy::Deny
+                } else {
+                    self.tools.approval(&name)
+                };
                 if policy == ApprovalPolicy::Ask {
                     storage
                         .create_approval(
@@ -420,7 +482,11 @@ impl RunExecutor {
                     .len();
                 let mut denial = match policy {
                     ApprovalPolicy::Auto => None,
-                    ApprovalPolicy::Deny => Some(format!("tool {name} is denied by policy")),
+                    ApprovalPolicy::Deny => Some(
+                        denied_reason
+                            .clone()
+                            .unwrap_or_else(|| format!("tool {name} is denied by policy")),
+                    ),
                     ApprovalPolicy::Ask => {
                         storage
                             .set_status(tenant_id, run_id, RunStatus::WaitingApproval, None)
@@ -535,7 +601,7 @@ impl RunExecutor {
             run_id,
             &run,
             CODE_BUDGET_EXCEEDED,
-            format!("tool loop budget of {MAX_TOOL_STEPS} steps exceeded"),
+            format!("tool loop budget of {} steps exceeded", budget.max_steps),
             appended,
             usage,
         )
@@ -662,6 +728,8 @@ impl RunExecutor {
             .await?;
         self.record_usage(storage, tenant_id, run_id, run, usage)
             .await?;
+        self.emit_subrun_finished(storage, tenant_id, run, run_id, RunStatus::Cancelled)
+            .await;
 
         Ok(RunOutcome {
             status: RunStatus::Cancelled,
@@ -705,6 +773,8 @@ impl RunExecutor {
             .await?;
         self.record_usage(storage, tenant_id, run_id, run, usage)
             .await?;
+        self.emit_subrun_finished(storage, tenant_id, run, run_id, RunStatus::Failed)
+            .await;
 
         Ok(RunOutcome {
             status: RunStatus::Failed,
@@ -712,6 +782,145 @@ impl RunExecutor {
             events: appended,
         })
     }
+
+    async fn emit_subrun_finished(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run: &RunRecord,
+        child_id: RunId,
+        status: RunStatus,
+    ) {
+        let Some(parent_id) = run.parent_run_id else {
+            return;
+        };
+        let kinds = [RunEventKind::SubrunFinished {
+            run_id: child_id,
+            status,
+        }];
+        match storage.append_events(tenant_id, parent_id, &kinds).await {
+            Ok(seqs) => {
+                for (seq, kind) in seqs.into_iter().zip(kinds) {
+                    self.publisher
+                        .publish(
+                            parent_id,
+                            &lanting_types::RunEvent {
+                                run_id: parent_id,
+                                seq,
+                                kind,
+                                created_at: Utc::now(),
+                            },
+                        )
+                        .await;
+                }
+            }
+            Err(err) => tracing::warn!(
+                parent_run_id = %parent_id,
+                child_run_id = %child_id,
+                error = %err,
+                "could not append subrun.finished to the parent run"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RunBudget {
+    max_steps: usize,
+    max_tool_calls: usize,
+    max_tokens: Option<u64>,
+    max_wall_time: Option<Duration>,
+}
+
+impl RunBudget {
+    fn from_value(value: &serde_json::Value) -> Self {
+        let integer = |key: &str| value.get(key).and_then(serde_json::Value::as_u64);
+        Self {
+            max_steps: integer("max_steps")
+                .map(|value| value as usize)
+                .unwrap_or(MAX_TOOL_STEPS),
+            max_tool_calls: integer("max_tool_calls")
+                .map(|value| value as usize)
+                .unwrap_or(MAX_TOOL_CALLS),
+            max_tokens: integer("max_tokens"),
+            max_wall_time: integer("max_wall_time_secs").map(Duration::from_secs),
+        }
+    }
+
+    fn tokens_exceeded(self, usage: (u32, u32)) -> bool {
+        self.max_tokens
+            .is_some_and(|limit| u64::from(usage.0) + u64::from(usage.1) > limit)
+    }
+
+    fn wall_time_exceeded(self, started_at: Instant) -> bool {
+        self.max_wall_time
+            .is_some_and(|limit| started_at.elapsed() > limit)
+    }
+}
+
+fn build_system_prompt(run: &RunRecord, memories: &[String]) -> Option<String> {
+    let mut sections = Vec::new();
+    if let Some(agent) = &run.agent
+        && !agent.system_prompt.trim().is_empty()
+    {
+        sections.push(format!(
+            "Agent {} instructions:\n{}",
+            agent.name,
+            agent.system_prompt.trim()
+        ));
+    }
+    if !run.project_instructions.trim().is_empty() {
+        sections.push(format!(
+            "Project instructions:\n{}",
+            run.project_instructions.trim()
+        ));
+    }
+    if let Some(summary) = run
+        .summary
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        sections.push(format!("Rolling session summary:\n{}", summary.trim()));
+    }
+    if !memories.is_empty() {
+        sections.push(format!(
+            "Long-term memories (honor unless the user changes them):\n- {}",
+            memories.join("\n- ")
+        ));
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
+    let Some(agent) = &run.agent else {
+        return true;
+    };
+    agent.tools.iter().any(|allowed| {
+        allowed == name
+            || allowed == "mcp:*" && name.starts_with("mcp:")
+            || allowed
+                .strip_suffix('*')
+                .is_some_and(|prefix| name.starts_with(prefix))
+    })
+}
+
+fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> Option<String> {
+    if !run_tool_allowed(run, name) {
+        return Some(format!("tool {name} is not enabled for this agent"));
+    }
+    if name == "skill_load"
+        && let Some(agent) = &run.agent
+        && !agent.skills.is_empty()
+    {
+        let requested = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !agent.skills.iter().any(|skill| skill == requested) {
+            return Some(format!("skill {requested} is not enabled for this agent"));
+        }
+    }
+    None
 }
 
 fn is_memory_request(text: &str) -> bool {
@@ -900,8 +1109,13 @@ mod tests {
                 run: Mutex::new(RunRecord {
                     space_id: SpaceId::new(Uuid::from_u128(0x03)),
                     session_id,
+                    parent_run_id: None,
                     model: model.to_owned(),
                     status: RunStatus::Streaming,
+                    budget: json!({}),
+                    project_instructions: String::new(),
+                    summary: None,
+                    agent: None,
                 }),
                 messages: Mutex::new(Vec::new()),
                 statuses: Mutex::new(Vec::new()),
@@ -924,6 +1138,26 @@ mod tests {
                     text: text.to_owned(),
                 }],
                 run_id: Some(run_id),
+            });
+            self
+        }
+
+        fn with_parent_run(self, parent_run_id: RunId) -> Self {
+            self.run.lock().unwrap().parent_run_id = Some(parent_run_id);
+            self
+        }
+
+        fn with_budget(self, budget: Value) -> Self {
+            self.run.lock().unwrap().budget = budget;
+            self
+        }
+
+        fn with_agent(self, tools: Vec<String>, skills: Vec<String>) -> Self {
+            self.run.lock().unwrap().agent = Some(crate::storage::RunAgentRecord {
+                name: "specialist".to_owned(),
+                system_prompt: "Be precise".to_owned(),
+                tools,
+                skills,
             });
             self
         }
@@ -1613,5 +1847,61 @@ mod tests {
             storage.memories(),
             vec!["Remember that I prefer concise answers".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn agent_budget_and_tool_allowlist_are_hard_limits() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "pwd")
+            .with_agent(vec!["computer_exec".to_owned()], Vec::new())
+            .with_budget(json!({"max_steps": 3, "max_tool_calls": 0}));
+        let provider = Arc::new(MockProvider::new(vec![ScriptedTurn::tool_call(
+            "computer_exec",
+            json!({"command": "pwd"}),
+        )]));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(EchoTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::RunError { code, .. } if code == CODE_BUDGET_EXCEEDED
+        )));
+        let run = storage.run.lock().unwrap().clone();
+        assert!(run_tool_allowed(&run, "computer_exec"));
+        assert!(!run_tool_allowed(&run, "search_knowledge"));
+    }
+
+    #[tokio::test]
+    async fn child_completion_emits_subrun_finished() {
+        let run_id = run_id();
+        let parent = RunId::new(Uuid::from_u128(0x22));
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "hi")
+            .with_parent_run(parent);
+        let executor = RunExecutor::new(
+            Arc::new(FixedProvider::deltas(1)),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::SubrunFinished { run_id: child, status: RunStatus::Completed }
+                if *child == run_id
+        )));
     }
 }

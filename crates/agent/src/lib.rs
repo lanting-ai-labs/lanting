@@ -39,5 +39,6 @@ pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
 pub use quota::{ENV_QUOTA_MAX_RUNS_PER_DAY, Quota};
 pub use storage::{
-    NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage, StoredMessage,
+    NewAssistantMessage, NewUsageRecord, PgRunStorage, RunAgentRecord, RunRecord, RunStorage,
+    StoredMessage,
 };

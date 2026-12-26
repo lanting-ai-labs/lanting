@@ -26,8 +26,9 @@ use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
-    ComputerRow, DocumentId, DocumentStatus, EventRow, Store, StoreError, agents, approvals, audit,
-    collections, credentials, documents, events, memories, messages, projects, runs, sessions,
+    ComputerRow, DocumentId, DocumentStatus, EventRow, McpServerId, McpServerRow, SkillId,
+    SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals, audit, collections,
+    credentials, documents, events, integrations, memories, messages, projects, runs, sessions,
     usage,
 };
 use lanting_types::{
@@ -215,6 +216,86 @@ pub struct AgentView {
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A registered MCP server as the client sees it. Bearer tokens are never
+/// returned; only `has_bearer` reports whether one is stored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServerView {
+    pub id: McpServerId,
+    pub name: String,
+    pub transport: String,
+    pub endpoint: Option<String>,
+    pub command: Option<String>,
+    pub args: serde_json::Value,
+    pub has_bearer: bool,
+    pub allowed_tools: Vec<String>,
+    pub approval_policy: String,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to register an MCP server.
+#[derive(Clone, Debug)]
+pub struct NewMcpServerInput {
+    pub name: String,
+    pub transport: String,
+    pub endpoint: Option<String>,
+    pub command: Option<String>,
+    pub args: serde_json::Value,
+    pub bearer: Option<String>,
+    pub allowed_tools: Vec<String>,
+    pub approval_policy: String,
+    pub enabled: bool,
+}
+
+/// Partial update of an MCP registration.
+#[derive(Clone, Debug, Default)]
+pub struct McpServerPatchInput {
+    pub endpoint: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<serde_json::Value>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub approval_policy: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// An imported skill as the client sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillView {
+    pub id: SkillId,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub body: String,
+    pub scripts: Vec<String>,
+    pub assets: Vec<String>,
+    pub ui_package: Option<String>,
+    pub source_url: Option<String>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to import one skill.
+#[derive(Clone, Debug)]
+pub struct NewSkillInput {
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub body: String,
+    pub scripts: Vec<String>,
+    pub assets: Vec<String>,
+    pub ui_package: Option<String>,
+    pub source_url: Option<String>,
+}
+
+/// Space-level policy visible to every member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpaceSettingsView {
+    pub allowed_models: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -481,6 +562,7 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         session_id: SessionId,
         input: &str,
+        model: Option<&str>,
     ) -> Result<RunView, StoreError>;
 
     /// Loads one run, hiding runs of other tenants and spaces.
@@ -732,6 +814,69 @@ pub trait Backend: Send + Sync {
 
     /// Deletes an agent definition.
     async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError>;
+
+    /// Lists MCP servers registered in a space.
+    async fn list_mcp_servers(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<McpServerView>, StoreError>;
+
+    /// Registers an MCP server, sealing its optional bearer token.
+    async fn create_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: NewMcpServerInput,
+    ) -> Result<McpServerView, StoreError>;
+
+    /// Updates an MCP server.
+    async fn update_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+        patch: McpServerPatchInput,
+    ) -> Result<McpServerView, StoreError>;
+
+    /// Deletes an MCP server.
+    async fn delete_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<(), StoreError>;
+
+    /// Lists imported skills.
+    async fn list_skills(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<SkillView>, StoreError>;
+
+    /// Atomically imports one or more skills.
+    async fn import_skills(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        inputs: Vec<NewSkillInput>,
+    ) -> Result<Vec<SkillView>, StoreError>;
+
+    /// Deletes a skill.
+    async fn delete_skill(&self, tenant_id: TenantId, id: SkillId) -> Result<(), StoreError>;
+
+    /// Reads the space model policy.
+    async fn get_space_settings(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<SpaceSettingsView, StoreError>;
+
+    /// Replaces the space model policy.
+    async fn update_space_settings(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        allowed_models: Vec<String>,
+    ) -> Result<SpaceSettingsView, StoreError>;
 
     /// Records one authorized action in the audit trail.
     async fn record_audit(
@@ -1029,6 +1174,54 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
     }
 }
 
+fn mcp_server_view(row: McpServerRow) -> McpServerView {
+    McpServerView {
+        id: row.id,
+        name: row.name,
+        transport: row.transport,
+        endpoint: row.endpoint,
+        command: row.command,
+        args: row.args,
+        has_bearer: row.has_bearer,
+        allowed_tools: row.allowed_tools,
+        approval_policy: row.approval_policy,
+        enabled: row.enabled,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn skill_view(row: SkillRow) -> SkillView {
+    SkillView {
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        version: row.version,
+        body: row.body,
+        scripts: row.scripts,
+        assets: row.assets,
+        ui_package: row.ui_package,
+        source_url: row.source_url,
+        enabled: row.enabled,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
+    SpaceSettingsView {
+        allowed_models: row.allowed_models,
+        updated_at: row.updated_at,
+    }
+}
+
+fn model_is_allowed(allowed: &[String], model: &str) -> bool {
+    allowed.is_empty()
+        || allowed
+            .iter()
+            .any(|entry| entry == model || entry.rsplit(':').next() == Some(model))
+}
+
 #[async_trait]
 impl Backend for PgBackend {
     async fn list_sessions(
@@ -1138,6 +1331,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
         input: &str,
+        requested_model: Option<&str>,
     ) -> Result<RunView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
 
@@ -1147,13 +1341,28 @@ impl Backend for PgBackend {
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
         }
+        let project_model = match session.project_id {
+            Some(project_id) => projects::get(&mut tx, project_id).await?.default_model,
+            None => None,
+        };
+        let selected_model = requested_model
+            .map(str::to_owned)
+            .or(project_model)
+            .unwrap_or_else(|| self.model.clone());
+        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
+        if !model_is_allowed(&settings.allowed_models, &selected_model) {
+            return Err(StoreError::Conflict(format!(
+                "model {selected_model} is not allowed in this space"
+            )));
+        }
 
         let run = runs::create(
             &mut tx,
             runs::NewRun {
                 session_id,
                 parent_run_id: None,
-                model: &self.model,
+                agent_id: None,
+                model: &selected_model,
                 budget: None,
             },
         )
@@ -1684,6 +1893,164 @@ impl Backend for PgBackend {
         agents::delete(&mut tx, agent_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn list_mcp_servers(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<McpServerView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = integrations::list_mcp_servers(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(mcp_server_view).collect())
+    }
+
+    async fn create_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: NewMcpServerInput,
+    ) -> Result<McpServerView, StoreError> {
+        let sealed = match input.bearer.filter(|token| !token.trim().is_empty()) {
+            Some(token) => {
+                let cipher = self.cipher.as_ref().ok_or_else(|| {
+                    StoreError::Conflict(
+                        "LANTING_MASTER_KEY is required to store MCP bearer tokens".to_owned(),
+                    )
+                })?;
+                let (ciphertext, nonce) = cipher
+                    .encrypt(token.as_bytes())
+                    .map_err(|err| StoreError::Conflict(err.to_string()))?;
+                Some((ciphertext, nonce))
+            }
+            None => None,
+        };
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::create_mcp_server(
+            &mut tx,
+            integrations::NewMcpServer {
+                space_id,
+                name: &input.name,
+                transport: &input.transport,
+                endpoint: input.endpoint.as_deref(),
+                command: input.command.as_deref(),
+                args: input.args,
+                bearer_ciphertext: sealed.as_ref().map(|(value, _)| value.as_slice()),
+                bearer_nonce: sealed.as_ref().map(|(_, value)| value.as_slice()),
+                allowed_tools: &input.allowed_tools,
+                approval_policy: &input.approval_policy,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(mcp_server_view(row))
+    }
+
+    async fn update_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+        patch: McpServerPatchInput,
+    ) -> Result<McpServerView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::update_mcp_server(
+            &mut tx,
+            id,
+            integrations::McpServerPatch {
+                endpoint: patch.endpoint,
+                command: patch.command,
+                args: patch.args,
+                allowed_tools: patch.allowed_tools,
+                approval_policy: patch.approval_policy,
+                enabled: patch.enabled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(mcp_server_view(row))
+    }
+
+    async fn delete_mcp_server(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        integrations::delete_mcp_server(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_skills(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<SkillView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = integrations::list_skills(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(skill_view).collect())
+    }
+
+    async fn import_skills(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        inputs: Vec<NewSkillInput>,
+    ) -> Result<Vec<SkillView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut rows = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let row = integrations::create_skill(
+                &mut tx,
+                integrations::NewSkill {
+                    space_id,
+                    name: &input.name,
+                    description: &input.description,
+                    version: &input.version,
+                    body: &input.body,
+                    scripts: &input.scripts,
+                    assets: &input.assets,
+                    ui_package: input.ui_package.as_deref(),
+                    source_url: input.source_url.as_deref(),
+                },
+            )
+            .await?;
+            rows.push(skill_view(row));
+        }
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    async fn delete_skill(&self, tenant_id: TenantId, id: SkillId) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        integrations::delete_skill(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn get_space_settings(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::get_space_settings(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(space_settings_view(row))
+    }
+
+    async fn update_space_settings(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        allowed_models: Vec<String>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
+        tx.commit().await?;
+        Ok(space_settings_view(row))
     }
 
     async fn record_audit(

@@ -85,6 +85,18 @@ pub async fn find_enabled_by_name(
     row.ok_or_else(|| StoreError::not_found("agent", name))
 }
 
+/// Loads one agent by id inside the current tenant.
+pub async fn get(tx: &mut TenantTx<'_>, id: crate::models::AgentId) -> Result<AgentRow> {
+    let tenant_id = tx.tenant_id();
+    let row =
+        sqlx::query_as::<_, AgentRow>("SELECT * FROM agents WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.into_inner())
+            .bind(id.into_inner())
+            .fetch_optional(tx.conn())
+            .await?;
+    row.ok_or_else(|| StoreError::not_found("agent", id))
+}
+
 /// Deletes one agent.
 pub async fn delete(tx: &mut TenantTx<'_>, id: AgentId) -> Result<()> {
     let tenant_id = tx.tenant_id();

@@ -19,6 +19,7 @@ futures-util.workspace = true
 hex.workspace = true
 lanting-knowledge = { path = "../knowledge" }
 lanting-provider = { path = "../provider" }
+lanting-skills = { path = "../skills" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 reqwest.workspace = true
 serde.workspace = true
@@ -32,6 +33,7 @@ tracing.workspace = true
 lanting-types = { path = "../types" }
 uuid.workspace = true
 tokio-tungstenite = "0.30.0"
+tempfile.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

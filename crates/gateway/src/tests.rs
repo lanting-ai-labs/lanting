@@ -16,7 +16,7 @@ use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_store::{
     ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus,
-    EventRow, StoreError,
+    EventRow, McpServerId, SkillId, StoreError,
 };
 use lanting_types::{
     EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -114,6 +114,9 @@ struct MockBackend {
     approvals: Mutex<Vec<ApprovalView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
+    mcp_servers: Mutex<Vec<McpServerView>>,
+    skills: Mutex<Vec<SkillView>>,
+    space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
@@ -145,6 +148,12 @@ impl Default for MockBackend {
             approvals: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
+            mcp_servers: Mutex::new(Vec::new()),
+            skills: Mutex::new(Vec::new()),
+            space_settings: Mutex::new(SpaceSettingsView {
+                allowed_models: Vec::new(),
+                updated_at: timestamp(),
+            }),
             pats: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
@@ -424,6 +433,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         session_id: SessionId,
         _input: &str,
+        _model: Option<&str>,
     ) -> Result<RunView, StoreError> {
         let view = RunView {
             id: run_id(),
@@ -949,6 +959,161 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("agent", agent_id));
         }
         Ok(())
+    }
+
+    async fn list_mcp_servers(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<McpServerView>, StoreError> {
+        Ok(self.mcp_servers.lock().unwrap().clone())
+    }
+
+    async fn create_mcp_server(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        input: NewMcpServerInput,
+    ) -> Result<McpServerView, StoreError> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let view = McpServerView {
+            id: McpServerId::new(Uuid::from_u128(0x4d_0000 + servers.len() as u128 + 1)),
+            name: input.name,
+            transport: input.transport,
+            endpoint: input.endpoint,
+            command: input.command,
+            args: input.args,
+            has_bearer: input.bearer.is_some(),
+            allowed_tools: input.allowed_tools,
+            approval_policy: input.approval_policy,
+            enabled: input.enabled,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        servers.push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_mcp_server(
+        &self,
+        _tenant_id: TenantId,
+        id: McpServerId,
+        patch: McpServerPatchInput,
+    ) -> Result<McpServerView, StoreError> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .iter_mut()
+            .find(|server| server.id == id)
+            .ok_or_else(|| StoreError::not_found("mcp_server", id))?;
+        if let Some(endpoint) = patch.endpoint {
+            server.endpoint = Some(endpoint);
+        }
+        if let Some(command) = patch.command {
+            server.command = Some(command);
+        }
+        if let Some(args) = patch.args {
+            server.args = args;
+        }
+        if let Some(allowed_tools) = patch.allowed_tools {
+            server.allowed_tools = allowed_tools;
+        }
+        if let Some(approval_policy) = patch.approval_policy {
+            server.approval_policy = approval_policy;
+        }
+        if let Some(enabled) = patch.enabled {
+            server.enabled = enabled;
+        }
+        server.updated_at = timestamp();
+        Ok(server.clone())
+    }
+
+    async fn delete_mcp_server(
+        &self,
+        _tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<(), StoreError> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let before = servers.len();
+        servers.retain(|server| server.id != id);
+        if servers.len() == before {
+            return Err(StoreError::not_found("mcp_server", id));
+        }
+        Ok(())
+    }
+
+    async fn list_skills(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<SkillView>, StoreError> {
+        Ok(self.skills.lock().unwrap().clone())
+    }
+
+    async fn import_skills(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        inputs: Vec<NewSkillInput>,
+    ) -> Result<Vec<SkillView>, StoreError> {
+        let mut skills = self.skills.lock().unwrap();
+        let mut imported = Vec::new();
+        for input in inputs {
+            if skills.iter().any(|skill| skill.name == input.name) {
+                return Err(StoreError::Conflict(format!(
+                    "duplicate skill {}",
+                    input.name
+                )));
+            }
+            let view = SkillView {
+                id: SkillId::new(Uuid::from_u128(0x5c_0000 + skills.len() as u128 + 1)),
+                name: input.name,
+                description: input.description,
+                version: input.version,
+                body: input.body,
+                scripts: input.scripts,
+                assets: input.assets,
+                ui_package: input.ui_package,
+                source_url: input.source_url,
+                enabled: true,
+                created_at: timestamp(),
+                updated_at: timestamp(),
+            };
+            skills.push(view.clone());
+            imported.push(view);
+        }
+        Ok(imported)
+    }
+
+    async fn delete_skill(&self, _tenant_id: TenantId, id: SkillId) -> Result<(), StoreError> {
+        let mut skills = self.skills.lock().unwrap();
+        let before = skills.len();
+        skills.retain(|skill| skill.id != id);
+        if skills.len() == before {
+            return Err(StoreError::not_found("skill", id));
+        }
+        Ok(())
+    }
+
+    async fn get_space_settings(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        Ok(self.space_settings.lock().unwrap().clone())
+    }
+
+    async fn update_space_settings(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        allowed_models: Vec<String>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let view = SpaceSettingsView {
+            allowed_models,
+            updated_at: timestamp(),
+        };
+        *self.space_settings.lock().unwrap() = view.clone();
+        Ok(view)
     }
 
     async fn record_audit(
@@ -3313,4 +3478,144 @@ async fn computer_stream_route_authenticates_before_upgrade() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+}
+
+#[tokio::test]
+async fn mcp_registration_redacts_bearer_and_honours_admin_write() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "docs",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/tools",
+                "bearer": "placeholder-token",
+                "allowed_tools": ["search"],
+                "approval_policy": "ask"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["has_bearer"], true);
+    assert!(body.get("bearer").is_none());
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "denied",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/tools"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let member = router(Role::Member, MockBackend::default());
+    let response = member
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "forbidden",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/tools"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn skill_markdown_import_and_team_template_install_work() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/skills/import",
+            Some(TOKEN),
+            Some(json!({
+                "markdown": "---\nname: demo\ndescription: Demo skill\nversion: 1.0.0\n---\nUse it carefully."
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported = body_json(response).await;
+    assert_eq!(imported[0]["name"], "demo");
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/skills", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/agent-templates/research-team/install",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let agents = body_json(response).await;
+    assert_eq!(agents.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": ["openai:gpt-4o"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/models", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let models = body_json(response).await;
+    assert_eq!(models.as_array().unwrap().len(), 1);
+    assert_eq!(models[0]["id"], "gpt-4o");
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "model": "anthropic:claude-sonnet-4-5"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

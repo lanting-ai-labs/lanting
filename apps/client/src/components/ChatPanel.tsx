@@ -160,7 +160,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Text class="text-xs text-foreground">知识库检索</Text>
         </Button>
         <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-          用输入框内容检索；命中片段只做展示（M3 再接入 run 注入）
+          用输入框内容检索知识库
         </Text>
       </View>
 

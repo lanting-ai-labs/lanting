@@ -10,10 +10,19 @@ import type { Credential } from "../api";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
 import { AgentsPanel } from "./AgentsPanel";
+import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
+import { PolicyPanel } from "./PolicyPanel";
 
-type SettingsTab = "credentials" | "knowledge" | "computers" | "memories" | "agents";
+type SettingsTab =
+  | "credentials"
+  | "knowledge"
+  | "computers"
+  | "memories"
+  | "agents"
+  | "integrations"
+  | "policy";
 
 export interface SettingsPanelProps {
   onClose?: () => void;
@@ -106,7 +115,12 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </If>
       </View>
 
-      <View class="flex-row items-center gap-1 border-b border-border px-3 py-1.5">
+      <Scroll
+        horizontal
+        scrollbar={false}
+        style={{ flexGrow: 0 }}
+        contentStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 4 }}
+      >
         <Button
           testID="settings-tab-credentials"
           onPress={() => tab.set("credentials")}
@@ -162,7 +176,29 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">Agents</Text>
         </Button>
-      </View>
+        <Button
+          testID="settings-tab-integrations"
+          onPress={() => tab.set("integrations")}
+          class={
+            tab() === "integrations"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">工具</Text>
+        </Button>
+        <Button
+          testID="settings-tab-policy"
+          onPress={() => tab.set("policy")}
+          class={
+            tab() === "policy"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">策略</Text>
+        </Button>
+      </Scroll>
 
       <If when={tab() === "knowledge"}>
         <KnowledgePanel />
@@ -176,13 +212,19 @@ export function SettingsPanel(props: SettingsPanelProps) {
       <If when={tab() === "agents"}>
         <AgentsPanel />
       </If>
+      <If when={tab() === "integrations"}>
+        <IntegrationsPanel />
+      </If>
+      <If when={tab() === "policy"}>
+        <PolicyPanel />
+      </If>
 
       <If when={tab() === "credentials"}>
         <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
           <View class="gap-1">
             <Text class="text-sm font-medium text-foreground">模型</Text>
             <Text class="text-xs text-muted-foreground">
-              模型目录来自 GET /models。当前模型选择只保存在本机（ui.model），创建 run 时暂不发送给服务端。
+              模型目录来自 GET /models，创建 run 时随请求发送。
             </Text>
           </View>
 

@@ -16,19 +16,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use lanting_agent::{
     CancelRegistry, EventPublisher, MemoryPublisher, Quota, RedisPublisher, RunExecutor,
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
-use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset};
-use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
-use lanting_skills::SkillRegistry;
-use lanting_store::{ComputerId, ComputerState, computers};
-use lanting_store::{DocumentWithContent, RunRow, Store, documents, provisioning, runs, usage};
-use lanting_tools::{ToolExecutor, ToolRegistry};
-use lanting_types::{SpaceId, TenantId};
+use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
+use lanting_provider::{
+    ChatMessage, ChatRequest, MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn,
+    StreamEvent,
+};
+use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
+use lanting_store::crypto::Cipher;
+use lanting_store::{
+    ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, documents,
+    integrations, messages, provisioning, runs, usage,
+};
+use lanting_tools::{ApprovalPolicy, ToolExecutor, ToolRegistry};
+use lanting_types::{Role, SpaceId, TenantId};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
@@ -107,15 +114,17 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
+    let skills = load_persisted_skills(&store, tenant_id, principal.space_id).await;
     let tools = ToolRegistry::new()
         .with_computer_tools(computerd_url)
-        .with_team_tools(store.clone());
+        .with_team_tools(store.clone())
+        .with_knowledge_search(store.clone(), Some(embedder.clone()));
     let tools = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
-        let mut skills = SkillRegistry::new();
-        match skills.import_repository(directory.trim()) {
+        let mut registry = skills;
+        match registry.import_repository(directory.trim()) {
             Ok(count) => {
                 tracing::info!(count, "loaded skills");
-                tools.with_skills(Arc::new(skills))
+                tools.with_skills(Arc::new(registry))
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not import skills directory");
@@ -123,9 +132,13 @@ async fn main() -> ExitCode {
             }
         }
     } else {
-        tools
+        if skills.is_empty() {
+            tools
+        } else {
+            tools.with_skills(Arc::new(skills))
+        }
     };
-    let tools = build_tool_executor(Arc::new(tools)).await;
+    let tools = build_tool_executor(Arc::new(tools), &store, tenant_id, principal.space_id).await;
     let executor = RunExecutor::new(provider, publisher, cancel)
         .with_tools(tools)
         .with_computer_id(computer_id);
@@ -165,7 +178,7 @@ async fn main() -> ExitCode {
     let ingest = tokio::spawn(ingest_loop(
         store.clone(),
         tenant_id,
-        embedder,
+        embedder.clone(),
         S3Store::from_env(),
         shutdown.clone(),
     ));
@@ -185,7 +198,34 @@ async fn main() -> ExitCode {
         }
 
         match claim_next(&store, tenant_id).await {
-            Ok(Some(run)) => execute(&executor, &store, &run, tenant_id).await,
+            Ok(Some(run)) => {
+                let outcome = execute(&executor, &store, &run, tenant_id).await;
+                if outcome.is_some_and(|status| {
+                    matches!(
+                        status,
+                        lanting_types::RunStatus::Completed
+                            | lanting_types::RunStatus::Failed
+                            | lanting_types::RunStatus::Cancelled
+                    )
+                }) {
+                    let store = store.clone();
+                    let provider = embedder.clone();
+                    let model = run.model.clone();
+                    let space_id = run.space_id;
+                    let session_id = run.session_id;
+                    tokio::spawn(async move {
+                        refresh_summary(
+                            &store,
+                            provider.as_ref(),
+                            tenant_id,
+                            space_id,
+                            session_id,
+                            &model,
+                        )
+                        .await;
+                    });
+                }
+            }
             Ok(None) => tokio::time::sleep(IDLE_BACKOFF).await,
             Err(err) => {
                 tracing::warn!(error = %err, "could not claim a run");
@@ -211,21 +251,22 @@ struct McpServerConfig {
     bearer: Option<String>,
 }
 
-async fn build_tool_executor(local: Arc<ToolRegistry>) -> Arc<dyn ToolExecutor> {
+async fn build_tool_executor(
+    local: Arc<ToolRegistry>,
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> Arc<dyn ToolExecutor> {
     let mut executors: Vec<Arc<dyn ToolExecutor>> = vec![local];
-    let Ok(raw) = std::env::var("LANTING_MCP_SERVERS") else {
-        return executors.remove(0);
-    };
-    let servers: Vec<McpServerConfig> = match serde_json::from_str(&raw) {
+    let persisted = match load_persisted_mcp_servers(store, tenant_id, space_id).await {
         Ok(servers) => servers,
         Err(err) => {
-            tracing::warn!(error = %err, "ignoring invalid LANTING_MCP_SERVERS JSON");
-            return executors.remove(0);
+            tracing::warn!(error = %err, "could not load persisted MCP servers");
+            Vec::new()
         }
     };
-    for server in servers {
-        let client = Arc::new(HttpMcpClient::new(server.url, server.bearer));
-        let set = Arc::new(McpToolset::new(server.name, client));
+    for (name, client, allowed_tools, approval) in persisted {
+        let set = Arc::new(McpToolset::new(name, client).with_policy(allowed_tools, approval));
         match set.tools().await {
             Ok(tools) => {
                 tracing::info!(server = %set.specs().len(), count = tools.len(), "connected MCP server");
@@ -234,10 +275,269 @@ async fn build_tool_executor(local: Arc<ToolRegistry>) -> Arc<dyn ToolExecutor> 
             Err(err) => tracing::warn!(error = %err, "could not load MCP tools"),
         }
     }
+    if let Ok(raw) = std::env::var("LANTING_MCP_SERVERS") {
+        let servers: Vec<McpServerConfig> = match serde_json::from_str(&raw) {
+            Ok(servers) => servers,
+            Err(err) => {
+                tracing::warn!(error = %err, "ignoring invalid LANTING_MCP_SERVERS JSON");
+                Vec::new()
+            }
+        };
+        for server in servers {
+            let client = Arc::new(HttpMcpClient::new(server.url, server.bearer));
+            let set = Arc::new(McpToolset::new(server.name, client));
+            match set.tools().await {
+                Ok(tools) => {
+                    tracing::info!(server = %set.specs().len(), count = tools.len(), "connected MCP server");
+                    executors.push(set);
+                }
+                Err(err) => tracing::warn!(error = %err, "could not load MCP tools"),
+            }
+        }
+    }
     if executors.len() == 1 {
         executors.remove(0)
     } else {
         Arc::new(CompositeTools::new(executors))
+    }
+}
+
+async fn load_persisted_mcp_servers(
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> Result<
+    Vec<(
+        String,
+        Arc<dyn lanting_mcp::McpClient>,
+        Vec<String>,
+        ApprovalPolicy,
+    )>,
+    lanting_store::StoreError,
+> {
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    let rows = integrations::worker_mcp_servers(&mut tx, space_id).await?;
+    tx.commit().await?;
+    let cipher = Cipher::from_env().ok();
+    let mut clients = Vec::new();
+    for server in rows {
+        let bearer = match (
+            cipher.as_ref(),
+            server.bearer_ciphertext.as_deref(),
+            server.bearer_nonce.as_deref(),
+        ) {
+            (Some(cipher), Some(ciphertext), Some(nonce)) => {
+                match cipher.decrypt(ciphertext, nonce) {
+                    Ok(value) => Some(String::from_utf8_lossy(&value).into_owned()),
+                    Err(err) => {
+                        tracing::warn!(server = %server.row.name, error = %err, "could not decrypt MCP bearer token");
+                        continue;
+                    }
+                }
+            }
+            (None, Some(_), Some(_)) => {
+                tracing::warn!(server = %server.row.name, "LANTING_MASTER_KEY is missing; skipping MCP server");
+                continue;
+            }
+            _ => None,
+        };
+        let client: Arc<dyn lanting_mcp::McpClient> = if server.row.transport == "http" {
+            let Some(endpoint) = server.row.endpoint else {
+                continue;
+            };
+            Arc::new(HttpMcpClient::new(endpoint, bearer))
+        } else {
+            let Some(command) = server.row.command else {
+                continue;
+            };
+            let args: Vec<String> = server
+                .row
+                .args
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match StdioMcpClient::spawn(&command, &args) {
+                Ok(client) => Arc::new(client),
+                Err(err) => {
+                    tracing::warn!(server = %server.row.name, error = %err, "could not start stdio MCP server");
+                    continue;
+                }
+            }
+        };
+        let approval = match server.row.approval_policy.as_str() {
+            "auto" => ApprovalPolicy::Auto,
+            "deny" => ApprovalPolicy::Deny,
+            _ => ApprovalPolicy::Ask,
+        };
+        clients.push((server.row.name, client, server.row.allowed_tools, approval));
+    }
+    Ok(clients)
+}
+
+async fn load_persisted_skills(
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> SkillRegistry {
+    let mut registry = SkillRegistry::new();
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not open a transaction for skills");
+            return registry;
+        }
+    };
+    let rows = match integrations::list_skills(&mut tx, space_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load persisted skills");
+            return registry;
+        }
+    };
+    let _ = tx.commit().await;
+    for row in rows.into_iter().filter(|row| row.enabled) {
+        let skill = Skill {
+            metadata: SkillMetadata {
+                name: row.name,
+                description: row.description,
+                version: row.version,
+                path: row.source_url.unwrap_or_default(),
+                scripts: row.scripts,
+                assets: row.assets,
+                ui_package: row.ui_package,
+            },
+            body: row.body,
+        };
+        if let Err(err) = registry.register_skill(skill) {
+            tracing::warn!(error = %err, "could not register persisted skill");
+        }
+    }
+    registry
+}
+
+async fn refresh_summary(
+    store: &Store,
+    provider: &dyn ModelProvider,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+    session_id: lanting_types::SessionId,
+    model: &str,
+) {
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not open a transaction for session summary");
+            return;
+        }
+    };
+    let messages =
+        match messages::list_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load messages for session summary");
+                return;
+            }
+        };
+    let existing = match integrations::get_summary(&mut tx, session_id).await {
+        Ok(summary) => summary,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load the existing session summary");
+            return;
+        }
+    };
+    let covered = existing
+        .as_ref()
+        .map(|row| row.covered_messages.max(0) as usize)
+        .unwrap_or(0);
+    if messages.len() < 12 || messages.len().saturating_sub(covered) < 8 {
+        return;
+    }
+    let previous = existing
+        .map(|row| row.summary)
+        .unwrap_or_else(|| "none".to_owned());
+    drop(tx);
+    let transcript = messages
+        .iter()
+        .skip(covered)
+        .take(24)
+        .map(|message| {
+            let text = message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    lanting_types::Part::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{:?}: {}", message.role, text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let request = ChatRequest {
+        model: model.to_owned(),
+        system: Some(
+            "Update the rolling conversation summary. Keep durable facts, decisions and open tasks; omit chatter."
+                .to_owned(),
+        ),
+        messages: vec![ChatMessage::new(
+            Role::User,
+            vec![lanting_types::Part::Text {
+                text: format!("Existing summary:\n{previous}\n\nNew turns:\n{transcript}"),
+            }],
+        )],
+        tools: Vec::new(),
+        max_output_tokens: Some(1024),
+        temperature: None,
+    };
+    let mut stream = match provider.stream_chat(request).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::warn!(error = %err, "summary model call failed");
+            return;
+        }
+    };
+    let mut summary = String::new();
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(StreamEvent::TextDelta { text }) => summary.push_str(&text),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "summary stream failed");
+                return;
+            }
+        }
+    }
+    if summary.trim().is_empty() {
+        return;
+    }
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not open a transaction to store the session summary");
+            return;
+        }
+    };
+    if let Err(err) = integrations::upsert_summary(
+        &mut tx,
+        space_id,
+        session_id,
+        summary.trim(),
+        messages.len() as i32,
+    )
+    .await
+    {
+        tracing::warn!(error = %err, "could not store session summary");
+        return;
+    }
+    if let Err(err) = tx.commit().await {
+        tracing::warn!(error = %err, "could not commit session summary");
     }
 }
 
@@ -453,17 +753,28 @@ async fn claim_next(
 }
 
 /// Executes one claimed run and logs its outcome.
-async fn execute(executor: &RunExecutor, store: &Store, run: &RunRow, tenant_id: TenantId) {
+async fn execute(
+    executor: &RunExecutor,
+    store: &Store,
+    run: &RunRow,
+    tenant_id: TenantId,
+) -> Option<lanting_types::RunStatus> {
     tracing::info!(run_id = %run.id, model = %run.model, "executing run");
 
     match executor.process(store, run.id, tenant_id).await {
-        Ok(outcome) => tracing::info!(
-            run_id = %run.id,
-            status = ?outcome.status,
-            events = outcome.events,
-            "run finished"
-        ),
-        Err(err) => tracing::error!(run_id = %run.id, error = %err, "run execution failed"),
+        Ok(outcome) => {
+            tracing::info!(
+                run_id = %run.id,
+                status = ?outcome.status,
+                events = outcome.events,
+                "run finished"
+            );
+            Some(outcome.status)
+        }
+        Err(err) => {
+            tracing::error!(run_id = %run.id, error = %err, "run execution failed");
+            None
+        }
     }
 }
 

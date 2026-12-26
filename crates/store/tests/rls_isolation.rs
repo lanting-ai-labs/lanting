@@ -158,6 +158,7 @@ async fn seed_tenant(db: &TestDb) -> Seeded {
         runs::NewRun {
             session_id: session.id,
             parent_run_id: None,
+            agent_id: None,
             model: "demo-model",
             budget: None,
         },

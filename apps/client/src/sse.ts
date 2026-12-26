@@ -131,6 +131,7 @@ export interface RunEvent {
   code?: string;
   message?: string;
   messageId?: string;
+  subrunRunId?: string;
   [key: string]: unknown;
 }
 
@@ -166,6 +167,9 @@ export function normalizeRunEvent(raw: SseEvent): RunEvent {
   if (type === "message" && eventName) type = eventName;
 
   const event: RunEvent = { ...(kind ?? {}), ...parsed, type };
+  if (kind && typeof kind.run_id === "string") {
+    event.subrunRunId = kind.run_id;
+  }
   const fields = event as Record<string, unknown>;
   if (event.runId === undefined && typeof fields.run_id === "string") event.runId = fields.run_id;
   if (event.messageId === undefined && typeof fields.message_id === "string") {

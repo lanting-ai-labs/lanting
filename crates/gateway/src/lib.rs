@@ -26,9 +26,10 @@ pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
     AgentView, AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView,
-    CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, MemoryPatch, MemoryView,
-    NewAgentInput, NewDocumentInput, NewMemoryInput, NewProjectInput, PatView, PgBackend,
-    ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
+    CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend, ProjectPatch, ProjectView,
+    RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
     UsageView,
 };
 pub use terminal::{
@@ -161,6 +162,26 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_agents).post(routes::create_agent),
         )
         .route("/agents/{id}", delete(routes::delete_agent))
+        .route(
+            "/mcp-servers",
+            get(routes::list_mcp_servers).post(routes::create_mcp_server),
+        )
+        .route(
+            "/mcp-servers/{id}",
+            patch(routes::update_mcp_server).delete(routes::delete_mcp_server),
+        )
+        .route("/skills", get(routes::list_skills))
+        .route("/skills/import", post(routes::import_skills))
+        .route("/skills/{id}", delete(routes::delete_skill))
+        .route(
+            "/space/settings",
+            get(routes::get_space_settings).patch(routes::update_space_settings),
+        )
+        .route("/agent-templates", get(routes::list_agent_templates))
+        .route(
+            "/agent-templates/{id}/install",
+            post(routes::install_agent_template),
+        )
         .route(
             "/api-keys",
             get(routes::list_api_keys).post(routes::create_api_key),

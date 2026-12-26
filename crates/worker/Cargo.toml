@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 lanting-agent = { path = "../agent" }
+futures-util.workspace = true
 lanting-auth = { path = "../auth" }
 lanting-config = { path = "../config" }
 lanting-knowledge = { path = "../knowledge" }

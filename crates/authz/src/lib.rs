@@ -131,11 +131,15 @@ pub enum Action {
     ReadAgent,
     /// Create or delete agent definitions.
     WriteAgent,
+    /// List MCP servers, skills and space policy.
+    ReadTooling,
+    /// Manage MCP servers, skills and space policy.
+    WriteTooling,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 18] = [
+    pub const ALL: [Action; 20] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -154,6 +158,8 @@ impl Action {
         Action::WriteMemory,
         Action::ReadAgent,
         Action::WriteAgent,
+        Action::ReadTooling,
+        Action::WriteTooling,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -177,6 +183,8 @@ impl Action {
             Self::WriteMemory => "write_memory",
             Self::ReadAgent => "read_agent",
             Self::WriteAgent => "write_agent",
+            Self::ReadTooling => "read_tooling",
+            Self::WriteTooling => "write_tooling",
         }
     }
 }
@@ -208,6 +216,7 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::WriteMemory
                 | Action::ReadAgent
                 | Action::WriteAgent
+                | Action::ReadTooling
         ),
         Role::Viewer => matches!(
             action,
@@ -218,6 +227,7 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::ReadComputer
                 | Action::ReadMemory
                 | Action::ReadAgent
+                | Action::ReadTooling
         ),
     }
 }
@@ -234,22 +244,22 @@ mod tests {
     /// create_session, create_run, cancel_run, read_usage, read_credential,
     /// write_credential, read_knowledge, write_knowledge, read_computer,
     /// write_computer, read_memory, write_memory, read_agent, write_agent.
-    const EXPECTED: [[bool; 18]; 4] = [
+    const EXPECTED: [[bool; 20]; 4] = [
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true,
+            true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true,
+            true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, false, true, false, false, true, true, true, true,
-            true, true, true, true,
+            true, true, true, true, true, false,
         ],
         [
             true, false, true, false, false, false, false, true, false, false, true, false, true,
-            false, true, false, true, false,
+            false, true, false, true, false, true, false,
         ],
     ];
 
@@ -332,6 +342,8 @@ mod tests {
                 "write_memory",
                 "read_agent",
                 "write_agent",
+                "read_tooling",
+                "write_tooling",
             ]
         );
     }

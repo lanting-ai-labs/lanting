@@ -107,6 +107,14 @@ uuid_id!(
     /// Identifies one reusable agent definition.
     AgentId
 );
+uuid_id!(
+    /// Identifies one registered MCP server.
+    McpServerId
+);
+uuid_id!(
+    /// Identifies one imported skill.
+    SkillId
+);
 
 /// Scope of a memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -703,6 +711,153 @@ pg_row!(AgentRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `mcp_servers`. The bearer ciphertext is intentionally absent;
+/// only the worker's explicit secret query reads those columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpServerRow {
+    /// MCP server identifier.
+    pub id: McpServerId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the registration.
+    pub space_id: SpaceId,
+    /// Unique display name inside the space.
+    pub name: String,
+    /// `http` or `stdio`.
+    pub transport: String,
+    /// Streamable HTTP endpoint.
+    pub endpoint: Option<String>,
+    /// Stdio command.
+    pub command: Option<String>,
+    /// Stdio arguments.
+    pub args: Value,
+    /// Whether a sealed bearer token is configured.
+    pub has_bearer: bool,
+    /// Tool allowlist; empty allows every tool.
+    pub allowed_tools: Vec<String>,
+    /// `auto`, `ask` or `deny`.
+    pub approval_policy: String,
+    /// Enabled flag.
+    pub enabled: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(McpServerRow, |row| {
+    id: McpServerId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    transport: row.try_get("transport")?,
+    endpoint: row.try_get("endpoint")?,
+    command: row.try_get("command")?,
+    args: row.try_get("args")?,
+    has_bearer: row.try_get("has_bearer")?,
+    allowed_tools: row.try_get("allowed_tools")?,
+    approval_policy: row.try_get("approval_policy")?,
+    enabled: row.try_get("enabled")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `skills`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillRow {
+    /// Skill identifier.
+    pub id: SkillId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the skill.
+    pub space_id: SpaceId,
+    /// Stable skill name.
+    pub name: String,
+    /// Catalog description.
+    pub description: String,
+    /// Optional version.
+    pub version: String,
+    /// Full SKILL.md body.
+    pub body: String,
+    /// Script files relative to the skill root.
+    pub scripts: Vec<String>,
+    /// Asset files relative to the skill root.
+    pub assets: Vec<String>,
+    /// Optional signed NSH extension package reference.
+    pub ui_package: Option<String>,
+    /// Repository the skill was imported from.
+    pub source_url: Option<String>,
+    /// Enabled flag.
+    pub enabled: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(SkillRow, |row| {
+    id: SkillId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    description: row.try_get("description")?,
+    version: row.try_get("version")?,
+    body: row.try_get("body")?,
+    scripts: row.try_get("scripts")?,
+    assets: row.try_get("assets")?,
+    ui_package: row.try_get("ui_package")?,
+    source_url: row.try_get("source_url")?,
+    enabled: row.try_get("enabled")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// Space-level model allowlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceSettingsRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the settings belong to.
+    pub space_id: SpaceId,
+    /// Allowed model keys; empty means every advertised model is allowed.
+    pub allowed_models: Vec<String>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(SpaceSettingsRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    allowed_models: row.try_get("allowed_models")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// Rolling summary of a long session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummaryRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the session.
+    pub space_id: SpaceId,
+    /// Session being summarized.
+    pub session_id: SessionId,
+    /// Compact summary of earlier turns.
+    pub summary: String,
+    /// Number of messages already folded into the summary.
+    pub covered_messages: i32,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(SessionSummaryRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    summary: row.try_get("summary")?,
+    covered_messages: row.try_get("covered_messages")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `messages`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessageRow {
@@ -748,6 +903,8 @@ pub struct RunRow {
     pub session_id: SessionId,
     /// Parent run, for sub-runs.
     pub parent_run_id: Option<RunId>,
+    /// Agent definition this run executes, when spawned as a teammate.
+    pub agent_id: Option<AgentId>,
     /// Lifecycle state.
     pub status: RunStatus,
     /// Model identifier the run executes against.
@@ -772,6 +929,7 @@ pg_row!(RunRow, |row| {
     space_id: SpaceId::new(row.try_get("space_id")?),
     session_id: SessionId::new(row.try_get("session_id")?),
     parent_run_id: row.try_get::<Option<Uuid>, _>("parent_run_id")?.map(RunId::new),
+    agent_id: row.try_get::<Option<Uuid>, _>("agent_id")?.map(AgentId::new),
     status: run_status_from_db(row.try_get("status")?)?,
     model: row.try_get("model")?,
     budget: row.try_get("budget")?,

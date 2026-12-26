@@ -143,6 +143,80 @@ export interface Agent {
   updated_at?: string;
 }
 
+export interface McpServer {
+  id: string;
+  name: string;
+  transport: "http" | "stdio";
+  endpoint?: string | null;
+  command?: string | null;
+  args?: unknown;
+  has_bearer: boolean;
+  allowed_tools: string[];
+  approval_policy: "auto" | "ask" | "deny";
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateMcpServerInput {
+  name: string;
+  transport: "http" | "stdio";
+  endpoint?: string;
+  command?: string;
+  args?: string[];
+  bearer?: string;
+  allowed_tools?: string[];
+  approval_policy?: "auto" | "ask" | "deny";
+  enabled?: boolean;
+}
+
+export interface UpdateMcpServerInput {
+  endpoint?: string;
+  command?: string;
+  args?: string[];
+  allowed_tools?: string[];
+  approval_policy?: "auto" | "ask" | "deny";
+  enabled?: boolean;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  body: string;
+  scripts: string[];
+  assets: string[];
+  ui_package?: string | null;
+  source_url?: string | null;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SpaceSettings {
+  allowed_models: string[];
+  updated_at?: string;
+}
+
+export interface AgentTemplate {
+  id: string;
+  name: string;
+  description: string;
+  agents: Array<{
+    name: string;
+    role: string;
+    model: string;
+    system_prompt: string;
+    tools: string[];
+  }>;
+}
+
+export interface CreateRunOptions extends ApiOptions {
+  /** `provider:id` or plain model id; omitted uses the project/server default. */
+  model?: string | null;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -426,7 +500,7 @@ async function request<T>(
 }
 
 /** Drop keys whose value is `undefined`, keeping an explicit `null`. */
-function definedFields(input: Record<string, unknown>): Record<string, unknown> {
+function definedFields<T extends object>(input: T): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
     if (value !== undefined) out[key] = value;
@@ -637,12 +711,16 @@ export function deleteCredential(credentialId: string, options: ApiOptions = {})
 export function createRun(
   sessionId: string,
   text: string,
-  options: ApiOptions = {},
+  options: CreateRunOptions = {},
 ): Promise<Run> {
+  const body = definedFields({
+    input: { type: "text", text },
+    model: options.model ?? undefined,
+  });
   return request<Run>(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/runs`,
-    { input: { type: "text", text } },
+    body,
     options,
   );
 }
@@ -1018,6 +1096,7 @@ export function createAgent(
     model: string;
     tools?: string[];
     skills?: string[];
+    budget?: unknown;
   },
   options: ApiOptions = {},
 ): Promise<Agent> {
@@ -1030,6 +1109,102 @@ export function deleteAgent(agentId: string, options: ApiOptions = {}): Promise<
     "DELETE",
     `/agents/${encodeURIComponent(agentId)}`,
     undefined,
+    options,
+  );
+}
+
+/** List MCP registrations of the current space. */
+export function listMcpServers(options: ApiOptions = {}): Promise<McpServer[]> {
+  return request<McpServer[]>("GET", "/mcp-servers", undefined, options);
+}
+
+/** Register an HTTP or stdio MCP server. */
+export function createMcpServer(
+  input: CreateMcpServerInput,
+  options: ApiOptions = {},
+): Promise<McpServer> {
+  return request<McpServer>("POST", "/mcp-servers", definedFields(input), options);
+}
+
+/** Update tool allowlist, approval policy or enabled state. */
+export function updateMcpServer(
+  id: string,
+  patch: UpdateMcpServerInput,
+  options: ApiOptions = {},
+): Promise<McpServer> {
+  return request<McpServer>(
+    "PATCH",
+    `/mcp-servers/${encodeURIComponent(id)}`,
+    definedFields(patch),
+    options,
+  );
+}
+
+/** Delete an MCP registration. */
+export function deleteMcpServer(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/mcp-servers/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List imported skills. */
+export function listSkills(options: ApiOptions = {}): Promise<Skill[]> {
+  return request<Skill[]>("GET", "/skills", undefined, options);
+}
+
+/** Import a Git repository or one SKILL.md payload. */
+export function importSkills(
+  input: { repository_url?: string; markdown?: string },
+  options: ApiOptions = {},
+): Promise<Skill[]> {
+  return request<Skill[]>("POST", "/skills/import", definedFields(input), options);
+}
+
+/** Delete an imported skill. */
+export function deleteSkill(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/skills/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Read the current space policy. */
+export function getSpaceSettings(options: ApiOptions = {}): Promise<SpaceSettings> {
+  return request<SpaceSettings>("GET", "/space/settings", undefined, options);
+}
+
+/** Replace the space model allowlist. */
+export function updateSpaceSettings(
+  allowedModels: string[],
+  options: ApiOptions = {},
+): Promise<SpaceSettings> {
+  return request<SpaceSettings>(
+    "PATCH",
+    "/space/settings",
+    { allowed_models: allowedModels },
+    options,
+  );
+}
+
+/** List built-in lead + expert team templates. */
+export function listAgentTemplates(options: ApiOptions = {}): Promise<AgentTemplate[]> {
+  return request<AgentTemplate[]>("GET", "/agent-templates", undefined, options);
+}
+
+/** Install every agent in a team template. */
+export function installAgentTemplate(
+  templateId: string,
+  options: ApiOptions = {},
+): Promise<Agent[]> {
+  return request<Agent[]>(
+    "POST",
+    `/agent-templates/${encodeURIComponent(templateId)}/install`,
+    {},
     options,
   );
 }
