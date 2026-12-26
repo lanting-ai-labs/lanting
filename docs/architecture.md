@@ -73,7 +73,7 @@ flowchart LR
 | `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`skill_load`、`spawn_agent`、`handoff`；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
-| `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait（`DockerRuntime` 用 `bollard` 起容器：非 root、只读 rootfs、`--network none`、cgroup 限额；`MemoryRuntime` 是测试假实现，记录调用）、`ComputerStore` trait（`PgComputerStore` 每次调用走 `Store::begin_tenant`）、`ComputerManager`（`create/list/get/delete/suspend/mark_idle/reap_expired`，状态机 `provisioning → ready → idle → suspended → destroyed`，每 space 配额 `LANTING_MAX_COMPUTERS_PER_SPACE` 默认 2，删除保留卷且幂等，租约 `expires_at` 与空闲回收） | 已实现，带单测（用 `MemoryRuntime`，不依赖 Docker） |
+| `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
 | `lanting-gateway` | lib | NSH 网关：49 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑、审批、MCP、记忆与 Agent 管理 | 已实现：49 条路由 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |

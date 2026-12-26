@@ -18,8 +18,8 @@ use chrono::{DateTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::AuthState;
 use lanting_computer::{
-    ComputerError, ComputerManager, ComputerState, CreateComputer, DockerRuntime, PgComputerStore,
-    max_computers_per_space_from_env,
+    ComputerError, ComputerManager, ComputerState, CreateComputer, PgComputerStore,
+    max_computers_per_space_from_env, runtime_from_env,
 };
 use lanting_knowledge::S3Store;
 use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
@@ -833,7 +833,7 @@ impl PgBackend {
         let computers = Arc::new(
             ComputerManager::new(
                 Arc::new(PgComputerStore::new(store.clone())),
-                Arc::new(DockerRuntime::connect()),
+                runtime_from_env(),
             )
             .with_quota(max_computers_per_space_from_env()),
         );

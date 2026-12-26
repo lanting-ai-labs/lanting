@@ -59,6 +59,8 @@ flowchart LR
 │   └── worker/     # 后台 worker 可执行入口
 ├── apps/client/    # NSH 三端客户端
 ├── images/computer/ # 云电脑镜像构建文件
+├── images/computer-selkies/ # M7 桌面串流镜像边界
+├── scripts/        # 构建与发布脚本
 ├── packages/schema/ # 从 crates/types 生成的 TypeScript 契约
 ├── deploy/helm/lanting/ # API/worker 生产部署 chart
 ├── Cargo.toml      # workspace 清单与统一依赖版本
@@ -114,6 +116,10 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 # 可选：从目录导入 SKILL.md；或配置 HTTP MCP server 数组
 # export LANTING_SKILLS_DIR='./skills'
 # export LANTING_MCP_SERVERS='[{"name":"docs","url":"https://mcp.lanting.example/mcp"}]'
+# 可选：云电脑运行时（docker 默认，microvm 启用 Firecracker）
+# export LANTING_COMPUTER_RUNTIME=microvm
+# export LANTING_FIRECRACKER_KERNEL=/var/lib/lanting/vmlinux
+# export LANTING_FIRECRACKER_ROOTFS=/var/lib/lanting/rootfs.ext4
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户

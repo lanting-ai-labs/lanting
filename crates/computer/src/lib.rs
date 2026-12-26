@@ -25,6 +25,7 @@ pub mod docker;
 pub mod error;
 pub mod manager;
 pub mod memory;
+pub mod microvm;
 pub mod persistence;
 pub mod runtime;
 pub mod state;
@@ -38,6 +39,7 @@ pub use manager::{
     max_computers_per_space_from_env,
 };
 pub use memory::{MemoryRuntime, RuntimeCall};
+pub use microvm::{FirecrackerConfig, FirecrackerRuntime, runtime_from_env};
 pub use persistence::{ComputerStore, NewComputer, PgComputerStore};
 pub use runtime::{ComputerRuntime, Handle, Spec};
 pub use state::{can_transition, transition};
