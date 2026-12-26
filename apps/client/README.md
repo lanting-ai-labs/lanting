@@ -36,8 +36,9 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
 - `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
+- `src/streaming.ts`：WebCodecs 能力探测、JPEG 回退选择与同源串流 WebSocket URL。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：`App.test.tsx`（3）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`Memory.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 31 个用例。
+- 测试：`App.test.tsx`（3）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`Memory.test.tsx`（1）、`src/sse.test.ts`（6）、`src/streaming.test.ts`（1）、`src/terminal-frames.test.ts`（1），共 32 个用例。
 
 ## capabilities 白名单
 

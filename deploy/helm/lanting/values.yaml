@@ -1,0 +1,51 @@
+replicaCount:
+  server: 2
+  worker: 1
+
+image:
+  repository: ghcr.io/lanting-ai-labs/lanting
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  host: api.lanting.example
+
+config:
+  bindAddr: 0.0.0.0:8080
+  databaseUrl: postgres://lanting_app:change-me@postgres:5432/lanting
+  redisUrl: redis://redis:6379
+  s3Endpoint: ""
+  s3Region: us-east-1
+  s3Bucket: lanting
+  oidcIssuer: ""
+  oidcAudience: lanting
+  computerdUrl: ws://computerd:7777/terminal
+  computerdHttpUrl: http://computerd:7777
+  skillsDir: ""
+
+secrets:
+  devToken: change-me
+  masterKey: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+
+resources:
+  server:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  worker:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi

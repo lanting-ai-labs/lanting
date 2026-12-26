@@ -60,6 +60,7 @@ flowchart LR
 ├── apps/client/    # NSH 三端客户端
 ├── images/computer/ # 云电脑镜像构建文件
 ├── packages/schema/ # 从 crates/types 生成的 TypeScript 契约
+├── deploy/helm/lanting/ # API/worker 生产部署 chart
 ├── Cargo.toml      # workspace 清单与统一依赖版本
 ├── justfile        # 与 Makefile 等价的快捷任务入口
 ├── deny.toml       # 依赖许可证允许清单（ADR 0005 的门禁）

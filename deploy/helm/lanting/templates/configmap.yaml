@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "lanting.fullname" . }}-config
+data:
+  LANTING_BIND_ADDR: {{ .Values.config.bindAddr | quote }}
+  LANTING_REDIS_URL: {{ .Values.config.redisUrl | quote }}
+  LANTING_S3_ENDPOINT: {{ .Values.config.s3Endpoint | quote }}
+  LANTING_S3_REGION: {{ .Values.config.s3Region | quote }}
+  LANTING_S3_BUCKET: {{ .Values.config.s3Bucket | quote }}
+  LANTING_OIDC_ISSUER: {{ .Values.config.oidcIssuer | quote }}
+  LANTING_OIDC_AUDIENCE: {{ .Values.config.oidcAudience | quote }}
+  LANTING_COMPUTERD_URL: {{ .Values.config.computerdUrl | quote }}
+  LANTING_COMPUTERD_HTTP_URL: {{ .Values.config.computerdHttpUrl | quote }}
+  LANTING_SKILLS_DIR: {{ .Values.config.skillsDir | quote }}

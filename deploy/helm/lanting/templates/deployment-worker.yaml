@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "lanting.fullname" . }}-worker
+spec:
+  replicas: {{ .Values.replicaCount.worker }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "lanting.name" . }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "lanting.name" . }}
+        app.kubernetes.io/component: worker
+    spec:
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["lanting-worker"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "lanting.fullname" . }}-config
+            - secretRef:
+                name: {{ include "lanting.fullname" . }}-secret
+          resources:
+            {{- toYaml .Values.resources.worker | nindent 12 }}

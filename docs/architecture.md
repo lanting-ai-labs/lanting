@@ -458,3 +458,10 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 默认连 `lanting_app`（`LANTING_DATABASE_URL` 的默认值），**不要改成超级用户
 `lanting`**：超级用户会绕过 RLS，租户隔离会静默失效。完整步骤见 `README.md`
 的「快速开始」。
+
+### 6.1 M7 部署与串流基础
+
+`deploy/helm/lanting` 提供 API/worker Deployment、Service、ConfigMap、Secret 与可选
+Ingress，生产步骤见 `docs/deployment.md`。客户端 `src/streaming.ts` 已具备 WebCodecs
+能力探测、JPEG 回退选择和同源串流 URL。Selkies 实际镜像、microVM 运行时、审计日志
+落库、签名 OTA 与三端安装包仍需继续落地。
