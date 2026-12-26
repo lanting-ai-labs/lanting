@@ -1,0 +1,21 @@
+[package]
+name = "worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent = { path = "../agent" }
+auth = { path = "../auth" }
+config = { path = "../config" }
+provider = { path = "../provider" }
+redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
+store = { path = "../store" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+types = { path = "../types" }
+
+[lints]
+workspace = true

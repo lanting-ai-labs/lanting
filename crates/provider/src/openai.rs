@@ -1,0 +1,1171 @@
+//! OpenAI (and OpenAI compatible gateway) adapter.
+//!
+//! Wire mapping (upstream SSE chunk -> [`StreamEvent`]):
+//!
+//! | OpenAI field                                    | StreamEvent |
+//! |-------------------------------------------------|-------------|
+//! | first decoded frame                             | [`StreamEvent::Started`] (requested model) |
+//! | `choices[0].delta.content`                      | [`StreamEvent::TextDelta`] |
+//! | `choices[0].delta.reasoning_content` / `.reasoning` | [`StreamEvent::ReasoningDelta`] |
+//! | `choices[0].delta.tool_calls[i]`                | [`StreamEvent::ToolCallDelta`] (accumulated per `index`) |
+//! | accumulated tool call at finish                 | [`StreamEvent::ToolCallComplete`] |
+//! | `usage.prompt_tokens` / `usage.completion_tokens` | [`StreamEvent::Usage`] |
+//! | `choices[0].finish_reason`                      | [`StreamEvent::Finished`] |
+//! | `data: [DONE]`                                  | end of stream (pending tool calls flushed) |
+//!
+//! The transport half (`stream_chat`) and the decoding half
+//! ([`decode_openai_chunk`], [`OpenAiStreamDecoder`]) are separate so the
+//! decoding logic is testable offline from `.sse` fixtures.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream::unfold;
+use serde_json::{Map, Value, json};
+use types::{Part, Role};
+
+use crate::sse::{SseFrame, SseParser};
+use crate::{
+    ChatMessage, ChatRequest, EmbedRequest, EventStream, ModelCapabilities, ModelProvider,
+    ProviderError, StreamEvent, ToolSpec,
+};
+
+/// Longest upstream error body kept in [`ProviderError::Http`].
+const MAX_ERROR_BODY: usize = 512;
+
+/// Adapter for OpenAI and any OpenAI compatible gateway.
+pub struct OpenAiProvider {
+    api_key: String,
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for OpenAiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never render the credential, even accidentally through `{:?}`.
+        f.debug_struct("OpenAiProvider")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl OpenAiProvider {
+    /// Default endpoint, used when `base_url` is empty.
+    pub const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
+
+    /// Builds a provider for `base_url` (for example `https://api.openai.com/v1`
+    /// or any compatible gateway). An empty `base_url` falls back to
+    /// [`Self::DEFAULT_BASE_URL`].
+    pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        let base_url = normalize_base_url(&base_url.into());
+        Self {
+            api_key: api_key.into(),
+            base_url,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Replaces the HTTP client (proxy settings, timeouts, test transports).
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Base URL requests are issued against, without a trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("{}/{}", self.base_url, path.trim_start_matches('/'))
+    }
+}
+
+fn normalize_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        OpenAiProvider::DEFAULT_BASE_URL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Capability presets for well known model families.
+///
+/// Unknown models fall back to [`ModelCapabilities::conservative`] so the
+/// runtime never assumes a feature the gateway may reject.
+pub fn openai_capabilities(model: &str) -> ModelCapabilities {
+    let name = model.to_ascii_lowercase();
+
+    if name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4") {
+        return ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 200_000,
+            max_output_tokens: 100_000,
+        };
+    }
+    if name.contains("gpt-5") {
+        return ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 400_000,
+            max_output_tokens: 128_000,
+        };
+    }
+    if name.contains("gpt-4.1") {
+        return ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 1_000_000,
+            max_output_tokens: 32_768,
+        };
+    }
+    if name.contains("gpt-4o") {
+        return ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 16_384,
+        };
+    }
+    if name.contains("gpt-4-turbo") {
+        return ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 4_096,
+        };
+    }
+    if name.contains("gpt-3.5") {
+        return ModelCapabilities {
+            tools: true,
+            vision: false,
+            reasoning: false,
+            prompt_cache: false,
+            max_context_tokens: 16_385,
+            max_output_tokens: 4_096,
+        };
+    }
+
+    ModelCapabilities::conservative()
+}
+
+/// Encodes a [`ChatRequest`] into an OpenAI chat completion request body.
+///
+/// Message parts map as follows:
+///
+/// * `Part::Text` -> message `content`;
+/// * `Part::Image` -> `content` block of type `image_url`;
+/// * `Part::File` -> `content` text block carrying the name, MIME type and URL;
+/// * `Part::ToolCall` -> assistant `tool_calls[]` entry;
+/// * `Part::ToolResult` -> a separate `role: "tool"` message with `tool_call_id`;
+/// * `Part::Reasoning` -> dropped (reasoning is never replayed upstream).
+pub fn build_chat_body(req: &ChatRequest) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+
+    if let Some(system) = req.system.as_deref().filter(|s| !s.is_empty()) {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    for message in &req.messages {
+        messages.extend(encode_message(message));
+    }
+
+    let mut body = Map::new();
+    body.insert("model".to_owned(), json!(req.model));
+    body.insert("messages".to_owned(), Value::Array(messages));
+    body.insert("stream".to_owned(), json!(true));
+    // Ask for a trailing usage chunk; gateways that ignore it simply omit it.
+    body.insert(
+        "stream_options".to_owned(),
+        json!({ "include_usage": true }),
+    );
+    if let Some(max_tokens) = req.max_output_tokens {
+        body.insert("max_tokens".to_owned(), json!(max_tokens));
+    }
+    if let Some(temperature) = req.temperature {
+        body.insert("temperature".to_owned(), json!(temperature));
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req.tools.iter().map(encode_tool).collect();
+        body.insert("tools".to_owned(), Value::Array(tools));
+    }
+    Value::Object(body)
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn encode_tool(tool: &ToolSpec) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.schema,
+        }
+    })
+}
+
+/// Tool arguments travel as a JSON *string* on the wire.
+fn args_to_wire(args: &Value) -> String {
+    match args {
+        // Already serialized (or a bare string argument).
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn encode_message(message: &ChatMessage) -> Vec<Value> {
+    let role = role_name(message.role);
+    let mut texts: Vec<String> = Vec::new();
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut tool_results: Vec<Value> = Vec::new();
+    let mut has_media = false;
+
+    for part in &message.parts {
+        match part {
+            Part::Text { text } => {
+                texts.push(text.clone());
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            Part::Reasoning { .. } => {}
+            Part::ToolCall { id, name, args } => {
+                tool_calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args_to_wire(args) },
+                }));
+            }
+            Part::ToolResult { id, content, .. } => {
+                tool_results.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content,
+                }));
+            }
+            Part::Image { url } => {
+                has_media = true;
+                blocks.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            Part::File { name, url, mime } => {
+                has_media = true;
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[file: {name} ({mime})] {url}"),
+                }));
+            }
+        }
+    }
+
+    let content = if has_media {
+        Value::Array(blocks)
+    } else {
+        Value::String(texts.join("\n"))
+    };
+
+    let mut out = Vec::new();
+    if !tool_calls.is_empty() {
+        out.push(json!({
+            "role": role,
+            "content": content,
+            "tool_calls": tool_calls,
+        }));
+    } else if has_media || !texts.is_empty() {
+        out.push(json!({ "role": role, "content": content }));
+    }
+    // `role: "tool"` messages always follow the assistant tool call message.
+    out.extend(tool_results);
+    out
+}
+
+/// Decodes a single SSE frame into normalized events.
+///
+/// This is the pure half of the adapter: it performs no I/O and only looks at
+/// `frame.data`. Tool call fragments are reported as [`StreamEvent::ToolCallDelta`];
+/// accumulation into [`StreamEvent::ToolCallComplete`] is
+/// [`OpenAiStreamDecoder`]'s job. A `[DONE]` or empty frame yields no events.
+pub fn decode_openai_chunk(frame: &SseFrame) -> Result<Vec<StreamEvent>, ProviderError> {
+    let data = frame.data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(Vec::new());
+    }
+
+    let value: Value = serde_json::from_str(data)
+        .map_err(|err| ProviderError::Decode(format!("invalid openai chunk: {err}")))?;
+
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        return Err(ProviderError::Decode(format!("upstream error: {message}")));
+    }
+
+    let mut events = Vec::new();
+
+    if let Some(choice) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    {
+        if let Some(delta) = choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                events.push(StreamEvent::ReasoningDelta {
+                    text: reasoning.to_owned(),
+                });
+            }
+            if let Some(content) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                events.push(StreamEvent::TextDelta {
+                    text: content.to_owned(),
+                });
+            }
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for (position, call) in tool_calls.iter().enumerate() {
+                    let index = call
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(position as u64)
+                        .min(u64::from(u32::MAX)) as u32;
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    let function = call.get("function");
+                    let name = function
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    let args_delta = function
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    events.push(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        args_delta,
+                    });
+                }
+            }
+        }
+        if let Some(stop_reason) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            events.push(StreamEvent::Finished {
+                stop_reason: stop_reason.to_owned(),
+            });
+        }
+    }
+
+    // Usage normally arrives in its own chunk after the finish chunk.
+    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        let input_tokens = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output_tokens = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        events.push(StreamEvent::Usage {
+            input_tokens: input_tokens.min(u64::from(u32::MAX)) as u32,
+            output_tokens: output_tokens.min(u64::from(u32::MAX)) as u32,
+        });
+    }
+
+    Ok(events)
+}
+
+#[derive(Debug, Default)]
+struct PendingToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    args: String,
+}
+
+/// Stateful decoder turning a sequence of SSE frames into one normalized stream.
+///
+/// It emits [`StreamEvent::Started`] before the first event, accumulates
+/// `delta.tool_calls` fragments per `index` and flushes them as
+/// [`StreamEvent::ToolCallComplete`] when the turn finishes (or on `[DONE]`).
+#[derive(Debug)]
+pub struct OpenAiStreamDecoder {
+    model: String,
+    started: bool,
+    done: bool,
+    tools: BTreeMap<u32, PendingToolCall>,
+}
+
+impl OpenAiStreamDecoder {
+    /// Creates a decoder that reports `model` in [`StreamEvent::Started`].
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            started: false,
+            done: false,
+            tools: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the `[DONE]` sentinel has been observed.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Decodes one frame, returning the events it produced.
+    pub fn decode(&mut self, frame: &SseFrame) -> Result<Vec<StreamEvent>, ProviderError> {
+        let mut events = Vec::new();
+        if !self.started {
+            self.started = true;
+            events.push(StreamEvent::Started {
+                model: self.model.clone(),
+            });
+        }
+
+        if frame.is_done() {
+            self.done = true;
+            events.extend(self.flush_tools());
+            return Ok(events);
+        }
+
+        for event in decode_openai_chunk(frame)? {
+            match event {
+                StreamEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    args_delta,
+                } => {
+                    let entry = self.tools.entry(index).or_default();
+                    if let Some(id) = &id {
+                        entry.id = Some(id.clone());
+                    }
+                    if let Some(name) = &name {
+                        entry.name = Some(name.clone());
+                    }
+                    entry.args.push_str(&args_delta);
+                    events.push(StreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        args_delta,
+                    });
+                }
+                StreamEvent::Finished { stop_reason } => {
+                    // Tool calls are complete before the turn is reported done.
+                    events.extend(self.flush_tools());
+                    events.push(StreamEvent::Finished { stop_reason });
+                }
+                other => events.push(other),
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn flush_tools(&mut self) -> Vec<StreamEvent> {
+        let pending = std::mem::take(&mut self.tools);
+        pending
+            .into_iter()
+            .map(|(index, call)| StreamEvent::ToolCallComplete {
+                index,
+                id: call.id.unwrap_or_else(|| format!("call_{index}")),
+                name: call.name.unwrap_or_default(),
+                args: parse_tool_args(&call.args),
+            })
+            .collect()
+    }
+}
+
+/// Parses accumulated tool arguments; invalid JSON is preserved as a string so
+/// the runtime can report it instead of losing the payload.
+fn parse_tool_args(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Value::Object(Map::new());
+    }
+    serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(raw.to_owned()))
+}
+
+/// Decodes a `/embeddings` response body into one vector per input, ordered by
+/// the upstream `index` field.
+pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ProviderError::Decode(format!("invalid embeddings response: {err}")))?;
+
+    let data = value.get("data").and_then(Value::as_array).ok_or_else(|| {
+        ProviderError::Decode("embeddings response has no `data` array".to_owned())
+    })?;
+
+    let mut indexed: Vec<(u64, Vec<f32>)> = Vec::with_capacity(data.len());
+    for (position, item) in data.iter().enumerate() {
+        let index = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(position as u64);
+        let embedding = item
+            .get("embedding")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ProviderError::Decode("embedding entry has no `embedding` array".to_owned())
+            })?
+            .iter()
+            .map(|component| {
+                component.as_f64().map(|value| value as f32).ok_or_else(|| {
+                    ProviderError::Decode("embedding component is not a number".to_owned())
+                })
+            })
+            .collect::<Result<Vec<f32>, ProviderError>>()?;
+        indexed.push((index, embedding));
+    }
+    indexed.sort_by_key(|(index, _)| *index);
+    Ok(indexed
+        .into_iter()
+        .map(|(_, embedding)| embedding)
+        .collect())
+}
+
+fn truncate_body(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY {
+        return body.to_owned();
+    }
+    let mut end = MAX_ERROR_BODY;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &body[..end])
+}
+
+/// Everything the stream task needs between polls.
+struct StreamState {
+    body: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    parser: SseParser,
+    decoder: OpenAiStreamDecoder,
+    queue: VecDeque<StreamEvent>,
+    done: bool,
+}
+
+impl StreamState {
+    fn ingest(&mut self, frames: Vec<SseFrame>) -> Result<(), ProviderError> {
+        for frame in frames {
+            let events = self.decoder.decode(&frame)?;
+            self.queue.extend(events);
+            if self.decoder.is_done() {
+                // Stop pulling bytes once the upstream sent `[DONE]`; queued
+                // events are still drained first.
+                self.done = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiProvider {
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        openai_capabilities(model)
+    }
+
+    /// Issues `POST {base_url}/chat/completions` with `stream: true`.
+    ///
+    /// Cancellation: the returned [`EventStream`] owns the response body, so
+    /// dropping it (directly, or by losing a `tokio::select!` branch) drops the
+    /// underlying HTTP connection and aborts the upstream request. The initial
+    /// `send()` future is likewise cancel safe — dropping it before completion
+    /// cancels the request. Callers that want an explicit signal can do:
+    ///
+    /// ```ignore
+    /// tokio::select! {
+    ///     biased;
+    ///     _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+    ///     event = stream.next() => { /* ... */ }
+    /// }
+    /// ```
+    async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, ProviderError> {
+        let url = self.endpoint("chat/completions");
+        let body = build_chat_body(&req);
+
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+
+        let state = StreamState {
+            body: Box::pin(response.bytes_stream()),
+            parser: SseParser::new(),
+            decoder: OpenAiStreamDecoder::new(req.model),
+            queue: VecDeque::new(),
+            done: false,
+        };
+
+        let stream = unfold(state, |mut state| async move {
+            loop {
+                if let Some(event) = state.queue.pop_front() {
+                    return Some((Ok(event), state));
+                }
+                if state.done {
+                    return None;
+                }
+                match state.body.next().await {
+                    Some(Ok(chunk)) => {
+                        let frames = state.parser.push(&chunk);
+                        if let Err(err) = state.ingest(frames) {
+                            state.done = true;
+                            return Some((Err(err), state));
+                        }
+                    }
+                    Some(Err(err)) => {
+                        state.done = true;
+                        return Some((Err(ProviderError::Transport(err.to_string())), state));
+                    }
+                    None => {
+                        let frames = state.parser.finish();
+                        let result = state.ingest(frames);
+                        state.done = true;
+                        if let Err(err) = result {
+                            return Some((Err(err), state));
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Box::pin(stream))
+    }
+
+    async fn embed(&self, req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError> {
+        let url = self.endpoint("embeddings");
+        let body = json!({ "model": req.model, "input": req.input });
+
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        parse_embeddings(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::parse_all;
+
+    const TEXT_SSE: &[u8] = include_bytes!("../tests/fixtures/text.sse");
+    const USAGE_SSE: &[u8] = include_bytes!("../tests/fixtures/usage.sse");
+    const TOOL_CALLS_SSE: &[u8] = include_bytes!("../tests/fixtures/tool_calls.sse");
+    const REASONING_SSE: &[u8] = include_bytes!("../tests/fixtures/reasoning.sse");
+
+    fn decode_fixture(bytes: &[u8], model: &str) -> Vec<StreamEvent> {
+        let mut decoder = OpenAiStreamDecoder::new(model);
+        let mut events = Vec::new();
+        for frame in parse_all(bytes) {
+            events.extend(decoder.decode(&frame).expect("frame decodes"));
+        }
+        events
+    }
+
+    fn started(model: &str) -> StreamEvent {
+        StreamEvent::Started {
+            model: model.to_owned(),
+        }
+    }
+
+    #[test]
+    fn text_stream_decodes_to_deltas_and_finish() {
+        let events = decode_fixture(TEXT_SSE, "gpt-4o-mini");
+        assert_eq!(
+            events,
+            vec![
+                started("gpt-4o-mini"),
+                StreamEvent::TextDelta {
+                    text: "Hello".to_owned()
+                },
+                StreamEvent::TextDelta {
+                    text: ", world".to_owned()
+                },
+                StreamEvent::Finished {
+                    stop_reason: "stop".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_chunk_is_reported_after_finish() {
+        let events = decode_fixture(USAGE_SSE, "gpt-4o-mini");
+        assert_eq!(
+            events,
+            vec![
+                started("gpt-4o-mini"),
+                StreamEvent::TextDelta {
+                    text: "done".to_owned()
+                },
+                StreamEvent::Finished {
+                    stop_reason: "stop".to_owned()
+                },
+                StreamEvent::Usage {
+                    input_tokens: 12,
+                    output_tokens: 5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn fragmented_tool_calls_accumulate_and_complete() {
+        let events = decode_fixture(TOOL_CALLS_SSE, "gpt-4o-mini");
+        assert_eq!(
+            events,
+            vec![
+                started("gpt-4o-mini"),
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call_abc".to_owned()),
+                    name: Some("get_weather".to_owned()),
+                    args_delta: String::new(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    args_delta: "{\"city\":".to_owned(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    args_delta: "\"Paris\"}".to_owned(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 1,
+                    id: Some("call_def".to_owned()),
+                    name: Some("get_time".to_owned()),
+                    args_delta: "{\"tz\":\"UTC\"}".to_owned(),
+                },
+                StreamEvent::ToolCallComplete {
+                    index: 0,
+                    id: "call_abc".to_owned(),
+                    name: "get_weather".to_owned(),
+                    args: json!({ "city": "Paris" }),
+                },
+                StreamEvent::ToolCallComplete {
+                    index: 1,
+                    id: "call_def".to_owned(),
+                    name: "get_time".to_owned(),
+                    args: json!({ "tz": "UTC" }),
+                },
+                StreamEvent::Finished {
+                    stop_reason: "tool_calls".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_deltas_decode_and_comments_are_skipped() {
+        let events = decode_fixture(REASONING_SSE, "gpt-4o-mini");
+        assert_eq!(
+            events,
+            vec![
+                started("gpt-4o-mini"),
+                StreamEvent::ReasoningDelta {
+                    text: "Let me ".to_owned()
+                },
+                StreamEvent::ReasoningDelta {
+                    text: "think.".to_owned()
+                },
+                StreamEvent::TextDelta {
+                    text: "Answer".to_owned()
+                },
+                StreamEvent::Finished {
+                    stop_reason: "stop".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chunked_byte_feed_matches_single_shot_decode() {
+        let expected = decode_fixture(TOOL_CALLS_SSE, "gpt-4o-mini");
+
+        let mut parser = SseParser::new();
+        let mut decoder = OpenAiStreamDecoder::new("gpt-4o-mini");
+        let mut events = Vec::new();
+        for chunk in TOOL_CALLS_SSE.chunks(7) {
+            for frame in parser.push(chunk) {
+                events.extend(decoder.decode(&frame).expect("frame decodes"));
+            }
+        }
+        for frame in parser.finish() {
+            events.extend(decoder.decode(&frame).expect("frame decodes"));
+        }
+
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn decoder_reports_done_and_flushes_pending_tools() {
+        let mut decoder = OpenAiStreamDecoder::new("gpt-4o-mini");
+        let frame = SseFrame {
+            event: None,
+            data: "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}".to_owned(),
+            id: None,
+        };
+        let events = decoder.decode(&frame).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!decoder.is_done());
+
+        let done = SseFrame {
+            event: None,
+            data: "[DONE]".to_owned(),
+            id: None,
+        };
+        let events = decoder.decode(&done).unwrap();
+        assert!(decoder.is_done());
+        assert_eq!(
+            events,
+            vec![StreamEvent::ToolCallComplete {
+                index: 0,
+                id: "call_1".to_owned(),
+                name: "shell".to_owned(),
+                args: json!({ "cmd": "ls" }),
+            }]
+        );
+    }
+
+    #[test]
+    fn done_and_empty_frames_yield_no_raw_events() {
+        let done = SseFrame {
+            event: None,
+            data: "[DONE]".to_owned(),
+            id: None,
+        };
+        assert!(decode_openai_chunk(&done).unwrap().is_empty());
+
+        let empty = SseFrame::default();
+        assert!(decode_openai_chunk(&empty).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_json_frame_is_a_decode_error() {
+        let frame = SseFrame {
+            event: None,
+            data: "{not json".to_owned(),
+            id: None,
+        };
+        match decode_openai_chunk(&frame) {
+            Err(ProviderError::Decode(message)) => {
+                assert!(message.contains("invalid openai chunk"));
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upstream_error_object_is_surfaced() {
+        let frame = SseFrame {
+            event: None,
+            data: "{\"error\":{\"message\":\"quota exceeded\"}}".to_owned(),
+            id: None,
+        };
+        match decode_openai_chunk(&frame) {
+            Err(ProviderError::Decode(message)) => {
+                assert!(message.contains("quota exceeded"));
+            }
+            other => panic!("expected decode error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unparsable_tool_arguments_are_kept_as_text() {
+        assert_eq!(
+            parse_tool_args("{\"a\":1}"),
+            json!({ "a": 1 }),
+            "valid JSON is parsed"
+        );
+        assert_eq!(parse_tool_args("   "), json!({}));
+        assert_eq!(
+            parse_tool_args("{\"a\":"),
+            Value::String("{\"a\":".to_owned())
+        );
+    }
+
+    #[test]
+    fn chat_body_maps_parts_to_openai_messages() {
+        let req = ChatRequest {
+            model: "gpt-4o-mini".to_owned(),
+            system: Some("be brief".to_owned()),
+            messages: vec![
+                ChatMessage::new(
+                    Role::User,
+                    vec![Part::Text {
+                        text: "hello".to_owned(),
+                    }],
+                ),
+                ChatMessage::new(
+                    Role::Assistant,
+                    vec![
+                        Part::Reasoning {
+                            text: "hidden".to_owned(),
+                        },
+                        Part::Text {
+                            text: "checking".to_owned(),
+                        },
+                        Part::ToolCall {
+                            id: "call_1".to_owned(),
+                            name: "shell".to_owned(),
+                            args: json!({ "cmd": "ls" }),
+                        },
+                    ],
+                ),
+                ChatMessage::new(
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        id: "call_1".to_owned(),
+                        content: "total 0".to_owned(),
+                        is_error: false,
+                    }],
+                ),
+            ],
+            tools: vec![ToolSpec {
+                name: "shell".to_owned(),
+                description: "run a command".to_owned(),
+                schema: json!({ "type": "object" }),
+            }],
+            max_output_tokens: Some(256),
+            temperature: Some(0.5),
+        };
+
+        let body = build_chat_body(&req);
+        assert_eq!(body["model"], json!("gpt-4o-mini"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(body["max_tokens"], json!(256));
+        assert_eq!(body["temperature"], json!(0.5));
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "description": "run a command",
+                    "parameters": { "type": "object" }
+                }
+            }])
+        );
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[0],
+            json!({ "role": "system", "content": "be brief" })
+        );
+        assert_eq!(messages[1], json!({ "role": "user", "content": "hello" }));
+        assert_eq!(
+            messages[2],
+            json!({
+                "role": "assistant",
+                "content": "checking",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "shell", "arguments": "{\"cmd\":\"ls\"}" }
+                }]
+            })
+        );
+        assert_eq!(
+            messages[3],
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": "total 0" })
+        );
+    }
+
+    #[test]
+    fn chat_body_encodes_images_as_content_blocks() {
+        let req = ChatRequest {
+            model: "gpt-4o".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![
+                    Part::Text {
+                        text: "what is this".to_owned(),
+                    },
+                    Part::Image {
+                        url: "https://example.invalid/cat.png".to_owned(),
+                    },
+                    Part::File {
+                        name: "report.pdf".to_owned(),
+                        url: "https://example.invalid/report.pdf".to_owned(),
+                        mime: "application/pdf".to_owned(),
+                    },
+                ],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+
+        let body = build_chat_body(&req);
+        assert!(body.get("tools").is_none());
+        assert!(body.get("max_tokens").is_none());
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            json!({ "type": "text", "text": "what is this" })
+        );
+        assert_eq!(
+            content[1],
+            json!({ "type": "image_url", "image_url": { "url": "https://example.invalid/cat.png" } })
+        );
+        assert_eq!(
+            content[2],
+            json!({
+                "type": "text",
+                "text": "[file: report.pdf (application/pdf)] https://example.invalid/report.pdf"
+            })
+        );
+    }
+
+    #[test]
+    fn embeddings_are_parsed_and_sorted_by_index() {
+        let body = r#"{"object":"list","data":[
+            {"object":"embedding","index":1,"embedding":[0.5,-1.0]},
+            {"object":"embedding","index":0,"embedding":[0.25,2.0]}
+        ]}"#;
+        let vectors = parse_embeddings(body).unwrap();
+        assert_eq!(vectors, vec![vec![0.25, 2.0], vec![0.5, -1.0]]);
+
+        assert!(matches!(
+            parse_embeddings("{\"data\":[]}"),
+            Ok(vectors) if vectors.is_empty()
+        ));
+        assert!(matches!(
+            parse_embeddings("{}"),
+            Err(ProviderError::Decode(_))
+        ));
+        assert!(matches!(
+            parse_embeddings("not json"),
+            Err(ProviderError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn capabilities_cover_known_families_and_fall_back() {
+        let gpt4o = openai_capabilities("gpt-4o-mini");
+        assert!(gpt4o.tools && gpt4o.vision && !gpt4o.reasoning && gpt4o.prompt_cache);
+
+        let reasoning = openai_capabilities("o3-mini");
+        assert!(reasoning.reasoning && reasoning.tools);
+
+        let unknown = openai_capabilities("some-local-model");
+        assert_eq!(unknown, ModelCapabilities::conservative());
+    }
+
+    #[test]
+    fn base_url_is_normalised() {
+        let provider = OpenAiProvider::new("sk-test-0000", "https://gateway.invalid/v1/");
+        assert_eq!(provider.base_url(), "https://gateway.invalid/v1");
+        assert_eq!(
+            provider.endpoint("chat/completions"),
+            "https://gateway.invalid/v1/chat/completions"
+        );
+
+        let defaulted = OpenAiProvider::new("sk-test-0000", "");
+        assert_eq!(defaulted.base_url(), OpenAiProvider::DEFAULT_BASE_URL);
+        assert_eq!(defaulted.name(), "openai");
+        assert_eq!(
+            defaulted.capabilities("gpt-4o"),
+            openai_capabilities("gpt-4o")
+        );
+
+        let rendered = format!("{provider:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("sk-test-0000"));
+    }
+
+    #[test]
+    fn long_error_bodies_are_truncated_on_a_char_boundary() {
+        let body = "é".repeat(MAX_ERROR_BODY);
+        let truncated = truncate_body(&body);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= MAX_ERROR_BODY + 3);
+        assert_eq!(truncate_body("short"), "short");
+    }
+}

@@ -1,0 +1,361 @@
+//! Integration tests that need a PostgreSQL instance.
+//!
+//! Point `LANTING_TEST_DATABASE_URL` at a throwaway database, for example
+//! `postgres://lanting:lanting@localhost:5432/lanting_test`. When the variable is unset
+//! every test prints a skip note and returns, so `cargo test` stays green on a
+//! machine without a database.
+//!
+//! `LANTING_TEST_DATABASE_URL` normally connects as a superuser, because the tests
+//! apply the migrations and creating tables needs DDL. A superuser bypasses row
+//! level security, so the two probes that prove the policies really reject
+//! foreign rows can only run as a role that is subject to them. Set
+//! `LANTING_TEST_APP_DATABASE_URL` (for example
+//! `postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting_test`) to a
+//! connection for the application role and the probes run there; without it
+//! they fall back to `LANTING_TEST_DATABASE_URL` and skip themselves when that
+//! role is a superuser. The credentials above are the local placeholders from
+//! `deploy/docker-compose.yml`, not secrets.
+
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use store::{Store, events, messages, runs, sessions, spaces, tenants};
+use types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
+use uuid::Uuid;
+
+const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
+/// Optional connection for a role that is subject to row level security.
+const TEST_APP_DATABASE_URL_ENV: &str = "LANTING_TEST_APP_DATABASE_URL";
+
+/// A store handle plus a raw pool used for the probes that must bypass the
+/// repository layer.
+struct TestDb {
+    store: Store,
+    raw: PgPool,
+    /// Pool for the role that is subject to row level security, when
+    /// `LANTING_TEST_APP_DATABASE_URL` is set.
+    app: Option<PgPool>,
+}
+
+impl TestDb {
+    /// Returns `None` when the test should be skipped.
+    async fn connect() -> Option<Self> {
+        let url = match std::env::var(TEST_DATABASE_URL_ENV) {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                println!(
+                    "skipping: set {TEST_DATABASE_URL_ENV} to run the PostgreSQL integration tests"
+                );
+                return None;
+            }
+        };
+
+        let raw = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to the test database");
+        let store = Store::connect(&url).await.expect("build the store pool");
+
+        if let Err(err) = store.migrate().await {
+            // A database that is already migrated and only exposes the
+            // application role cannot run DDL, which is not a failure.
+            let migrated: Option<String> =
+                sqlx::query_scalar("SELECT to_regclass('public.sessions')::text")
+                    .fetch_one(&raw)
+                    .await
+                    .unwrap_or(None);
+            if migrated.is_none() {
+                panic!("could not apply the migrations: {err}");
+            }
+            println!("note: migrations were not applied by this run: {err}");
+        }
+
+        // The application role cannot migrate and does not need to: the
+        // administrative connection above already did.
+        let app = match std::env::var(TEST_APP_DATABASE_URL_ENV) {
+            Ok(url) if !url.trim().is_empty() => Some(
+                PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&url)
+                    .await
+                    .expect("connect to the application test database"),
+            ),
+            _ => None,
+        };
+
+        Some(Self { store, raw, app })
+    }
+
+    /// The pool the probes that need enforced row level security run on.
+    ///
+    /// Prefers `LANTING_TEST_APP_DATABASE_URL`, which is expected to connect as
+    /// `lanting_app` (no superuser, no BYPASSRLS), and falls back to the
+    /// administrative pool otherwise.
+    fn probe_pool(&self) -> &PgPool {
+        self.app.as_ref().unwrap_or(&self.raw)
+    }
+}
+
+/// `true` when the role behind `pool` is actually subject to row level
+/// security.
+async fn rls_enforced(pool: &PgPool) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT NOT (rolsuper OR rolbypassrls)
+           FROM pg_roles
+          WHERE rolname = current_user",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
+/// Identifiers of one seeded tenant.
+struct Seeded {
+    tenant: TenantId,
+    space: SpaceId,
+    session: SessionId,
+    run: RunId,
+}
+
+/// Creates a tenant with one space, session, message, run and two events.
+async fn seed_tenant(db: &TestDb) -> Seeded {
+    let tenant = TenantId::new(Uuid::new_v4());
+    let slug = format!("test-{}", &tenant.to_string()[..8]);
+
+    let mut tx = db.store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &slug, "Test Tenant")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "test space")
+        .await
+        .expect("create space");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "hello",
+        },
+    )
+    .await
+    .expect("create session");
+    messages::insert(
+        &mut tx,
+        messages::NewMessage {
+            session_id: session.id,
+            role: Role::User,
+            parts: &[Part::Text {
+                text: "hi".to_owned(),
+            }],
+            run_id: None,
+        },
+    )
+    .await
+    .expect("insert message");
+    let run = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: session.id,
+            parent_run_id: None,
+            model: "demo-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create run");
+    runs::append_event(
+        &mut tx,
+        run.id,
+        &RunEventKind::RunStarted {
+            model: "demo-model".to_owned(),
+        },
+    )
+    .await
+    .expect("append run started");
+    runs::append_event(
+        &mut tx,
+        run.id,
+        &RunEventKind::MessageDelta {
+            text: "hi".to_owned(),
+        },
+    )
+    .await
+    .expect("append message delta");
+    tx.commit().await.expect("commit");
+
+    Seeded {
+        tenant,
+        space: space.id,
+        session: session.id,
+        run: run.id,
+    }
+}
+
+#[tokio::test]
+async fn tenant_context_hides_the_rows_of_another_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+
+    // Own rows are visible.
+    assert_eq!(
+        sessions::get(&mut tx, a.session)
+            .await
+            .expect("own session")
+            .id,
+        a.session
+    );
+    assert_eq!(
+        messages::list_by_session(&mut tx, a.session, 50)
+            .await
+            .expect("own messages")
+            .len(),
+        1
+    );
+    assert_eq!(
+        events::list_from(&mut tx, a.run, EventSeq::new(0), 100)
+            .await
+            .expect("own events")
+            .len(),
+        2
+    );
+
+    // Rows of tenant B are invisible.
+    assert!(
+        sessions::get(&mut tx, b.session)
+            .await
+            .expect_err("session of another tenant must not be readable")
+            .is_not_found()
+    );
+    assert!(
+        runs::get(&mut tx, b.run)
+            .await
+            .expect_err("run of another tenant must not be readable")
+            .is_not_found()
+    );
+    assert!(
+        messages::list_by_session(&mut tx, b.session, 50)
+            .await
+            .expect("messages of another tenant")
+            .is_empty(),
+        "messages of tenant B must not leak into tenant A"
+    );
+    assert!(
+        events::list_from(&mut tx, b.run, EventSeq::new(0), 100)
+            .await
+            .expect("events of another tenant")
+            .is_empty(),
+        "run events of tenant B must not leak into tenant A"
+    );
+
+    // A list call never crosses the tenant boundary either.
+    let listed = sessions::list(&mut tx, None, true, 200)
+        .await
+        .expect("list sessions");
+    assert!(listed.iter().all(|row| row.tenant_id == a.tenant));
+    assert!(!listed.iter().any(|row| row.id == b.session));
+
+    // Writing into another tenant's session is refused as well.
+    let err = messages::insert(
+        &mut tx,
+        messages::NewMessage {
+            session_id: b.session,
+            role: Role::User,
+            parts: &[],
+            run_id: None,
+        },
+    )
+    .await
+    .expect_err("insert into another tenant's session must fail");
+    assert!(err.is_not_found());
+
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn queries_without_tenant_context_see_nothing() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    // There has to be something to hide.
+    let seeded = seed_tenant(&db).await;
+
+    let pool = db.probe_pool();
+    if !rls_enforced(pool).await {
+        println!(
+            "skipping: the connected role is a superuser or may bypass row level security, \
+             so the policies are not applied; set {TEST_APP_DATABASE_URL_ENV} to a connection \
+             for a role that is subject to row level security to run this probe"
+        );
+        return;
+    }
+
+    let probe = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions")
+        .fetch_one(pool)
+        .await;
+
+    match probe {
+        // `current_setting('app.tenant_id')` raises when it was never set,
+        // which is the intended fail closed behaviour.
+        Err(err) => println!("no tenant context: query failed as designed: {err}"),
+        Ok(count) => assert_eq!(
+            count, 0,
+            "a query without tenant context must not see the session {} of tenant {}",
+            seeded.session, seeded.tenant
+        ),
+    }
+}
+
+#[tokio::test]
+async fn with_check_rejects_writes_for_another_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+
+    let pool = db.probe_pool();
+    if !rls_enforced(pool).await {
+        println!(
+            "skipping: the connected role is a superuser or may bypass row level security, \
+             so the policies are not applied; set {TEST_APP_DATABASE_URL_ENV} to a connection \
+             for a role that is subject to row level security to run this probe"
+        );
+        return;
+    }
+
+    let mut tx = pool.begin().await.expect("begin raw transaction");
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(a.tenant.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("install tenant context");
+
+    let insert = sqlx::query(
+        "INSERT INTO sessions (id, tenant_id, space_id, title) VALUES ($1, $2, $3, 'cross tenant')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(b.tenant.into_inner())
+    .bind(b.space.into_inner())
+    .execute(&mut *tx)
+    .await;
+
+    assert!(
+        insert.is_err(),
+        "WITH CHECK must reject a row that belongs to tenant {}",
+        b.tenant
+    );
+
+    tx.rollback().await.expect("rollback");
+}

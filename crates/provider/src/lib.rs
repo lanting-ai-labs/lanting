@@ -1,0 +1,284 @@
+//! Model provider abstraction layer (M0).
+//!
+//! The crate owns everything between the agent runtime and an upstream model
+//! API:
+//!
+//! * [`ModelProvider`] — the transport agnostic trait every adapter implements;
+//! * [`StreamEvent`] — a *normalized* streaming vocabulary that maps one to one
+//!   onto `types::RunEventKind`, so the runtime never has to know which vendor
+//!   produced a chunk;
+//! * [`sse`] — an incremental, transport decoupled Server-Sent Events parser;
+//! * [`openai`] — an adapter for OpenAI and any OpenAI compatible gateway;
+//! * [`mock`] — a scripted, offline adapter used by runtime tests.
+//!
+//! Message content reuses `types::Part` / `types::Role`; no second message
+//! model is introduced here.
+
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use types::{Part, Role};
+
+pub mod mock;
+pub mod openai;
+pub mod sse;
+
+pub use mock::{MockProvider, ScriptedTurn};
+pub use openai::OpenAiProvider;
+pub use sse::{SseFrame, SseParser};
+
+/// What a model can do, as far as the runtime is concerned.
+///
+/// Adapters report this per model so the runtime can degrade gracefully
+/// (drop tool specs, strip images, skip reasoning knobs) instead of failing on
+/// the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    /// Whether the model accepts tool definitions and may emit tool calls.
+    pub tools: bool,
+    /// Whether the model accepts image inputs.
+    pub vision: bool,
+    /// Whether the model emits reasoning/thinking content.
+    pub reasoning: bool,
+    /// Whether the upstream supports prompt caching hints.
+    pub prompt_cache: bool,
+    /// Maximum prompt + completion tokens the model accepts.
+    pub max_context_tokens: u32,
+    /// Maximum tokens the model may generate in one turn.
+    pub max_output_tokens: u32,
+}
+
+impl ModelCapabilities {
+    /// The safe default for an unknown model: text in, text out, no extras.
+    pub const fn conservative() -> Self {
+        Self {
+            tools: false,
+            vision: false,
+            reasoning: false,
+            prompt_cache: false,
+            max_context_tokens: 8_192,
+            max_output_tokens: 1_024,
+        }
+    }
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+/// A single chat message handed to a provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// Author role.
+    pub role: Role,
+    /// Ordered content parts (see `types::Part`).
+    pub parts: Vec<Part>,
+}
+
+impl ChatMessage {
+    /// Builds a message from a role and its parts.
+    pub fn new(role: Role, parts: Vec<Part>) -> Self {
+        Self { role, parts }
+    }
+}
+
+/// A tool the model is allowed to call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// Tool name as the model must spell it.
+    pub name: String,
+    /// Human readable description shown to the model.
+    pub description: String,
+    /// JSON Schema describing the arguments object.
+    pub schema: serde_json::Value,
+}
+
+/// A complete chat completion request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// Model identifier.
+    pub model: String,
+    /// Optional system prompt, hoisted out of `messages`.
+    pub system: Option<String>,
+    /// Conversation so far, oldest first.
+    pub messages: Vec<ChatMessage>,
+    /// Tools available for this turn (empty when none).
+    pub tools: Vec<ToolSpec>,
+    /// Upper bound on generated tokens, when the caller wants one.
+    pub max_output_tokens: Option<u32>,
+    /// Sampling temperature, when the caller wants one.
+    pub temperature: Option<f32>,
+}
+
+/// An embedding request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbedRequest {
+    /// Embedding model identifier.
+    pub model: String,
+    /// Inputs to embed, in order.
+    pub input: Vec<String>,
+}
+
+/// A normalized streaming event.
+///
+/// Every variant maps directly onto a `types::RunEventKind` (or onto a run
+/// bookkeeping step) so the runtime can translate without vendor knowledge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamEvent {
+    /// The upstream accepted the request and started streaming for `model`.
+    Started {
+        /// Model the upstream reports it is serving.
+        model: String,
+    },
+    /// A chunk of assistant visible text.
+    TextDelta {
+        /// Delta text.
+        text: String,
+    },
+    /// A chunk of assistant reasoning text.
+    ReasoningDelta {
+        /// Delta text.
+        text: String,
+    },
+    /// A fragment of a tool call, addressed by its wire index.
+    ToolCallDelta {
+        /// Provider-assigned tool call index within this turn.
+        index: u32,
+        /// Tool call identifier, present on the first fragment only.
+        id: Option<String>,
+        /// Tool name, present on the first fragment only.
+        name: Option<String>,
+        /// Fragment of the JSON encoded arguments.
+        args_delta: String,
+    },
+    /// A tool call that has been fully accumulated.
+    ToolCallComplete {
+        /// Provider-assigned tool call index within this turn.
+        index: u32,
+        /// Tool call identifier.
+        id: String,
+        /// Tool name.
+        name: String,
+        /// Parsed arguments.
+        args: serde_json::Value,
+    },
+    /// Token accounting for the turn.
+    Usage {
+        /// Prompt tokens consumed.
+        input_tokens: u32,
+        /// Completion tokens produced.
+        output_tokens: u32,
+    },
+    /// The upstream finished the turn.
+    Finished {
+        /// Provider stop reason (for example `stop` or `tool_calls`).
+        stop_reason: String,
+    },
+}
+
+/// A boxed stream of normalized events.
+///
+/// Dropping the stream is the cancellation mechanism: adapters own the upstream
+/// response body inside the stream, so a dropped stream drops the connection.
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;
+
+/// Errors surfaced by a provider adapter.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProviderError {
+    /// The upstream answered with a non-success HTTP status.
+    #[error("upstream returned HTTP {status}: {body}")]
+    Http {
+        /// HTTP status code.
+        status: u16,
+        /// Response body (truncated for transport/logging hygiene).
+        body: String,
+    },
+    /// The request could not be completed at the transport layer.
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// The upstream response could not be decoded.
+    #[error("decode error: {0}")]
+    Decode(String),
+    /// The provider does not support the requested operation.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// The operation was cancelled by the caller.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+/// The contract every model adapter implements.
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    /// Stable adapter name, used in logs and error messages.
+    fn name(&self) -> &'static str;
+
+    /// Capabilities of `model` as seen through this adapter.
+    fn capabilities(&self, model: &str) -> ModelCapabilities;
+
+    /// Starts a streaming chat completion.
+    ///
+    /// The returned stream yields normalized [`StreamEvent`]s and ends after
+    /// [`StreamEvent::Finished`]. Dropping the stream cancels the upstream
+    /// request.
+    async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, ProviderError>;
+
+    /// Embeds `req.input`, returning one vector per input in order.
+    async fn embed(&self, req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conservative_capabilities_are_minimal() {
+        let caps = ModelCapabilities::conservative();
+        assert!(!caps.tools);
+        assert!(!caps.vision);
+        assert!(!caps.reasoning);
+        assert!(!caps.prompt_cache);
+        assert!(caps.max_context_tokens > 0);
+        assert!(caps.max_output_tokens <= caps.max_context_tokens);
+        assert_eq!(caps, ModelCapabilities::default());
+    }
+
+    #[test]
+    fn chat_request_roundtrips_through_serde() {
+        let req = ChatRequest {
+            model: "demo-model".to_owned(),
+            system: Some("be brief".to_owned()),
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Text {
+                    text: "hi".to_owned(),
+                }],
+            )],
+            tools: vec![ToolSpec {
+                name: "shell".to_owned(),
+                description: "run a command".to_owned(),
+                schema: serde_json::json!({"type": "object"}),
+            }],
+            max_output_tokens: Some(64),
+            temperature: Some(0.2),
+        };
+
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: ChatRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn provider_error_renders_status_and_body() {
+        let err = ProviderError::Http {
+            status: 429,
+            body: "rate limited".to_owned(),
+        };
+        assert_eq!(err.to_string(), "upstream returned HTTP 429: rate limited");
+        assert_eq!(ProviderError::Cancelled.to_string(), "cancelled");
+    }
+}

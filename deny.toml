@@ -1,0 +1,48 @@
+# cargo-deny configuration for lanting.
+#
+# The license gate promised by docs/adr/0005-license-mit.md is the `[licenses]`
+# section below: `.github/workflows/ci.yml` runs `cargo deny check licenses`
+# after clippy, so a dependency whose license is not in the allowlist fails the
+# job and a maintainer has to decide explicitly instead of merging it silently.
+#
+# The allowlist was measured against the current `Cargo.lock`: `cargo metadata`
+# reports MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / ISC / Zlib /
+# Unicode-3.0 / CDLA-Permissive-2.0 / BSL-1.0 / Unlicense and their `OR` / `AND`
+# combinations. `Apache-2.0 WITH LLVM-exception` and `0BSD` are kept as margin:
+# both are common transitive licenses (the rustls / ring family, a few
+# Windows-only crates) that today's graph does not need but that should not
+# block a legitimate dependency bump. MPL-2.0 is listed because ADR 0005 accepts
+# it for a standalone component (Selkies); nothing in the Rust graph uses it
+# today.
+#
+# `[bans]` and `[advisories]` are deliberately minimal: only the license check
+# runs in CI, and these sections exist so that enabling them later is a
+# one-line change in the workflow rather than a new config file.
+
+[licenses]
+# Allowlist, not denylist: every new license has to be added here on purpose.
+# GPL / AGPL / SSPL are absent, which is exactly what ADR 0005 requires.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "Unlicense",
+    "0BSD",
+]
+# A license the detector is unsure about is a violation, not a guess: the point
+# of the gate is that a human looks at the crate.
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+
+[advisories]
+ignore = []

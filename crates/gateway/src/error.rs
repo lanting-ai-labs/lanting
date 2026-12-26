@@ -1,0 +1,81 @@
+//! HTTP error responses of the gateway.
+//!
+//! Every failure answers with a small JSON body carrying a stable machine
+//! readable `code` plus a human readable `message`, which is what the NSH
+//! client surfaces to the user.
+
+use authz::{Action, Role};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+use store::StoreError;
+
+/// An error that maps onto an HTTP status and a stable code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiError {
+    /// HTTP status to answer with.
+    pub status: StatusCode,
+    /// Stable machine readable error code.
+    pub code: &'static str,
+    /// Human readable explanation.
+    pub message: String,
+}
+
+impl ApiError {
+    /// Builds an error with an explicit status and code.
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// `400 Bad Request`.
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    /// `403 Forbidden`, naming the role and the action that was refused.
+    pub fn forbidden(role: Role, action: Action) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("role {role} may not perform {}", action.as_str()),
+        )
+    }
+
+    /// `404 Not Found`.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    /// `500 Internal Server Error`.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        if err.is_not_found() {
+            Self::not_found(err.to_string())
+        } else if err.is_conflict() {
+            Self::new(StatusCode::CONFLICT, "conflict", err.to_string())
+        } else {
+            tracing::error!(error = %err, "storage failure while serving a request");
+            Self::internal("storage failure")
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "code": self.code, "message": self.message })),
+        )
+            .into_response()
+    }
+}

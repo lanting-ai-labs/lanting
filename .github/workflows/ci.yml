@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+
+    services:
+      # The store integration tests run against a real PostgreSQL; the
+      # credentials below are throwaway values for this job only.
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: lanting
+          POSTGRES_PASSWORD: lanting
+          POSTGRES_DB: lanting_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lanting -d lanting_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      # The integration tests skip themselves when this is unset, so it is
+      # injected here to make them run in CI. The job connects as the image's
+      # superuser: migrations need DDL, and the probes that specifically check
+      # row level security self-skip under a superuser — they use
+      # LANTING_TEST_APP_DATABASE_URL instead, see the `Test` step below.
+      LANTING_TEST_DATABASE_URL: postgres://lanting:lanting@localhost:5432/lanting_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      # License gate promised by docs/adr/0005-license-mit.md: the allowlist in
+      # deny.toml decides, so a new dependency under GPL / AGPL / SSPL fails the
+      # job instead of being merged silently.
+      - name: Check dependency licenses
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+      # The roles and the schema are created here, in the same order as
+      # deploy/docker-compose.yml: bootstrap the roles, apply the migration,
+      # then grant the application role its DML rights (a GRANT executed before
+      # the tables exist is a no-op). `lanting_app` is the role the row level
+      # security probes connect as; the superuser `lanting` is only used for DDL.
+      - name: Prepare the application role
+        env:
+          PGPASSWORD: lanting
+        run: |
+          psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
+            -f crates/store/sql/bootstrap_roles.sql
+          psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
+            -f crates/store/migrations/0001_init.sql
+          psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
+            -f crates/store/sql/99-grants.sql
+
+      - name: Test
+        env:
+          # Second connection for the probes that need enforced row level
+          # security. The credential is the local placeholder from
+          # crates/store/sql/bootstrap_roles.sql, not a secret.
+          LANTING_TEST_APP_DATABASE_URL: postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting_test
+        run: cargo test --workspace

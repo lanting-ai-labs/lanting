@@ -1,0 +1,219 @@
+//! Authorization primitives for the lanting platform.
+//!
+//! The crate is deliberately small and pure: a [`Role`] (the value stored in
+//! `memberships.role`), the [`Action`]s the M0 gateway exposes, and the
+//! [`can`] decision function. Keeping the decision in one place means every
+//! handler checks permissions the same way and the matrix can be tested
+//! exhaustively.
+//!
+//! The permission ladder is:
+//!
+//! * `viewer` — read only;
+//! * `member` — may create sessions and runs on top of reading;
+//! * `admin` / `owner` — everything, including cancelling runs.
+//!
+//! Tenant and space isolation is enforced by PostgreSQL row level security
+//! (see `crates/store`), not here: this crate only answers "may this role
+//! perform this action inside the tenant and space it already belongs to".
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// A membership role, mirroring the `memberships.role` check constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Owns the tenant.
+    Owner,
+    /// Administers the tenant.
+    Admin,
+    /// Regular participant.
+    Member,
+    /// Read only participant.
+    Viewer,
+}
+
+impl Role {
+    /// Every role, most privileged first.
+    pub const ALL: [Role; 4] = [Role::Owner, Role::Admin, Role::Member, Role::Viewer];
+
+    /// The value stored in `memberships.role`.
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    /// Parses a `memberships.role` value, returning `None` for anything the
+    /// schema would reject.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "owner" => Some(Self::Owner),
+            "admin" => Some(Self::Admin),
+            "member" => Some(Self::Member),
+            "viewer" => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_db())
+    }
+}
+
+/// Returned when a string is not a valid [`Role`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownRole(pub String);
+
+impl fmt::Display for UnknownRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown role {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownRole {}
+
+impl FromStr for Role {
+    type Err = UnknownRole;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_db(s).ok_or_else(|| UnknownRole(s.to_owned()))
+    }
+}
+
+/// An action a principal may attempt through the gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// List or read sessions and their run events.
+    ReadSession,
+    /// Create a session.
+    CreateSession,
+    /// Start a run in a session.
+    CreateRun,
+    /// Ask the gateway to cancel a run.
+    CancelRun,
+}
+
+impl Action {
+    /// Every action, in declaration order.
+    pub const ALL: [Action; 4] = [
+        Action::ReadSession,
+        Action::CreateSession,
+        Action::CreateRun,
+        Action::CancelRun,
+    ];
+
+    /// Stable snake_case name used in error messages.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadSession => "read_session",
+            Self::CreateSession => "create_session",
+            Self::CreateRun => "create_run",
+            Self::CancelRun => "cancel_run",
+        }
+    }
+}
+
+/// Whether `role` may perform `action` inside its own tenant and space.
+///
+/// `viewer` is read only, `member` may additionally create sessions and runs,
+/// and `admin` / `owner` may do everything.
+pub const fn can(role: Role, action: Action) -> bool {
+    match role {
+        Role::Owner | Role::Admin => true,
+        Role::Member => matches!(
+            action,
+            Action::ReadSession | Action::CreateSession | Action::CreateRun
+        ),
+        Role::Viewer => matches!(action, Action::ReadSession),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The complete role × action matrix, written out so a change to [`can`]
+    /// cannot pass unnoticed.
+    ///
+    /// Rows: owner, admin, member, viewer.
+    /// Columns: read_session, create_session, create_run, cancel_run.
+    const EXPECTED: [[bool; 4]; 4] = [
+        [true, true, true, true],
+        [true, true, true, true],
+        [true, true, true, false],
+        [true, false, false, false],
+    ];
+
+    #[test]
+    fn permission_matrix_matches_the_ladder() {
+        for (role_index, role) in Role::ALL.into_iter().enumerate() {
+            for (action_index, action) in Action::ALL.into_iter().enumerate() {
+                assert_eq!(
+                    can(role, action),
+                    EXPECTED[role_index][action_index],
+                    "can({role}, {action:?}) disagrees with the expected matrix"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_is_read_only() {
+        assert!(can(Role::Viewer, Action::ReadSession));
+        assert!(!can(Role::Viewer, Action::CreateSession));
+        assert!(!can(Role::Viewer, Action::CreateRun));
+        assert!(!can(Role::Viewer, Action::CancelRun));
+    }
+
+    #[test]
+    fn member_creates_sessions_and_runs_but_cannot_cancel() {
+        assert!(can(Role::Member, Action::ReadSession));
+        assert!(can(Role::Member, Action::CreateSession));
+        assert!(can(Role::Member, Action::CreateRun));
+        assert!(!can(Role::Member, Action::CancelRun));
+    }
+
+    #[test]
+    fn owner_and_admin_may_do_everything() {
+        for role in [Role::Owner, Role::Admin] {
+            for action in Action::ALL {
+                assert!(can(role, action), "{role} should be allowed {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn role_roundtrips_through_its_db_value() {
+        for role in Role::ALL {
+            assert_eq!(Role::from_db(role.as_db()), Some(role));
+            assert_eq!(role.to_string(), role.as_db());
+            assert_eq!(role.as_db().parse::<Role>().unwrap(), role);
+        }
+    }
+
+    #[test]
+    fn unknown_roles_are_rejected() {
+        assert_eq!(Role::from_db("superuser"), None);
+        assert_eq!(Role::from_db("Owner"), None);
+        let err = "superuser".parse::<Role>().unwrap_err();
+        assert!(err.to_string().contains("superuser"));
+    }
+
+    #[test]
+    fn action_names_are_stable() {
+        let names: Vec<&str> = Action::ALL.into_iter().map(Action::as_str).collect();
+        assert_eq!(
+            names,
+            vec!["read_session", "create_session", "create_run", "cancel_run"]
+        );
+    }
+}

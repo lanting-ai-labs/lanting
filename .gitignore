@@ -1,0 +1,11 @@
+/target
+.openbitfun/
+**/.nsh/
+node_modules/
+.env
+.env.*
+*.pem
+*.key
+keys/
+.DS_Store
+*.log

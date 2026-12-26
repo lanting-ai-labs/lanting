@@ -1,0 +1,1030 @@
+//! The run executor: turns a queued run into a persisted message.
+//!
+//! The lifecycle follows ADR 0003 — the `run_events` table is the protocol:
+//!
+//! 1. `runs::set_status(streaming)`, then `run_started` is appended and
+//!    published;
+//! 2. the provider is asked for a stream;
+//! 3. deltas are buffered and appended in batches (100 ms or 1 KB) so a fast
+//!    stream does not turn into one database write per token;
+//! 4. on success the deltas are folded into the `parts` of one assistant
+//!    message, `run_completed` is appended and the run is marked `completed`;
+//! 5. on failure `run_error` is appended and the run is marked `failed`;
+//! 6. cancellation is checked at every step: `run_error { code: "cancelled" }`
+//!    is appended and the run is marked `cancelled`;
+//! 7. whatever the outcome, the cancellation markers of the run are released so
+//!    a long-lived worker does not keep one entry per run it ever cancelled.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use provider::{ChatMessage, ModelProvider};
+use store::Store;
+use types::{EventSeq, MessageId, Part, Role, RunEvent, RunEventKind, RunId, RunStatus, TenantId};
+
+use crate::cancel::CancelCheck;
+use crate::error::AgentError;
+use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
+use crate::publisher::EventPublisher;
+use crate::storage::{NewAssistantMessage, PgRunStorage, RunStorage, StoredMessage};
+
+/// How long deltas may be buffered before they are appended.
+pub const DEFAULT_BATCH_DELAY: Duration = Duration::from_millis(100);
+/// How many buffered bytes force an append before the delay elapses.
+pub const DEFAULT_BATCH_BYTES: usize = 1_024;
+
+/// Stable error code of a cancelled run.
+pub const CODE_CANCELLED: &str = "cancelled";
+/// Stable error code of an upstream failure.
+pub const CODE_PROVIDER_ERROR: &str = "provider_error";
+
+/// What executing one run resulted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    /// Terminal status the run reached.
+    pub status: RunStatus,
+    /// Message produced by the run, when it completed.
+    pub message_id: Option<MessageId>,
+    /// Number of events appended to the run log.
+    pub events: usize,
+}
+
+/// Executes runs against a [`ModelProvider`].
+pub struct RunExecutor {
+    provider: Arc<dyn ModelProvider>,
+    publisher: Arc<dyn EventPublisher>,
+    cancel: Arc<dyn CancelCheck>,
+    batch_delay: Duration,
+    batch_bytes: usize,
+}
+
+impl RunExecutor {
+    /// Creates an executor with the default batching window.
+    pub fn new(
+        provider: Arc<dyn ModelProvider>,
+        publisher: Arc<dyn EventPublisher>,
+        cancel: Arc<dyn CancelCheck>,
+    ) -> Self {
+        Self {
+            provider,
+            publisher,
+            cancel,
+            batch_delay: DEFAULT_BATCH_DELAY,
+            batch_bytes: DEFAULT_BATCH_BYTES,
+        }
+    }
+
+    /// Overrides the batching window (`delay`, `max_bytes`).
+    pub fn with_batch(mut self, delay: Duration, max_bytes: usize) -> Self {
+        self.batch_delay = delay;
+        self.batch_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Executes `run_id` of `tenant_id` against a [`Store`].
+    pub async fn process(
+        &self,
+        store: &Store,
+        run_id: RunId,
+        tenant_id: TenantId,
+    ) -> Result<RunOutcome, AgentError> {
+        let storage = PgRunStorage::new(store.clone());
+        self.execute(&storage, run_id, tenant_id).await
+    }
+
+    /// Executes `run_id` against any [`RunStorage`].
+    ///
+    /// [`process`](Self::process) is the production entry point; this one
+    /// exists so the event sequence can be tested without a database.
+    ///
+    /// The cancellation markers of the run are released whatever the outcome
+    /// is, so a worker that executes many runs does not keep one entry per
+    /// cancelled run.
+    pub async fn execute(
+        &self,
+        storage: &dyn RunStorage,
+        run_id: RunId,
+        tenant_id: TenantId,
+    ) -> Result<RunOutcome, AgentError> {
+        let outcome = self.execute_run(storage, run_id, tenant_id).await;
+        self.cancel.clear(run_id).await;
+        outcome
+    }
+
+    /// Drives the run through its lifecycle; [`execute`](Self::execute) owns
+    /// the cleanup that must happen on every exit path.
+    async fn execute_run(
+        &self,
+        storage: &dyn RunStorage,
+        run_id: RunId,
+        tenant_id: TenantId,
+    ) -> Result<RunOutcome, AgentError> {
+        let run = storage.load_run(tenant_id, run_id).await?;
+        let stored = storage.load_messages(tenant_id, run.session_id).await?;
+        let (history, input) = split_turn(stored, run_id);
+
+        storage
+            .set_status(tenant_id, run_id, RunStatus::Streaming, None)
+            .await?;
+
+        let mut appended = self
+            .append_and_publish(
+                storage,
+                tenant_id,
+                run_id,
+                vec![RunEventKind::RunStarted {
+                    model: run.model.clone(),
+                }],
+            )
+            .await?
+            .len();
+
+        let request = build_chat_request(SessionContext {
+            model: run.model.clone(),
+            system: None,
+            history,
+            input,
+        });
+
+        let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
+        let mut kinds: Vec<RunEventKind> = Vec::new();
+
+        // A run may have been cancelled while it was still queued; do not spend
+        // an upstream call on it.
+        if self.cancel.is_cancelled(run_id).await {
+            return self
+                .cancel_run(storage, tenant_id, run_id, &mut batcher, appended)
+                .await;
+        }
+
+        let mut stream = match self.provider.stream_chat(request).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                return self
+                    .fail(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        CODE_PROVIDER_ERROR,
+                        err.to_string(),
+                        appended,
+                    )
+                    .await;
+            }
+        };
+
+        loop {
+            // Cancellation is cooperative and checked once per step.
+            if self.cancel.is_cancelled(run_id).await {
+                return self
+                    .cancel_run(storage, tenant_id, run_id, &mut batcher, appended)
+                    .await;
+            }
+
+            // Waiting no longer than the batching window keeps a slow stream
+            // from holding deltas back.
+            let wait = batcher.time_until_flush().max(Duration::from_millis(1));
+            match tokio::time::timeout(wait, stream.next()).await {
+                Err(_elapsed) => {
+                    appended += self
+                        .flush(storage, tenant_id, run_id, &mut batcher)
+                        .await?
+                        .len();
+                }
+                Ok(None) => break,
+                Ok(Some(Err(err))) => {
+                    appended += self
+                        .flush(storage, tenant_id, run_id, &mut batcher)
+                        .await?
+                        .len();
+                    return self
+                        .fail(
+                            storage,
+                            tenant_id,
+                            run_id,
+                            CODE_PROVIDER_ERROR,
+                            err.to_string(),
+                            appended,
+                        )
+                        .await;
+                }
+                Ok(Some(Ok(event))) => {
+                    if let Some(kind) = map_stream_event(event) {
+                        batcher.push(kind.clone());
+                        kinds.push(kind);
+                        if batcher.should_flush() {
+                            appended += self
+                                .flush(storage, tenant_id, run_id, &mut batcher)
+                                .await?
+                                .len();
+                        }
+                    }
+                }
+            }
+        }
+
+        appended += self
+            .flush(storage, tenant_id, run_id, &mut batcher)
+            .await?
+            .len();
+
+        let parts = fold_parts(&kinds);
+        let message_id = storage
+            .insert_message(
+                tenant_id,
+                NewAssistantMessage {
+                    session_id: run.session_id,
+                    run_id,
+                    parts,
+                },
+            )
+            .await?;
+
+        appended += self
+            .append_and_publish(
+                storage,
+                tenant_id,
+                run_id,
+                vec![RunEventKind::RunCompleted { message_id }],
+            )
+            .await?
+            .len();
+        storage
+            .set_status(tenant_id, run_id, RunStatus::Completed, None)
+            .await?;
+
+        Ok(RunOutcome {
+            status: RunStatus::Completed,
+            message_id: Some(message_id),
+            events: appended,
+        })
+    }
+
+    async fn flush(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run_id: RunId,
+        batcher: &mut EventBatcher,
+    ) -> Result<Vec<EventSeq>, AgentError> {
+        let pending = batcher.take();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.append_and_publish(storage, tenant_id, run_id, pending)
+            .await
+    }
+
+    async fn append_and_publish(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run_id: RunId,
+        kinds: Vec<RunEventKind>,
+    ) -> Result<Vec<EventSeq>, AgentError> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let seqs = storage.append_events(tenant_id, run_id, &kinds).await?;
+        for (seq, kind) in seqs.iter().copied().zip(kinds) {
+            let event = RunEvent {
+                run_id,
+                seq,
+                kind,
+                created_at: Utc::now(),
+            };
+            self.publisher.publish(run_id, &event).await;
+        }
+
+        Ok(seqs)
+    }
+
+    /// Ends a cancelled run: flushes what was already produced, appends
+    /// `run_error { code: "cancelled" }` and marks the run `cancelled`.
+    async fn cancel_run(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run_id: RunId,
+        batcher: &mut EventBatcher,
+        appended: usize,
+    ) -> Result<RunOutcome, AgentError> {
+        let appended = appended
+            + self.flush(storage, tenant_id, run_id, batcher).await?.len()
+            + self
+                .append_and_publish(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    vec![RunEventKind::RunError {
+                        code: CODE_CANCELLED.to_owned(),
+                        message: "run cancelled".to_owned(),
+                    }],
+                )
+                .await?
+                .len();
+        storage
+            .set_status(
+                tenant_id,
+                run_id,
+                RunStatus::Cancelled,
+                Some(serde_json::json!({ "code": CODE_CANCELLED })),
+            )
+            .await?;
+
+        Ok(RunOutcome {
+            status: RunStatus::Cancelled,
+            message_id: None,
+            events: appended,
+        })
+    }
+
+    async fn fail(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run_id: RunId,
+        code: &str,
+        message: String,
+        appended: usize,
+    ) -> Result<RunOutcome, AgentError> {
+        let appended = appended
+            + self
+                .append_and_publish(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    vec![RunEventKind::RunError {
+                        code: code.to_owned(),
+                        message: message.clone(),
+                    }],
+                )
+                .await?
+                .len();
+        storage
+            .set_status(
+                tenant_id,
+                run_id,
+                RunStatus::Failed,
+                Some(serde_json::json!({ "code": code, "message": message })),
+            )
+            .await?;
+
+        Ok(RunOutcome {
+            status: RunStatus::Failed,
+            message_id: None,
+            events: appended,
+        })
+    }
+}
+
+/// Buffers events until the delay or the byte budget is reached.
+struct EventBatcher {
+    pending: Vec<RunEventKind>,
+    bytes: usize,
+    last_flush: Instant,
+    delay: Duration,
+    max_bytes: usize,
+}
+
+impl EventBatcher {
+    fn new(delay: Duration, max_bytes: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            bytes: 0,
+            last_flush: Instant::now(),
+            delay,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, kind: RunEventKind) {
+        // The encoded size is what a write actually costs, so budget on it.
+        let size = serde_json::to_string(&kind)
+            .map(|encoded| encoded.len())
+            .unwrap_or(64);
+        self.bytes += size;
+        self.pending.push(kind);
+    }
+
+    fn should_flush(&self) -> bool {
+        !self.pending.is_empty()
+            && (self.bytes >= self.max_bytes || self.last_flush.elapsed() >= self.delay)
+    }
+
+    fn time_until_flush(&self) -> Duration {
+        self.delay.saturating_sub(self.last_flush.elapsed())
+    }
+
+    fn take(&mut self) -> Vec<RunEventKind> {
+        self.last_flush = Instant::now();
+        self.bytes = 0;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Splits the session messages into the history to replay and the input of
+/// this turn.
+///
+/// The gateway stamps the user message that started a run with the run id, so
+/// the last user message carrying `run_id` is this turn's input. Messages
+/// produced by the same run (a re-execution) are dropped from the history so
+/// the model never sees its own output twice.
+pub fn split_turn(messages: Vec<StoredMessage>, run_id: RunId) -> (Vec<ChatMessage>, Vec<Part>) {
+    let input_index = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.run_id == Some(run_id) && message.role == Role::User)
+        .map(|(index, _)| index)
+        .next_back();
+
+    let mut history = Vec::with_capacity(messages.len());
+    let mut input = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        if Some(index) == input_index {
+            input = message.parts;
+            continue;
+        }
+        if message.run_id == Some(run_id) || message.parts.is_empty() {
+            continue;
+        }
+        history.push(ChatMessage::new(message.role, message.parts));
+    }
+
+    (history, input)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use provider::{
+        ChatRequest, EmbedRequest, EventStream, MockProvider, ModelCapabilities, ProviderError,
+        ScriptedTurn, StreamEvent,
+    };
+    use serde_json::{Value, json};
+    use store::StoreError;
+    use types::SessionId;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::cancel::CancelRegistry;
+    use crate::publisher::MemoryPublisher;
+    use crate::storage::RunRecord;
+
+    fn run_id() -> RunId {
+        RunId::new(Uuid::from_u128(0x11))
+    }
+
+    fn tenant_id() -> TenantId {
+        TenantId::new(Uuid::from_u128(0x01))
+    }
+
+    fn session_id() -> SessionId {
+        SessionId::new(Uuid::from_u128(0x02))
+    }
+
+    /// A provider that replays a fixed event list, so a test can mix
+    /// reasoning, text, tool calls and usage in one turn.
+    struct FixedProvider {
+        events: Vec<StreamEvent>,
+    }
+
+    impl FixedProvider {
+        fn new(events: Vec<StreamEvent>) -> Self {
+            Self { events }
+        }
+
+        fn deltas(count: usize) -> Self {
+            let mut events = vec![StreamEvent::Started {
+                model: "mock-model".to_owned(),
+            }];
+            for index in 0..count {
+                events.push(StreamEvent::TextDelta {
+                    text: format!("c{index}"),
+                });
+            }
+            events.push(StreamEvent::Finished {
+                stop_reason: "stop".to_owned(),
+            });
+            Self::new(events)
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FixedProvider {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+
+        fn capabilities(&self, _model: &str) -> ModelCapabilities {
+            ModelCapabilities::conservative()
+        }
+
+        async fn stream_chat(&self, _req: ChatRequest) -> Result<EventStream, ProviderError> {
+            let events = self.events.clone();
+            Ok(Box::pin(futures_util::stream::iter(
+                events.into_iter().map(Ok),
+            )))
+        }
+
+        async fn embed(&self, _req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError> {
+            Err(ProviderError::Unsupported("not implemented".to_owned()))
+        }
+    }
+
+    /// In-memory [`RunStorage`] recording everything the executor does.
+    struct MockStorage {
+        run: Mutex<RunRecord>,
+        messages: Mutex<Vec<StoredMessage>>,
+        statuses: Mutex<Vec<RunStatus>>,
+        events: Mutex<Vec<RunEventKind>>,
+        append_calls: AtomicUsize,
+        inserted: Mutex<Vec<NewAssistantMessage>>,
+        next_seq: AtomicI64,
+        next_message: AtomicUsize,
+    }
+
+    impl MockStorage {
+        fn new(session_id: SessionId, model: &str) -> Self {
+            Self {
+                run: Mutex::new(RunRecord {
+                    session_id,
+                    model: model.to_owned(),
+                    status: RunStatus::Streaming,
+                }),
+                messages: Mutex::new(Vec::new()),
+                statuses: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+                append_calls: AtomicUsize::new(0),
+                inserted: Mutex::new(Vec::new()),
+                next_seq: AtomicI64::new(0),
+                next_message: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_user_message(self, run_id: RunId, text: &str) -> Self {
+            self.messages.lock().unwrap().push(StoredMessage {
+                role: Role::User,
+                parts: vec![Part::Text {
+                    text: text.to_owned(),
+                }],
+                run_id: Some(run_id),
+            });
+            self
+        }
+
+        fn statuses(&self) -> Vec<RunStatus> {
+            self.statuses.lock().unwrap().clone()
+        }
+
+        fn event_kinds(&self) -> Vec<RunEventKind> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn append_calls(&self) -> usize {
+            self.append_calls.load(Ordering::SeqCst)
+        }
+
+        fn inserted_messages(&self) -> Vec<NewAssistantMessage> {
+            self.inserted.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl RunStorage for MockStorage {
+        async fn load_run(
+            &self,
+            _tenant_id: TenantId,
+            _run_id: RunId,
+        ) -> Result<RunRecord, StoreError> {
+            Ok(self.run.lock().unwrap().clone())
+        }
+
+        async fn load_messages(
+            &self,
+            _tenant_id: TenantId,
+            _session_id: SessionId,
+        ) -> Result<Vec<StoredMessage>, StoreError> {
+            Ok(self.messages.lock().unwrap().clone())
+        }
+
+        async fn set_status(
+            &self,
+            _tenant_id: TenantId,
+            _run_id: RunId,
+            status: RunStatus,
+            _error: Option<Value>,
+        ) -> Result<(), StoreError> {
+            self.statuses.lock().unwrap().push(status);
+            self.run.lock().unwrap().status = status;
+            Ok(())
+        }
+
+        async fn append_events(
+            &self,
+            _tenant_id: TenantId,
+            _run_id: RunId,
+            kinds: &[RunEventKind],
+        ) -> Result<Vec<EventSeq>, StoreError> {
+            self.append_calls.fetch_add(1, Ordering::SeqCst);
+            let mut seqs = Vec::with_capacity(kinds.len());
+            for kind in kinds {
+                let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                self.events.lock().unwrap().push(kind.clone());
+                seqs.push(EventSeq::new(seq));
+            }
+            Ok(seqs)
+        }
+
+        async fn insert_message(
+            &self,
+            _tenant_id: TenantId,
+            message: NewAssistantMessage,
+        ) -> Result<MessageId, StoreError> {
+            let index = self.next_message.fetch_add(1, Ordering::SeqCst) as u128;
+            self.inserted.lock().unwrap().push(message);
+            Ok(MessageId::new(Uuid::from_u128(0x9000 + index)))
+        }
+    }
+
+    /// Never cancels.
+    struct NeverCancel;
+
+    #[async_trait]
+    impl CancelCheck for NeverCancel {
+        async fn is_cancelled(&self, _run_id: RunId) -> bool {
+            false
+        }
+    }
+
+    /// Cancels once `is_cancelled` has been called `after` times, which makes
+    /// the cancellation point deterministic.
+    struct CancelAfter {
+        calls: AtomicUsize,
+        after: usize,
+    }
+
+    impl CancelAfter {
+        fn new(after: usize) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                after,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CancelCheck for CancelAfter {
+        async fn is_cancelled(&self, _run_id: RunId) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.after
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_stream_completes_the_run_and_folds_its_parts() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(MockProvider::new(vec![ScriptedTurn::text(
+            "hello wonderful world",
+        )]));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher.clone(), Arc::new(NeverCancel));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("the run executes");
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let message_id = outcome.message_id.expect("a completed run has a message");
+        assert_eq!(outcome.events, 5);
+
+        let expected_kinds = vec![
+            RunEventKind::RunStarted {
+                model: "mock-model".to_owned(),
+            },
+            RunEventKind::MessageDelta {
+                text: "hello wo".to_owned(),
+            },
+            RunEventKind::MessageDelta {
+                text: "nderful ".to_owned(),
+            },
+            RunEventKind::MessageDelta {
+                text: "world".to_owned(),
+            },
+            RunEventKind::RunCompleted { message_id },
+        ];
+        assert_eq!(storage.event_kinds(), expected_kinds);
+        assert_eq!(
+            storage.statuses(),
+            vec![RunStatus::Streaming, RunStatus::Completed]
+        );
+
+        // Every appended event is published with the same seq and kind.
+        let published = publisher.events_of(run_id);
+        assert_eq!(published.len(), expected_kinds.len());
+        for (index, event) in published.iter().enumerate() {
+            assert_eq!(event.run_id, run_id);
+            assert_eq!(event.seq, EventSeq::new(index as i64 + 1));
+            assert_eq!(event.kind, expected_kinds[index]);
+        }
+
+        let inserted = storage.inserted_messages();
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].run_id, run_id);
+        assert_eq!(inserted[0].session_id, session_id());
+        assert_eq!(
+            inserted[0].parts,
+            vec![Part::Text {
+                text: "hello wonderful world".to_owned()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_content_is_folded_into_ordered_parts() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(FixedProvider::new(vec![
+            StreamEvent::Started {
+                model: "fixed".to_owned(),
+            },
+            StreamEvent::ReasoningDelta {
+                text: "think".to_owned(),
+            },
+            StreamEvent::TextDelta {
+                text: "answer".to_owned(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call_1".to_owned()),
+                name: Some("shell".to_owned()),
+                args_delta: "{\"cmd\":\"ls\"}".to_owned(),
+            },
+            StreamEvent::ToolCallComplete {
+                index: 0,
+                id: "call_1".to_owned(),
+                name: "shell".to_owned(),
+                args: json!({ "cmd": "ls" }),
+            },
+            StreamEvent::Usage {
+                input_tokens: 5,
+                output_tokens: 6,
+            },
+            StreamEvent::Finished {
+                stop_reason: "tool_calls".to_owned(),
+            },
+        ]));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher.clone(), Arc::new(NeverCancel));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("the run executes");
+
+        let message_id = outcome.message_id.expect("a completed run has a message");
+        assert_eq!(
+            storage.event_kinds(),
+            vec![
+                RunEventKind::RunStarted {
+                    model: "mock-model".to_owned()
+                },
+                RunEventKind::ReasoningDelta {
+                    text: "think".to_owned()
+                },
+                RunEventKind::MessageDelta {
+                    text: "answer".to_owned()
+                },
+                RunEventKind::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "shell".to_owned(),
+                    args: json!({ "cmd": "ls" }),
+                },
+                RunEventKind::Usage {
+                    input_tokens: 5,
+                    output_tokens: 6
+                },
+                RunEventKind::RunCompleted { message_id },
+            ]
+        );
+        assert_eq!(
+            storage.inserted_messages()[0].parts,
+            vec![
+                Part::Reasoning {
+                    text: "think".to_owned()
+                },
+                Part::Text {
+                    text: "answer".to_owned()
+                },
+                Part::ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "shell".to_owned(),
+                    args: json!({ "cmd": "ls" }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_marker_stops_the_run() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(FixedProvider::deltas(10));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher, Arc::new(CancelAfter::new(5)));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("a cancelled run is not an execution error");
+
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+        assert_eq!(outcome.message_id, None);
+        assert!(storage.inserted_messages().is_empty());
+        assert_eq!(
+            storage.statuses(),
+            vec![RunStatus::Streaming, RunStatus::Cancelled]
+        );
+
+        let kinds = storage.event_kinds();
+        assert_eq!(
+            kinds.first(),
+            Some(&RunEventKind::RunStarted {
+                model: "mock-model".to_owned()
+            })
+        );
+        assert_eq!(
+            kinds.last(),
+            Some(&RunEventKind::RunError {
+                code: CODE_CANCELLED.to_owned(),
+                message: "run cancelled".to_owned(),
+            })
+        );
+        // The pre-stream check sees no marker, the next step consumes `Started`
+        // (which maps to nothing) and the two after that buffer a delta each;
+        // the fifth check sees the marker and stops. The buffered deltas are
+        // flushed ahead of the error so nothing that was already produced is
+        // lost; the remaining eight are never read.
+        let deltas = kinds
+            .iter()
+            .filter(|kind| matches!(kind, RunEventKind::MessageDelta { .. }))
+            .count();
+        assert_eq!(deltas, 2);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_run_releases_its_cancellation_marker() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(FixedProvider::deltas(10));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let cancel = Arc::new(CancelRegistry::memory());
+        cancel.mark(run_id).await;
+        let executor = RunExecutor::new(provider, publisher, cancel.clone());
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("a cancelled run is not an execution error");
+
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+        // The registry no longer holds the run: no leak per cancelled run.
+        assert!(!cancel.is_marked_locally(run_id));
+        assert!(!cancel.tracks(run_id));
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_is_reported_as_a_run_error() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        // An empty script makes the mock provider fail before streaming.
+        let provider = Arc::new(MockProvider::new(Vec::new()));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher, Arc::new(NeverCancel));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("a failed run is not an execution error");
+
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(outcome.message_id, None);
+        assert!(storage.inserted_messages().is_empty());
+        assert_eq!(
+            storage.statuses(),
+            vec![RunStatus::Streaming, RunStatus::Failed]
+        );
+        assert_eq!(
+            storage.event_kinds().last(),
+            Some(&RunEventKind::RunError {
+                code: CODE_PROVIDER_ERROR.to_owned(),
+                message: "unsupported: mock script exhausted".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn deltas_are_written_in_batches_not_per_token() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(FixedProvider::deltas(10));
+        let publisher = Arc::new(MemoryPublisher::new());
+        // A long delay makes the flush purely byte driven and deterministic:
+        // ten small deltas stay far below the byte budget, so they share one
+        // append.
+        let executor = RunExecutor::new(provider, publisher, Arc::new(NeverCancel))
+            .with_batch(Duration::from_secs(60), DEFAULT_BATCH_BYTES);
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("the run executes");
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(outcome.events, 12); // run_started + 10 deltas + run_completed
+        assert_eq!(storage.append_calls(), 3);
+    }
+
+    #[test]
+    fn the_batcher_flushes_when_the_byte_budget_is_reached() {
+        let mut batcher = EventBatcher::new(Duration::from_secs(60), 64);
+        assert!(!batcher.should_flush());
+
+        batcher.push(RunEventKind::MessageDelta {
+            text: "small".to_owned(),
+        });
+        assert!(!batcher.should_flush());
+
+        batcher.push(RunEventKind::MessageDelta {
+            text: "small".to_owned(),
+        });
+        assert!(batcher.should_flush());
+
+        let taken = batcher.take();
+        assert_eq!(taken.len(), 2);
+        assert!(!batcher.should_flush());
+        assert!(batcher.take().is_empty());
+    }
+
+    #[test]
+    fn split_turn_separates_history_from_this_turns_input() {
+        let run_id = run_id();
+        let messages = vec![
+            StoredMessage {
+                role: Role::User,
+                parts: vec![Part::Text {
+                    text: "earlier".to_owned(),
+                }],
+                run_id: Some(RunId::new(Uuid::from_u128(0x99))),
+            },
+            StoredMessage {
+                role: Role::Assistant,
+                parts: vec![Part::Text {
+                    text: "reply".to_owned(),
+                }],
+                run_id: Some(RunId::new(Uuid::from_u128(0x99))),
+            },
+            StoredMessage {
+                role: Role::User,
+                parts: vec![Part::Text {
+                    text: "now".to_owned(),
+                }],
+                run_id: Some(run_id),
+            },
+            // A leftover of a previous attempt of the same run is ignored.
+            StoredMessage {
+                role: Role::Assistant,
+                parts: vec![Part::Text {
+                    text: "stale".to_owned(),
+                }],
+                run_id: Some(run_id),
+            },
+        ];
+
+        let (history, input) = split_turn(messages, run_id);
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0],
+            ChatMessage::new(
+                Role::User,
+                vec![Part::Text {
+                    text: "earlier".to_owned()
+                }]
+            )
+        );
+        assert_eq!(
+            input,
+            vec![Part::Text {
+                text: "now".to_owned()
+            }]
+        );
+    }
+}

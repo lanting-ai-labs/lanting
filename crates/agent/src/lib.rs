@@ -1,0 +1,39 @@
+//! Agent runtime: the run loop of the lanting platform.
+//!
+//! The crate owns everything between "a run is queued" and "the assistant
+//! message is persisted":
+//!
+//! * [`map`] — pure translation between the provider vocabulary
+//!   (`provider::StreamEvent`) and the run event vocabulary
+//!   (`types::RunEventKind`), the folding of a delta stream into the `parts` of
+//!   a message, and the assembly of a [`provider::ChatRequest`];
+//! * [`RunExecutor`] — drives one run: status transitions, batched event
+//!   writes, publishing, cancellation, message folding;
+//! * [`EventPublisher`] — fans freshly persisted events out to the gateways
+//!   (Redis pub/sub in production, in memory in tests);
+//! * [`CancelCheck`] — the cooperative cancellation markers;
+//! * [`RunStorage`] — the storage seam, implemented by [`PgRunStorage`] on top
+//!   of `store::Store::begin_tenant`.
+//!
+//! The event log is the protocol (ADR 0003): every state change is appended to
+//! `run_events` before it is published, so a gateway can always replay what a
+//! client missed.
+
+pub mod cancel;
+mod error;
+mod executor;
+pub mod map;
+pub mod publisher;
+pub mod storage;
+
+pub use cancel::{
+    CANCEL_MARKER_TTL, CANCEL_POLL_INTERVAL, CancelCheck, CancelRegistry, cancel_key, event_channel,
+};
+pub use error::AgentError;
+pub use executor::{
+    CODE_CANCELLED, CODE_PROVIDER_ERROR, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_DELAY, RunExecutor,
+    RunOutcome, split_turn,
+};
+pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
+pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
+pub use storage::{NewAssistantMessage, PgRunStorage, RunRecord, RunStorage, StoredMessage};

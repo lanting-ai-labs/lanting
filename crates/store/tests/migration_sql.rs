@@ -1,0 +1,303 @@
+//! Static checks over the SQL files.
+//!
+//! These tests need no database: they read the migration and the role
+//! bootstrap script and assert the invariants the isolation model rests on, so
+//! a regression shows up in CI without a Postgres instance.
+
+const MIGRATION: &str = include_str!("../migrations/0001_init.sql");
+const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
+
+/// Tables that must be protected by row level security.
+const TENANT_SCOPED_TABLES: &[&str] = &[
+    "spaces",
+    "memberships",
+    "api_keys",
+    "projects",
+    "sessions",
+    "messages",
+    "runs",
+    "run_steps",
+    "run_events",
+];
+
+/// Global tables: `tenants` is readable per tenant, `users` is shared.
+const GLOBAL_TABLES: &[&str] = &["tenants", "users"];
+
+/// Indexes that are allowed to not lead with `tenant_id`.
+///
+/// Both entries are the mandated idempotency keys: a step is unique per
+/// `(run_id, step_index)` and an event sequence is unique per `(run_id, seq)`.
+/// Everything else must lead with `tenant_id` so it can serve the row level
+/// security predicate.
+const INDEX_WHITELIST: &[(&str, &str)] = &[
+    (
+        "run_steps_run_id_step_index_key",
+        "idempotency key (run_id, step_index)",
+    ),
+    ("run_events_run_id_seq_key", "idempotency key (run_id, seq)"),
+];
+
+/// The predicate every tenant scoped policy must use.
+const TENANT_PREDICATE: &str = "tenant_id = current_setting('app.tenant_id')::uuid";
+
+/// Drops `--` line comments so assertions only look at executable SQL.
+fn strip_comments(sql: &str) -> String {
+    sql.lines()
+        .map(|line| match line.find("--") {
+            Some(index) => &line[..index],
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Splits a script into whitespace normalised statements.
+fn statements(sql: &str) -> Vec<String> {
+    strip_comments(sql)
+        .split(';')
+        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|statement| !statement.is_empty())
+        .collect()
+}
+
+/// `(index name, column list)` of a `CREATE [UNIQUE] INDEX` statement.
+fn parse_index(statement: &str) -> Option<(String, String)> {
+    let rest = statement
+        .strip_prefix("CREATE UNIQUE INDEX ")
+        .or_else(|| statement.strip_prefix("CREATE INDEX "))?;
+    let (name, tail) = rest.split_once(" ON ")?;
+    let start = tail.find('(')?;
+    let end = start + tail[start..].find(')')?;
+
+    Some((name.to_owned(), tail[start + 1..end].to_owned()))
+}
+
+/// `(policy name, table, body)` of a `CREATE POLICY` statement.
+fn parse_policy(statement: &str) -> Option<(String, String, String)> {
+    let rest = statement.strip_prefix("CREATE POLICY ")?;
+    let (name, tail) = rest.split_once(" ON ")?;
+    let (table, body) = tail.split_once(' ')?;
+
+    Some((name.to_owned(), table.to_owned(), body.to_owned()))
+}
+
+/// `(table, body)` of a `CREATE TABLE` statement.
+fn parse_table(statement: &str) -> Option<(String, String)> {
+    let rest = statement.strip_prefix("CREATE TABLE ")?;
+    let (table, body) = rest.split_once(" (")?;
+
+    Some((table.to_owned(), body.to_owned()))
+}
+
+#[test]
+fn every_tenant_scoped_table_enables_and_forces_row_level_security() {
+    let statements = statements(MIGRATION);
+
+    for table in TENANT_SCOPED_TABLES {
+        assert!(
+            statements.contains(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")),
+            "{table} must ENABLE ROW LEVEL SECURITY"
+        );
+        assert!(
+            statements.contains(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY")),
+            "{table} must FORCE ROW LEVEL SECURITY, otherwise the table owner bypasses the policies"
+        );
+    }
+}
+
+#[test]
+fn every_tenant_scoped_table_has_a_policy_with_using_and_with_check() {
+    let policies: Vec<(String, String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_policy(statement))
+        .collect();
+
+    for table in TENANT_SCOPED_TABLES {
+        let (_, _, body) = policies
+            .iter()
+            .find(|(_, policy_table, _)| policy_table == table)
+            .unwrap_or_else(|| panic!("{table} must have a CREATE POLICY"));
+
+        assert!(
+            body.contains(&format!("USING ({TENANT_PREDICATE})")),
+            "{table} policy must filter reads on `{TENANT_PREDICATE}`"
+        );
+        assert!(
+            body.contains(&format!("WITH CHECK ({TENANT_PREDICATE})")),
+            "{table} policy must filter writes on `{TENANT_PREDICATE}`"
+        );
+    }
+}
+
+#[test]
+fn the_tenants_policy_only_exposes_the_current_tenant_row() {
+    let policies: Vec<(String, String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_policy(statement))
+        .collect();
+
+    let (_, _, body) = policies
+        .iter()
+        .find(|(_, table, _)| table == "tenants")
+        .expect("tenants must have a CREATE POLICY");
+
+    assert!(
+        body.contains("USING (id = current_setting('app.tenant_id')::uuid)"),
+        "the tenants policy must match on the tenant id"
+    );
+}
+
+#[test]
+fn users_is_a_global_table_without_row_level_security() {
+    let statements = statements(MIGRATION);
+
+    assert!(
+        !statements.iter().any(
+            |statement| statement.contains("ROW LEVEL SECURITY") && statement.contains("users")
+        ),
+        "users is global: a tenant predicate would break the login lookup by email"
+    );
+    // The decision is documented in the migration itself.
+    assert!(
+        MIGRATION.contains("`users` deliberately has NO row level security"),
+        "the migration must explain why users has no row level security"
+    );
+}
+
+#[test]
+fn every_table_is_created_exactly_once() {
+    let tables: Vec<String> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement).map(|(table, _)| table))
+        .collect();
+
+    for table in TENANT_SCOPED_TABLES.iter().chain(GLOBAL_TABLES) {
+        assert_eq!(
+            tables.iter().filter(|created| *created == table).count(),
+            1,
+            "{table} must be created exactly once"
+        );
+    }
+    assert_eq!(tables.len(), 11, "unexpected extra table in the migration");
+}
+
+#[test]
+fn tenant_scoped_tables_carry_a_not_null_tenant_id() {
+    let bodies: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+
+    for table in TENANT_SCOPED_TABLES {
+        let (_, body) = bodies
+            .iter()
+            .find(|(created, _)| created == table)
+            .unwrap_or_else(|| panic!("{table} must be created"));
+        assert!(
+            body.contains("tenant_id uuid NOT NULL"),
+            "{table} must carry a `tenant_id uuid NOT NULL` column"
+        );
+    }
+}
+
+#[test]
+fn every_index_leads_with_tenant_id_or_is_whitelisted() {
+    let indexes: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+
+    assert!(!indexes.is_empty(), "the migration must create indexes");
+
+    for (name, columns) in &indexes {
+        if INDEX_WHITELIST
+            .iter()
+            .any(|(allowed, _)| *allowed == name.as_str())
+        {
+            continue;
+        }
+        assert!(
+            columns.contains("tenant_id"),
+            "index {name} on ({columns}) must lead with tenant_id, or be added to INDEX_WHITELIST"
+        );
+        let first = columns.split(',').next().unwrap_or_default().trim();
+        assert_eq!(
+            first, "tenant_id",
+            "index {name} must LEAD with tenant_id, not just contain it"
+        );
+    }
+}
+
+#[test]
+fn hot_path_indexes_exist() {
+    let indexes: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+    let columns_of = |name: &str| -> String {
+        indexes
+            .iter()
+            .find(|(index, _)| index == name)
+            .unwrap_or_else(|| panic!("index {name} must exist"))
+            .1
+            .clone()
+    };
+
+    assert_eq!(
+        columns_of("run_events_run_id_seq_key"),
+        "run_id, seq",
+        "the event log needs its (run_id, seq) idempotency key"
+    );
+    assert_eq!(
+        columns_of("sessions_tenant_space_updated_idx"),
+        "tenant_id, space_id, updated_at DESC",
+        "the session sidebar needs (tenant_id, space_id, updated_at desc)"
+    );
+    assert_eq!(
+        columns_of("messages_tenant_session_created_idx"),
+        "tenant_id, session_id, created_at",
+        "replaying a session needs (session_id, created_at) under tenant_id"
+    );
+}
+
+#[test]
+fn the_app_role_cannot_bypass_row_level_security() {
+    let sql = strip_comments(BOOTSTRAP);
+
+    assert!(
+        sql.contains("NOBYPASSRLS"),
+        "the bootstrap script must deny BYPASSRLS explicitly"
+    );
+
+    // Every occurrence of the attribute must be the negated form.
+    for (index, _) in sql.match_indices("BYPASSRLS") {
+        assert!(
+            index >= 2 && &sql[index - 2..index] == "NO",
+            "unexpected BYPASSRLS attribute in: {}",
+            &sql[index.saturating_sub(40)..index + 9]
+        );
+    }
+
+    assert!(
+        sql.contains("CREATE ROLE lanting_owner NOLOGIN"),
+        "migrations run as a NOLOGIN owner role"
+    );
+    assert!(
+        sql.contains("CREATE ROLE lanting_app LOGIN NOSUPERUSER"),
+        "the application role logs in but is not a superuser"
+    );
+    assert!(
+        sql.contains(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lanting_app"
+        ),
+        "the application role needs DML grants on the tables"
+    );
+    assert!(
+        sql.contains("ON ALL SEQUENCES IN SCHEMA public TO lanting_app"),
+        "the application role needs grants on the sequences behind bigserial"
+    );
+    assert!(
+        !sql.to_uppercase().contains("OWNER TO LANTING_APP"),
+        "the application role must not own any table"
+    );
+}
