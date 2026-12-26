@@ -10,6 +10,7 @@ lanting-agent = { path = "../agent" }
 async-trait.workspace = true
 lanting-auth = { path = "../auth" }
 lanting-computer = { path = "../computer" }
+lanting-computerd = { path = "../computerd" }
 lanting-authz = { path = "../authz" }
 axum.workspace = true
 bytes.workspace = true
@@ -18,6 +19,7 @@ futures-util.workspace = true
 lanting-knowledge = { path = "../knowledge" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 lanting-store = { path = "../store" }

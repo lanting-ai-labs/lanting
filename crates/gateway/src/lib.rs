@@ -10,6 +10,7 @@
 //! The paths and payloads are aligned with `apps/client/src/api.ts` and
 //! `apps/client/src/sse.ts`; see [`routes`] for the route table.
 
+pub mod computer_ops;
 pub mod error;
 pub mod rate_limit;
 pub mod routes;
@@ -17,6 +18,10 @@ pub mod sse;
 pub mod state;
 pub mod terminal;
 
+pub use computer_ops::{
+    ComputerOps, ComputerOpsError, DEFAULT_COMPUTERD_HTTP_URL, ENV_COMPUTERD_HTTP_URL,
+    HttpComputerOps,
+};
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
@@ -31,7 +36,7 @@ pub use terminal::{
 
 use axum::Extension;
 use axum::Router;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use lanting_auth::AuthState;
 use tower_http::cors::CorsLayer;
 
@@ -70,6 +75,10 @@ use tower_http::cors::CorsLayer;
 /// GET    /computers/{id}
 /// DELETE /computers/{id}
 /// GET    /computers/{id}/terminal
+/// POST   /computers/{id}/exec
+/// GET    /computers/{id}/fs
+/// GET    /computers/{id}/fs/read
+/// PUT    /computers/{id}/fs/write
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -125,6 +134,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_computer).delete(routes::delete_computer),
         )
         .route("/computers/{id}/terminal", get(routes::computer_terminal))
+        .route("/computers/{id}/exec", post(routes::computer_exec))
+        .route("/computers/{id}/fs", get(routes::computer_fs_list))
+        .route("/computers/{id}/fs/read", get(routes::computer_fs_read))
+        .route("/computers/{id}/fs/write", put(routes::computer_fs_write))
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())

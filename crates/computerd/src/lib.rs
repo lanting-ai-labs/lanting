@@ -26,5 +26,6 @@
 //! the gateway's `GET /computers/{id}/terminal` WebSocket route.
 
 pub mod frame;
+pub mod ops;
 pub mod pty;
 pub mod shell;

@@ -95,6 +95,9 @@ export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
 export LANTING_MAX_COMPUTERS_PER_SPACE=2
 # 可选（M3）：网关连接 computerd 的 WebSocket 地址；{computer_id} 会替换成电脑 id
 export LANTING_COMPUTERD_URL='ws://127.0.0.1:7777/terminal'
+# 可选（M3）：exec/fs 的 HTTP 地址与 daemon 工作区根目录
+export LANTING_COMPUTERD_HTTP_URL='http://127.0.0.1:7777'
+export LANTING_COMPUTERD_WORKSPACE='.'
 # 可选（OIDC）：同时设置 issuer 与 audience 后关闭 dev token，改用 JWT + JWKS
 # export LANTING_OIDC_ISSUER='http://localhost:8081'
 # export LANTING_OIDC_AUDIENCE='lanting'
@@ -169,6 +172,8 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
+| `LANTING_COMPUTERD_HTTP_URL` | `crates/gateway` | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`；支持 `{computer_id}` 模板 |
+| `LANTING_COMPUTERD_WORKSPACE` | `crates/computerd` | 文件与命令操作的工作区根目录；容器内默认 `/workspace`，本机调试回退到当前目录 |
 | `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟，未显式给 URL 时走标准 discovery。token 需携带 `tenant_id`、`space_id`、`role` 声明 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
 

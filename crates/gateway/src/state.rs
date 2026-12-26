@@ -34,6 +34,7 @@ use lanting_types::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::rate_limit::RateLimiter;
 use crate::terminal::{TerminalConnector, WsTerminalConnector};
 
@@ -1253,6 +1254,8 @@ pub struct AppState {
     pub terminal: Arc<dyn TerminalConnector>,
     /// Per-user gateway rate limiter.
     pub rate_limiter: RateLimiter,
+    /// Command and filesystem operations on remote computers.
+    pub computer_ops: Arc<dyn ComputerOps>,
 }
 
 impl AppState {
@@ -1271,6 +1274,7 @@ impl AppState {
             quota: Quota::unlimited(),
             terminal: Arc::new(WsTerminalConnector::from_env()),
             rate_limiter: RateLimiter::from_env(),
+            computer_ops: Arc::new(HttpComputerOps::from_env()),
         }
     }
 
@@ -1289,6 +1293,12 @@ impl AppState {
     /// Replaces the per-user gateway rate limiter.
     pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
         self.rate_limiter = rate_limiter;
+        self
+    }
+
+    /// Replaces the remote-computer operations client.
+    pub fn with_computer_ops(mut self, computer_ops: Arc<dyn ComputerOps>) -> Self {
+        self.computer_ops = computer_ops;
         self
     }
 }

@@ -140,3 +140,39 @@ test("409 computer_quota_exceeded 在面板内显示为错误条", async () => {
   expect(errorTexts.some((text) => text.includes("配额"))).toBe(true);
   expect(app.shows(`id:computer-row-${COMPUTER_ID}`)).toBe(true);
 });
+
+test("文件树可以列目录并在工作区运行命令", async () => {
+  const app = await openComputers({
+    [`GET ${BASE}/computers/${COMPUTER_ID}/fs?path=.`]: {
+      body: {
+        path: ".",
+        entries: [{ name: "README.md", kind: "file", size: 5 }],
+      },
+    },
+    [`POST ${BASE}/computers/${COMPUTER_ID}/exec`]: {
+      body: {
+        stdout: "ok\n",
+        stderr: "",
+        exit_code: 0,
+        stdout_truncated: false,
+        stderr_truncated: false,
+      },
+    },
+  });
+  await app.waitFor(`id:computer-row-${COMPUTER_ID}`);
+
+  await app.press(`id:computer-files-${COMPUTER_ID}`);
+  await app.waitFor("id:computer-workspace-panel");
+  await app.waitFor("id:computer-fs-entry-README.md");
+  expect(app.texts().some((text) => text.includes("README.md"))).toBe(true);
+
+  await app.type("id:computer-command-input", "pwd");
+  await app.press("id:computer-command-run");
+  await app.waitFor("id:computer-command-output");
+  expect(app.texts().some((text) => text.includes("exit 0"))).toBe(true);
+
+  const exec = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url.endsWith("/exec"));
+  expect(JSON.parse(exec?.body ?? "{}")).toEqual({ command: "pwd", cwd: "." });
+});

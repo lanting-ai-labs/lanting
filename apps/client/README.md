@@ -26,7 +26,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
 - `src/components/SettingsPanel.tsx`：设置面板，分「凭据」「知识库」「云电脑」三个页签。凭据页签是 BYOK 凭据列表、新增、删除（`POST/GET/DELETE /credentials`；`503 byok_disabled` 在面板内显示错误）；知识库页签挂载 `KnowledgePanel`；云电脑页签挂载 `ComputerPanel`。桌面端在设置 Dialog 内，窄屏在「设置」标签下。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
-- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮。
+- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
 - `src/api.ts`：REST 与 WebSocket 封装。token 从 `Storage` 的 `auth.token` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`，并提供 `isUnauthorized` / `isForbidden` / `isNotFound` / `isQuotaExceeded` / `isComputerQuotaExceeded`。M2 新增知识库封装，M3 新增云电脑 CRUD 与终端连接。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
@@ -37,7 +37,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
 - `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：`App.test.tsx`（2）、`Computer.test.tsx`（4）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 28 个用例。
+- 测试：`App.test.tsx`（2）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 29 个用例。
 
 ## capabilities 白名单
 
@@ -82,6 +82,10 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /computers/{id}` → `Computer`
   - `DELETE /computers/{id}` → 204（幂等）
   - `GET /computers/{id}/terminal?token=<token>` → WebSocket，透传 `stdin` / `stdout` / `resize` / `exit` 文本帧
+  - `POST /computers/{id}/exec` `{command, cwd?, timeout_ms?}` → `{stdout, stderr, exit_code, stdout_truncated, stderr_truncated}`
+  - `GET /computers/{id}/fs?path=` → `{path, entries}`
+  - `GET /computers/{id}/fs/read?path=` → `{path, content, size}`
+  - `PUT /computers/{id}/fs/write` `{path, content}` → 204
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
@@ -107,6 +111,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 入口：设置面板切到「云电脑」页签。面板加载 `GET /computers`，展示名称、状态、CPU/内存/镜像与到期时间；创建成功后重新拉取列表，`409 computer_quota_exceeded` 在面板错误条中显示。
 - 删除：先弹二次确认，再调用幂等的 `DELETE /computers/{id}`；若删除的是当前终端对应的电脑，会先关闭本地终端连接。
 - 终端：连接 `GET /computers/{id}/terminal` WebSocket，用户输入编码为 `stdin`，PTY 输出以 base64 字节流解码为 `stdout`，尺寸变化发送 `resize`。`exit` 或连接关闭后显示状态与重连按钮。
+- 文件与命令：文件区列出当前目录，点击目录继续进入、点击文件读取内容并可保存；命令框通过 `/exec` 在当前目录运行命令并显示退出码与输出。
 - 安全：WebSocket URL 通过同源 API 基址派生，token 作为查询参数传给网关；网关先完成鉴权和租户校验，再连接内部 `computerd`。测试夹具只使用零 UUID 和占位名称。
 
 ## 移动端适配

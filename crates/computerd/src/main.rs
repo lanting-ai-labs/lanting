@@ -11,21 +11,28 @@ use std::io::Read;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use lanting_computerd::frame::Frame;
+use lanting_computerd::ops::{
+    ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest, OpsError, Workspace,
+};
 use lanting_computerd::pty::PtySession;
 use lanting_computerd::shell::select_shell;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 /// Environment variable overriding the listen address.
 const ENV_ADDR: &str = "LANTING_COMPUTERD_ADDR";
+/// Environment variable overriding the workspace root.
+const ENV_WORKSPACE: &str = "LANTING_COMPUTERD_WORKSPACE";
 /// Default listen address.
 const DEFAULT_ADDR: &str = "0.0.0.0:7777";
 /// Default terminal size of a fresh session.
@@ -35,7 +42,9 @@ const DEFAULT_ROWS: u16 = 24;
 
 /// Shared state of the daemon.
 #[derive(Clone, Default)]
-struct DaemonState;
+struct DaemonState {
+    workspace: Option<Workspace>,
+}
 
 /// One event produced by the PTY reader thread.
 enum PtyEvent {
@@ -55,11 +64,35 @@ async fn main() -> ExitCode {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_ADDR.to_owned());
+    let workspace_root = std::env::var(ENV_WORKSPACE)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            if std::path::Path::new("/workspace").exists() {
+                "/workspace".to_owned()
+            } else {
+                ".".to_owned()
+            }
+        });
+    let workspace = match Workspace::new(&workspace_root).await {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            eprintln!("computerd: could not prepare workspace {workspace_root}: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/terminal", get(terminal))
-        .with_state(DaemonState);
+        .route("/exec", post(exec))
+        .route("/fs", get(fs_list))
+        .route("/fs/read", get(fs_read))
+        .route("/fs/write", put(fs_write))
+        .with_state(DaemonState {
+            workspace: Some(workspace),
+        });
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
@@ -85,6 +118,53 @@ async fn main() -> ExitCode {
 /// `GET /healthz` — liveness probe.
 async fn healthz(State(_state): State<DaemonState>) -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
+}
+
+fn workspace(state: &DaemonState) -> Result<&Workspace, OpsError> {
+    state
+        .workspace
+        .as_ref()
+        .ok_or_else(|| OpsError::Io(std::io::Error::other("workspace is unavailable")))
+}
+
+/// `POST /exec` — runs a shell command inside the workspace.
+async fn exec(
+    State(state): State<DaemonState>,
+    Json(request): Json<ExecRequest>,
+) -> Result<Json<ExecResponse>, OpsError> {
+    Ok(Json(workspace(&state)?.exec(request).await?))
+}
+
+/// Query string of the file endpoints.
+#[derive(Debug, Default, Deserialize)]
+struct PathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// `GET /fs` — lists one workspace directory.
+async fn fs_list(
+    State(state): State<DaemonState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<FsListing>, OpsError> {
+    Ok(Json(workspace(&state)?.list(&query.path).await?))
+}
+
+/// `GET /fs/read` — reads a workspace file.
+async fn fs_read(
+    State(state): State<DaemonState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<FsContent>, OpsError> {
+    Ok(Json(workspace(&state)?.read(&query.path).await?))
+}
+
+/// `PUT /fs/write` — writes a workspace file.
+async fn fs_write(
+    State(state): State<DaemonState>,
+    Json(request): Json<FsWriteRequest>,
+) -> Result<StatusCode, OpsError> {
+    workspace(&state)?.write(request).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /terminal` — upgrades to a WebSocket carrying the PTY frame protocol.

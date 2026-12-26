@@ -36,6 +36,10 @@
 //! | `GET` | `/computers/{id}` | — | `Computer` |
 //! | `DELETE` | `/computers/{id}` | — | `204` |
 //! | `GET` | `/computers/{id}/terminal` | `?token=` or bearer header | WebSocket upgrade |
+//! | `POST` | `/computers/{id}/exec` | `{ "command", "cwd"?, "timeout_ms"? }` | `ExecResponse` |
+//! | `GET` | `/computers/{id}/fs?path=` | — | `FsListing` |
+//! | `GET` | `/computers/{id}/fs/read?path=` | — | `FsContent` |
+//! | `PUT` | `/computers/{id}/fs/write` | `{ "path", "content" }` | `204` |
 //!
 //! Every handler except `/healthz` takes the [`Auth`] extractor and checks
 //! `lanting_authz::can` before touching storage.
@@ -59,6 +63,7 @@ use lanting_computer::{
     ComputerState, CreateComputer, DEFAULT_CPU_LIMIT, DEFAULT_IMAGE, DEFAULT_MEMORY_MB,
     DEFAULT_NAME,
 };
+use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{CollectionId, ComputerId, DocumentId};
 use lanting_types::{ProjectId, RunId, SessionId};
@@ -1164,6 +1169,112 @@ pub async fn computer_terminal(
     Ok(ws
         .on_upgrade(move |socket| crate::terminal::proxy(socket, connector, computer_id))
         .into_response())
+}
+
+fn map_computer_ops_error(err: crate::computer_ops::ComputerOpsError) -> ApiError {
+    ApiError::new(
+        StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
+        err.code,
+        err.message,
+    )
+}
+
+async fn ensure_live_computer(
+    state: &AppState,
+    principal: Principal,
+    computer_id: ComputerId,
+) -> Result<(), ApiError> {
+    let computer = state
+        .backend
+        .get_computer(principal.tenant_id, computer_id)
+        .await?;
+    if computer.state == ComputerState::Destroyed {
+        return Err(ApiError::not_found(format!(
+            "computer {computer_id} is destroyed"
+        )));
+    }
+    Ok(())
+}
+
+/// `POST /computers/{id}/exec` — runs a command inside a live computer.
+pub async fn computer_exec(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+    Json(request): Json<ExecRequest>,
+) -> Result<Json<ExecResponse>, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    state
+        .computer_ops
+        .exec(computer_id, request)
+        .await
+        .map(Json)
+        .map_err(map_computer_ops_error)
+}
+
+/// Query string of the computer filesystem endpoints.
+#[derive(Debug, Default, Deserialize)]
+pub struct ComputerFsQuery {
+    /// Workspace-relative path; defaults to the root.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// `GET /computers/{id}/fs` — lists a directory.
+pub async fn computer_fs_list(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+    Query(query): Query<ComputerFsQuery>,
+) -> Result<Json<FsListing>, ApiError> {
+    authorize(&state, principal, Action::ReadComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    let path = if query.path.trim().is_empty() {
+        "."
+    } else {
+        query.path.trim()
+    };
+    state
+        .computer_ops
+        .list(computer_id, path)
+        .await
+        .map(Json)
+        .map_err(map_computer_ops_error)
+}
+
+/// `GET /computers/{id}/fs/read` — reads a file.
+pub async fn computer_fs_read(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+    Query(query): Query<ComputerFsQuery>,
+) -> Result<Json<FsContent>, ApiError> {
+    authorize(&state, principal, Action::ReadComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    state
+        .computer_ops
+        .read(computer_id, query.path.trim())
+        .await
+        .map(Json)
+        .map_err(map_computer_ops_error)
+}
+
+/// `PUT /computers/{id}/fs/write` — writes a file.
+pub async fn computer_fs_write(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+    Json(request): Json<FsWriteRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    state
+        .computer_ops
+        .write(computer_id, request)
+        .await
+        .map_err(map_computer_ops_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

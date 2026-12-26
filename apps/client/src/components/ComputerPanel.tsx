@@ -5,10 +5,20 @@ import type { TerminalRef } from "nsh/base";
 import {
   createComputer,
   deleteComputer,
+  execComputerCommand,
   listComputers,
+  listComputerFiles,
   openComputerTerminal,
+  readComputerFile,
+  writeComputerFile,
 } from "../api";
-import type { Computer, ComputerState, ComputerTerminalConnection } from "../api";
+import type {
+  Computer,
+  ComputerState,
+  ComputerTerminalConnection,
+  ExecResult,
+  FsEntry,
+} from "../api";
 import { describeError } from "../format";
 import { decodeBase64, encodeResizeFrame, encodeStdinFrame } from "../terminal-frames";
 
@@ -67,6 +77,15 @@ export function ComputerPanel() {
   const selectedId = signal<string | null>(null);
   const terminalStatus = signal<TerminalStatus>("idle");
   const terminalNotice = signal<string | null>(null);
+  const filesId = signal<string | null>(null);
+  const fsPath = signal(".");
+  const fsEntries = signal<FsEntry[]>([]);
+  const openFile = signal<string | null>(null);
+  const fileContent = signal("");
+  const commandInput = signal("");
+  const commandResult = signal<ExecResult | null>(null);
+  const opsBusy = signal(false);
+  const opsMessage = signal<string | null>(null);
 
   let term: TerminalRef | undefined;
   let socket: ComputerTerminalConnection | null = null;
@@ -226,6 +245,80 @@ export function ComputerPanel() {
     }
   };
 
+  const joinPath = (base: string, name: string): string => {
+    if (!base || base === ".") return name;
+    return `${base.replace(/\/+$/, "")}/${name}`;
+  };
+
+  const loadFiles = async (computerId: string, path: string): Promise<void> => {
+    opsMessage.set(null);
+    opsBusy.set(true);
+    try {
+      const listing = await listComputerFiles(computerId, path);
+      filesId.set(computerId);
+      fsPath.set(listing.path || ".");
+      fsEntries.set(listing.entries);
+      openFile.set(null);
+      fileContent.set("");
+    } catch (error) {
+      opsMessage.set(describeError(error));
+    } finally {
+      opsBusy.set(false);
+    }
+  };
+
+  const openFsEntry = async (entry: FsEntry): Promise<void> => {
+    const computerId = filesId();
+    if (!computerId) return;
+    const path = joinPath(fsPath(), entry.name);
+    if (entry.kind === "directory") {
+      await loadFiles(computerId, path);
+      return;
+    }
+    opsMessage.set(null);
+    opsBusy.set(true);
+    try {
+      const file = await readComputerFile(computerId, path);
+      openFile.set(file.path);
+      fileContent.set(file.content);
+    } catch (error) {
+      opsMessage.set(describeError(error));
+    } finally {
+      opsBusy.set(false);
+    }
+  };
+
+  const saveOpenFile = async (): Promise<void> => {
+    const computerId = filesId();
+    const path = openFile();
+    if (!computerId || !path) return;
+    opsMessage.set(null);
+    opsBusy.set(true);
+    try {
+      await writeComputerFile(computerId, path, fileContent());
+      opsMessage.set(`已保存 ${path}`);
+    } catch (error) {
+      opsMessage.set(describeError(error));
+    } finally {
+      opsBusy.set(false);
+    }
+  };
+
+  const runCommand = async (): Promise<void> => {
+    const computerId = filesId();
+    const command = commandInput().trim();
+    if (!computerId || !command) return;
+    opsMessage.set(null);
+    opsBusy.set(true);
+    try {
+      commandResult.set(await execComputerCommand(computerId, command, fsPath()));
+    } catch (error) {
+      opsMessage.set(describeError(error));
+    } finally {
+      opsBusy.set(false);
+    }
+  };
+
   const selectedName = (): string => {
     const id = selectedId();
     const found = computers().find((item) => item.id === id);
@@ -352,6 +445,15 @@ export function ComputerPanel() {
                           <Text class="text-xs text-primary">终端</Text>
                         </Button>
                         <Button
+                          testID={`computer-files-${computer().id}`}
+                          onPress={() => {
+                            void loadFiles(computer().id, ".");
+                          }}
+                          class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                        >
+                          <Text class="text-xs text-primary">文件</Text>
+                        </Button>
+                        <Button
                           testID={`computer-delete-${computer().id}`}
                           onPress={() => {
                             void removeComputer(computer());
@@ -370,6 +472,137 @@ export function ComputerPanel() {
             <Text class="text-sm text-muted-foreground">暂无云电脑</Text>
           </If>
         </View>
+
+        <If when={filesId()}>
+          <View
+            testID="computer-workspace-panel"
+            class="gap-2 rounded-(--radius) border border-border p-3"
+          >
+            <View class="flex-row items-center gap-2">
+              <Text
+                class="flex-1 text-sm font-medium text-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                文件 · {fsPath()}
+              </Text>
+              <Button
+                testID="computer-files-refresh"
+                onPress={() => {
+                  const id = filesId();
+                  if (id) void loadFiles(id, fsPath());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">刷新</Text>
+              </Button>
+              <Button
+                testID="computer-files-close"
+                onPress={() => {
+                  filesId.set(null);
+                  openFile.set(null);
+                  commandResult.set(null);
+                  opsMessage.set(null);
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">关闭</Text>
+              </Button>
+            </View>
+
+            <If when={opsMessage()}>
+              {(text) => (
+                <Text testID="computer-ops-message" class="text-xs text-muted-foreground">
+                  {text()}
+                </Text>
+              )}
+            </If>
+
+            <If when={fsEntries().length > 0}>
+              <View class="gap-1">
+                <Each of={fsEntries()} key={(entry) => entry.name}>
+                  {(entry) => (
+                    <Button
+                      testID={`computer-fs-entry-${entry().name}`}
+                      onPress={() => {
+                        void openFsEntry(entry());
+                      }}
+                      disabled={opsBusy()}
+                      class="flex-row items-center justify-between rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                        {entry().kind === "directory" ? "▸ " : "  "}
+                        {entry().name}
+                      </Text>
+                      <Text class="text-xs text-muted-foreground">
+                        {entry().kind === "directory" ? "dir" : `${entry().size} B`}
+                      </Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </If>
+
+            <If when={openFile()}>
+              {(path) => (
+                <View class="gap-1 border-t border-border pt-2">
+                  <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+                    {path()}
+                  </Text>
+                  <Input
+                    testID="computer-file-content"
+                    value={fileContent()}
+                    onChange={({ value }) => fileContent.set(value)}
+                    style={fieldStyle}
+                  />
+                  <Button
+                    testID="computer-file-save"
+                    onPress={() => {
+                      void saveOpenFile();
+                    }}
+                    disabled={opsBusy()}
+                    class="items-center rounded-(--radius) bg-primary px-2 py-1.5 active:bg-primary/90 disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-primary-foreground">保存文件</Text>
+                  </Button>
+                </View>
+              )}
+            </If>
+
+            <View class="gap-1 border-t border-border pt-2">
+              <Text class="text-xs font-medium text-foreground">命令</Text>
+              <View class="flex-row items-center gap-1">
+                <Input
+                  testID="computer-command-input"
+                  value={commandInput()}
+                  onChange={({ value }) => commandInput.set(value)}
+                  placeholder="在当前目录运行命令"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={{ flex: 1, ...fieldStyle }}
+                />
+                <Button
+                  testID="computer-command-run"
+                  onPress={() => {
+                    void runCommand();
+                  }}
+                  disabled={opsBusy() || commandInput().trim().length === 0}
+                  class="rounded-(--radius) bg-primary px-2 py-2 active:bg-primary/90 disabled:opacity-50"
+                >
+                  <Text class="text-xs text-primary-foreground">运行</Text>
+                </Button>
+              </View>
+              <If when={commandResult()}>
+                {(result) => (
+                  <Scroll style={{ maxHeight: 160 }} contentStyle={{ padding: 8 }}>
+                    <Text testID="computer-command-output" class="text-xs text-foreground">
+                      {`exit ${result().exit_code ?? "?"}\n${result().stdout}${result().stderr ? `\n${result().stderr}` : ""}`}
+                    </Text>
+                  </Scroll>
+                )}
+              </If>
+            </View>
+          </View>
+        </If>
 
         <If when={selectedId()}>
           <View

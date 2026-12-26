@@ -114,6 +114,31 @@ export interface CreateComputerInput {
   memory_mb?: number;
 }
 
+export interface FsEntry {
+  name: string;
+  kind: "file" | "directory" | "other";
+  size: number;
+}
+
+export interface FsListing {
+  path: string;
+  entries: FsEntry[];
+}
+
+export interface FsContent {
+  path: string;
+  content: string;
+  size: number;
+}
+
+export interface ExecResult {
+  stdout: string;
+  stderr: string;
+  exit_code: number | null;
+  stdout_truncated: boolean;
+  stderr_truncated: boolean;
+}
+
 export interface ComputerTerminalHandlers {
   onFrame: (frame: TerminalFrame) => void;
   onOpen?: () => void;
@@ -616,6 +641,62 @@ export function deleteComputer(computerId: string, options: ApiOptions = {}): Pr
     "DELETE",
     `/computers/${encodeURIComponent(computerId)}`,
     undefined,
+    options,
+  );
+}
+
+/** List a workspace directory on a cloud computer. */
+export function listComputerFiles(
+  computerId: string,
+  path = ".",
+  options: ApiOptions = {},
+): Promise<FsListing> {
+  const target = withQuery(
+    `/computers/${encodeURIComponent(computerId)}/fs`,
+    [["path", path]],
+  );
+  return request<FsListing>("GET", target, undefined, options);
+}
+
+/** Read a workspace file on a cloud computer. */
+export function readComputerFile(
+  computerId: string,
+  path: string,
+  options: ApiOptions = {},
+): Promise<FsContent> {
+  const target = withQuery(
+    `/computers/${encodeURIComponent(computerId)}/fs/read`,
+    [["path", path]],
+  );
+  return request<FsContent>("GET", target, undefined, options);
+}
+
+/** Write a workspace file on a cloud computer. */
+export function writeComputerFile(
+  computerId: string,
+  path: string,
+  content: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "PUT",
+    `/computers/${encodeURIComponent(computerId)}/fs/write`,
+    { path, content },
+    options,
+  );
+}
+
+/** Run a shell command on a cloud computer. */
+export function execComputerCommand(
+  computerId: string,
+  command: string,
+  cwd = ".",
+  options: ApiOptions = {},
+): Promise<ExecResult> {
+  return request<ExecResult>(
+    "POST",
+    `/computers/${encodeURIComponent(computerId)}/exec`,
+    { command, cwd },
     options,
   );
 }

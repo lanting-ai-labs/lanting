@@ -71,8 +71,8 @@ flowchart LR
 | `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message、收尾时把 token 用量写进 `usage_records`（没有 `usage` 事件则记 0）；配额 `Quota`（`LANTING_QUOTA_MAX_RUNS_PER_DAY`，`0` 为不限，见 ADR 0008）；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器 + 配额 + 用量落库；工具执行循环 / 审批尚未实现 |
 | `lanting-knowledge` | lib | 知识库：结构感知分块 `chunk_text`（Markdown 标题 / 空行 / 代码块边界 + 重叠窗口，纯函数）、`embed_chunks` 批量嵌入（复用 `lanting_provider::ModelProvider::embed`）、混合检索 `hybrid_search`（pgvector 余弦 + `tsv` 全文，RRF `k=60` 融合）、摄取流水线 `ingest_document`（分块 → 嵌入 → 写 `chunks` → 置 `ready`，失败置 `failed` 并记 `error`）；`LANTING_EMBEDDING_DIM` 必须与迁移里的 `vector(1536)` 一致，不一致时启动告警 | 已实现，带单测 + 静态 SQL 断言 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait（`DockerRuntime` 用 `bollard` 起容器：非 root、只读 rootfs、`--network none`、cgroup 限额；`MemoryRuntime` 是测试假实现，记录调用）、`ComputerStore` trait（`PgComputerStore` 每次调用走 `Store::begin_tenant`）、`ComputerManager`（`create/list/get/delete/suspend/mark_idle/reap_expired`，状态机 `provisioning → ready → idle → suspended → destroyed`，每 space 配额 `LANTING_MAX_COMPUTERS_PER_SPACE` 默认 2，删除保留卷且幂等，租约 `expires_at` 与空闲回收） | 已实现，带单测（用 `MemoryRuntime`，不依赖 Docker） |
-| `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：`portable-pty` 提供 PTY 会话（`spawn` / `write` / `resize` / `kill`，输出是字节流；shell 取 `$SHELL`，缺失回退 `/bin/sh`），axum 提供 `GET /healthz` 与 `GET /terminal` WebSocket（JSON 文本帧 `stdin` / `stdout` / `resize` / `exit`，字节用 base64，resize 维度校验 1..=1000）；默认监听 `0.0.0.0:7777`（`LANTING_COMPUTERD_ADDR` 覆盖） | 已实现，带单测（帧编解码 / resize 校验 / shell 选择；不依赖真实 PTY） |
-| `lanting-gateway` | lib | NSH 网关：30 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`）、M2 的 `/collections` / `/documents` / `/knowledge/search`（`content` ≤ 1 MiB 否则 `400 content_too_large`，`q` ≤ 512 字符否则 `400 query_too_long`）、M3 的 `/computers`（`POST` 超配额 `409 computer_quota_exceeded`，`DELETE` 幂等 204）与 `GET /computers/{id}/terminal` WebSocket 透传（`Authorization: Bearer` 或 `?token=`） | 已实现：30 条路由 + SSE + 配额 + BYOK + 知识库 + 云电脑 |
+| `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
+| `lanting-gateway` | lib | NSH 网关：34 条路由（见 §5）、auth 提取器 + authz 检查、每用户限流、SSE 重放 + tail、CORS、run 配额、BYOK、知识库、云电脑生命周期/终端/exec/fs 代理 | 已实现：34 条路由 + SSE + 配额 + BYOK + 知识库 + 云电脑 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
@@ -113,6 +113,8 @@ flowchart LR
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `lanting-computerd` | daemon 监听地址，缺省 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `lanting-gateway`（`WsTerminalConnector`） | 终端代理连接 `computerd` 的 WebSocket URL，缺省 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
+| `LANTING_COMPUTERD_HTTP_URL` | `lanting-gateway`（`HttpComputerOps`） | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`，支持 `{computer_id}` |
+| `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机调试回退当前目录 |
 | `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
 
 除测试变量外，所有变量都是**可选**的：缺省即本地开发默认值，且仓库里没有任何
@@ -379,6 +381,10 @@ sequenceDiagram
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
 | `DELETE` | `/computers/{id}` | — | 204（幂等，保留卷） | `WriteComputer` |
 | `GET` | `/computers/{id}/terminal` | `?token=`（或 `Authorization: Bearer`） | WebSocket 升级，透传 `computerd` 的 JSON 文本帧 | `WriteComputer` |
+| `POST` | `/computers/{id}/exec` | `{command, cwd?, timeout_ms?}` | 命令输出与退出码 | `WriteComputer` |
+| `GET` | `/computers/{id}/fs` | `?path=` | 目录条目 | `ReadComputer` |
+| `GET` | `/computers/{id}/fs/read` | `?path=` | 文件文本（≤ 1 MiB） | `ReadComputer` |
+| `PUT` | `/computers/{id}/fs/write` | `{path, content}` | 204 | `WriteComputer` |
 
 失败统一回 `{"code": "...", "message": "..."}`：`429 quota_exceeded` 表示本 space
 今日配额用尽，`503 byok_disabled` 表示部署没有配 `LANTING_MASTER_KEY`（BYOK 被禁用

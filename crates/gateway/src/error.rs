@@ -18,17 +18,17 @@ pub struct ApiError {
     /// HTTP status to answer with.
     pub status: StatusCode,
     /// Stable machine readable error code.
-    pub code: &'static str,
+    pub code: String,
     /// Human readable explanation.
     pub message: String,
 }
 
 impl ApiError {
     /// Builds an error with an explicit status and code.
-    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             status,
-            code,
+            code: code.into(),
             message: message.into(),
         }
     }
