@@ -69,6 +69,7 @@ fn is_missing_or_already_stopped(err: &BollardError) -> bool {
 pub struct DockerRuntime {
     docker: Option<Docker>,
     connect_error: Option<String>,
+    egress_network: Option<String>,
 }
 
 impl DockerRuntime {
@@ -78,12 +79,17 @@ impl DockerRuntime {
             Ok(docker) => Self {
                 docker: Some(docker),
                 connect_error: None,
+                egress_network: std::env::var("LANTING_COMPUTER_EGRESS_NETWORK")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
             },
             Err(err) => {
                 tracing::warn!(error = %err, "could not configure the Docker client");
                 Self {
                     docker: None,
                     connect_error: Some(err.to_string()),
+                    egress_network: None,
                 }
             }
         }
@@ -103,7 +109,7 @@ impl DockerRuntime {
 ///
 /// Kept as a pure function so the security baseline can be reviewed (and
 /// asserted in a unit test that needs no daemon).
-pub(crate) fn container_body(spec: &Spec) -> ContainerCreateBody {
+pub(crate) fn container_body(spec: &Spec, egress_network: Option<&str>) -> ContainerCreateBody {
     let mut labels = HashMap::new();
     labels.insert("lanting.computer.id".to_owned(), spec.id.clone());
     labels.insert("lanting.computer.name".to_owned(), spec.name.clone());
@@ -111,9 +117,10 @@ pub(crate) fn container_body(spec: &Spec) -> ContainerCreateBody {
     let host_config = HostConfig {
         // Non root: the image ships a `lanting` user at uid/gid 1000.
         readonly_rootfs: Some(true),
-        // Egress is proxied by the orchestration layer; the container itself
-        // gets no network interface at all.
-        network_mode: Some("none".to_owned()),
+        // Default: no network interface at all. A deployment may attach the
+        // container only to an internal Docker network whose sole other member
+        // is the audited egress proxy; that proxy holds the real credentials.
+        network_mode: Some(egress_network.unwrap_or("none").to_owned()),
         memory: Some(i64::from(spec.memory_mb) * 1024 * 1024),
         nano_cpus: Some(i64::from(spec.cpu_limit) * 1_000_000_000),
         pids_limit: Some(PIDS_LIMIT),
@@ -130,6 +137,12 @@ pub(crate) fn container_body(spec: &Spec) -> ContainerCreateBody {
         user: Some(CONTAINER_USER.to_owned()),
         working_dir: Some(WORKSPACE_DIR.to_owned()),
         labels: Some(labels),
+        env: Some(vec![
+            "HTTP_PROXY=http://lanting-egress:3128".to_owned(),
+            "HTTPS_PROXY=http://lanting-egress:3128".to_owned(),
+            "NO_PROXY=127.0.0.1,localhost".to_owned(),
+            "LANTING_SECRET_PLACEHOLDER=placeholder:provider-key".to_owned(),
+        ]),
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -142,7 +155,10 @@ impl ComputerRuntime for DockerRuntime {
         let options = CreateContainerOptionsBuilder::new().name(&spec.id).build();
 
         docker
-            .create_container(Some(options), container_body(spec))
+            .create_container(
+                Some(options),
+                container_body(spec, self.egress_network.as_deref()),
+            )
             .await
             .map_err(|err| ComputerError::Runtime(format!("create container failed: {err}")))?;
 
@@ -248,7 +264,8 @@ mod tests {
 
     #[test]
     fn the_container_body_applies_the_security_baseline() {
-        let body = container_body(&spec());
+        let body = container_body(&spec(), None);
+        let env = body.env.clone();
         let host = body.host_config.expect("host config must be set");
 
         assert_eq!(body.image.as_deref(), Some("lanting-computer:dev"));
@@ -258,6 +275,15 @@ mod tests {
         assert_eq!(host.network_mode.as_deref(), Some("none"));
         assert_eq!(host.memory, Some(1024 * 1024 * 1024));
         assert_eq!(host.nano_cpus, Some(2_000_000_000));
+        assert!(env.is_some_and(|env| env.iter().any(|item| item.starts_with("HTTP_PROXY="))));
+        let proxied = container_body(&spec(), Some("lanting-internal"));
+        assert_eq!(
+            proxied
+                .host_config
+                .and_then(|host| host.network_mode)
+                .as_deref(),
+            Some("lanting-internal")
+        );
         assert_eq!(host.pids_limit, Some(PIDS_LIMIT));
         assert_eq!(host.cap_drop, Some(vec!["ALL".to_owned()]));
         assert_eq!(

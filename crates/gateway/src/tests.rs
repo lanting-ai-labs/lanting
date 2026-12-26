@@ -469,6 +469,32 @@ impl Backend for MockBackend {
         Ok(run.clone())
     }
 
+    async fn run_tree(
+        &self,
+        _tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<RunTreeNodeView>, StoreError> {
+        let run = self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|run| run.id == run_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("run", run_id))?;
+        Ok(vec![RunTreeNodeView {
+            id: run.id,
+            parent_run_id: None,
+            session_id: run.session_id,
+            status: run.status,
+            model: "mock-model".to_owned(),
+            budget: json!({}),
+            error: None,
+            created_at: run.created_at,
+            finished_at: None,
+        }])
+    }
+
     async fn list_events(
         &self,
         _tenant_id: TenantId,
@@ -3618,4 +3644,51 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn run_tree_returns_the_root_node() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_run(run_id(), session_id()),
+    );
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/runs/{}/tree", run_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["id"], run_id().to_string());
+}
+
+#[tokio::test]
+async fn desktop_playback_page_authenticates_and_detects_webcodecs() {
+    let id = computer_id();
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_computer(id, "desktop", ComputerState::Ready),
+    );
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/computers/{id}/desktop"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("VideoDecoder"));
+    assert!(html.contains("image/jpeg"));
+    assert!(html.contains(&id.to_string()));
 }

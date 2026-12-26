@@ -52,3 +52,10 @@ test("终端帧编解码：base64 与 resize 参数往返", () => {
   expect(decodeTerminalFrame("not json")).toBeNull();
   expect(decodeTerminalFrame('{"type":"resize","cols":"wide"}')).toBeNull();
 });
+
+test("SGR 鼠标上报序列按原始字节透传到 stdin 帧", () => {
+  const sequence = "\u001b[<0;24;12M\u001b[<0;24;12m";
+  const frame = encodeStdinFrame(sequence);
+  expect(frame.type).toBe("stdin");
+  expect(new TextDecoder().decode(decodeBase64(frame.data))).toBe(sequence);
+});

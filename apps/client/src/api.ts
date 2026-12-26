@@ -1,9 +1,10 @@
 import { Storage } from "nsh";
 
-import { API_BASE_URL, TOKEN_STORAGE_KEY } from "./config";
+import { API_BASE_URL, TOKEN_EXPIRES_AT_STORAGE_KEY } from "./config";
 import type { FetchLike } from "./sse";
 import { decodeTerminalFrame, encodeTerminalFrame } from "./terminal-frames";
 import type { TerminalFrame } from "./terminal-frames";
+import { loadAccessToken, removeAccessToken, storeAccessToken } from "./vault";
 
 export interface ApiOptions {
   signal?: AbortSignal;
@@ -63,6 +64,18 @@ export interface Run {
   session_id?: string;
   status?: string;
   created_at?: string;
+}
+
+export interface RunTreeNode {
+  id: string;
+  parent_run_id?: string | null;
+  session_id: string;
+  status: string;
+  model: string;
+  budget: unknown;
+  error?: unknown;
+  created_at?: string;
+  finished_at?: string | null;
 }
 
 export type ApprovalStatus = "pending" | "approved" | "denied";
@@ -403,19 +416,32 @@ export function isComputerQuotaExceeded(error: unknown): boolean {
   );
 }
 
-/** Read the bearer token from `Storage` (key `auth.token`). */
-export function readToken(): Promise<string | null> {
-  return Storage.getItem(TOKEN_STORAGE_KEY);
+/** Read the bearer token from the platform vault. */
+export async function readToken(): Promise<string | null> {
+  const token = await loadAccessToken();
+  if (!token) return null;
+  const rawExpiry = await Storage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+  if (rawExpiry) {
+    const expiresAt = Number(rawExpiry);
+    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+      await Promise.all([
+        removeAccessToken(),
+        Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY),
+      ]);
+      return null;
+    }
+  }
+  return token;
 }
 
-/** Store the bearer token in `Storage`. */
+/** Store the bearer token in the platform vault. */
 export function writeToken(token: string): Promise<void> {
-  return Storage.setItem(TOKEN_STORAGE_KEY, token);
+  return storeAccessToken(token);
 }
 
-/** Remove the bearer token from `Storage`. */
+/** Remove the bearer token from the platform vault. */
 export function clearToken(): Promise<void> {
-  return Storage.removeItem(TOKEN_STORAGE_KEY);
+  return removeAccessToken();
 }
 
 function defaultCode(status: number): string {
@@ -467,7 +493,7 @@ async function request<T>(
 ): Promise<T> {
   const token = await readToken();
   if (!token) {
-    throw new ApiError("未登录：Storage 中没有 auth.token", 0, "ERR_NO_TOKEN");
+    throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
   }
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -735,6 +761,16 @@ export function cancelRun(runId: string, options: ApiOptions = {}): Promise<Run 
   );
 }
 
+/** Load the root run and all descendant runs. */
+export function getRunTree(runId: string, options: ApiOptions = {}): Promise<RunTreeNode[]> {
+  return request<RunTreeNode[]>(
+    "GET",
+    `/runs/${encodeURIComponent(runId)}/tree`,
+    undefined,
+    options,
+  );
+}
+
 /** List durable tool approvals requested by a run. */
 export function listRunApprovals(runId: string, options: ApiOptions = {}): Promise<Approval[]> {
   return request<Approval[]>(
@@ -889,7 +925,7 @@ export async function openComputerTerminal(
 ): Promise<ComputerTerminalConnection> {
   const token = await readToken();
   if (!token) {
-    throw new ApiError("未登录：Storage 中没有 auth.token", 0, "ERR_NO_TOKEN");
+    throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
   }
   const url = computerTerminalUrl(computerId, token, options.baseUrl ?? API_BASE_URL);
   const factory = options.socketFactory ?? ((target: string) => new WebSocket(target));

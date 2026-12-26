@@ -130,6 +130,20 @@ pub struct RunView {
     pub created_at: DateTime<Utc>,
 }
 
+/// One node of a run tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunTreeNodeView {
+    pub id: RunId,
+    pub parent_run_id: Option<RunId>,
+    pub session_id: SessionId,
+    pub status: RunStatus,
+    pub model: String,
+    pub budget: serde_json::Value,
+    pub error: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
 /// A durable tool approval as the client sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalView {
@@ -567,6 +581,13 @@ pub trait Backend: Send + Sync {
 
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
+
+    /// Loads a run and all of its descendants.
+    async fn run_tree(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<RunTreeNodeView>, StoreError>;
 
     /// Reads the events of a run with `seq >= from_seq`, in sequence order.
     async fn list_events(
@@ -1222,6 +1243,25 @@ fn model_is_allowed(allowed: &[String], model: &str) -> bool {
             .any(|entry| entry == model || entry.rsplit(':').next() == Some(model))
 }
 
+async fn embed_text(
+    embedder: &Option<Arc<dyn ModelProvider>>,
+    model: &str,
+    text: &str,
+) -> Option<Vec<f32>> {
+    let embedder = embedder.as_ref()?;
+    let mut vectors = embedder
+        .embed(EmbedRequest {
+            model: model.to_owned(),
+            input: vec![text.to_owned()],
+        })
+        .await
+        .ok()?;
+    vectors
+        .drain(..)
+        .next()
+        .filter(|vector| vector.len() == lanting_knowledge::SCHEMA_EMBEDDING_DIM)
+}
+
 #[async_trait]
 impl Backend for PgBackend {
     async fn list_sessions(
@@ -1394,6 +1434,30 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(run_view(row))
+    }
+
+    async fn run_tree(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<RunTreeNodeView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = runs::tree(&mut tx, run_id).await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RunTreeNodeView {
+                id: row.id,
+                parent_run_id: row.parent_run_id,
+                session_id: row.session_id,
+                status: row.status,
+                model: row.model,
+                budget: row.budget,
+                error: row.error,
+                created_at: row.created_at,
+                finished_at: row.finished_at,
+            })
+            .collect())
     }
 
     async fn list_events(
@@ -1812,17 +1876,20 @@ impl Backend for PgBackend {
         user_id: UserId,
         input: NewMemoryInput,
     ) -> Result<MemoryView, StoreError> {
+        let content = input.content;
+        let embedding = embed_text(&self.embedder, &self.embedding_model, &content).await;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let row = memories::create(
+        let row = memories::create_with_embedding(
             &mut tx,
             memories::NewMemory {
                 space_id,
                 project_id: input.project_id,
                 user_id: (input.scope == lanting_store::MemoryScope::User).then_some(user_id),
                 scope: input.scope,
-                content: input.content,
+                content,
                 pinned: input.pinned,
             },
+            embedding.as_deref(),
         )
         .await?;
         tx.commit().await?;

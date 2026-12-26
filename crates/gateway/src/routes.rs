@@ -65,7 +65,7 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use lanting_agent::Quota;
 use lanting_auth::{Auth, AuthError, Principal};
@@ -89,8 +89,9 @@ use crate::state::{
     AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView, CredentialView,
     DocumentView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MemoryPatch,
     MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunView, SearchHitView,
-    SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView, UsageView,
+    NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunTreeNodeView, RunView,
+    SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
+    UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -594,6 +595,18 @@ pub async fn cancel_run(
             Ok(Json(run))
         }
     }
+}
+
+/// `GET /runs/{id}/tree` — root and descendants for the team visualization.
+pub async fn run_tree(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(run_id): Path<RunId>,
+) -> Result<Json<Vec<RunTreeNodeView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state.backend.run_tree(principal.tenant_id, run_id).await?,
+    ))
 }
 
 /// Query parameters of `GET /runs/{id}/events`.
@@ -2362,6 +2375,176 @@ pub async fn computer_stream(
         .on_upgrade(move |socket| crate::terminal::proxy(socket, connector, computer_id))
         .into_response())
 }
+
+/// `GET /computers/{id}/desktop` — shared WebCodecs/JPEG playback page used
+/// directly by the web client and through NSH `WebView` on desktop/mobile.
+pub async fn computer_desktop_page(
+    State(state): State<AppState>,
+    Path(computer_id): Path<ComputerId>,
+    Query(query): Query<TerminalQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|token| format!("Bearer {token}"))
+        });
+    let principal = match state.auth.authenticate(authorization.as_deref()).await {
+        Ok(principal) => principal,
+        Err(_) => {
+            let token = authorization
+                .as_deref()
+                .and_then(|value| {
+                    value
+                        .strip_prefix("Bearer ")
+                        .or_else(|| value.strip_prefix("bearer "))
+                })
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                        "missing bearer token",
+                    )
+                })?;
+            state
+                .backend
+                .authenticate_pat(token)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid PAT")
+                })?
+        }
+    };
+    authorize(&state, principal, Action::ReadComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    let html = DESKTOP_PLAYER_HTML.replace("__COMPUTER_ID__", &computer_id.to_string());
+    Ok((
+        [
+            (
+                axum::http::header::CACHE_CONTROL,
+                "no-store, max-age=0".to_owned(),
+            ),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; img-src data: blob:; media-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:".to_owned(),
+            ),
+        ],
+        Html(html),
+    ))
+}
+
+const DESKTOP_PLAYER_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;width:100%;height:100%;background:#0b0f14;color:#dbe4ee;font:13px system-ui,sans-serif;overflow:hidden}
+#stage{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+canvas,img{max-width:100%;max-height:100%;object-fit:contain;background:#000}
+#status{position:fixed;left:8px;bottom:8px;padding:4px 8px;border-radius:6px;background:#000a;color:#9fb3c8}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="video" hidden></canvas><img id="fallback" alt=""></div>
+<div id="status">connecting</div>
+<script>
+(() => {
+  const computerId = "__COMPUTER_ID__";
+  const params = new URLSearchParams(location.search);
+  const token = params.get("token") || "";
+  const wsScheme = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsScheme}//${location.host}/computers/${computerId}/stream?token=${encodeURIComponent(token)}`;
+  const mode = "VideoDecoder" in globalThis ? "webcodecs" : "jpeg";
+  const status = document.getElementById("status");
+  const canvas = document.getElementById("video");
+  const fallback = document.getElementById("fallback");
+  const ctx = canvas.getContext("2d");
+  let decoder = null;
+  let configured = false;
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = "arraybuffer";
+  const showStatus = (text) => { status.textContent = `${mode} · ${text}`; };
+  const showJpeg = (bytes) => {
+    const blob = new Blob([bytes], { type: "image/jpeg" });
+    const url = URL.createObjectURL(blob);
+    fallback.onload = () => URL.revokeObjectURL(url);
+    fallback.src = url;
+    fallback.hidden = false;
+    canvas.hidden = true;
+  };
+  if (mode === "webcodecs") {
+    decoder = new VideoDecoder({
+      output(frame) {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0);
+        frame.close();
+        canvas.hidden = false;
+        fallback.hidden = true;
+      },
+      error(error) { showStatus(`decoder error: ${error.message || error}`); },
+    });
+  }
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "mode", mode }));
+    showStatus("connected");
+  };
+  ws.onclose = () => showStatus("closed");
+  ws.onerror = () => showStatus("connection error");
+  ws.onmessage = async (event) => {
+    if (typeof event.data === "string") {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === "jpeg" && typeof message.data === "string") {
+          fallback.src = message.data.startsWith("data:") ? message.data : `data:image/jpeg;base64,${message.data}`;
+          fallback.hidden = false;
+          canvas.hidden = true;
+          showStatus("frame");
+        }
+      } catch { showStatus("invalid control frame"); }
+      return;
+    }
+    const bytes = new Uint8Array(event.data);
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      showJpeg(bytes);
+      showStatus("frame");
+      return;
+    }
+    if (mode !== "webcodecs" || !decoder || bytes.length < 2) return;
+    const kind = bytes[0];
+    if (kind === 0 && !configured) {
+      decoder.configure({
+        codec: "avc1.42E01E",
+        codedWidth: 1280,
+        codedHeight: 800,
+        optimizeForLatency: true,
+        description: bytes.slice(1),
+      });
+      configured = true;
+      return;
+    }
+    if (kind === 1 && configured) {
+      decoder.decode(new EncodedVideoChunk({
+        type: bytes[1] === 1 ? "key" : "delta",
+        timestamp: performance.now() * 1000,
+        data: bytes.slice(2),
+      }));
+    }
+  };
+})();
+</script>
+</body>
+</html>"#;
 
 fn map_computer_ops_error(err: crate::computer_ops::ComputerOpsError) -> ApiError {
     ApiError::new(

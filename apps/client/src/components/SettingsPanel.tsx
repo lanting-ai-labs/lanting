@@ -7,6 +7,7 @@ import {
   listCredentials,
 } from "../api";
 import type { Credential } from "../api";
+import { beginOidcLogin, getOidcConfig, saveOidcConfig } from "../auth";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
 import { AgentsPanel } from "./AgentsPanel";
@@ -44,6 +45,43 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const message = signal<string | null>(null);
   const busy = signal(false);
   const tab = signal<SettingsTab>("credentials");
+  const oidcIssuer = signal("");
+  const oidcClientId = signal("");
+  const oidcRedirectUri = signal("");
+  const oidcBusy = signal(false);
+
+  const loadOidc = async (): Promise<void> => {
+    try {
+      const config = await getOidcConfig();
+      oidcIssuer.set(config.issuer);
+      oidcClientId.set(config.clientId);
+      oidcRedirectUri.set(config.redirectUri);
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const loginOidc = async (): Promise<void> => {
+    message.set(null);
+    oidcBusy.set(true);
+    try {
+      const config = {
+        issuer: oidcIssuer().trim(),
+        clientId: oidcClientId().trim(),
+        redirectUri: oidcRedirectUri().trim(),
+      };
+      if (!config.issuer || !config.clientId || !config.redirectUri) {
+        throw new Error("请填写 issuer、client_id 和 redirect_uri");
+      }
+      await saveOidcConfig(config);
+      await beginOidcLogin(config);
+      message.set("已在系统浏览器打开登录页");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      oidcBusy.set(false);
+    }
+  };
 
   const loadCredentials = async (): Promise<void> => {
     try {
@@ -99,6 +137,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   };
 
   void loadCredentials();
+  void loadOidc();
 
   return (
     <View style={{ flex: 1 }}>
@@ -226,6 +265,47 @@ export function SettingsPanel(props: SettingsPanelProps) {
             <Text class="text-xs text-muted-foreground">
               模型目录来自 GET /models，创建 run 时随请求发送。
             </Text>
+          </View>
+
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <Text class="text-sm font-medium text-foreground">OIDC 登录</Text>
+            <Input
+              testID="oidc-issuer"
+              value={oidcIssuer()}
+              onChange={({ value }) => oidcIssuer.set(value)}
+              placeholder="issuer"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="oidc-client-id"
+              value={oidcClientId()}
+              onChange={({ value }) => oidcClientId.set(value)}
+              placeholder="client_id"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="oidc-redirect-uri"
+              value={oidcRedirectUri()}
+              onChange={({ value }) => oidcRedirectUri.set(value)}
+              placeholder="http://127.0.0.1/callback"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Button
+              testID="oidc-login"
+              onPress={() => {
+                void loginOidc();
+              }}
+              disabled={oidcBusy()}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">浏览器登录</Text>
+            </Button>
           </View>
 
           <View class="gap-2 rounded-(--radius) border border-border p-3">

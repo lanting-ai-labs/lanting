@@ -201,6 +201,28 @@ test("模型选择器按 provider 分组并记住选择", async () => {
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
 });
 
+test("创建 run 时发送选中的模型", async () => {
+  const runUrl = `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`;
+  const app = await openDesktop({
+    [CREATE_RUN_URL]: { status: 201, body: { id: "run-model", status: "queued" } },
+  });
+  await app.waitFor("id:model-trigger");
+  await app.press("id:model-trigger");
+  await app.press("text:Claude Sonnet 4.5");
+  await app.type("id:message-input", "hello");
+  await app.press("id:send-message");
+  await app.waitUntil(() =>
+    app.requests().some((request) => request.method === "POST" && request.url === runUrl),
+  );
+  const request = app
+    .requests()
+    .find((item) => item.method === "POST" && item.url === runUrl);
+  expect(JSON.parse(request?.body ?? "{}")).toEqual({
+    input: { type: "text", text: "hello" },
+    model: "anthropic:claude-sonnet-4-5",
+  });
+});
+
 test("429 quota_exceeded 在 UI 上显示为错误条", async () => {
   const app = await openDesktop({
     [CREATE_RUN_URL]: { status: 429, body: QUOTA_EXCEEDED_BODY },

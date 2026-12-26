@@ -3,7 +3,7 @@ import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
 import { getCitation, searchKnowledge } from "../api";
-import type { Approval, Citation, SearchHit } from "../api";
+import type { Approval, Citation, RunTreeNode, SearchHit } from "../api";
 import { describeError, formatScore, truncateText } from "../format";
 import type { ChatMessage } from "../format";
 
@@ -13,6 +13,7 @@ export interface ChatPanelProps {
   draft: Accessor<string>;
   running: Accessor<boolean>;
   approvals: Accessor<Approval[]>;
+  runTree: Accessor<RunTreeNode[]>;
   narrow: Accessor<boolean>;
   onDraftChange: (value: string) => void;
   onSend: () => void;
@@ -86,6 +87,31 @@ export function ChatPanel(props: ChatPanelProps) {
       >
         {(message) => <MessageRow message={message} onToggleTool={props.onToggleTool} />}
       </List>
+
+      <If when={props.runTree().length > 1}>
+        <View class="gap-1 border-t border-border px-3 py-2">
+          <Text class="text-xs font-medium text-foreground">Agent 团队</Text>
+          <Each of={props.runTree()} key={(node) => node.id}>
+            {(node) => (
+              <View
+                testID={`run-tree-${node().id}`}
+                class="flex-row items-center gap-2"
+                style={{ paddingLeft: runTreeDepth(node(), props.runTree()) * 14 }}
+              >
+                <Text class="text-xs text-muted-foreground">
+                  {node().parent_run_id ? "└" : "●"}
+                </Text>
+                <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                  {node().id}
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  {node().status} · {node().model}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
 
       <If when={props.approvals().some((approval) => approval.status === "pending")}>
         <View class="gap-2 border-t border-border px-3 py-2">
@@ -206,6 +232,20 @@ export function ChatPanel(props: ChatPanelProps) {
       </View>
     </View>
   );
+}
+
+function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {
+  let depth = 0;
+  let parent = node.parent_run_id;
+  const seen = new Set<string>();
+  while (parent && !seen.has(parent) && depth < nodes.length) {
+    seen.add(parent);
+    const found = nodes.find((item) => item.id === parent);
+    if (!found) break;
+    depth += 1;
+    parent = found.parent_run_id;
+  }
+  return depth;
 }
 
 function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: string) => void }) {

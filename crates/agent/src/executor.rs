@@ -55,6 +55,10 @@ pub const MAX_TOOL_CALLS: usize = 16;
 pub const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum time a run waits for one approval.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Poll interval while a parent run waits for a spawned child.
+pub const SUBRUN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Upper bound on waiting for one child run.
+pub const SUBRUN_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 /// What executing one run resulted in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,8 +162,6 @@ impl RunExecutor {
         let started_at = Instant::now();
         let stored = storage.load_messages(tenant_id, run.session_id).await?;
         let (history, input) = split_turn(stored, run_id);
-        let recalled = storage.load_memories(tenant_id, run.space_id).await?;
-        let system = build_system_prompt(&run, &recalled);
         let input_text = input
             .iter()
             .filter_map(|part| match part {
@@ -168,6 +170,10 @@ impl RunExecutor {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let recalled = storage
+            .load_memories(tenant_id, run.space_id, &input_text)
+            .await?;
+        let system = build_system_prompt(&run, &recalled);
 
         storage
             .set_status(tenant_id, run_id, RunStatus::Streaming, None)
@@ -412,9 +418,9 @@ impl RunExecutor {
                     .await?;
                 self.record_usage(storage, tenant_id, run_id, &run, usage)
                     .await?;
-                if is_memory_request(&input_text) {
+                if let Some(memory) = memory_candidate(&input_text) {
                     storage
-                        .insert_memory(tenant_id, run.space_id, input_text.trim())
+                        .insert_memory(tenant_id, run.space_id, &memory)
                         .await?;
                 }
                 self.emit_subrun_finished(storage, tenant_id, &run, run_id, RunStatus::Completed)
@@ -530,7 +536,7 @@ impl RunExecutor {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let output = if denial.is_none() {
+                let mut output = if denial.is_none() {
                     let context = ToolContext {
                         tenant_id,
                         space_id: run.space_id,
@@ -565,7 +571,7 @@ impl RunExecutor {
                             0,
                             RunEventKind::AgentHandoff {
                                 from_agent: "parent".to_owned(),
-                                to_agent: agent_name,
+                                to_agent: agent_name.clone(),
                             },
                         );
                     }
@@ -573,6 +579,63 @@ impl RunExecutor {
                         .append_and_publish(storage, tenant_id, run_id, child_events)
                         .await?
                         .len();
+                    let deadline = Instant::now() + SUBRUN_TIMEOUT;
+                    let mut child_status = None;
+                    loop {
+                        if self.cancel.is_cancelled(run_id).await {
+                            return self
+                                .cancel_run(
+                                    storage,
+                                    tenant_id,
+                                    run_id,
+                                    &run,
+                                    &mut batcher,
+                                    appended,
+                                    usage,
+                                )
+                                .await;
+                        }
+                        if Instant::now() >= deadline {
+                            output = ToolOutput {
+                                content: format!("subrun_id={child_id} timed out"),
+                                is_error: true,
+                            };
+                            break;
+                        }
+                        match storage.load_run(tenant_id, child_id).await {
+                            Ok(child) if is_terminal(child.status) => {
+                                child_status = Some(child.status);
+                                break;
+                            }
+                            Ok(_) => tokio::time::sleep(SUBRUN_POLL_INTERVAL).await,
+                            Err(err) => {
+                                output = ToolOutput {
+                                    content: format!(
+                                        "subrun_id={child_id} status unavailable: {err}"
+                                    ),
+                                    is_error: true,
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(status) = child_status {
+                        let child_message = storage
+                            .load_messages(tenant_id, run.session_id)
+                            .await
+                            .ok()
+                            .and_then(|messages| child_result_text(&messages, child_id));
+                        output = ToolOutput {
+                            content: format!(
+                                "subrun_id={child_id} agent={agent_name} status={}{}",
+                                status_name(status),
+                                child_message
+                                    .map(|text| format!("\nresult:\n{text}"))
+                                    .unwrap_or_default()
+                            ),
+                            is_error: matches!(status, RunStatus::Failed | RunStatus::Cancelled),
+                        };
+                    }
                 }
                 let result = RunEventKind::ToolResult {
                     id: call_id.clone(),
@@ -923,9 +986,61 @@ fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> 
     None
 }
 
-fn is_memory_request(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("remember") || text.contains("记住")
+fn is_terminal(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+    )
+}
+
+fn status_name(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "queued",
+        RunStatus::Streaming => "streaming",
+        RunStatus::ToolCall => "tool_call",
+        RunStatus::WaitingApproval => "waiting_approval",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn child_result_text(messages: &[StoredMessage], child_id: RunId) -> Option<String> {
+    let message = messages
+        .iter()
+        .rev()
+        .find(|message| message.run_id == Some(child_id) && message.role == Role::Assistant)?;
+    let text = message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(8_000).collect())
+}
+
+fn memory_candidate(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let content = if let Some(index) = lower.find("remember that") {
+        &trimmed[index + "remember that".len()..]
+    } else if let Some(index) = lower.find("remember") {
+        &trimmed[index + "remember".len()..]
+    } else {
+        let index = trimmed.find("记住")?;
+        &trimmed[index + "记住".len()..]
+    };
+    let content = content
+        .trim_start_matches(|ch: char| ch == ':' || ch == '：' || ch.is_whitespace())
+        .trim();
+    (!content.is_empty()).then(|| content.to_owned())
 }
 
 /// Buffers events until the delay or the byte budget is reached.
@@ -1291,6 +1406,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _query: &str,
         ) -> Result<Vec<String>, StoreError> {
             Ok(self.memories.lock().unwrap().clone())
         }
@@ -1845,7 +1961,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             storage.memories(),
-            vec!["Remember that I prefer concise answers".to_owned()]
+            vec!["I prefer concise answers".to_owned()]
         );
     }
 

@@ -29,8 +29,8 @@ pub use state::{
     CredentialView, DEFAULT_MODEL, DocumentView, KnowledgeSearchRequest, McpServerPatchInput,
     McpServerView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput,
     NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend, ProjectPatch, ProjectView,
-    RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
-    UsageView,
+    RunTreeNodeView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView,
+    SpaceSettingsView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -126,6 +126,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
+        .route("/runs/{id}/tree", get(routes::run_tree))
         .route("/runs/{id}/events", get(routes::run_events))
         .route("/runs/{id}/approvals", get(routes::list_run_approvals))
         .route("/approvals/{id}", post(routes::decide_approval))
@@ -197,6 +198,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/computers/{id}/terminal", get(routes::computer_terminal))
         .route("/computers/{id}/stream", get(routes::computer_stream))
+        .route(
+            "/computers/{id}/desktop",
+            get(routes::computer_desktop_page),
+        )
         .route("/computers/{id}/exec", post(routes::computer_exec))
         .route("/computers/{id}/fs", get(routes::computer_fs_list))
         .route("/computers/{id}/fs/read", get(routes::computer_fs_read))

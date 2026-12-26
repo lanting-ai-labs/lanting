@@ -12,4 +12,11 @@ data:
   LANTING_OIDC_AUDIENCE: {{ .Values.config.oidcAudience | quote }}
   LANTING_COMPUTERD_URL: {{ .Values.config.computerdUrl | quote }}
   LANTING_COMPUTERD_HTTP_URL: {{ .Values.config.computerdHttpUrl | quote }}
+  LANTING_STREAM_URL: {{ .Values.config.streamUrl | quote }}
+  LANTING_MAX_CONCURRENT_RUNS: {{ .Values.config.maxConcurrentRuns | quote }}
+  LANTING_COMPUTER_RUNTIME: {{ .Values.config.computerRuntime | quote }}
+  LANTING_FIRECRACKER_BIN: {{ .Values.config.firecrackerBin | quote }}
+  LANTING_FIRECRACKER_KERNEL: {{ .Values.config.firecrackerKernel | quote }}
+  LANTING_FIRECRACKER_ROOTFS: {{ .Values.config.firecrackerRootfs | quote }}
+  LANTING_FIRECRACKER_WORKDIR: {{ .Values.config.firecrackerWorkdir | quote }}
   LANTING_SKILLS_DIR: {{ .Values.config.skillsDir | quote }}

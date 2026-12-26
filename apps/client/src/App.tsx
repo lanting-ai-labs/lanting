@@ -8,6 +8,7 @@ import {
   createSession,
   decideApproval,
   deleteSession,
+  getRunTree,
   getUsage,
   listRunApprovals,
   listModels,
@@ -17,7 +18,15 @@ import {
   searchSessions,
   updateSession,
 } from "./api";
-import type { Approval, ModelInfo, Project, Session, UsageSummary } from "./api";
+import type {
+  Approval,
+  ModelInfo,
+  Project,
+  RunTreeNode,
+  Session,
+  UsageSummary,
+} from "./api";
+import { subscribeAuthToken, watchOidcCallbacks } from "./auth";
 import { MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatMessage } from "./format";
@@ -52,6 +61,7 @@ export function App() {
   const running = signal(false);
   const currentRunId = signal<string | null>(null);
   const approvals = signal<Approval[]>([]);
+  const runTree = signal<RunTreeNode[]>([]);
 
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
@@ -104,6 +114,14 @@ export function App() {
     }
   };
 
+  const refreshRunTree = async (runId: string): Promise<void> => {
+    try {
+      runTree.set(await getRunTree(runId));
+    } catch {
+      // Team tree is an aid; SSE subrun cards remain the primary signal.
+    }
+  };
+
   const decideRunApproval = async (
     approvalId: string,
     decision: "approved" | "denied",
@@ -134,6 +152,7 @@ export function App() {
         currentRunId.set(null);
         approvals.set([]);
         void refreshUsage();
+        if (event.runId) void refreshRunTree(event.runId);
         break;
       case "run.error":
         deltaBuffer?.flush();
@@ -182,6 +201,8 @@ export function App() {
           detail: "子 run 已排队",
           collapsed: true,
         });
+        const parent = event.runId ?? currentRunId();
+        if (parent) void refreshRunTree(parent);
         break;
       }
       case "subrun.finished": {
@@ -205,6 +226,8 @@ export function App() {
             collapsed: true,
           });
         }
+        const parent = event.runId ?? currentRunId();
+        if (parent) void refreshRunTree(parent);
         break;
       }
       default:
@@ -269,7 +292,7 @@ export function App() {
     running.set(true);
     try {
       const token = await readToken();
-      if (!token) throw new Error("未登录：Storage 中没有 auth.token");
+      if (!token) throw new Error("未登录：未找到访问令牌");
       let sessionId = activeSessionId();
       if (!sessionId) {
         const created = await createSession(text.slice(0, 40), {
@@ -457,6 +480,7 @@ export function App() {
       sessions.update((list) => sortSessions([created, ...list]));
       activeSessionId.set(created.id);
       messages.set([]);
+      runTree.set([]);
       if (narrow()) section.set("chat");
     } catch (error) {
       errorText.set(describeError(error));
@@ -471,6 +495,7 @@ export function App() {
     if (running()) stop();
     activeSessionId.set(id);
     messages.set([]);
+    runTree.set([]);
     errorText.set(null);
     statusText.set(null);
     if (narrow()) section.set("chat");
@@ -527,8 +552,21 @@ export function App() {
   void loadModels();
   void refreshUsage();
   void loadStoredModel();
+  const stopTokenListener = subscribeAuthToken(() => {
+    statusText.set("登录成功");
+    errorText.set(null);
+    void loadSessions();
+    void loadProjects();
+    void loadModels();
+    void refreshUsage();
+  });
+  const stopAuthCallbacks = watchOidcCallbacks((error) =>
+    errorText.set(describeError(error)),
+  );
 
   cleanup(() => {
+    stopTokenListener();
+    stopAuthCallbacks();
     deltaBuffer?.clear();
     deltaBuffer = null;
     subscription?.close();
@@ -600,6 +638,7 @@ export function App() {
               draft={draft}
               running={running}
               approvals={approvals}
+              runTree={runTree}
               narrow={narrow}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {

@@ -9,8 +9,8 @@
 
 use async_trait::async_trait;
 use lanting_store::{
-    ApprovalStatus, MemoryScope, MessageRow, Store, StoreError, agents, approvals, integrations,
-    memories, messages, projects, runs, sessions,
+    ApprovalStatus, MessageRow, Store, StoreError, agents, approvals, integrations, memories,
+    messages, projects, runs, sessions,
 };
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -192,6 +192,7 @@ pub trait RunStorage: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        query: &str,
     ) -> Result<Vec<String>, StoreError>;
 
     /// Stores one automatically extracted memory.
@@ -384,9 +385,11 @@ impl RunStorage for PgRunStorage {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        query: &str,
     ) -> Result<Vec<String>, StoreError> {
+        let embedding = query_embedding(query).await;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows = memories::recall(&mut tx, space_id, 20).await?;
+        let rows = memories::recall_for_query(&mut tx, space_id, embedding.as_deref(), 20).await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -398,19 +401,30 @@ impl RunStorage for PgRunStorage {
         content: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        memories::create(
-            &mut tx,
-            memories::NewMemory {
-                space_id,
-                project_id: None,
-                user_id: None,
-                scope: MemoryScope::Space,
-                content: content.to_owned(),
-                pinned: false,
-            },
-        )
-        .await?;
+        let embedding = query_embedding(content).await;
+        memories::create_extracted(&mut tx, space_id, content, embedding.as_deref()).await?;
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn query_embedding(text: &str) -> Option<Vec<f32>> {
+    let api_key = std::env::var("LANTING_OPENAI_API_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())?;
+    let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let provider = lanting_provider::build_provider("openai", api_key, base_url).ok()?;
+    let mut vectors = provider
+        .embed(lanting_provider::EmbedRequest {
+            model: lanting_knowledge::embedding_model(),
+            input: vec![text.to_owned()],
+        })
+        .await
+        .ok()?;
+    vectors
+        .drain(..)
+        .next()
+        .filter(|vector| vector.len() == lanting_knowledge::SCHEMA_EMBEDDING_DIM)
 }

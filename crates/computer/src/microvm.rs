@@ -28,6 +28,8 @@ pub const ENV_FIRECRACKER_KERNEL: &str = "LANTING_FIRECRACKER_KERNEL";
 pub const ENV_FIRECRACKER_ROOTFS: &str = "LANTING_FIRECRACKER_ROOTFS";
 /// Environment variable holding the persistent VM workspace root.
 pub const ENV_FIRECRACKER_WORKDIR: &str = "LANTING_FIRECRACKER_WORKDIR";
+/// Environment variable overriding the sparse workspace disk size.
+pub const ENV_FIRECRACKER_WORKSPACE_MB: &str = "LANTING_FIRECRACKER_WORKSPACE_MB";
 
 /// Firecracker runtime configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct FirecrackerConfig {
     pub rootfs: String,
     /// Root directory for per-computer workspace and config files.
     pub workdir: PathBuf,
+    /// Sparse ext4 workspace image size.
+    pub workspace_size_mb: u64,
 }
 
 impl FirecrackerConfig {
@@ -57,6 +61,11 @@ impl FirecrackerConfig {
             kernel: var(ENV_FIRECRACKER_KERNEL, "/var/lib/lanting/vmlinux"),
             rootfs: var(ENV_FIRECRACKER_ROOTFS, "/var/lib/lanting/rootfs.ext4"),
             workdir: PathBuf::from(var(ENV_FIRECRACKER_WORKDIR, "/var/lib/lanting/vms")),
+            workspace_size_mb: var(ENV_FIRECRACKER_WORKSPACE_MB, "1024")
+                .parse()
+                .ok()
+                .filter(|value| *value >= 64)
+                .unwrap_or(1_024),
         }
     }
 
@@ -134,9 +143,29 @@ impl ComputerRuntime for FirecrackerRuntime {
             .map_err(|err| ComputerError::Runtime(err.to_string()))?;
         let workspace_image = directory.join("workspace.ext4");
         if !workspace_image.exists() {
-            tokio::fs::File::create(&workspace_image)
+            let size = format!("{}M", self.config.workspace_size_mb);
+            let status = Command::new("truncate")
+                .args(["-s", &size])
+                .arg(&workspace_image)
+                .status()
                 .await
                 .map_err(|err| ComputerError::Runtime(err.to_string()))?;
+            if !status.success() {
+                return Err(ComputerError::Runtime(
+                    "could not allocate the sparse workspace image".to_owned(),
+                ));
+            }
+            let status = Command::new("mkfs.ext4")
+                .args(["-F", "-q"])
+                .arg(&workspace_image)
+                .status()
+                .await
+                .map_err(|err| ComputerError::Runtime(err.to_string()))?;
+            if !status.success() {
+                return Err(ComputerError::Runtime(
+                    "could not format the workspace ext4 image".to_owned(),
+                ));
+            }
         }
         let child = Command::new(&self.config.binary)
             .arg("--config-file")
@@ -219,6 +248,7 @@ mod tests {
             kernel: "/var/lib/lanting/vmlinux".to_owned(),
             rootfs: "/var/lib/lanting/rootfs.ext4".to_owned(),
             workdir: PathBuf::from("/var/lib/lanting/vms"),
+            workspace_size_mb: 1_024,
         };
         let json = config
             .config_json(&Spec {

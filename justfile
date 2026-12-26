@@ -13,3 +13,15 @@ build:
     cargo build --workspace
 
 check: fmt lint test
+
+nsh-check:
+    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.10.0 -- nsh check apps/client
+
+nsh-test:
+    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.10.0 -- nsh test apps/client
+
+perf:
+    scripts/perf-baseline.sh
+
+release *targets:
+    scripts/build-client-release.sh {{targets}}

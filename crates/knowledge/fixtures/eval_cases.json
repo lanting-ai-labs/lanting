@@ -1,0 +1,50 @@
+[
+  {
+    "query": "hybrid retrieval reciprocal rank fusion",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000101"]
+  },
+  {
+    "query": "pgvector HNSW cosine index",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000101"]
+  },
+  {
+    "query": "tenant row level security",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000102"]
+  },
+  {
+    "query": "transaction local tenant context",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000102"]
+  },
+  {
+    "query": "resumable SSE event sequence",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000103"]
+  },
+  {
+    "query": "run event replay cursor",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000103"]
+  },
+  {
+    "query": "provider credential envelope encryption",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000104"]
+  },
+  {
+    "query": "cloud computer persistent workspace volume",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000105"]
+  },
+  {
+    "query": "Firecracker microVM isolation",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000105"]
+  },
+  {
+    "query": "progressive skill disclosure catalog",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000106"]
+  },
+  {
+    "query": "MCP namespaced tool manifest",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000106"]
+  },
+  {
+    "query": "agent budget wall time tool calls",
+    "relevant_document_ids": ["00000000-0000-0000-0000-000000000107"]
+  }
+]

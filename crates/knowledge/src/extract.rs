@@ -1,6 +1,7 @@
 //! Text extraction for uploaded knowledge documents.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+use std::process::{Command, Stdio};
 
 use flate2::read::ZlibDecoder;
 
@@ -83,6 +84,35 @@ fn extract_zip_xml(bytes: &[u8], prefixes: &[&str]) -> Result<String> {
 }
 
 fn extract_pdf(bytes: &[u8]) -> Result<String> {
+    if let Some(text) = extract_pdf_with_poppler(bytes) {
+        return Ok(text);
+    }
+    extract_pdf_heuristic(bytes)
+}
+
+/// Uses Poppler's mature layout-preserving extractor when the worker image
+/// ships `pdftotext`. The input is passed on stdin, so no temporary file or
+/// shell is involved. Failure falls back to the bounded Rust parser.
+fn extract_pdf_with_poppler(bytes: &[u8]) -> Option<String> {
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_EXTRACT_BYTES * 2 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn extract_pdf_heuristic(bytes: &[u8]) -> Result<String> {
     let raw = String::from_utf8_lossy(bytes);
     let mut output = String::new();
     let mut cursor = 0;

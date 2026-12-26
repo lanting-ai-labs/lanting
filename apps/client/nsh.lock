@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "client-native",
+      "version": "0.1.0",
+      "path": "ext/client-native",
+      "module": "client-native"
+    }
+  ]
+}

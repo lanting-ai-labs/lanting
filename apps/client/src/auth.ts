@@ -1,0 +1,299 @@
+import { openUrl, platform, Storage, UrlScheme } from "nsh";
+import { Loopback } from "client-native";
+
+import {
+  DEFAULT_OIDC_CLIENT_ID,
+  DEFAULT_OIDC_ISSUER,
+  DEFAULT_OIDC_REDIRECT_URI,
+  OIDC_CLIENT_ID_STORAGE_KEY,
+  OIDC_ISSUER_STORAGE_KEY,
+  OIDC_REDIRECT_URI_STORAGE_KEY,
+  OIDC_SCOPES,
+  TOKEN_EXPIRES_AT_STORAGE_KEY,
+} from "./config";
+import { writeToken } from "./api";
+
+const VERIFIER_KEY = "auth.oidc.pkce.verifier";
+const STATE_KEY = "auth.oidc.state";
+const NONCE_KEY = "auth.oidc.nonce";
+const PENDING_CONFIG_KEY = "auth.oidc.pending";
+
+export interface OidcConfig {
+  issuer: string;
+  clientId: string;
+  redirectUri: string;
+  scopes?: string;
+}
+
+export interface OidcDiscovery {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+}
+
+export interface PkcePair {
+  verifier: string;
+  challenge: string;
+  method: "S256";
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type?: string;
+  expires_in?: number;
+  refresh_token?: string;
+  id_token?: string;
+}
+
+export type AuthFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+type TokenListener = (token: TokenResponse) => void;
+const tokenListeners = new Set<TokenListener>();
+
+/** Subscribes to tokens completed by either loopback or custom-scheme login. */
+export function subscribeAuthToken(listener: TokenListener): () => void {
+  tokenListeners.add(listener);
+  return () => tokenListeners.delete(listener);
+}
+
+function notifyAuthToken(token: TokenResponse): void {
+  for (const listener of tokenListeners) listener(token);
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function randomUrlSafe(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return base64Url(bytes);
+}
+
+/** RFC 7636 S256 PKCE pair. */
+export async function createPkcePair(): Promise<PkcePair> {
+  const verifier = randomUrlSafe(48);
+  return pkceChallenge(verifier);
+}
+
+/** Derives the S256 challenge for an existing verifier. */
+export async function pkceChallenge(verifier: string): Promise<PkcePair> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier),
+  );
+  return {
+    verifier,
+    challenge: base64Url(new Uint8Array(digest)),
+    method: "S256",
+  };
+}
+
+/** Reads the runtime OIDC configuration from Storage with placeholder defaults. */
+export async function getOidcConfig(): Promise<OidcConfig> {
+  const [issuer, clientId, redirectUri] = await Promise.all([
+    Storage.getItem(OIDC_ISSUER_STORAGE_KEY),
+    Storage.getItem(OIDC_CLIENT_ID_STORAGE_KEY),
+    Storage.getItem(OIDC_REDIRECT_URI_STORAGE_KEY),
+  ]);
+  return {
+    issuer: issuer?.trim() || DEFAULT_OIDC_ISSUER,
+    clientId: clientId?.trim() || DEFAULT_OIDC_CLIENT_ID,
+    redirectUri: redirectUri?.trim() || DEFAULT_OIDC_REDIRECT_URI,
+    scopes: OIDC_SCOPES,
+  };
+}
+
+/** Persists non-secret OIDC settings. */
+export async function saveOidcConfig(config: OidcConfig): Promise<void> {
+  await Promise.all([
+    Storage.setItem(OIDC_ISSUER_STORAGE_KEY, config.issuer.trim()),
+    Storage.setItem(OIDC_CLIENT_ID_STORAGE_KEY, config.clientId.trim()),
+    Storage.setItem(OIDC_REDIRECT_URI_STORAGE_KEY, config.redirectUri.trim()),
+  ]);
+}
+
+export async function discoverOidc(
+  issuer: string,
+  fetchImpl: AuthFetch = fetch,
+): Promise<OidcDiscovery> {
+  const base = issuer.replace(/\/+$/, "");
+  const response = await fetchImpl(`${base}/.well-known/openid-configuration`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new Error(`OIDC discovery failed (HTTP ${response.status})`);
+  }
+  return (await response.json()) as OidcDiscovery;
+}
+
+export async function buildAuthorizationUrl(
+  config: OidcConfig,
+  pkce: PkcePair,
+  state: string,
+  nonce: string,
+  fetchImpl: AuthFetch = fetch,
+): Promise<string> {
+  const discovery = await discoverOidc(config.issuer, fetchImpl);
+  const url = new URL(discovery.authorization_endpoint);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", config.clientId);
+  url.searchParams.set("redirect_uri", config.redirectUri);
+  url.searchParams.set("scope", config.scopes ?? OIDC_SCOPES);
+  url.searchParams.set("state", state);
+  url.searchParams.set("nonce", nonce);
+  url.searchParams.set("code_challenge", pkce.challenge);
+  url.searchParams.set("code_challenge_method", pkce.method);
+  return url.toString();
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  const part = token.split(".")[1];
+  if (!part) return null;
+  try {
+    const normalized = part.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    return JSON.parse(atob(padded)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function exchangeToken(
+  config: OidcConfig,
+  code: string,
+  verifier: string,
+  fetchImpl: AuthFetch = fetch,
+): Promise<TokenResponse> {
+  const discovery = await discoverOidc(config.issuer, fetchImpl);
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    client_id: config.clientId,
+    code,
+    redirect_uri: config.redirectUri,
+    code_verifier: verifier,
+  });
+  const response = await fetchImpl(discovery.token_endpoint, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body,
+  });
+  if (!response.ok) {
+    throw new Error(`OIDC token exchange failed (HTTP ${response.status})`);
+  }
+  const token = (await response.json()) as TokenResponse;
+  if (!token.access_token) throw new Error("OIDC response omitted access_token");
+  return token;
+}
+
+/** Starts Authorization Code + PKCE using the system browser and app scheme. */
+export async function beginOidcLogin(overrides?: Partial<OidcConfig>): Promise<string> {
+  const config = { ...(await getOidcConfig()), ...overrides };
+  const desktop = platform.os === "macos" || platform.os === "windows" || platform.os === "linux";
+  const useLoopback =
+    desktop &&
+    (config.redirectUri === DEFAULT_OIDC_REDIRECT_URI ||
+      config.redirectUri.startsWith("http://127.0.0.1"));
+  if (useLoopback) {
+    const port = await Loopback.start();
+    config.redirectUri = `http://127.0.0.1:${port}/callback`;
+  }
+  const pkce = await createPkcePair();
+  const state = randomUrlSafe(24);
+  const nonce = randomUrlSafe(24);
+  const authorizationUrl = await buildAuthorizationUrl(config, pkce, state, nonce);
+  await Promise.all([
+    Storage.setItem(VERIFIER_KEY, pkce.verifier),
+    Storage.setItem(STATE_KEY, state),
+    Storage.setItem(NONCE_KEY, nonce),
+    Storage.setItem(PENDING_CONFIG_KEY, JSON.stringify(config)),
+  ]);
+  const result = await openUrl(authorizationUrl);
+  if (!result.opened) {
+    if (useLoopback) await Loopback.cancel();
+    throw new Error("no system browser is available for OIDC login");
+  }
+  if (useLoopback) {
+    try {
+      for (let attempt = 0; attempt < 1500; attempt += 1) {
+        const callback = await Loopback.poll();
+        if (callback) {
+          await completeOidcLogin(callback);
+          return authorizationUrl;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      throw new Error("OIDC loopback callback timed out");
+    } finally {
+      await Loopback.cancel();
+    }
+  }
+  return authorizationUrl;
+}
+
+/** Completes the callback, verifies state/nonce and stores the access token. */
+export async function completeOidcLogin(
+  callbackUrl: string,
+  fetchImpl: AuthFetch = fetch,
+): Promise<TokenResponse> {
+  const callback = new URL(callbackUrl);
+  const oauthError = callback.searchParams.get("error");
+  if (oauthError) {
+    throw new Error(
+      `OIDC login failed: ${oauthError}${callback.searchParams.get("error_description") ? ` (${callback.searchParams.get("error_description")})` : ""}`,
+    );
+  }
+  const code = callback.searchParams.get("code");
+  const state = callback.searchParams.get("state");
+  const [expectedState, verifier, nonce, rawConfig] = await Promise.all([
+    Storage.getItem(STATE_KEY),
+    Storage.getItem(VERIFIER_KEY),
+    Storage.getItem(NONCE_KEY),
+    Storage.getItem(PENDING_CONFIG_KEY),
+  ]);
+  await Promise.all([
+    Storage.removeItem(STATE_KEY),
+    Storage.removeItem(VERIFIER_KEY),
+    Storage.removeItem(NONCE_KEY),
+    Storage.removeItem(PENDING_CONFIG_KEY),
+  ]);
+  if (!code || !state || !expectedState || state !== expectedState || !verifier || !rawConfig) {
+    throw new Error("OIDC callback state or PKCE verifier is invalid");
+  }
+  const config = JSON.parse(rawConfig) as OidcConfig;
+  const token = await exchangeToken(config, code, verifier, fetchImpl);
+  if (token.id_token && nonce) {
+    const claims = decodeJwtPayload(token.id_token);
+    if (claims?.nonce !== nonce) throw new Error("OIDC ID token nonce mismatch");
+  }
+  await writeToken(token.access_token);
+  if (token.expires_in) {
+    await Storage.setItem(
+      TOKEN_EXPIRES_AT_STORAGE_KEY,
+      String(Date.now() + token.expires_in * 1000),
+    );
+  } else {
+    await Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+  }
+  notifyAuthToken(token);
+  return token;
+}
+
+/** Watches custom-scheme callbacks while the app is running. */
+export function watchOidcCallbacks(
+  onError: (error: unknown) => void,
+): () => void {
+  return UrlScheme.on("open", async ({ url }) => {
+    if (!url.startsWith("lanting://auth/callback")) return;
+    try {
+      await completeOidcLogin(url);
+    } catch (error) {
+      onError(error);
+    }
+  });
+}

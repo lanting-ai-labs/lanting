@@ -51,6 +51,8 @@ const ENV_OPENAI_BASE_URL: &str = "LANTING_OPENAI_BASE_URL";
 const DEFAULT_OPENAI_BASE_URL: &str = OpenAiProvider::DEFAULT_BASE_URL;
 const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
 const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
+const ENV_MAX_CONCURRENT_RUNS: &str = "LANTING_MAX_CONCURRENT_RUNS";
+const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -139,9 +141,11 @@ async fn main() -> ExitCode {
         }
     };
     let tools = build_tool_executor(Arc::new(tools), &store, tenant_id, principal.space_id).await;
-    let executor = RunExecutor::new(provider, publisher, cancel)
-        .with_tools(tools)
-        .with_computer_id(computer_id);
+    let executor = Arc::new(
+        RunExecutor::new(provider, publisher, cancel)
+            .with_tools(tools)
+            .with_computer_id(computer_id),
+    );
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
     // refuses to create a run over the limit, the worker refuses to claim one.
     let quota = Quota::from_env();
@@ -183,7 +187,20 @@ async fn main() -> ExitCode {
         shutdown.clone(),
     ));
 
+    let max_concurrent = std::env::var(ENV_MAX_CONCURRENT_RUNS)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS)
+        .max(2);
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+    let mut tasks = tokio::task::JoinSet::new();
+
     while !shutdown.load(Ordering::SeqCst) {
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(err) = result {
+                tracing::error!(error = %err, "run task panicked");
+            }
+        }
         // M0: one space per tenant, so the space of the principal is the space
         // of every run `claim_next` can return (see `quota_allows`).
         if !quota.is_unlimited()
@@ -197,37 +214,44 @@ async fn main() -> ExitCode {
             continue;
         }
 
+        let permit = match permits.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => break,
+        };
         match claim_next(&store, tenant_id).await {
             Ok(Some(run)) => {
-                let outcome = execute(&executor, &store, &run, tenant_id).await;
-                if outcome.is_some_and(|status| {
-                    matches!(
-                        status,
-                        lanting_types::RunStatus::Completed
-                            | lanting_types::RunStatus::Failed
-                            | lanting_types::RunStatus::Cancelled
-                    )
-                }) {
-                    let store = store.clone();
-                    let provider = embedder.clone();
-                    let model = run.model.clone();
-                    let space_id = run.space_id;
-                    let session_id = run.session_id;
-                    tokio::spawn(async move {
+                let executor = executor.clone();
+                let store = store.clone();
+                let provider = embedder.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let outcome = execute(executor.as_ref(), &store, &run, tenant_id).await;
+                    if outcome.is_some_and(|status| {
+                        matches!(
+                            status,
+                            lanting_types::RunStatus::Completed
+                                | lanting_types::RunStatus::Failed
+                                | lanting_types::RunStatus::Cancelled
+                        )
+                    }) {
                         refresh_summary(
                             &store,
                             provider.as_ref(),
                             tenant_id,
-                            space_id,
-                            session_id,
-                            &model,
+                            run.space_id,
+                            run.session_id,
+                            &run.model,
                         )
                         .await;
-                    });
-                }
+                    }
+                });
             }
-            Ok(None) => tokio::time::sleep(IDLE_BACKOFF).await,
+            Ok(None) => {
+                drop(permit);
+                tokio::time::sleep(IDLE_BACKOFF).await;
+            }
             Err(err) => {
+                drop(permit);
                 tracing::warn!(error = %err, "could not claim a run");
                 tokio::time::sleep(IDLE_BACKOFF).await;
             }
@@ -237,6 +261,11 @@ async fn main() -> ExitCode {
     // Let the document in flight finish before the process exits.
     if let Err(err) = ingest.await {
         tracing::error!(error = %err, "the ingestion loop panicked");
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result {
+            tracing::error!(error = %err, "run task panicked during shutdown");
+        }
     }
 
     tracing::info!("lanting worker stopped");

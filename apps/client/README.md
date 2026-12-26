@@ -1,6 +1,8 @@
-# lanting NSH 客户端（M3）
+# lanting NSH 客户端
 
-`apps/client` 是 lanting 的 NSH 客户端。M0 实现最小会话页（左侧会话列表、右侧 Markdown 消息流、底部输入框与发送/停止按钮）；M1 补齐会话管理（重命名、置顶、归档、删除、搜索）、项目、模型选择、用量徽标、BYOK 设置与移动端三栏适配；M2 补齐知识库界面；M3 补齐云电脑列表、创建、删除、终端连接与重连。
+`apps/client` 是 lanting 的 NSH 客户端。当前覆盖流式会话、项目/会话管理、多模型、
+知识库、云电脑/终端/桌面串流、记忆、Agent 团队、MCP/Skill 管理、space 模型策略、
+OIDC PKCE 登录和签名扩展更新。
 
 ## 运行与检查
 
@@ -24,21 +26,25 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
-- `src/components/SettingsPanel.tsx`：设置面板，分「凭据」「知识库」「云电脑」「记忆」「Agents」五个页签；Agents 页可创建和删除可复用 Agent 定义。
+- `src/components/SettingsPanel.tsx`：设置面板，分「凭据」「知识库」「云电脑」「记忆」「Agents」「工具」「策略」页签；凭据页含 OIDC issuer/client_id/redirect 与 BYOK，Agents 页含预算、工具/Skill 白名单和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
-- `src/api.ts`：REST 与 WebSocket 封装。token 从 `Storage` 的 `auth.token` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`，并提供 `isUnauthorized` / `isForbidden` / `isNotFound` / `isQuotaExceeded` / `isComputerQuotaExceeded`。M2 新增知识库封装，M3 新增云电脑 CRUD 与终端连接。
+- `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
-- `src/config.ts`：占位 API 地址 `https://api.lanting.example`、token 键 `auth.token`、模型键 `ui.model`。
+- `src/config.ts`：占位 API 地址 `https://api.lanting.example`、OIDC 默认配置、token 过期键与模型键。
+- `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
+- `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
+- `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
+- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：MCP、Skill、扩展与模型策略管理面。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
 - `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
 - `src/streaming.ts`：WebCodecs 能力探测、JPEG 回退选择与同源串流 WebSocket URL。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：`App.test.tsx`（3）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`Memory.test.tsx`（1）、`src/sse.test.ts`（6）、`src/streaming.test.ts`（1）、`src/terminal-frames.test.ts`（1），共 32 个用例。
+- 测试：App、Computer、Knowledge、Management、Mobile、Memory、Integrations、auth PKCE、SSE、streaming 与终端帧覆盖，`nsh test apps/client` 运行全部用例。
 
 ## capabilities 白名单
 
@@ -52,7 +58,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 
 ## 认证与接口约定
 
-- M3 仍没有登录页；token 存放在 `Storage` 的 `auth.token` 键，缺失时发送消息会在错误条提示。
+- 登录：设置页填写 OIDC issuer/client_id；桌面使用系统浏览器 + loopback + 系统凭据库，移动/Web 使用 `lanting://auth/callback`。旧 `Storage.auth.token` 仍兼容读取。
 - 接口（占位基址 `https://api.lanting.example`）：
   - `GET /sessions`（可选 `?project_id=&archived=`）→ `Session[]` = `{id,title,pinned,archived,project_id,created_at,updated_at}`；不带 query 时只返回未归档会话
   - `POST /sessions` `{title?, project_id?}` → 201 `Session`
@@ -68,7 +74,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /credentials` `{provider,label,api_key}` → 201（BYOK 关闭时 `503 {"code":"byok_disabled"}`）
   - `GET /credentials` → `Credential[]`（无明文）
   - `DELETE /credentials/{id}` → 204
-  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text } }` → 201 `Run`；超配额 `429 {"code":"quota_exceeded"}`
+  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model? }` → 201 `Run`；超配额 `429 {"code":"quota_exceeded"}`
   - `POST /runs/{runId}/cancel` → `Run`
   - `GET /runs/{runId}/events?from_seq=<seq>` → `text/event-stream`
   - `GET /collections` → `Collection[]` = `{id,name,created_at}`
@@ -87,11 +93,18 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /agents` → `Agent[]`
   - `POST /agents` `{name, system_prompt?, model, tools?, skills?, budget?}` → 201 `Agent`
   - `DELETE /agents/{id}` → 204
+  - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
+  - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
+  - `GET/PATCH /space/settings`
+  - `GET /agent-templates`、`POST /agent-templates/{id}/install`
   - `GET /computers` → `Computer[]` = `{id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}`
   - `POST /computers` `{name?, image?, cpu_limit?, memory_mb?}` → 201 `Computer`；超配额 `409 {"code":"computer_quota_exceeded"}`
   - `GET /computers/{id}` → `Computer`
   - `DELETE /computers/{id}` → 204（幂等）
   - `GET /computers/{id}/terminal?token=<token>` → WebSocket，透传 `stdin` / `stdout` / `resize` / `exit` 文本帧
+  - `GET /computers/{id}/desktop?token=<token>` → WebCodecs/JPEG 播放页（WebView 嵌入）
+  - `GET /computers/{id}/stream?token=<token>` → 鉴权后的 Selkies WebSocket 代理
+  - `GET /runs/{id}/tree` → 根 run 与全部子 run
   - `POST /computers/{id}/exec` `{command, cwd?, timeout_ms?}` → `{stdout, stderr, exit_code, stdout_truncated, stderr_truncated}`
   - `GET /computers/{id}/fs?path=` → `{path, entries}`
   - `GET /computers/{id}/fs/read?path=` → `{path, content, size}`
@@ -106,8 +119,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话列表默认请求 `GET /sessions`（不带 query）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。搜索框输入即调用 `GET /sessions/search?q=&project_id=`（带当前项目，未归档），结果替换列表，清空搜索恢复当前项目/归档视图的列表。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表。
-- 模型选择器按 `provider` 分组渲染 `GET /models` 的结果，选中的 `provider:id` 保存在本机 Storage 的 `ui.model`。
-- **限制**：`POST /sessions/{id}/runs` 目前只接受 `{ input: { type: "text", text } }`，没有 `model` 字段，因此模型选择只做本地记住，创建 run 时暂不发送；待服务端支持后，在 `createRun` 的请求体里带上即可。
+- 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 
 ## 知识库面板（M2）
 
@@ -117,7 +129,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
 - 对话页入口：`ChatPanel` 底部「知识库检索」按钮把当前输入框内容作为 query 发起检索，命中以可折叠卡片展示（默认折叠，点标题展开片段）。
 - 引用回链：展开命中后可点「打开原文位置」，通过 `GET /chunks/{id}` 显示文档名、页码/偏移与原始片段。
-- **后续接线点**：服务端目前没有 `search_knowledge` 工具，对话页的命中片段只做展示，不注入 `POST /sessions/{id}/runs` 的 run。后续加上该工具后，客户端可在发送前调用 `searchKnowledge` 把命中的 `chunk_id` / `content` 作为工具结果或提示词上下文随 run 发送。
+- 服务端已注册 `search_knowledge` agent 工具，返回 `doc_id/chunk_id/page/offset` 引用；对话页的手动检索继续用于快速预览。
 
 ## 云电脑与终端（M3）
 
@@ -127,6 +139,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 文件与命令：文件区列出当前目录，点击目录继续进入、点击文件读取内容并可保存；命令框通过 `/exec` 在当前目录运行命令并显示退出码与输出。
 - 审批：`tool.call` 到达后刷新 run 的审批列表；pending 调用在对话页显示批准/拒绝按钮，决策后刷新卡片状态。
 - 安全：WebSocket URL 通过同源 API 基址派生，token 作为查询参数传给网关；网关先完成鉴权和租户校验，再连接内部 `computerd`。测试夹具只使用零 UUID 和占位名称。
+- 桌面串流：`WebView` 嵌入 `/computers/{id}/desktop`，页面探测 `VideoDecoder` 并保留 JPEG 回退。
 
 ## 移动端适配
 

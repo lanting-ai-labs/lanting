@@ -127,6 +127,8 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
 会绕过 RLS，租户隔离会静默失效。`LANTING_DEV_TOKEN` 是 M0 的 dev bearer token
 （默认 `dev-token`）；同时配置 OIDC issuer 与 audience 后会自动切换为 JWT + JWKS 校验。
+客户端在设置页配置 issuer/client_id 后通过系统浏览器 + PKCE 登录：桌面使用
+RFC 8252 loopback，移动/Web 使用 `lanting://auth/callback`。
 
 `LANTING_MASTER_KEY` **不要写进仓库、不要复用别人生成的**：用 `openssl rand -hex 32`
 （或 `openssl rand -base64 32`）自己生成 32 字节，只通过环境变量注入。不设它时服务照常
@@ -192,6 +194,11 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_COMPUTERD_HTTP_URL` | `crates/gateway` | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`；支持 `{computer_id}` 模板 |
 | `LANTING_COMPUTERD_WORKSPACE` | `crates/computerd` | 文件与命令操作的工作区根目录；容器内默认 `/workspace`，本机调试回退到当前目录 |
 | `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟，未显式给 URL 时走标准 discovery。token 需携带 `tenant_id`、`space_id`、`role` 声明 |
+| `LANTING_MAX_CONCURRENT_RUNS` | worker | 同时执行的 run 数（至少 2，保证父 run 等待子 run 时不会自锁） |
+| `LANTING_COMPUTER_RUNTIME` | `crates/computer` | `docker`（默认）或 `microvm` / `firecracker` |
+| `LANTING_FIRECRACKER_*` | `crates/computer` | Firecracker 二进制、kernel、rootfs 与 VM 工作目录 |
+| `LANTING_MCP_SERVERS` | worker | 兼容旧部署的环境变量 MCP 列表；持久化注册优先从 `mcp_servers` 加载 |
+| `LANTING_SKILLS_DIR` | worker | 额外本地 Skill 仓库；持久化 Skill 也会自动加载 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
 
 ### BYOK 凭据与 `503 byok_disabled`
@@ -245,23 +252,32 @@ Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要�
 `object_key` 登记文档；worker 下载对象并提取 PDF、DOCX、PPTX、XLSX、HTML 或纯文本，
 随后进入分块、嵌入和 RRF 检索。`GET /chunks/{id}` 返回命中片段的原文位置与文本。
 
-M4 工具能力：`LANTING_SKILLS_DIR` 下的 `SKILL.md` 会进入渐进披露目录并暴露
-`skill_load`；`LANTING_MCP_SERVERS` 中的 HTTP MCP server 会以
-`mcp:<server>:<tool>` 命名空间接入 agent 工具循环。网关 `POST /mcp` 提供外部
-JSON-RPC MCP 入口，可列会话和检索知识库。
+M4 工具能力：`/mcp-servers` 与 `/skills` 提供 space 级持久化管理和 UI；
+HTTP/stdio MCP、工具白名单与审批策略由 worker 加载，工具名为
+`mcp:<server>:<tool>`。Skill 支持 Git 仓库/单个 `SKILL.md` 导入、渐进披露
+`skill_load` 和签名 UI 扩展包；网关 `POST /mcp` 提供外部 JSON-RPC MCP 入口。
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
-run 上下文按置顶优先召回，用户消息含 `remember` 或“记住”时自动抽取为空间记忆。
+run 上下文按置顶优先并用 pgvector 相似度召回，用户消息含 `remember` 或“记住”时
+抽取为去重后的空间记忆。
 
 M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `handoff` 工具在
 同一 session 下创建带 `parent_run_id` 的子 run，并发出 `subrun.started` / `agent.handoff`
-事件。子 run 继承 Agent 的模型和预算 JSON，由现有队列按创建顺序执行。
+事件。父 run 顺序等待子 run，把结果回传并接收 `subrun.finished`；预算继承取父子
+限制的较小值，执行器硬约束步数、token、wall time 与工具调用数。`GET /runs/{id}/tree`
+和客户端团队树展示整棵子 run 树，取消父 run 会递归取消全部子 run。
 
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。
 
 PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌；`/mcp`
 同时接受 OIDC/dev bearer 和未撤销 PAT。
+
+当前仓库覆盖 M0–M7 的完整可运行骨架：多租户 RLS、OIDC/PAT、四类模型适配器、SSE
+run 事件、知识库与 RRF 检索、云电脑与审批、MCP/Skill 管理面、记忆与滚动摘要、
+Agent 团队预算/子 run、审计/配额、Firecracker 运行时边界、Selkies 串流页、桌面
+Keychain + PKCE 登录，以及 NSH 签名包 OTA/三端发布脚本。详细状态见
+`.openbitfun/plans/chatgpt-like-oss-platform.plan.md` 与 `docs/adr/`。
 
 ## 许可证
 

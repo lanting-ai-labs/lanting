@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Button, Checkbox } from "nsh/base";
+import { promptForUpdate, shellInfo } from "nsh/updater";
 
 import {
   getSpaceSettings,
@@ -15,6 +16,7 @@ export function PolicyPanel() {
   const message = signal<string | null>(null);
   const saved = signal(false);
   const busy = signal(false);
+  const updateMessage = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
     try {
@@ -50,6 +52,15 @@ export function PolicyPanel() {
     } finally {
       busy.set(false);
     }
+  };
+
+  const checkAppUpdate = async (): Promise<void> => {
+    updateMessage.set(null);
+    await promptForUpdate({ quiet: false });
+    const shell = shellInfo();
+    updateMessage.set(
+      shell.version ? `当前应用 ${shell.version} (${shell.build ?? "?"})` : `NSH ${shell.nshVersion}`,
+    );
   };
 
   void load();
@@ -101,6 +112,25 @@ export function PolicyPanel() {
           <Text testID="policy-saved" class="text-xs text-primary">
             已保存
           </Text>
+        </If>
+      </View>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">应用更新</Text>
+        <Button
+          testID="policy-check-update"
+          onPress={() => {
+            void checkAppUpdate();
+          }}
+          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90"
+        >
+          <Text class="text-sm text-primary-foreground">检查更新</Text>
+        </Button>
+        <If when={updateMessage()}>
+          {(text) => (
+            <Text testID="policy-update-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
         </If>
       </View>
     </Scroll>

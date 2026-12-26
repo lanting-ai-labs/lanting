@@ -14,6 +14,72 @@ Run PostgreSQL with pgvector, Redis and S3-compatible storage as managed
 services. Apply all SQL migrations in filename order with a dedicated
 `lanting_owner` migration job; application pods connect as `lanting_app`.
 
+## Client release and OTA
+
+Release keys are generated outside the repository:
+
+```bash
+export LANTING_RELEASE_KEYS_DIR="$HOME/.config/lanting-release-keys"
+scripts/bootstrap-release-keys.sh
+```
+
+The certificate covers `com.lanting.client` and `ai.lanting.skill-ui`. Build
+artifacts on each host/toolchain (or use
+`.github/workflows/release-client.yml`):
+
+```bash
+export LANTING_NSH_RELEASE_KEY="$LANTING_RELEASE_KEYS_DIR/release.secret"
+export LANTING_NSH_RELEASE_CERT="$LANTING_RELEASE_KEYS_DIR/release.cert"
+export LANTING_NSH_ROOT_PUBLIC_KEY="$LANTING_RELEASE_KEYS_DIR/root.pub"
+export LANTING_NSH_PUBLIC_KEY="$LANTING_RELEASE_KEYS_DIR/release.pub"
+export LANTING_RELEASE_BASE_URL="https://github.com/lanting-ai-labs/lanting/releases/download/v1.0.0"
+
+# On Linux:
+scripts/build-client-release.sh web linux
+# On macOS:
+scripts/build-client-release.sh macos ios
+# On Windows (Git Bash):
+scripts/build-client-release.sh windows
+# On an Android SDK/NDK host:
+scripts/build-client-release.sh android
+```
+
+`build-client-release.sh` runs `nsh package`, `nsh publish --extension` and
+`nsh update-manifest`; it writes installers, `ai.lanting.skill-ui.nshpkg`,
+signed `latest.json`, `SHA256SUMS` and optional OpenSSL signatures. Secrets are
+never written into the workspace. `scripts/publish-skill-extension.sh` can
+publish only the extension feed.
+
+## Desktop streaming
+
+Build and publish the Selkies image separately:
+
+```bash
+docker build -t ghcr.io/lanting-ai-labs/lanting-desktop:2.3.1 images/computer-selkies
+```
+
+Keep its port private. Point `LANTING_STREAM_URL` at the sidecar WebSocket and
+set the computer image to the Selkies image. Clients use
+`/computers/{id}/desktop` directly on the web and inside NSH `WebView` on
+desktop/mobile. The page selects WebCodecs when available and keeps JPEG frames
+for older mobile WebViews.
+
+## Evaluation and performance
+
+Run the retrieval evaluation set against a seeded tenant:
+
+```bash
+LANTING_EVAL_TENANT_ID=... LANTING_EVAL_SPACE_ID=... \
+  cargo run -p lanting-knowledge --bin eval
+```
+
+It prints JSON with Recall@K, MRR and p95 retrieval latency. Generate the
+client/agent baseline with:
+
+```bash
+scripts/perf-baseline.sh
+```
+
 ## Production gates
 
 - Put TLS and OIDC in front of the API; disable the dev bearer token.
@@ -23,11 +89,16 @@ services. Apply all SQL migrations in filename order with a dedicated
   untrusted model-generated code.
 - Set `LANTING_COMPUTER_RUNTIME=microvm`, point `LANTING_FIRECRACKER_BIN`,
   `LANTING_FIRECRACKER_KERNEL`, `LANTING_FIRECRACKER_ROOTFS` and
-  `LANTING_FIRECRACKER_WORKDIR` at provisioned host assets, and pre-create a
-  writable workspace image per computer.
+  `LANTING_FIRECRACKER_WORKDIR` at provisioned host assets. The runtime creates
+  and formats each sparse workspace ext4 image
+  (`LANTING_FIRECRACKER_WORKSPACE_MB`, default 1024); the rootfs image must
+  contain the guest init and `computerd`/Selkies processes. Host tap/egress
+  wiring stays disabled until the deployment supplies an audited network policy.
 - Enable audit-log shipping and retention before exposing the service.
 - Build and sign NSH artifacts in CI; keep signing keys outside the repository.
 - Set `LANTING_STREAM_URL` to the Selkies sidecar WebSocket service; the
   gateway exposes it as `/computers/{id}/stream` with the same bearer/PAT
   authentication boundary.
-- Validate desktop/web/mobile packages and stream fallback on real devices.
+- Validate desktop/web/mobile packages and stream fallback on real devices
+  before a production rollout; automated headless coverage cannot replace
+  device/GPU validation.

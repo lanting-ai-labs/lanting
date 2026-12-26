@@ -19,3 +19,13 @@ export function computerStreamUrl(
   const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
   return `${wsBase}/computers/${encodeURIComponent(computerId)}/stream`;
 }
+
+/** Builds the authenticated playback page embedded by WebView. */
+export function computerDesktopPageUrl(
+  computerId: string,
+  token: string,
+  baseUrl: string,
+): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  return `${base}/computers/${encodeURIComponent(computerId)}/desktop?token=${encodeURIComponent(token)}`;
+}

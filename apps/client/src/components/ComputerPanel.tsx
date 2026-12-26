@@ -1,4 +1,4 @@
-import { cleanup, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Scroll, signal, Text, View, WebView } from "nsh";
 import { AlertDialog, Button, Input, Terminal } from "nsh/base";
 import type { TerminalRef } from "nsh/base";
 
@@ -9,6 +9,7 @@ import {
   listComputers,
   listComputerFiles,
   openComputerTerminal,
+  readToken,
   readComputerFile,
   writeComputerFile,
 } from "../api";
@@ -21,6 +22,9 @@ import type {
 } from "../api";
 import { describeError } from "../format";
 import { decodeBase64, encodeResizeFrame, encodeStdinFrame } from "../terminal-frames";
+import { computerDesktopPageUrl, selectStreamingMode } from "../streaming";
+import type { StreamingMode } from "../streaming";
+import { API_BASE_URL } from "../config";
 
 const STATE_CLASS: Record<ComputerState, string> = {
   provisioning: "border-primary/30 bg-primary/10 text-primary",
@@ -86,6 +90,9 @@ export function ComputerPanel() {
   const commandResult = signal<ExecResult | null>(null);
   const opsBusy = signal(false);
   const opsMessage = signal<string | null>(null);
+  const desktopUrl = signal<string | null>(null);
+  const desktopMode = signal<StreamingMode>("jpeg");
+  const desktopMessage = signal<string | null>(null);
 
   let term: TerminalRef | undefined;
   let socket: ComputerTerminalConnection | null = null;
@@ -319,6 +326,18 @@ export function ComputerPanel() {
     }
   };
 
+  const openDesktop = async (computer: Computer): Promise<void> => {
+    desktopMessage.set(null);
+    try {
+      const token = await readToken();
+      if (!token) throw new Error("未登录：未找到访问令牌");
+      desktopMode.set(selectStreamingMode());
+      desktopUrl.set(computerDesktopPageUrl(computer.id, token, API_BASE_URL));
+    } catch (error) {
+      desktopMessage.set(describeError(error));
+    }
+  };
+
   const selectedName = (): string => {
     const id = selectedId();
     const found = computers().find((item) => item.id === id);
@@ -452,6 +471,15 @@ export function ComputerPanel() {
                           class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
                         >
                           <Text class="text-xs text-primary">文件</Text>
+                        </Button>
+                        <Button
+                          testID={`computer-desktop-${computer().id}`}
+                          onPress={() => {
+                            void openDesktop(computer());
+                          }}
+                          class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                        >
+                          <Text class="text-xs text-primary">桌面</Text>
                         </Button>
                         <Button
                           testID={`computer-delete-${computer().id}`}
@@ -671,6 +699,48 @@ export function ComputerPanel() {
               </View>
             </If>
           </View>
+        </If>
+
+        <If when={desktopUrl()}>
+          {(url) => (
+            <View
+              testID="computer-desktop-panel"
+              class="gap-2 rounded-(--radius) border border-border p-3"
+            >
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="flex-1 text-sm font-medium text-foreground">
+                  桌面串流 · {desktopMode()}
+                </Text>
+                <Button
+                  testID="computer-desktop-close"
+                  onPress={() => {
+                    desktopUrl.set(null);
+                    desktopMessage.set(null);
+                  }}
+                  class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">关闭</Text>
+                </Button>
+              </View>
+              <If when={desktopMessage()}>
+                {(text) => (
+                  <Text testID="computer-desktop-error" class="text-xs text-destructive">
+                    {text()}
+                  </Text>
+                )}
+              </If>
+              <View style={{ height: 320 }} class="overflow-hidden rounded-(--radius) bg-black">
+                <WebView
+                  testID="computer-desktop-webview"
+                  src={url()}
+                  incognito
+                  allowNavigation={["api.lanting.example"]}
+                  onError={(event) => desktopMessage.set(event.message)}
+                  style={{ flex: 1 }}
+                />
+              </View>
+            </View>
+          )}
         </If>
 
         <Text class="text-xs text-muted-foreground">

@@ -1,10 +1,22 @@
 {
   "name": "client",
-  "id": "com.example.client",
+  "id": "com.lanting.client",
   "version": "1.0.0",
   "build": 1,
+  "schemes": ["lanting"],
+  "dependencies": {
+    "client-native": {
+      "path": "ext/client-native"
+    }
+  },
   "capabilities": {
     "network": {
+      "hosts": ["api.lanting.example"]
+    },
+    "openUrl": {
+      "schemes": ["https", "lanting"]
+    },
+    "webview": {
       "hosts": ["api.lanting.example"]
     }
   }

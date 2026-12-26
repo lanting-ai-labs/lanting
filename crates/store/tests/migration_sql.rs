@@ -29,6 +29,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0010_pat_tokens.sql"),
     "\n",
     include_str!("../migrations/0011_integrations_agent_runtime.sql"),
+    "\n",
+    include_str!("../migrations/0012_memory_embeddings.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -81,6 +83,10 @@ const INDEX_WHITELIST: &[(&str, &str)] = &[
     (
         "chunks_tsv_gin_idx",
         "GIN index over the tsvector column; the tenant predicate is a filter on top (ADR 0009)",
+    ),
+    (
+        "memories_embedding_hnsw_idx",
+        "pgvector HNSW index over a single column; tenant isolation is enforced by RLS",
     ),
 ];
 

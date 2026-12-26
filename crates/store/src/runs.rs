@@ -214,3 +214,30 @@ pub async fn cancel_descendants(tx: &mut TenantTx<'_>, parent_run_id: RunId) -> 
     .await?;
     Ok(rows.into_iter().map(RunId::new).collect())
 }
+
+/// Returns the root run and all descendants, ordered by creation time.
+pub async fn tree(tx: &mut TenantTx<'_>, root_run_id: RunId) -> Result<Vec<RunRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, RunRow>(
+        "WITH RECURSIVE tree AS (
+             SELECT *
+               FROM runs
+              WHERE tenant_id = $1 AND id = $2
+             UNION ALL
+             SELECT child.*
+               FROM runs AS child
+               JOIN tree AS parent ON child.parent_run_id = parent.id
+              WHERE child.tenant_id = $1
+         )
+         SELECT * FROM tree
+         ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(root_run_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    if rows.is_empty() {
+        return Err(StoreError::not_found("run", root_run_id));
+    }
+    Ok(rows)
+}

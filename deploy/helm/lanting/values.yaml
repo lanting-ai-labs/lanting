@@ -26,6 +26,13 @@ config:
   oidcAudience: lanting
   computerdUrl: ws://computerd:7777/terminal
   computerdHttpUrl: http://computerd:7777
+  streamUrl: ws://selkies:8080/stream
+  maxConcurrentRuns: "2"
+  computerRuntime: docker
+  firecrackerBin: firecracker
+  firecrackerKernel: /var/lib/lanting/vmlinux
+  firecrackerRootfs: /var/lib/lanting/rootfs.ext4
+  firecrackerWorkdir: /var/lib/lanting/vms
   skillsDir: ""
 
 secrets:

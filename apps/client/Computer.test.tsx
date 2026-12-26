@@ -176,3 +176,12 @@ test("文件树可以列目录并在工作区运行命令", async () => {
     .find((request) => request.method === "POST" && request.url.endsWith("/exec"));
   expect(JSON.parse(exec?.body ?? "{}")).toEqual({ command: "pwd", cwd: "." });
 });
+
+test("桌面按钮用 WebView 打开同一个串流播放页", async () => {
+  const app = await openComputers();
+  await app.waitFor(`id:computer-desktop-${COMPUTER_ID}`);
+  await app.press(`id:computer-desktop-${COMPUTER_ID}`);
+  await app.waitFor("id:computer-desktop-panel");
+  expect(app.shows("id:computer-desktop-webview")).toBe(true);
+  expect(app.texts().some((text) => text.includes("桌面串流"))).toBe(true);
+});

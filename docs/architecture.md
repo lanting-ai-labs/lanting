@@ -469,6 +469,21 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 ### 6.1 M7 部署与串流基础
 
 `deploy/helm/lanting` 提供 API/worker Deployment、Service、ConfigMap、Secret 与可选
-Ingress，生产步骤见 `docs/deployment.md`。客户端 `src/streaming.ts` 已具备 WebCodecs
-能力探测、JPEG 回退选择和同源串流 URL。Selkies 实际镜像、microVM 运行时、审计日志
-落库、签名 OTA 与三端安装包仍需继续落地。
+Ingress，生产步骤见 `docs/deployment.md`。当前实现补充：
+
+- `images/computer-selkies` 固定 Selkies 2.3.1 + Xvfb + GTK4 cairo；网关提供
+  `/computers/{id}/desktop` 播放页，Web 直接使用，桌面/Mobile 通过 `WebView` 嵌入，
+  页面按能力选择 WebCodecs 或 JPEG 回退；
+- `mcp_servers`、`skills`、`space_settings`、`session_summaries` 持久化并通过 RLS，
+  管理 API 与设置 UI 已接入；
+- `runs` 绑定 `agent_id`，执行器读取 Agent 提示/工具/Skill 集合并硬约束预算；父 run
+  等待子 run 回传结果，worker 至少两个并发槽位，`/runs/{id}/tree` 提供树视图；
+- 客户端桌面使用系统凭据库（Keychain/Credential Manager/Secret Service），OIDC
+  PKCE 使用 RFC 8252 loopback；移动/Web 使用 app scheme；
+- `scripts/bootstrap-release-keys.sh`、`scripts/build-client-release.sh`、
+  `scripts/publish-skill-extension.sh` 和 `release-client.yml` 覆盖签名、
+  `nsh publish --extension`、`nsh update-manifest` 与三端打包；
+- `lanting-knowledge --bin eval` 运行真实租户检索评估，`scripts/perf-baseline.sh`
+  生成首字延迟/事件吞吐/客户端测试基线；
+- 生产 Firecracker、Selkies GPU/真机和商店签名仍属于部署环境验收项，代码边界与
+  自动化测试已在仓库内落地。
