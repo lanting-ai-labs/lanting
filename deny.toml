@@ -11,9 +11,10 @@
 # combinations. `Apache-2.0 WITH LLVM-exception` and `0BSD` are kept as margin:
 # both are common transitive licenses (the rustls / ring family, a few
 # Windows-only crates) that today's graph does not need but that should not
-# block a legitimate dependency bump. MPL-2.0 is listed because ADR 0005 accepts
-# it for a standalone component (Selkies); nothing in the Rust graph uses it
-# today.
+# block a legitimate dependency bump. MPL-2.0 is intentionally not listed:
+# Selkies is an independent process/image outside the Rust dependency graph.
+# If a future Rust crate uses MPL-2.0, ADR 0005 requires an explicit review
+# before it is added here.
 #
 # `[bans]` and `[advisories]` are deliberately minimal: only the license check
 # runs in CI, and these sections exist so that enabling them later is a
@@ -33,7 +34,6 @@ allow = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
     "BSL-1.0",
-    "MPL-2.0",
     "Unlicense",
     "0BSD",
 ]

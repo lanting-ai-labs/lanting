@@ -56,10 +56,13 @@ jobs:
       # License gate promised by docs/adr/0005-license-mit.md: the allowlist in
       # deny.toml decides, so a new dependency under GPL / AGPL / SSPL fails the
       # job instead of being merged silently.
-      - name: Check dependency licenses
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          command: check licenses
+          tool: cargo-deny@0.22.3
+
+      - name: Check dependency licenses
+        run: cargo deny --all-features check licenses
 
       # The roles and the schema are created here, in the same order as
       # deploy/docker-compose.yml: bootstrap the roles, apply every migration in
