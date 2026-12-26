@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
-use lanting_store::{EventRow, StoreError};
+use lanting_store::{ChunkId, CollectionId, DocumentId, DocumentStatus, EventRow, StoreError};
 use lanting_types::{
     EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
     UserId,
@@ -23,6 +23,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
+use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS};
 
 const TOKEN: &str = "dev-token";
 
@@ -54,6 +55,18 @@ fn credential_id() -> Uuid {
     Uuid::from_u128(0xc0de)
 }
 
+fn collection_id() -> CollectionId {
+    CollectionId::new(Uuid::from_u128(0xc011))
+}
+
+fn document_id() -> DocumentId {
+    DocumentId::new(Uuid::from_u128(0xd0c))
+}
+
+fn chunk_id() -> ChunkId {
+    ChunkId::new(Uuid::from_u128(0xc4))
+}
+
 fn auth_state(role: Role) -> AuthState {
     AuthState::new(AuthConfig {
         token: TOKEN.to_owned(),
@@ -82,6 +95,9 @@ struct MockBackend {
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
     credentials: Mutex<Vec<StoredCredential>>,
+    collections: Mutex<Vec<CollectionView>>,
+    documents: Mutex<Vec<DocumentView>>,
+    hits: Mutex<Vec<SearchHitView>>,
     usage: Mutex<UsageView>,
     /// What `count_runs_between` reports, i.e. the runs already used today.
     runs_today: Mutex<i64>,
@@ -103,6 +119,9 @@ impl Default for MockBackend {
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
             credentials: Mutex::new(Vec::new()),
+            collections: Mutex::new(Vec::new()),
+            documents: Mutex::new(Vec::new()),
+            hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
             runs_today: Mutex::new(0),
             byok: true,
@@ -182,6 +201,34 @@ impl MockBackend {
             reads_left: Mutex::new(Some(reads)),
             ..self
         }
+    }
+
+    fn with_collection(self, id: CollectionId, name: &str) -> Self {
+        self.collections.lock().unwrap().push(CollectionView {
+            id,
+            name: name.to_owned(),
+            created_at: timestamp(),
+        });
+        self
+    }
+
+    fn with_document(self, id: DocumentId, name: &str) -> Self {
+        self.documents.lock().unwrap().push(DocumentView {
+            id,
+            collection_id: Some(collection_id()),
+            name: name.to_owned(),
+            mime: "text/plain".to_owned(),
+            byte_size: 11,
+            status: DocumentStatus::Pending,
+            error: None,
+            created_at: timestamp(),
+        });
+        self
+    }
+
+    fn with_hit(self, hit: SearchHitView) -> Self {
+        self.hits.lock().unwrap().push(hit);
+        self
     }
 
     fn with_event(self, run_id: RunId, seq: i64, kind: RunEventKind) -> Self {
@@ -504,6 +551,110 @@ impl Backend for MockBackend {
         // keeps the row: revoking twice succeeds and keeps the first stamp.
         credential.revoked_at = Some(credential.revoked_at.unwrap_or_else(timestamp));
         Ok(())
+    }
+
+    async fn list_collections(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<CollectionView>, StoreError> {
+        Ok(self.collections.lock().unwrap().clone())
+    }
+
+    async fn create_collection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError> {
+        let view = CollectionView {
+            id: collection_id(),
+            name: name.to_owned(),
+            created_at: timestamp(),
+        };
+        self.collections.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn delete_collection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        collection_id: CollectionId,
+    ) -> Result<(), StoreError> {
+        let mut collections = self.collections.lock().unwrap();
+        let before = collections.len();
+        collections.retain(|collection| collection.id != collection_id);
+        if collections.len() == before {
+            return Err(StoreError::not_found("collection", collection_id));
+        }
+        Ok(())
+    }
+
+    async fn list_documents(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        collection_id: Option<CollectionId>,
+    ) -> Result<Vec<DocumentView>, StoreError> {
+        let documents = self.documents.lock().unwrap();
+        Ok(documents
+            .iter()
+            .filter(|document| {
+                collection_id.is_none_or(|wanted| document.collection_id == Some(wanted))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn create_document(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        new: NewDocumentInput,
+    ) -> Result<DocumentView, StoreError> {
+        let view = DocumentView {
+            id: document_id(),
+            collection_id: new.collection_id,
+            name: new.name,
+            mime: new.mime,
+            byte_size: new.content.len() as i64,
+            status: DocumentStatus::Pending,
+            error: None,
+            created_at: timestamp(),
+        };
+        self.documents.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn delete_document(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        document_id: DocumentId,
+    ) -> Result<(), StoreError> {
+        let mut documents = self.documents.lock().unwrap();
+        let before = documents.len();
+        documents.retain(|document| document.id != document_id);
+        if documents.len() == before {
+            return Err(StoreError::not_found("document", document_id));
+        }
+        Ok(())
+    }
+
+    async fn search_knowledge(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        request: KnowledgeSearchRequest,
+    ) -> Result<Vec<SearchHitView>, StoreError> {
+        let hits = self.hits.lock().unwrap();
+        Ok(hits
+            .iter()
+            .filter(|hit| hit.content.contains(&request.query))
+            .take(request.top_k.max(0) as usize)
+            .cloned()
+            .collect())
     }
 }
 
@@ -1691,4 +1842,500 @@ async fn the_default_quota_is_unlimited() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge: collections, documents, hybrid search
+// ---------------------------------------------------------------------------
+
+fn hit() -> SearchHitView {
+    SearchHitView {
+        chunk_id: chunk_id(),
+        document_id: document_id(),
+        document_name: "handbook.md".to_owned(),
+        content: "lanting keeps run events in postgres".to_owned(),
+        page: Some(2),
+        char_offset: 128,
+        score: 0.5,
+    }
+}
+
+#[tokio::test]
+async fn collections_round_trip() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/collections",
+            Some(TOKEN),
+            Some(json!({ "name": "  Handbook  " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["id"], json!(collection_id().to_string()));
+    assert_eq!(created["name"], json!("Handbook"));
+    assert!(created["created_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/collections", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let collections = body_json(response).await;
+    assert_eq!(collections.as_array().unwrap().len(), 1);
+    assert_eq!(collections[0]["name"], json!("Handbook"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/collections/{}", collection_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Deleting it again is a 404, exactly like the storage layer reports it.
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/collections/{}", collection_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_viewer_may_read_collections_but_not_write_them() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_collection(collection_id(), "Handbook"),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/collections", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/collections",
+            Some(TOKEN),
+            Some(json!({ "name": "Handbook" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error = body_json(response).await;
+    assert_eq!(error["code"], json!("forbidden"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("write_knowledge")
+    );
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/collections/{}", collection_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_empty_collection_name_is_rejected() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/collections",
+            Some(TOKEN),
+            Some(json!({ "name": "   " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("empty_name"));
+}
+
+#[tokio::test]
+async fn documents_are_created_pending_and_listed() {
+    let app = router(Role::Member, MockBackend::default());
+    let content = "hello knowledge";
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({
+                "collection_id": collection_id().to_string(),
+                "name": "handbook.md",
+                "mime": "text/markdown; charset=utf-8",
+                "content": content,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(created["id"], json!(document_id().to_string()));
+    assert_eq!(created["collection_id"], json!(collection_id().to_string()));
+    assert_eq!(created["name"], json!("handbook.md"));
+    // The MIME parameters are stripped and the type is lowercased.
+    assert_eq!(created["mime"], json!("text/markdown"));
+    assert_eq!(created["byte_size"], json!(content.len() as i64));
+    assert_eq!(created["status"], json!("pending"));
+    assert_eq!(created["error"], Value::Null);
+    // The extracted text never travels back to the client.
+    assert!(!created.as_object().unwrap().contains_key("content"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/documents?collection_id={}", collection_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let documents = body_json(response).await;
+    assert_eq!(documents.as_array().unwrap().len(), 1);
+    assert_eq!(documents[0]["status"], json!("pending"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/documents?collection_id={}", Uuid::from_u128(0xdead)),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/documents/{}", document_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .oneshot(request("GET", "/documents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_plain_text_documents_are_accepted() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "report.pdf",
+                "mime": "application/pdf",
+                "content": "%PDF-1.7 placeholder",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(response).await;
+    assert_eq!(error["code"], json!("unsupported_mime"));
+    assert!(error["message"].as_str().unwrap().contains("text/plain"));
+
+    for mime in ["text/plain", "text/markdown", "text/html"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/documents",
+                Some(TOKEN),
+                Some(json!({ "name": "doc", "mime": mime, "content": "body" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "mime {mime}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_document_is_rejected() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({ "name": "  ", "mime": "text/plain", "content": "body" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("empty_name"));
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({ "name": "doc", "mime": "text/plain", "content": "  \n " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("empty_content"));
+}
+
+#[tokio::test]
+async fn an_oversized_document_is_rejected() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "huge.md",
+                "mime": "text/markdown",
+                "content": "a".repeat(MAX_CONTENT_BYTES + 1),
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(response).await;
+    assert_eq!(error["code"], json!("content_too_large"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX_CONTENT_BYTES.to_string())
+    );
+
+    // Exactly at the cap is still accepted: the limit is inclusive.
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "big.md",
+                "mime": "text/markdown",
+                "content": "a".repeat(MAX_CONTENT_BYTES),
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        body_json(response).await["byte_size"],
+        json!(MAX_CONTENT_BYTES)
+    );
+}
+
+#[tokio::test]
+async fn a_viewer_may_read_documents_but_not_upload_them() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_document(document_id(), "handbook.md"),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/documents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/documents",
+            Some(TOKEN),
+            Some(json!({ "name": "doc", "mime": "text/plain", "content": "body" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/documents/{}", document_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn knowledge_search_returns_fused_hits() {
+    let app = router(Role::Viewer, MockBackend::default().with_hit(hit()));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/knowledge/search?q=postgres&collection_id={}&top_k=5",
+                collection_id()
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let hits = body_json(response).await;
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["chunk_id"], json!(chunk_id().to_string()));
+    assert_eq!(hits[0]["document_id"], json!(document_id().to_string()));
+    assert_eq!(hits[0]["document_name"], json!("handbook.md"));
+    assert_eq!(
+        hits[0]["content"],
+        json!("lanting keeps run events in postgres")
+    );
+    assert_eq!(hits[0]["page"], json!(2));
+    assert_eq!(hits[0]["char_offset"], json!(128));
+    assert_eq!(hits[0]["score"], json!(0.5));
+
+    // A query that matches nothing is an empty list, not an error.
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/knowledge/search?q=tantivy",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn knowledge_search_needs_a_query() {
+    let app = router(Role::Viewer, MockBackend::default().with_hit(hit()));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/knowledge/search?q=", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("empty_query"));
+
+    // `top_k` is optional; the handler fills in the default.
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/knowledge/search?q=postgres",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_oversized_query_is_rejected() {
+    let app = router(Role::Viewer, MockBackend::default().with_hit(hit()));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/knowledge/search?q={}", "q".repeat(MAX_QUERY_CHARS + 1)),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(response).await;
+    assert_eq!(error["code"], json!("query_too_long"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX_QUERY_CHARS.to_string())
+    );
+
+    // A query of exactly the cap is still searched: the limit is inclusive.
+    // (The mock backend matches by substring, so this query simply hits
+    // nothing — what matters is that it is not refused.)
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/knowledge/search?q={}", "q".repeat(MAX_QUERY_CHARS)),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn knowledge_routes_require_a_token() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    for uri in ["/collections", "/documents", "/knowledge/search?q=postgres"] {
+        let response = app
+            .clone()
+            .oneshot(request("GET", uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
 }

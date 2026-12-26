@@ -24,6 +24,13 @@
 //! | `POST` | `/credentials` | `{ "provider", "label", "api_key" }` | `Credential` |
 //! | `GET` | `/credentials` | — | `Credential[]` (redacted) |
 //! | `DELETE` | `/credentials/{id}` | — | `204` |
+//! | `GET` | `/collections` | — | `Collection[]` |
+//! | `POST` | `/collections` | `{ "name" }` | `Collection` |
+//! | `DELETE` | `/collections/{id}` | — | `204` |
+//! | `GET` | `/documents?collection_id=` | — | `Document[]` |
+//! | `POST` | `/documents` | `{ "collection_id"?, "name", "mime", "content" }` | `Document` |
+//! | `DELETE` | `/documents/{id}` | — | `204` |
+//! | `GET` | `/knowledge/search?q=&collection_id=&top_k=` | — | `SearchHit[]` |
 //!
 //! Every handler except `/healthz` takes the [`Auth`] extractor and checks
 //! `lanting_authz::can` before touching storage.
@@ -40,6 +47,8 @@ use chrono::{DateTime, Utc};
 use lanting_agent::Quota;
 use lanting_auth::{Auth, Principal};
 use lanting_authz::Action;
+use lanting_knowledge::{DEFAULT_TOP_K, MAX_TOP_K};
+use lanting_store::{CollectionId, DocumentId};
 use lanting_types::{ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
@@ -47,8 +56,9 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AppState, CredentialView, NewProjectInput, ProjectPatch, ProjectView, RunView, SessionFilter,
-    SessionPatch, SessionView, UsageView,
+    AppState, CollectionView, CredentialView, DocumentView, KnowledgeSearchRequest,
+    NewDocumentInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
+    SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -688,6 +698,280 @@ pub async fn delete_credential(
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge: collections, documents, search
+// ---------------------------------------------------------------------------
+
+/// `GET /collections` — the collections of the caller's space, newest first.
+pub async fn list_collections(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<CollectionView>>, ApiError> {
+    authorize(principal, Action::ReadKnowledge)?;
+
+    let collections = state
+        .backend
+        .list_collections(principal.tenant_id, principal.space_id)
+        .await?;
+
+    Ok(Json(collections))
+}
+
+/// Body of `POST /collections`.
+#[derive(Debug, Deserialize)]
+pub struct CreateCollectionRequest {
+    /// Name of the new collection, unique inside the space.
+    pub name: String,
+}
+
+/// `POST /collections` — creates a collection.
+pub async fn create_collection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateCollectionRequest>,
+) -> Result<(StatusCode, Json<CollectionView>), ApiError> {
+    authorize(principal, Action::WriteKnowledge)?;
+
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_name",
+            "collection name must not be empty",
+        ));
+    }
+
+    let collection = state
+        .backend
+        .create_collection(principal.tenant_id, principal.space_id, name)
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(collection)))
+}
+
+/// `DELETE /collections/{id}` — deletes a collection; its documents stay.
+pub async fn delete_collection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(collection_id): Path<CollectionId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteKnowledge)?;
+
+    state
+        .backend
+        .delete_collection(principal.tenant_id, principal.space_id, collection_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query string of `GET /documents`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DocumentQuery {
+    /// Narrows the listing to one collection.
+    #[serde(default)]
+    pub collection_id: Option<CollectionId>,
+}
+
+/// `GET /documents` — the documents of the caller's space, newest first.
+pub async fn list_documents(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<DocumentQuery>,
+) -> Result<Json<Vec<DocumentView>>, ApiError> {
+    authorize(principal, Action::ReadKnowledge)?;
+
+    let documents = state
+        .backend
+        .list_documents(principal.tenant_id, principal.space_id, query.collection_id)
+        .await?;
+
+    Ok(Json(documents))
+}
+
+/// Body of `POST /documents`.
+#[derive(Debug, Deserialize)]
+pub struct CreateDocumentRequest {
+    /// Collection the document is filed into, when it is filed.
+    #[serde(default)]
+    pub collection_id: Option<CollectionId>,
+    /// Human readable name.
+    pub name: String,
+    /// MIME type of `content`; only plain text flavours are accepted in M2.
+    pub mime: String,
+    /// Extracted plain text of the document.
+    pub content: String,
+}
+
+/// The MIME types `POST /documents` accepts in M2.
+///
+/// Binary formats (PDF, DOCX, ...) need an extraction step that M2 does not
+/// have yet; the client is expected to send already extracted text.
+pub const SUPPORTED_MIMES: [&str; 3] = ["text/plain", "text/markdown", "text/html"];
+
+/// Largest `content` `POST /documents` accepts, in bytes (1 MiB).
+///
+/// axum's default request body limit (2 MiB, implicit) bounds the whole JSON
+/// envelope, which leaves room for a single document of almost 2 MiB of text —
+/// that is hundreds of chunks and as many embedding calls in the worker, for
+/// an upload no M2 client ever sends. Capping the text itself at 1 MiB keeps
+/// one ingestion bounded while staying far above a realistic plain-text
+/// document (hundreds of pages). Anything larger is refused up front with
+/// `400 content_too_large` instead of failing mid-pipeline.
+pub const MAX_CONTENT_BYTES: usize = 1024 * 1024;
+
+/// Longest `q` `GET /knowledge/search` accepts, in characters (512).
+///
+/// The query is both embedded (dense ranking) and parsed by Postgres full text
+/// (lexical ranking); a natural-language question is a handful of words, and
+/// stuffing kilobytes into the embedding input does not improve recall. 512
+/// characters is well above any real query and keeps the URL and the
+/// embedding call bounded; longer queries answer `400 query_too_long`.
+pub const MAX_QUERY_CHARS: usize = 512;
+
+/// `POST /documents` — stores an uploaded document in `pending` state.
+///
+/// The document is not searchable until the worker has chunked and embedded
+/// it; `GET /documents` reports the ingestion state. `content` longer than
+/// [`MAX_CONTENT_BYTES`] is refused with `400 content_too_large`.
+pub async fn create_document(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateDocumentRequest>,
+) -> Result<(StatusCode, Json<DocumentView>), ApiError> {
+    authorize(principal, Action::WriteKnowledge)?;
+
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_name",
+            "document name must not be empty",
+        ));
+    }
+
+    let mime = normalize_mime(&body.mime);
+    if !SUPPORTED_MIMES.contains(&mime.as_str()) {
+        return Err(ApiError::bad_request(
+            "unsupported_mime",
+            format!("mime type must be one of {}", SUPPORTED_MIMES.join(", ")),
+        ));
+    }
+
+    if body.content.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_content",
+            "document content must not be empty",
+        ));
+    }
+
+    if body.content.len() > MAX_CONTENT_BYTES {
+        return Err(ApiError::bad_request(
+            "content_too_large",
+            format!("document content must be at most {MAX_CONTENT_BYTES} bytes"),
+        ));
+    }
+
+    let document = state
+        .backend
+        .create_document(
+            principal.tenant_id,
+            principal.space_id,
+            NewDocumentInput {
+                collection_id: body.collection_id,
+                name: name.to_owned(),
+                mime,
+                content: body.content,
+            },
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(document)))
+}
+
+/// `DELETE /documents/{id}` — deletes a document together with its chunks.
+pub async fn delete_document(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(document_id): Path<DocumentId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteKnowledge)?;
+
+    state
+        .backend
+        .delete_document(principal.tenant_id, principal.space_id, document_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query string of `GET /knowledge/search`.
+#[derive(Debug, Default, Deserialize)]
+pub struct KnowledgeSearchQuery {
+    /// The user's query.
+    #[serde(default)]
+    pub q: String,
+    /// Narrows the search to one collection.
+    #[serde(default)]
+    pub collection_id: Option<CollectionId>,
+    /// How many hits to return; defaults to [`DEFAULT_TOP_K`], capped at
+    /// [`MAX_TOP_K`].
+    #[serde(default)]
+    pub top_k: Option<i64>,
+}
+
+/// `GET /knowledge/search` — hybrid (dense + lexical, RRF fused) search.
+///
+/// `q` longer than [`MAX_QUERY_CHARS`] (after trimming) is refused with
+/// `400 query_too_long`.
+pub async fn search_knowledge(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<KnowledgeSearchQuery>,
+) -> Result<Json<Vec<SearchHitView>>, ApiError> {
+    authorize(principal, Action::ReadKnowledge)?;
+
+    let q = query.q.trim();
+    if q.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_query",
+            "search query must not be empty",
+        ));
+    }
+
+    if q.chars().count() > MAX_QUERY_CHARS {
+        return Err(ApiError::bad_request(
+            "query_too_long",
+            format!("search query must be at most {MAX_QUERY_CHARS} characters"),
+        ));
+    }
+
+    let top_k = query.top_k.unwrap_or(DEFAULT_TOP_K).clamp(1, MAX_TOP_K);
+
+    let hits = state
+        .backend
+        .search_knowledge(
+            principal.tenant_id,
+            principal.space_id,
+            KnowledgeSearchRequest {
+                query: q.to_owned(),
+                collection_id: query.collection_id,
+                top_k,
+            },
+        )
+        .await?;
+
+    Ok(Json(hits))
+}
+
+/// Lowercases a MIME type and drops any parameter (`; charset=utf-8`).
+fn normalize_mime(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
 }
 
 // ---------------------------------------------------------------------------

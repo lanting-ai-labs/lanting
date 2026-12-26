@@ -63,6 +63,35 @@ export interface Run {
   created_at?: string;
 }
 
+export type DocumentStatus = "pending" | "indexing" | "ready" | "failed";
+
+export interface Collection {
+  id: string;
+  name: string;
+  created_at?: string;
+}
+
+export interface Document {
+  id: string;
+  collection_id?: string | null;
+  name: string;
+  mime: string;
+  byte_size: number;
+  status: DocumentStatus;
+  error?: string | null;
+  created_at?: string;
+}
+
+export interface SearchHit {
+  chunk_id: string;
+  document_id: string;
+  document_name: string;
+  content: string;
+  page?: number | null;
+  char_offset: number;
+  score: number;
+}
+
 export interface ListSessionsOptions extends ApiOptions {
   projectId?: string | null;
   archived?: boolean;
@@ -108,6 +137,31 @@ export interface UsageOptions extends ApiOptions {
   from?: string;
   /** End of the window as an RFC 3339 timestamp. */
   to?: string;
+}
+
+export interface CreateCollectionInput {
+  name: string;
+}
+
+export interface ListDocumentsOptions extends ApiOptions {
+  /** Narrows the listing to one collection. */
+  collectionId?: string | null;
+}
+
+export interface CreateDocumentInput {
+  /** Collection the document is filed into; omitted leaves it unfiled. */
+  collection_id?: string | null;
+  name: string;
+  /** One of `text/plain`, `text/markdown` or `text/html`. */
+  mime: string;
+  content: string;
+}
+
+export interface SearchKnowledgeOptions extends ApiOptions {
+  /** Narrows the search to one collection. */
+  collectionId?: string | null;
+  /** How many hits to return (server default 10, capped server-side). */
+  topK?: number;
 }
 
 /** An API failure: HTTP status (0 when no request was made) and a stable code. */
@@ -469,4 +523,93 @@ export function cancelRun(runId: string, options: ApiOptions = {}): Promise<Run 
     {},
     options,
   );
+}
+
+/** List the user's collections (`GET /collections`). */
+export async function listCollections(options: ApiOptions = {}): Promise<Collection[]> {
+  const data = await request<Collection[] | { collections?: Collection[] }>(
+    "GET",
+    "/collections",
+    undefined,
+    options,
+  );
+  if (Array.isArray(data)) return data;
+  return data?.collections ?? [];
+}
+
+/** Create a collection (`POST /collections`); an empty name is 400 `empty_name`. */
+export function createCollection(
+  input: CreateCollectionInput,
+  options: ApiOptions = {},
+): Promise<Collection> {
+  return request<Collection>("POST", "/collections", { name: input.name }, options);
+}
+
+/** Delete a collection (`DELETE /collections/{id}`); its documents stay. */
+export function deleteCollection(collectionId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/collections/${encodeURIComponent(collectionId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List the user's documents (`GET /documents?collection_id=`). */
+export async function listDocuments(
+  options: ListDocumentsOptions = {},
+): Promise<Document[]> {
+  const path = withQuery("/documents", [["collection_id", options.collectionId ?? undefined]]);
+  const data = await request<Document[] | { documents?: Document[] }>(
+    "GET",
+    path,
+    undefined,
+    options,
+  );
+  if (Array.isArray(data)) return data;
+  return data?.documents ?? [];
+}
+
+/** Upload a plain-text document (`POST /documents`); stored in `pending`. */
+export function createDocument(
+  input: CreateDocumentInput,
+  options: ApiOptions = {},
+): Promise<Document> {
+  const body = definedFields({
+    collection_id: input.collection_id ?? undefined,
+    name: input.name,
+    mime: input.mime,
+    content: input.content,
+  });
+  return request<Document>("POST", "/documents", body, options);
+}
+
+/** Delete a document and its chunks (`DELETE /documents/{id}`). */
+export function deleteDocument(documentId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/documents/${encodeURIComponent(documentId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Hybrid knowledge search (`GET /knowledge/search?q=&collection_id=&top_k=`). */
+export async function searchKnowledge(
+  query: string,
+  options: SearchKnowledgeOptions = {},
+): Promise<SearchHit[]> {
+  const path = withQuery("/knowledge/search", [
+    ["q", query],
+    ["collection_id", options.collectionId ?? undefined],
+    ["top_k", options.topK],
+  ]);
+  const data = await request<SearchHit[] | { hits?: SearchHit[] }>(
+    "GET",
+    path,
+    undefined,
+    options,
+  );
+  if (Array.isArray(data)) return data;
+  return data?.hits ?? [];
 }

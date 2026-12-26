@@ -8,6 +8,9 @@ import {
 } from "../api";
 import type { Credential } from "../api";
 import { describeError } from "../format";
+import { KnowledgePanel } from "./KnowledgePanel";
+
+type SettingsTab = "credentials" | "knowledge";
 
 export interface SettingsPanelProps {
   onClose?: () => void;
@@ -28,6 +31,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const apiKey = signal("");
   const message = signal<string | null>(null);
   const busy = signal(false);
+  const tab = signal<SettingsTab>("credentials");
 
   const loadCredentials = async (): Promise<void> => {
     try {
@@ -99,94 +103,124 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </If>
       </View>
 
-      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
-        <View class="gap-1">
-          <Text class="text-sm font-medium text-foreground">模型</Text>
+      <View class="flex-row items-center gap-1 border-b border-border px-3 py-1.5">
+        <Button
+          testID="settings-tab-credentials"
+          onPress={() => tab.set("credentials")}
+          class={
+            tab() === "credentials"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">凭据</Text>
+        </Button>
+        <Button
+          testID="settings-tab-knowledge"
+          onPress={() => tab.set("knowledge")}
+          class={
+            tab() === "knowledge"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">知识库</Text>
+        </Button>
+      </View>
+
+      <If
+        when={tab() === "credentials"}
+        else={<KnowledgePanel />}
+      >
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+          <View class="gap-1">
+            <Text class="text-sm font-medium text-foreground">模型</Text>
+            <Text class="text-xs text-muted-foreground">
+              模型目录来自 GET /models。当前模型选择只保存在本机（ui.model），创建 run 时暂不发送给服务端。
+            </Text>
+          </View>
+
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <Text class="text-sm font-medium text-foreground">BYOK 凭据</Text>
+            <If when={message()}>
+              {(text) => (
+                <View class="rounded-(--radius) border border-destructive/30 bg-destructive/10 px-2 py-1.5">
+                  <Text class="text-xs text-destructive">{text()}</Text>
+                </View>
+              )}
+            </If>
+            <Input
+              testID="credential-provider"
+              value={provider()}
+              onChange={({ value }) => provider.set(value)}
+              placeholder="provider（如 openai）"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="credential-label"
+              value={label()}
+              onChange={({ value }) => label.set(value)}
+              placeholder="标签（可选）"
+              style={fieldStyle}
+            />
+            <Input
+              testID="credential-key"
+              value={apiKey()}
+              onChange={({ value }) => apiKey.set(value)}
+              placeholder="API key"
+              masked
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Button
+              testID="credential-add"
+              onPress={() => {
+                void addCredential();
+              }}
+              disabled={busy()}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">保存凭据</Text>
+            </Button>
+
+            <If
+              when={credentials().length === 0}
+              else={
+                <View class="gap-2">
+                  <Each of={credentials()} key={(credential) => credential.id}>
+                    {(credential) => (
+                      <View class="flex-row items-center justify-between rounded-(--radius) border border-border px-2 py-1.5">
+                        <Text class="flex-1 text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                          {credential().provider}
+                          {credential().label ? ` · ${credential().label}` : ""}
+                        </Text>
+                        <Button
+                          testID={`credential-delete-${credential().id}`}
+                          onPress={() => {
+                            void removeCredential(credential().id);
+                          }}
+                          class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                        >
+                          <Text class="text-xs text-destructive">删除</Text>
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              }
+            >
+              <Text class="text-sm text-muted-foreground">暂无凭据</Text>
+            </If>
+          </View>
+
           <Text class="text-xs text-muted-foreground">
-            模型目录来自 GET /models。当前模型选择只保存在本机（ui.model），创建 run 时暂不发送给服务端。
+            服务端未配置主密钥时，保存凭据会返回 503 byok_disabled，并在上方显示错误。
           </Text>
-        </View>
-
-        <View class="gap-2 rounded-(--radius) border border-border p-3">
-          <Text class="text-sm font-medium text-foreground">BYOK 凭据</Text>
-          <If when={message()}>
-            {(text) => (
-              <View class="rounded-(--radius) border border-destructive/30 bg-destructive/10 px-2 py-1.5">
-                <Text class="text-xs text-destructive">{text()}</Text>
-              </View>
-            )}
-          </If>
-          <Input
-            testID="credential-provider"
-            value={provider()}
-            onChange={({ value }) => provider.set(value)}
-            placeholder="provider（如 openai）"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={fieldStyle}
-          />
-          <Input
-            testID="credential-label"
-            value={label()}
-            onChange={({ value }) => label.set(value)}
-            placeholder="标签（可选）"
-            style={fieldStyle}
-          />
-          <Input
-            testID="credential-key"
-            value={apiKey()}
-            onChange={({ value }) => apiKey.set(value)}
-            placeholder="API key"
-            masked
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={fieldStyle}
-          />
-          <Button
-            testID="credential-add"
-            onPress={() => {
-              void addCredential();
-            }}
-            disabled={busy()}
-            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
-          >
-            <Text class="text-sm text-primary-foreground">保存凭据</Text>
-          </Button>
-
-          <If
-            when={credentials().length === 0}
-            else={
-              <View class="gap-2">
-                <Each of={credentials()} key={(credential) => credential.id}>
-                  {(credential) => (
-                    <View class="flex-row items-center justify-between rounded-(--radius) border border-border px-2 py-1.5">
-                      <Text class="flex-1 text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                        {credential().provider}
-                        {credential().label ? ` · ${credential().label}` : ""}
-                      </Text>
-                      <Button
-                        testID={`credential-delete-${credential().id}`}
-                        onPress={() => {
-                          void removeCredential(credential().id);
-                        }}
-                        class="rounded-(--radius) px-2 py-1 active:bg-muted"
-                      >
-                        <Text class="text-xs text-destructive">删除</Text>
-                      </Button>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            }
-          >
-            <Text class="text-sm text-muted-foreground">暂无凭据</Text>
-          </If>
-        </View>
-
-        <Text class="text-xs text-muted-foreground">
-          服务端未配置主密钥时，保存凭据会返回 503 byok_disabled，并在上方显示错误。
-        </Text>
-      </Scroll>
+        </Scroll>
+      </If>
     </View>
   );
 }

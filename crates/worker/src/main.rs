@@ -1,8 +1,15 @@
 //! Entry point of the lanting worker.
 //!
-//! The worker claims queued runs of the dev tenant, executes them through
-//! [`RunExecutor`] and backs off for 500 ms whenever the queue is empty. Ctrl-C
-//! finishes the run in flight and then stops the loop.
+//! The worker runs two independent loops over the dev tenant:
+//!
+//! * the **run loop** claims queued runs, executes them through
+//!   [`RunExecutor`] and backs off for 500 ms whenever the queue is empty;
+//! * the **ingestion loop** claims `pending` documents, chunks and embeds them
+//!   through `lanting_knowledge::ingest_document` and flips them to `ready`
+//!   (or `failed` with the error recorded), backing off the same way.
+//!
+//! The two loops are separate tasks sharing one shutdown flag: Ctrl-C finishes
+//! the run and the document in flight and then stops both loops.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,8 +21,9 @@ use lanting_agent::{
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
+use lanting_knowledge::{IngestOptions, ingest_document};
 use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
-use lanting_store::{RunRow, Store, provisioning, runs, usage};
+use lanting_store::{DocumentWithContent, RunRow, Store, documents, provisioning, runs, usage};
 use lanting_types::{SpaceId, TenantId};
 use tracing_subscriber::EnvFilter;
 
@@ -84,15 +92,25 @@ async fn main() -> ExitCode {
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let provider = build_provider();
     let provider_name = provider.name();
+    // The ingestion loop embeds through the same provider the run loop chats
+    // with, so the handle is cloned before it is moved into the executor.
+    let embedder = provider.clone();
     let executor = RunExecutor::new(provider, publisher, cancel);
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
     // refuses to create a run over the limit, the worker refuses to claim one.
     let quota = Quota::from_env();
 
+    // `LANTING_EMBEDDING_DIM` has to match the `vector(1536)` column of the
+    // migration; a mismatch is not fatal here (the insert fails loudly per
+    // document) but it is worth a startup warning.
+    let embedding_dim = lanting_knowledge::warn_on_dimension_mismatch();
+
     tracing::info!(
         tenant_id = %tenant_id,
         provider = provider_name,
         max_runs_per_day = quota.max_runs_per_day(),
+        embedding_dim,
+        embedding_model = %lanting_knowledge::embedding_model(),
         "lanting worker started"
     );
 
@@ -102,11 +120,21 @@ async fn main() -> ExitCode {
         let flag = shutdown.clone();
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
-                tracing::info!("shutdown signal received; finishing the current run");
+                tracing::info!("shutdown signal received; finishing the current run and document");
                 flag.store(true, Ordering::SeqCst);
             }
         });
     }
+
+    // The ingestion pipeline runs beside the run loop instead of inside it: a
+    // slow embedding call must not delay a queued run, and an empty document
+    // queue must not delay a run either.
+    let ingest = tokio::spawn(ingest_loop(
+        store.clone(),
+        tenant_id,
+        embedder,
+        shutdown.clone(),
+    ));
 
     while !shutdown.load(Ordering::SeqCst) {
         // M0: one space per tenant, so the space of the principal is the space
@@ -132,8 +160,89 @@ async fn main() -> ExitCode {
         }
     }
 
+    // Let the document in flight finish before the process exits.
+    if let Err(err) = ingest.await {
+        tracing::error!(error = %err, "the ingestion loop panicked");
+    }
+
     tracing::info!("lanting worker stopped");
     ExitCode::SUCCESS
+}
+
+/// Polls `documents.status = 'pending'` and ingests them until `shutdown` is
+/// set.
+///
+/// Each iteration claims at most one document (flipping it to `indexing`
+/// inside the claim), then hands it to
+/// [`lanting_knowledge::ingest_document`], which chunks, embeds, stores the
+/// chunks and marks the document `ready` — or `failed` with `documents.error`
+/// set when any step fails. An empty queue, a claim failure and a finished
+/// document are all followed by the same 500 ms backoff, so an idle worker is
+/// cheap and a broken upstream cannot spin the loop.
+async fn ingest_loop(
+    store: Store,
+    tenant_id: TenantId,
+    provider: Arc<dyn ModelProvider>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let options = IngestOptions::default();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match claim_pending(&store, tenant_id).await {
+            Ok(Some(document)) => {
+                ingest_one(&store, tenant_id, &document, provider.as_ref(), &options).await;
+            }
+            Ok(None) => tokio::time::sleep(IDLE_BACKOFF).await,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not claim a pending document");
+                tokio::time::sleep(IDLE_BACKOFF).await;
+            }
+        }
+    }
+}
+
+/// Claims the oldest `pending` document of `tenant_id`, if any.
+async fn claim_pending(
+    store: &Store,
+    tenant_id: TenantId,
+) -> Result<Option<DocumentWithContent>, lanting_store::StoreError> {
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    let document = documents::claim_next_pending(&mut tx).await?;
+    tx.commit().await?;
+
+    Ok(document)
+}
+
+/// Ingests one claimed document and logs its outcome.
+async fn ingest_one(
+    store: &Store,
+    tenant_id: TenantId,
+    document: &DocumentWithContent,
+    provider: &dyn ModelProvider,
+    options: &IngestOptions,
+) {
+    let document_id = document.document.id;
+    tracing::info!(
+        document_id = %document_id,
+        name = %document.document.name,
+        bytes = document.content.len(),
+        "ingesting document"
+    );
+
+    // A failure here has already been recorded in `documents.error` by
+    // `ingest_document`; the loop only logs it and moves on.
+    match ingest_document(store, tenant_id, document, provider, options).await {
+        Ok(outcome) => tracing::info!(
+            document_id = %document_id,
+            chunks = outcome.chunks,
+            "document ready"
+        ),
+        Err(err) => tracing::error!(
+            document_id = %document_id,
+            error = %err,
+            "document ingestion failed"
+        ),
+    }
 }
 
 /// Whether `space_id` may still start a run today.

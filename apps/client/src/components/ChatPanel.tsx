@@ -1,7 +1,10 @@
-import { List, platform, Text, View } from "nsh";
+import { List, platform, Scroll, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
+import { searchKnowledge } from "../api";
+import type { SearchHit } from "../api";
+import { describeError, formatScore, truncateText } from "../format";
 import type { ChatMessage } from "../format";
 
 export interface ChatPanelProps {
@@ -27,6 +30,29 @@ const returnKeyType =
   platform.select<"send" | "done">({ ios: "send", android: "done", default: "send" }) ?? "send";
 
 export function ChatPanel(props: ChatPanelProps) {
+  const hits = signal<SearchHit[]>([]);
+  const kbError = signal<string | null>(null);
+  const kbSearching = signal(false);
+  const kbSearched = signal(false);
+
+  const searchDraft = async (): Promise<void> => {
+    const query = props.draft().trim();
+    if (!query) {
+      kbError.set("请输入检索内容");
+      return;
+    }
+    kbError.set(null);
+    kbSearching.set(true);
+    try {
+      hits.set(await searchKnowledge(query, { topK: 10 }));
+      kbSearched.set(true);
+    } catch (error) {
+      kbError.set(describeError(error));
+    } finally {
+      kbSearching.set(false);
+    }
+  };
+
   return (
     <View class="flex-1" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
       <If when={props.narrow()}>
@@ -58,6 +84,44 @@ export function ChatPanel(props: ChatPanelProps) {
       >
         {(message) => <MessageRow message={message} onToggleTool={props.onToggleTool} />}
       </List>
+
+      <If when={kbError() !== null || kbSearched()}>
+        <View class="gap-1 border-t border-border px-3 py-2">
+          <If when={kbError()}>
+            {(text) => (
+              <Text testID="chat-kb-error" class="text-xs text-destructive">
+                {text()}
+              </Text>
+            )}
+          </If>
+          <If when={kbSearched() && hits().length === 0}>
+            <Text class="text-xs text-muted-foreground">没有命中</Text>
+          </If>
+          <If when={hits().length > 0}>
+            <Scroll style={{ maxHeight: 180 }} contentStyle={{ gap: 4 }}>
+              <Each of={hits()} key={(hit) => hit.chunk_id}>
+                {(hit) => <HitCard hit={hit} />}
+              </Each>
+            </Scroll>
+          </If>
+        </View>
+      </If>
+
+      <View class="flex-row items-center gap-2 border-t border-border px-3 py-2">
+        <Button
+          testID="chat-knowledge-search"
+          onPress={() => {
+            void searchDraft();
+          }}
+          disabled={kbSearching()}
+          class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+        >
+          <Text class="text-xs text-foreground">知识库检索</Text>
+        </Button>
+        <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+          用输入框内容检索；命中片段只做展示（M3 再接入 run 注入）
+        </Text>
+      </View>
 
       <View class="flex-row items-end gap-2 border-t border-border p-3">
         <Input
@@ -128,6 +192,46 @@ function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: stri
     >
       <ToolRow message={props.message} onToggle={props.onToggleTool} />
     </If>
+  );
+}
+
+function hitLocation(hit: SearchHit): string {
+  if (hit.page !== undefined && hit.page !== null) {
+    return `第 ${hit.page} 页 · 偏移 ${hit.char_offset}`;
+  }
+  return `偏移 ${hit.char_offset}`;
+}
+
+function HitCard(props: { hit: Accessor<SearchHit> }) {
+  const collapsed = signal(true);
+  return (
+    <View
+      testID={`chat-kb-hit-${props.hit().chunk_id}`}
+      class="rounded-(--radius) border border-border bg-muted/40"
+    >
+      <View
+        testID={`chat-kb-hit-header-${props.hit().chunk_id}`}
+        onPress={() => collapsed.update((value) => !value)}
+        class="flex-row items-center gap-2 px-2 py-1.5 active:bg-muted"
+      >
+        <Text class="text-xs text-muted-foreground">{collapsed() ? "▸" : "▾"}</Text>
+        <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
+          {props.hit().document_name}
+        </Text>
+        <Text class="text-xs text-muted-foreground">{formatScore(props.hit().score)}</Text>
+      </View>
+      <If when={!collapsed()}>
+        <View class="gap-1 border-t border-border px-2 py-1.5">
+          <Text class="text-xs text-muted-foreground">{hitLocation(props.hit())}</Text>
+          <Text
+            testID={`chat-kb-hit-content-${props.hit().chunk_id}`}
+            class="text-xs text-foreground"
+          >
+            {truncateText(props.hit().content, 240)}
+          </Text>
+        </View>
+      </If>
+    </View>
   );
 }
 

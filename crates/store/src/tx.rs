@@ -32,6 +32,19 @@ impl<'a> TenantTx<'a> {
 
     /// The underlying connection, for the repository modules only.
     pub(crate) fn conn(&mut self) -> &mut sqlx::PgConnection {
+        self.connection()
+    }
+
+    /// The underlying connection, for crates that own tenant scoped SQL of
+    /// their own.
+    ///
+    /// `lanting-knowledge` uses it to run the fused retrieval statement
+    /// (`crates/knowledge/src/search.rs`) inside a tenant transaction. The
+    /// connection is still the transaction opened by
+    /// [`Store::begin_tenant`](crate::Store::begin_tenant), so `app.tenant_id`
+    /// is installed and the row level security policies apply exactly as they
+    /// do for the repositories.
+    pub fn connection(&mut self) -> &mut sqlx::PgConnection {
         &mut self.tx
     }
 

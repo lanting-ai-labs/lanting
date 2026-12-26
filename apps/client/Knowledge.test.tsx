@@ -1,0 +1,263 @@
+import { expect, open, test } from "nsh/test";
+import type { StubRequest, StubResponse } from "nsh/test";
+
+import {
+  COLLECTION_HANDBOOK,
+  COLLECTION_ID,
+  COLLECTION_ID_SECOND,
+  COLLECTION_RUNBOOKS,
+  DOCUMENT_FAILED,
+  DOCUMENT_ID,
+  DOCUMENT_ID_FAILED,
+  DOCUMENT_ID_READY,
+  DOCUMENT_PENDING,
+  DOCUMENT_READY,
+  SEARCH_HITS,
+  SEARCH_HIT_HANDBOOK,
+  UNSUPPORTED_MIME_BODY,
+} from "./src/knowledge-fixtures";
+import {
+  MODELS,
+  PROJECT_ALPHA,
+  SESSION_ALPHA,
+  USAGE_SUMMARY,
+} from "./src/api-fixtures";
+import type { Collection, Document } from "./src/api";
+
+const BASE = "https://api.lanting.example";
+
+type Routes = Record<
+  string,
+  StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
+>;
+
+function baseRoutes(overrides: Routes = {}): Routes {
+  return {
+    [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+    [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
+    [`GET ${BASE}/models`]: { body: MODELS },
+    [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+    [`GET ${BASE}/collections`]: { body: [COLLECTION_HANDBOOK] },
+    [`GET ${BASE}/documents`]: { body: [DOCUMENT_READY] },
+    ...overrides,
+  };
+}
+
+async function openKnowledge(overrides: Routes = {}) {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: { "auth.token": "test-token" },
+    network: baseRoutes(overrides),
+  });
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-knowledge");
+  await app.press("id:settings-tab-knowledge");
+  await app.waitFor("id:knowledge-panel");
+  return app;
+}
+
+test("新建集合后列表刷新", async () => {
+  const collections: Collection[] = [COLLECTION_HANDBOOK];
+  const app = await openKnowledge({
+    [`GET ${BASE}/collections`]: () => ({ body: collections }),
+    [`POST ${BASE}/collections`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { name?: string };
+      const created: Collection = {
+        ...COLLECTION_RUNBOOKS,
+        name: body.name ?? "",
+      };
+      collections.push(created);
+      return { status: 201, body: created };
+    },
+  });
+  await app.waitFor(`id:collection-row-${COLLECTION_ID}`);
+
+  await app.type("id:collection-name-input", "Runbooks");
+  await app.press("id:collection-create");
+  await app.waitFor(`id:collection-row-${COLLECTION_ID_SECOND}`);
+  expect(app.texts()).toContain("Runbooks");
+
+  const listRequests = app
+    .requests()
+    .filter((request) => request.method === "GET" && request.url === `${BASE}/collections`);
+  expect(listRequests.length).toBeGreaterThanOrEqual(2);
+  const post = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/collections`);
+  expect(JSON.parse(post?.body ?? "{}")).toEqual({ name: "Runbooks" });
+});
+
+test("上传文档后出现且状态徽标正确", async () => {
+  const documents: Document[] = [];
+  const app = await openKnowledge({
+    [`GET ${BASE}/documents`]: () => ({ body: documents }),
+    [`POST ${BASE}/documents`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name?: string;
+        mime?: string;
+        content?: string;
+      };
+      const created: Document = {
+        ...DOCUMENT_PENDING,
+        name: body.name ?? "",
+        mime: body.mime ?? "text/markdown",
+        byte_size: (body.content ?? "").length,
+      };
+      documents.push(created);
+      return { status: 201, body: created };
+    },
+  });
+  await app.waitFor("id:document-upload");
+
+  await app.type("id:document-name-input", "handbook.md");
+  await app.type("id:document-content-input", "hello knowledge");
+  await app.press("id:document-upload");
+  await app.waitFor(`id:document-row-${DOCUMENT_ID}`);
+  await app.waitFor(`id:document-status-${DOCUMENT_ID}`);
+  expect(app.texts()).toContain("pending");
+  expect(app.texts().some((text) => text.includes("text/markdown"))).toBe(true);
+
+  const post = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/documents`);
+  expect(JSON.parse(post?.body ?? "{}")).toEqual({
+    name: "handbook.md",
+    mime: "text/markdown",
+    content: "hello knowledge",
+  });
+  const listRequests = app
+    .requests()
+    .filter((request) => request.method === "GET" && request.url === `${BASE}/documents`);
+  expect(listRequests.length).toBeGreaterThanOrEqual(2);
+});
+
+test("failed 文档显示错误摘要", async () => {
+  const app = await openKnowledge({
+    [`GET ${BASE}/documents`]: { body: [DOCUMENT_FAILED] },
+  });
+  await app.waitFor(`id:document-row-${DOCUMENT_ID_FAILED}`);
+  await app.waitFor(`id:document-error-${DOCUMENT_ID_FAILED}`);
+
+  expect(app.texts()).toContain("failed");
+  expect(
+    app
+      .texts()
+      .some((text) => text.includes("embedding failed: provider returned 500")),
+  ).toBe(true);
+});
+
+test("检索命中列表渲染并格式化 score", async () => {
+  const app = await openKnowledge({
+    [`GET ${BASE}/knowledge/search?q=*`]: { body: SEARCH_HITS },
+  });
+  await app.waitFor("id:kb-search-input");
+
+  await app.type("id:kb-search-input", "postgres");
+  await app.press("id:kb-search-button");
+  await app.waitFor(`id:kb-hit-${SEARCH_HIT_HANDBOOK.chunk_id}`);
+
+  const texts = app.texts();
+  expect(texts).toContain("handbook.md");
+  expect(texts).toContain("runbook.txt");
+  expect(texts).toContain("0.50");
+  expect(texts).toContain("0.33");
+  expect(texts).toContain("lanting keeps run events in postgres");
+  expect(texts.some((text) => text.includes("偏移 128"))).toBe(true);
+
+  const request = app
+    .requests()
+    .find(
+      (item) =>
+        item.method === "GET" &&
+        item.url === `${BASE}/knowledge/search?q=postgres&top_k=10`,
+    );
+  expect(request).toBeDefined();
+});
+
+test("unsupported_mime 的 400 在 UI 上显示为错误条", async () => {
+  const app = await openKnowledge({
+    [`POST ${BASE}/documents`]: { status: 400, body: UNSUPPORTED_MIME_BODY },
+  });
+  await app.waitFor("id:document-upload");
+
+  await app.type("id:document-name-input", "report.pdf");
+  await app.type("id:document-content-input", "placeholder");
+  await app.press("id:document-upload");
+  await app.waitFor("id:knowledge-error");
+
+  expect(
+    app.texts().some((text) => text.includes("unsupported_mime")),
+  ).toBe(true);
+  expect(app.shows(`id:document-row-${DOCUMENT_ID_READY}`)).toBe(true);
+});
+
+test("对话页知识库检索用当前输入作为 query 并展示可折叠命中卡片", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: { "auth.token": "test-token" },
+    network: baseRoutes({
+      [`GET ${BASE}/knowledge/search?q=*`]: { body: [SEARCH_HIT_HANDBOOK] },
+    }),
+  });
+  await app.waitFor("id:chat-knowledge-search");
+
+  await app.type("id:message-input", "postgres");
+  await app.press("id:chat-knowledge-search");
+  await app.waitFor(`id:chat-kb-hit-${SEARCH_HIT_HANDBOOK.chunk_id}`);
+  expect(app.shows(`id:chat-kb-hit-content-${SEARCH_HIT_HANDBOOK.chunk_id}`)).toBe(false);
+
+  await app.press(`id:chat-kb-hit-header-${SEARCH_HIT_HANDBOOK.chunk_id}`);
+  await app.waitFor(`id:chat-kb-hit-content-${SEARCH_HIT_HANDBOOK.chunk_id}`);
+  expect(app.texts()).toContain("lanting keeps run events in postgres");
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/knowledge/search?q=postgres&top_k=10`,
+      ),
+  ).toBe(true);
+});
+
+test("选中集合过滤文档，删除文档需二次确认", async () => {
+  const filtered: Document[] = [DOCUMENT_PENDING];
+  const app = await openKnowledge({
+    [`GET ${BASE}/documents?collection_id=${COLLECTION_ID}`]: () => ({ body: filtered }),
+    [`DELETE ${BASE}/documents/${DOCUMENT_ID}`]: () => {
+      filtered.length = 0;
+      return { status: 204 };
+    },
+  });
+  await app.waitFor(`id:document-row-${DOCUMENT_ID_READY}`);
+  await app.waitFor(`id:collection-select-${COLLECTION_ID}`);
+
+  await app.press(`id:collection-select-${COLLECTION_ID}`);
+  await app.waitFor(`id:document-row-${DOCUMENT_ID}`);
+  await app.waitFor(`id:document-row-${DOCUMENT_ID_READY}`, { state: "gone" });
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/documents?collection_id=${COLLECTION_ID}`,
+      ),
+  ).toBe(true);
+
+  app.onDialog(() => "删除");
+  await app.press(`id:document-delete-${DOCUMENT_ID}`);
+  await app.waitFor(`id:document-row-${DOCUMENT_ID}`, { state: "gone" });
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" && request.url === `${BASE}/documents/${DOCUMENT_ID}`,
+      ),
+  ).toBe(true);
+});

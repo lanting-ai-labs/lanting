@@ -34,7 +34,7 @@ flowchart LR
     gateway --> s3
     gateway -->|WSS 终端代理| computer
 
-    worker -->|claim run（FOR UPDATE SKIP LOCKED）| postgres
+    worker -->|claim run / 摄取文档（FOR UPDATE SKIP LOCKED）| postgres
     worker -->|PUBLISH 新事件 / 读取消位| redis
     worker --> s3
     worker -->|工具调用| computer
@@ -52,25 +52,27 @@ flowchart LR
   广播「某个 run 又落了新事件」的 pub/sub 通知（网关据此唤醒 SSE 流），以及
   承载取消标记 `run:{run_id}:cancel`；Redis 不可用时网关退化为轮询 `run_events`。
 - **向量与业务数据同库**（pgvector），向量检索与业务数据共享同一层 RLS 隔离
-  （见 ADR 0002）。
+  （见 ADR 0002）。知识库的混合检索（向量余弦 + Postgres 全文，RRF 融合）也在
+  同一条 SQL 里完成，没有额外的检索服务（见 ADR 0009）。
 - **模型生成的代码不在服务端进程内执行**，一律落到远程电脑容器里。
 
 ## 2. crate 职责（对应 `crates/` 当前实际内容）
 
 包名统一带 `lanting-` 前缀，目录名仍是 `crates/<name>`（如 `crates/types` → 包 `lanting-types`）。
 
-| crate | 类型 | 职责 | 当前状态（M1） |
+| crate | 类型 | 职责 | 当前状态（M2） |
 |---|---|---|---|
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
-| `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，两张表同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`）、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
+| `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，两张表同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`，`chunks.embedding` 建 HNSW、`chunks.tsv` 建 GIN））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
 | `lanting-auth` | lib | 认证：**仍是 dev bearer token**（`LANTING_DEV_TOKEN`，默认 `dev-token`；租户 / 空间 / 用户可由环境变量给出，缺省由 token 确定性派生；角色由 `LANTING_DEV_ROLE` 给出，默认 `owner`）；OIDC / JWT 校验、JWKS 拉取与缓存仍待办（`AuthState::authenticate` 是唯一接缝） | dev token 已实现；OIDC 待办 |
-| `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测 |
+| `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`），M2 扩到 12 个（新增 `ReadKnowledge`、`WriteKnowledge`：viewer 只读，member 及以上可写）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测（含 4×12 矩阵） |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message、收尾时把 token 用量写进 `usage_records`（没有 `usage` 事件则记 0）；配额 `Quota`（`LANTING_QUOTA_MAX_RUNS_PER_DAY`，`0` 为不限，见 ADR 0008）；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器 + 配额 + 用量落库；工具执行循环 / 审批尚未实现 |
-| `lanting-gateway` | lib | NSH 网关：18 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`） | 已实现：18 条路由 + SSE + 配额 + BYOK |
+| `lanting-knowledge` | lib | 知识库：结构感知分块 `chunk_text`（Markdown 标题 / 空行 / 代码块边界 + 重叠窗口，纯函数）、`embed_chunks` 批量嵌入（复用 `lanting_provider::ModelProvider::embed`）、混合检索 `hybrid_search`（pgvector 余弦 + `tsv` 全文，RRF `k=60` 融合）、摄取流水线 `ingest_document`（分块 → 嵌入 → 写 `chunks` → 置 `ready`，失败置 `failed` 并记 `error`）；`LANTING_EMBEDDING_DIM` 必须与迁移里的 `vector(1536)` 一致，不一致时启动告警 | 已实现，带单测 + 静态 SQL 断言 |
+| `lanting-gateway` | lib | NSH 网关：25 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`）、M2 的 `/collections` / `/documents` / `/knowledge/search`（`content` ≤ 1 MiB 否则 `400 content_too_large`，`q` ≤ 512 字符否则 `400 query_too_long`） | 已实现：25 条路由 + SSE + 配额 + BYOK + 知识库 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口：claim run、执行、写 `run_events`；领取前再查一次每日配额（网关之外的第二道防线）；Ctrl-C 等当前 run 收尾再退出 | 已实现 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——claim run、执行、写 `run_events`，领取前再查一次每日配额（网关之外的第二道防线）；② 摄取循环——轮询 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（任何一步失败置 `failed` 并写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：run 循环 + 文档摄取循环 |
 
 上表只列**已存在**的 crate。后续里程碑新增的 crate 落地时再补进来。
 
@@ -80,6 +82,7 @@ flowchart LR
 |---|---|
 | `0001_init.sql` | `tenants` / `users` / `spaces` / `memberships` / `api_keys` / `projects` / `sessions` / `runs` / `messages` / `run_steps` / `run_events` 共 11 张表 + 索引 + RLS 策略 |
 | `0002_projects_usage_credentials.sql` | `usage_records`（每完成一个 run 一行，`/usage` 求和与配额计数都读它）、`provider_credentials`（只存密文 + nonce，见 ADR 0007），两张表都带 `tenant_id` 与 RLS 策略 |
+| `0003_knowledge.sql` | `CREATE EXTENSION IF NOT EXISTS vector`，`collections`（同一 space 内 `name` 唯一）、`documents`（`status` ∈ `pending` / `indexing` / `ready` / `failed`，`error` 记失败原因，`content` 存待摄取的纯文本）、`chunks`（`chunk_index` 唯一、`embedding vector(1536)` 可空、`tsv` 生成列 `to_tsvector('english', content)`）；索引 `chunks_embedding_hnsw_idx`（HNSW，`vector_cosine_ops`）、`chunks_tsv_gin_idx`（GIN）、`documents_tenant_space_status_idx`；三张表 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 与 `0002` 相同的策略谓词 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -100,7 +103,9 @@ flowchart LR
 | `LANTING_MASTER_KEY` | `lanting-store::crypto` | 32 字节（64 位 hex 或 base64）；缺失 / 非法时 **BYOK 禁用**，`POST /credentials` 返回 `503 byok_disabled` |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `lanting-agent::quota`（网关与 worker 都读） | 每 space 每 UTC 日的 run 上限；未设 / `0` 为不限 |
 | `LANTING_DEFAULT_MODEL` | `lanting-server` | 新 run 的模型；缺省 `mock-model` |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker` | 未配 key 时 worker 用离线 `MockProvider` |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（run 与摄取都用）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 用离线 `MockProvider`（其 `embed` 返回不支持，文档会落 `failed`），网关的 `/knowledge/search` 退化为纯全文检索 |
+| `LANTING_EMBEDDING_MODEL` | `lanting-knowledge`（worker 与网关都读） | 嵌入模型名，缺省 `text-embedding-3-small`；worker 写 `chunks` 与网关查查询向量必须用同一个模型 |
+| `LANTING_EMBEDDING_DIM` | `lanting-knowledge`（worker 与网关都读） | 查询嵌入维度，缺省 `1536`，**必须与 `0003_knowledge.sql` 里的 `vector(1536)` 一致**；不一致时启动打 `warn` 日志（见 ADR 0009 的维度耦合代价） |
 | `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
 
 除测试变量外，所有变量都是**可选**的：缺省即本地开发默认值，且仓库里没有任何
@@ -119,6 +124,7 @@ flowchart LR
 │   ├── auth/                   # 认证
 │   ├── authz/                  # 授权
 │   ├── provider/               # 模型提供方适配
+│   ├── knowledge/              # 知识库：分块 / 嵌入 / 混合检索 / 摄取流水线
 │   ├── agent/                  # agent 运行时
 │   ├── gateway/                # NSH 网关（HTTP / SSE）
 │   ├── server/                 # API 进程二进制
@@ -221,6 +227,56 @@ sequenceDiagram
    派生，角色由 `LANTING_DEV_ROLE` 给出；OIDC / JWKS 校验仍待办，接缝在
    `AuthState::authenticate`。
 
+### 4.1 知识库摄取与检索时序
+
+摄取链路（M2）：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as NSH 客户端 (TSX)
+    participant G as gateway (axum)
+    participant P as PostgreSQL
+    participant W as worker（摄取循环）
+    participant M as 嵌入模型
+
+    C->>G: POST /documents {collection_id?, name, mime, content}
+    G->>G: auth → authz::can(role, Action::WriteKnowledge)<br/>校验 name 非空、mime ∈ {text/plain, text/markdown, text/html}、content 非空
+    G->>P: BEGIN; set_config('app.tenant_id', …) ; INSERT documents（status = 'pending'）
+    G-->>C: 201 Document（status = pending）
+    Note over C,G: 此时文档还搜不到；GET /documents 轮询 status
+
+    W->>P: claim：FOR UPDATE SKIP LOCKED 选中 pending 并置 indexing
+    W->>W: chunk_text(content, ChunkOptions) —— 结构感知分块 + 重叠窗口
+    W->>M: embed（每批 ≤ 64 条，LANTING_EMBEDDING_MODEL）
+    alt 全部成功
+        M-->>W: 向量（维度 = LANTING_EMBEDDING_DIM，须为 1536）
+        W->>P: DELETE 旧 chunks；INSERT chunks（content / page / char_offset / embedding / tsv 生成列）
+        W->>P: UPDATE documents SET status = 'ready', error = NULL
+    else 分块 / 嵌入 / 写库任一步失败
+        W->>P: UPDATE documents SET status = 'failed', error = <截断到 500 字的错误>
+    end
+    Note over W,P: 空队列退避 500 ms；Ctrl-C 等当前文档收尾<br/>嵌入不可用时 documents 仍入库，只是停在 failed
+
+    C->>G: GET /knowledge/search?q=&collection_id=&top_k=
+    G->>G: auth → authz::can(role, Action::ReadKnowledge)
+    G->>M: embed([q])（未配 LANTING_OPENAI_API_KEY 或失败时跳过，退化为纯全文）
+    G->>P: 一条 SQL：semantic CTE（embedding <=> $q，ROW_NUMBER）∪ fulltext CTE<br/>（tsv @@ websearch_to_tsquery('english', q)，ts_rank_cd）<br/>→ RRF：SUM(1.0 / (60 + rank))，按 score 倒序取 top_k
+    G-->>C: SearchHit[]（chunk_id / document_id / document_name / content / page / char_offset / score）
+```
+
+检索链路的硬约束：
+
+1. **融合在 SQL 里做，不在进程里做**：两路候选各自用窗口函数排名，再在同一个
+   `GROUP BY` 里按 `1 / (60 + rank)` 求和（RRF，`k = 60`），所以分页、`top_k`
+   和 `collection_id` 过滤都只有一处（ADR 0009）。
+2. **`embedding` 允许为 NULL**：嵌入服务不可用时文档仍入库，只是停在 `failed`；
+   向量列为 NULL 的行不会进入 semantic 路，只会被全文路捞到。
+3. **查询向量与入库向量必须同模型同维度**：`LANTING_EMBEDDING_DIM` 与迁移里的
+   `vector(1536)` 不一致时，worker 与网关启动都会打 `warn` 日志。
+4. **`chunks` 与业务表同一层 RLS**：两条 CTE 都带 `tenant_id` + `space_id` 过滤，
+   租户上下文由 `store.begin_tenant` 设定，没有绕过 RLS 的检索通道。
+
 ## 5. 网关路由（`crates/gateway`）
 
 | 方法 | 路径 | 请求体 / 查询 | 响应 | authz |
@@ -243,10 +299,26 @@ sequenceDiagram
 | `GET` | `/credentials` | — | `Credential[]`（脱敏，永不含密钥） | `ReadCredential` |
 | `POST` | `/credentials` | `{provider, label?, api_key}` | `Credential`（201）／`503 byok_disabled` | `WriteCredential` |
 | `DELETE` | `/credentials/{id}` | — | 204（吊销，行保留） | `WriteCredential` |
+| `GET` | `/collections` | — | `Collection[]` = `{id, name, created_at}` | `ReadKnowledge` |
+| `POST` | `/collections` | `{name}` | `Collection`（201） | `WriteKnowledge` |
+| `DELETE` | `/collections/{id}` | — | 204（文档保留，只解除归档） | `WriteKnowledge` |
+| `GET` | `/documents` | `?collection_id=` | `Document[]` = `{id, collection_id, name, mime, byte_size, status, error, created_at}` | `ReadKnowledge` |
+| `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
+| `DELETE` | `/documents/{id}` | — | 204（连带删 `chunks`） | `WriteKnowledge` |
+| `GET` | `/knowledge/search` | `?q=&collection_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
 
 失败统一回 `{"code": "...", "message": "..."}`：`429 quota_exceeded` 表示本 space
 今日配额用尽，`503 byok_disabled` 表示部署没有配 `LANTING_MASTER_KEY`（BYOK 被禁用
-而不是降级存明文，见 ADR 0007）。
+而不是降级存明文，见 ADR 0007）。知识库路由的 400 码是 `empty_name` /
+`unsupported_mime` / `empty_content` / `content_too_large` / `empty_query` /
+`query_too_long`。两个上限是应用层的显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
+`POST /documents` 的 `content` 上限 `MAX_CONTENT_BYTES` = 1 MiB（字节，超了回
+`400 content_too_large`），保证一次摄取的分块与嵌入量有界；`GET /knowledge/search`
+的 `q` 上限 `MAX_QUERY_CHARS` = 512（字符，trim 之后计数，超了回
+`400 query_too_long`），保证查询嵌入与 URL 长度有界。`POST /documents` 在 M2 只接受
+`text/plain`、`text/markdown`、`text/html`（`; charset=…` 之类的参数会被忽略，
+二进制格式需要先由客户端抽出纯文本）。`GET /documents` 的响应**不含 `content`**：
+正文只在服务端待摄取，不回传客户端。
 
 ## 6. 本地开发
 
@@ -263,7 +335,8 @@ cargo run -p lanting-worker
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
-`0001_init.sql`、`0002_projects_usage_credentials.sql`，建表 + RLS 策略）→
+`0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`，
+建表 + 索引 + RLS 策略；`0003` 还会 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后
 才不是空操作）。迁移目录是整目录挂载，新增迁移不需要改 compose。服务端与 worker
 默认连 `lanting_app`（`LANTING_DATABASE_URL` 的默认值），**不要改成超级用户

@@ -17,9 +17,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::AuthState;
+use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    EventRow, Store, StoreError, credentials, events, messages, projects, runs, sessions, usage,
+    ChunkId, CollectionId, DocumentId, DocumentStatus, EventRow, Store, StoreError, collections,
+    credentials, documents, events, messages, projects, runs, sessions, usage,
 };
 use lanting_types::{Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId};
 use serde::{Deserialize, Serialize};
@@ -161,6 +163,84 @@ pub struct ProjectPatch {
     pub instructions: Option<String>,
     /// New default model.
     pub default_model: Option<Option<String>>,
+}
+
+/// A knowledge collection as the client sees it (`GET /collections`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CollectionView {
+    /// Collection identifier.
+    pub id: CollectionId,
+    /// Human readable name, unique inside the space.
+    pub name: String,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// A document as the client sees it (`GET /documents`).
+///
+/// The extracted text is never part of this view: it can be large and the
+/// client only needs the ingestion state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DocumentView {
+    /// Document identifier.
+    pub id: DocumentId,
+    /// Collection the document is filed into, when it is filed.
+    pub collection_id: Option<CollectionId>,
+    /// Human readable name.
+    pub name: String,
+    /// MIME type of the uploaded content.
+    pub mime: String,
+    /// Size of the content in bytes.
+    pub byte_size: i64,
+    /// Ingestion state (`pending`, `indexing`, `ready` or `failed`).
+    pub status: DocumentStatus,
+    /// Why ingestion failed, when it did.
+    pub error: Option<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// One hit of `GET /knowledge/search`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHitView {
+    /// Identifier of the matching chunk.
+    pub chunk_id: ChunkId,
+    /// Document the chunk belongs to.
+    pub document_id: DocumentId,
+    /// Name of that document.
+    pub document_name: String,
+    /// Chunk text.
+    pub content: String,
+    /// Page number, when the extractor reported one.
+    pub page: Option<i32>,
+    /// Offset of the chunk in the source text, in characters.
+    pub char_offset: i32,
+    /// Fused RRF score; higher is better.
+    pub score: f64,
+}
+
+/// Fields of `POST /documents`.
+#[derive(Clone, Debug)]
+pub struct NewDocumentInput {
+    /// Collection the document is filed into, when it is filed.
+    pub collection_id: Option<CollectionId>,
+    /// Human readable name.
+    pub name: String,
+    /// MIME type of the content (`text/plain`, `text/markdown` or `text/html`).
+    pub mime: String,
+    /// Extracted plain text; the worker chunks and embeds it.
+    pub content: String,
+}
+
+/// A knowledge search request (`GET /knowledge/search`).
+#[derive(Clone, Debug)]
+pub struct KnowledgeSearchRequest {
+    /// The user's query.
+    pub query: String,
+    /// Narrows the search to one collection.
+    pub collection_id: Option<CollectionId>,
+    /// How many hits to return.
+    pub top_k: i64,
 }
 
 /// The storage operations the gateway needs.
@@ -315,6 +395,61 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         credential_id: Uuid,
     ) -> Result<(), StoreError>;
+
+    /// Lists the collections of one space, newest first.
+    async fn list_collections(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<CollectionView>, StoreError>;
+
+    /// Creates a collection in one space.
+    async fn create_collection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError>;
+
+    /// Deletes a collection; its documents are detached, not deleted.
+    async fn delete_collection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        collection_id: CollectionId,
+    ) -> Result<(), StoreError>;
+
+    /// Lists the documents of one space, newest first.
+    async fn list_documents(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        collection_id: Option<CollectionId>,
+    ) -> Result<Vec<DocumentView>, StoreError>;
+
+    /// Stores an uploaded document in `pending` state.
+    async fn create_document(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        new: NewDocumentInput,
+    ) -> Result<DocumentView, StoreError>;
+
+    /// Deletes a document and its chunks.
+    async fn delete_document(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        document_id: DocumentId,
+    ) -> Result<(), StoreError>;
+
+    /// Runs the hybrid (dense + lexical, RRF fused) search of one space.
+    async fn search_knowledge(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        request: KnowledgeSearchRequest,
+    ) -> Result<Vec<SearchHitView>, StoreError>;
 }
 
 /// [`Backend`] backed by PostgreSQL.
@@ -323,6 +458,8 @@ pub struct PgBackend {
     store: Store,
     model: String,
     cipher: Option<Cipher>,
+    embedder: Option<Arc<dyn ModelProvider>>,
+    embedding_model: String,
 }
 
 impl PgBackend {
@@ -331,6 +468,13 @@ impl PgBackend {
     /// The BYOK master key is read from `LANTING_MASTER_KEY`. A missing or
     /// invalid key disables BYOK (with a log line) instead of failing the
     /// startup of the gateway.
+    ///
+    /// The embedding provider for `GET /knowledge/search` is read from
+    /// `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`, the same variables
+    /// the worker uses for ingestion. Without a key the gateway has no embedder
+    /// and the search degrades to full text search instead of failing.
+    /// `LANTING_EMBEDDING_DIM` is checked against the schema dimension here, so
+    /// a mismatch is logged at startup.
     pub fn new(store: Store) -> Self {
         let cipher = match Cipher::from_env() {
             Ok(cipher) => Some(cipher),
@@ -349,10 +493,20 @@ impl PgBackend {
             }
         };
 
+        let embedder = embedder_from_env();
+        if embedder.is_none() {
+            tracing::info!(
+                "LANTING_OPENAI_API_KEY is not set; knowledge search runs on full text search only"
+            );
+        }
+        lanting_knowledge::warn_on_dimension_mismatch();
+
         Self {
             store,
             model: DEFAULT_MODEL.to_owned(),
             cipher,
+            embedder,
+            embedding_model: lanting_knowledge::embedding_model(),
         }
     }
 
@@ -368,6 +522,30 @@ impl PgBackend {
         self.cipher = cipher;
         self
     }
+
+    /// Replaces the embedding provider used by `GET /knowledge/search`.
+    pub fn with_embedder(mut self, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
+        self.embedder = embedder;
+        self
+    }
+}
+
+/// Builds the embedding provider from the environment.
+///
+/// Mirrors the worker: `LANTING_OPENAI_API_KEY` (plus an optional
+/// `LANTING_OPENAI_BASE_URL`) selects the OpenAI compatible adapter. Without
+/// the key there is no embedder, and the hybrid search falls back to its
+/// lexical half.
+fn embedder_from_env() -> Option<Arc<dyn ModelProvider>> {
+    let api_key = std::env::var("LANTING_OPENAI_API_KEY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())?;
+    let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
+
+    Some(Arc::new(OpenAiProvider::new(api_key, base_url)))
 }
 
 fn session_view(row: lanting_store::SessionRow) -> SessionView {
@@ -407,6 +585,39 @@ fn run_view(row: lanting_store::RunRow) -> RunView {
         session_id: row.session_id,
         status: row.status,
         created_at: row.created_at,
+    }
+}
+
+fn collection_view(row: lanting_store::CollectionRow) -> CollectionView {
+    CollectionView {
+        id: row.id,
+        name: row.name,
+        created_at: row.created_at,
+    }
+}
+
+fn document_view(row: lanting_store::DocumentRow) -> DocumentView {
+    DocumentView {
+        id: row.id,
+        collection_id: row.collection_id,
+        name: row.name,
+        mime: row.mime,
+        byte_size: row.byte_size,
+        status: row.status,
+        error: row.error,
+        created_at: row.created_at,
+    }
+}
+
+fn search_hit_view(hit: lanting_knowledge::SearchHit) -> SearchHitView {
+    SearchHitView {
+        chunk_id: hit.chunk_id,
+        document_id: hit.document_id,
+        document_name: hit.document_name,
+        content: hit.content,
+        page: hit.page,
+        char_offset: hit.char_offset,
+        score: hit.score,
     }
 }
 
@@ -750,6 +961,143 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn list_collections(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<CollectionView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = collections::list(&mut tx, Some(space_id), collections::MAX_LIST_LIMIT).await?;
+        tx.commit().await?;
+
+        Ok(rows.into_iter().map(collection_view).collect())
+    }
+
+    async fn create_collection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row =
+            collections::create(&mut tx, collections::NewCollection { space_id, name }).await?;
+        tx.commit().await?;
+
+        Ok(collection_view(row))
+    }
+
+    async fn delete_collection(
+        &self,
+        tenant_id: TenantId,
+        _space_id: SpaceId,
+        collection_id: CollectionId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        collections::delete(&mut tx, collection_id).await?;
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn list_documents(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        collection_id: Option<CollectionId>,
+    ) -> Result<Vec<DocumentView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = documents::list(
+            &mut tx,
+            Some(space_id),
+            collection_id,
+            documents::MAX_LIST_LIMIT,
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(rows.into_iter().map(document_view).collect())
+    }
+
+    async fn create_document(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        new: NewDocumentInput,
+    ) -> Result<DocumentView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = documents::create(
+            &mut tx,
+            documents::NewDocument {
+                space_id,
+                collection_id: new.collection_id,
+                name: &new.name,
+                mime: &new.mime,
+                content: &new.content,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(document_view(row))
+    }
+
+    async fn delete_document(
+        &self,
+        tenant_id: TenantId,
+        _space_id: SpaceId,
+        document_id: DocumentId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        documents::delete(&mut tx, document_id).await?;
+        tx.commit().await?;
+
+        Ok(())
+    }
+
+    async fn search_knowledge(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        request: KnowledgeSearchRequest,
+    ) -> Result<Vec<SearchHitView>, StoreError> {
+        // Embed the query when a provider is configured. A failure is not
+        // fatal: the fused statement degrades to its lexical half.
+        let embedding = match &self.embedder {
+            Some(embedder) => {
+                let embed_request = EmbedRequest {
+                    model: self.embedding_model.clone(),
+                    input: vec![request.query.clone()],
+                };
+                match embedder.embed(embed_request).await {
+                    Ok(mut vectors) => vectors.drain(..).next(),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "could not embed the search query; falling back to full text search"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let hits = lanting_knowledge::hybrid_search(
+            &mut tx,
+            space_id,
+            &request.query,
+            embedding.as_deref(),
+            request.collection_id,
+            request.top_k,
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(hits.into_iter().map(search_hit_view).collect())
     }
 }
 

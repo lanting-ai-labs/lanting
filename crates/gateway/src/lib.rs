@@ -17,8 +17,9 @@ pub mod state;
 
 pub use error::ApiError;
 pub use state::{
-    AppState, Backend, CredentialView, DEFAULT_MODEL, NewProjectInput, PgBackend, ProjectPatch,
-    ProjectView, RunView, SessionFilter, SessionPatch, SessionView, UsageView,
+    AppState, Backend, CollectionView, CredentialView, DEFAULT_MODEL, DocumentView,
+    KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend, ProjectPatch,
+    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
 use axum::Extension;
@@ -50,6 +51,13 @@ use tower_http::cors::CorsLayer;
 /// GET    /credentials
 /// POST   /credentials
 /// DELETE /credentials/{id}
+/// GET    /collections
+/// POST   /collections
+/// DELETE /collections/{id}
+/// GET    /documents?collection_id=
+/// POST   /documents
+/// DELETE /documents/{id}
+/// GET    /knowledge/search?q=&collection_id=&top_k=
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -85,6 +93,17 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_credentials).post(routes::create_credential),
         )
         .route("/credentials/{id}", delete(routes::delete_credential))
+        .route(
+            "/collections",
+            get(routes::list_collections).post(routes::create_collection),
+        )
+        .route("/collections/{id}", delete(routes::delete_collection))
+        .route(
+            "/documents",
+            get(routes::list_documents).post(routes::create_document),
+        )
+        .route("/documents/{id}", delete(routes::delete_document))
+        .route("/knowledge/search", get(routes::search_knowledge))
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())

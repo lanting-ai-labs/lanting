@@ -8,6 +8,7 @@ members = [
     "crates/authz",
     "crates/provider",
     "crates/agent",
+    "crates/knowledge",
     "crates/gateway",
     "crates/server",
     "crates/worker",

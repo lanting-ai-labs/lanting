@@ -1019,6 +1019,7 @@ dependencies = [
  "lanting-agent",
  "lanting-auth",
  "lanting-authz",
+ "lanting-knowledge",
  "lanting-provider",
  "lanting-store",
  "lanting-types",
@@ -1029,6 +1030,22 @@ dependencies = [
  "tokio-stream",
  "tower",
  "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "lanting-knowledge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "lanting-provider",
+ "lanting-store",
+ "lanting-types",
+ "serde",
+ "sqlx",
+ "thiserror",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -1076,6 +1093,7 @@ dependencies = [
  "lanting-authz",
  "lanting-types",
  "rand 0.9.5",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror",
@@ -1100,6 +1118,7 @@ dependencies = [
  "lanting-agent",
  "lanting-auth",
  "lanting-config",
+ "lanting-knowledge",
  "lanting-provider",
  "lanting-store",
  "lanting-types",

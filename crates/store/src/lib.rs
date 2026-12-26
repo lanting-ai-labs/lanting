@@ -22,7 +22,9 @@
 //! `tenants`, `spaces`, `projects`, `sessions`, `messages`, `runs`,
 //! `run_steps`, `events`, `usage` and `credentials` mirror the tables of the
 //! same name. [`crypto`] seals the BYOK provider keys before `credentials`
-//! writes them.
+//! writes them. `collections`, `documents` and `chunks` are the knowledge base
+//! (migration `0003_knowledge.sql`): the dense and lexical ranking live here as
+//! raw score queries, the fusion of the two lives in `lanting-knowledge`.
 //!
 //! # Example
 //!
@@ -60,8 +62,11 @@ use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+pub mod chunks;
+pub mod collections;
 pub mod credentials;
 pub mod crypto;
+pub mod documents;
 pub mod error;
 pub mod events;
 pub mod messages;
@@ -78,8 +83,9 @@ pub mod usage;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    CredentialRow, EventRow, MessageRow, ProjectRow, RunRow, SessionRow, SpaceRow, StepRow,
-    StepStatus, TenantRow, UsageRecordRow,
+    ChunkId, CollectionId, CollectionRow, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
+    DocumentWithContent, EventRow, MessageRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow,
+    SpaceRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
 };
 pub use tx::TenantTx;
 

@@ -10,6 +10,7 @@ use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
     TenantId,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -34,6 +35,97 @@ macro_rules! pg_row {
             }
         }
     };
+}
+
+/// Declares a `Uuid` newtype for a knowledge entity.
+///
+/// `lanting-types` owns the identifiers the whole platform shares; the
+/// knowledge base arrived after it, so its identifiers live next to the rows
+/// that carry them instead of widening the shared type crate.
+macro_rules! uuid_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(Uuid);
+
+        impl $name {
+            /// Wraps a raw [`Uuid`].
+            pub const fn new(id: Uuid) -> Self {
+                Self(id)
+            }
+
+            /// Returns the underlying [`Uuid`].
+            pub const fn into_inner(self) -> Uuid {
+                self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                std::fmt::Display::fmt(&self.0, f)
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = uuid::Error;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                s.parse::<Uuid>().map(Self)
+            }
+        }
+    };
+}
+
+uuid_id!(
+    /// Identifies a knowledge collection.
+    CollectionId
+);
+uuid_id!(
+    /// Identifies an ingested document.
+    DocumentId
+);
+uuid_id!(
+    /// Identifies one chunk of a document.
+    ChunkId
+);
+
+/// Lifecycle state of one document (`documents.status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentStatus {
+    /// Uploaded, waiting for the worker.
+    Pending,
+    /// Claimed by the worker, being chunked and embedded.
+    Indexing,
+    /// Chunked, embedded and searchable.
+    Ready,
+    /// Ingestion failed; the reason is in `documents.error`.
+    Failed,
+}
+
+impl DocumentStatus {
+    /// The value stored in `documents.status`.
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Indexing => "indexing",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn from_db(value: &str) -> Result<Self, sqlx::Error> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "indexing" => Ok(Self::Indexing),
+            "ready" => Ok(Self::Ready),
+            "failed" => Ok(Self::Failed),
+            other => Err(decode_error("documents.status", other)),
+        }
+    }
 }
 
 /// Maps a [`Role`] to the value stored in `messages.role`.
@@ -447,6 +539,128 @@ pg_row!(EventRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// A row of `collections`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollectionRow {
+    /// Collection identifier.
+    pub id: CollectionId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the collection lives in.
+    pub space_id: SpaceId,
+    /// Human readable name, unique inside the space.
+    pub name: String,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(CollectionRow, |row| {
+    id: CollectionId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A row of `documents`, **without** the `content` column.
+///
+/// The extracted text can be large and no API response carries it, so the
+/// metadata queries never select it; only [`DocumentWithContent`] (the worker's
+/// claim) reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentRow {
+    /// Document identifier.
+    pub id: DocumentId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the document lives in.
+    pub space_id: SpaceId,
+    /// Collection the document is filed into, when it is filed.
+    pub collection_id: Option<CollectionId>,
+    /// Human readable name.
+    pub name: String,
+    /// MIME type of the uploaded content.
+    pub mime: String,
+    /// Size of the content in bytes.
+    pub byte_size: i64,
+    /// Ingestion state.
+    pub status: DocumentStatus,
+    /// Why ingestion failed, when it did.
+    pub error: Option<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+    /// Last modification timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(DocumentRow, |row| {
+    id: DocumentId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    collection_id: row
+        .try_get::<Option<Uuid>, _>("collection_id")?
+        .map(CollectionId::new),
+    name: row.try_get("name")?,
+    mime: row.try_get("mime")?,
+    byte_size: row.try_get("byte_size")?,
+    status: DocumentStatus::from_db(row.try_get("status")?)?,
+    error: row.try_get("error")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A document together with the plain text the worker chunks and embeds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentWithContent {
+    /// Metadata row.
+    pub document: DocumentRow,
+    /// Extracted plain text.
+    pub content: String,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for DocumentWithContent {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            document: <DocumentRow as sqlx::FromRow<'r, sqlx::postgres::PgRow>>::from_row(row)?,
+            content: sqlx::Row::try_get(row, "content")?,
+        })
+    }
+}
+
+/// One retrieval candidate: a chunk, its document name and the raw score of
+/// the ranking that produced it.
+///
+/// `score` is the raw ranking score (`1 - cosine distance` for the dense side,
+/// `ts_rank_cd` for the lexical side); the fused score is computed by the RRF
+/// query in `crates/knowledge/src/search.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoredChunkRow {
+    /// Chunk identifier.
+    pub chunk_id: ChunkId,
+    /// Document the chunk belongs to.
+    pub document_id: DocumentId,
+    /// Name of that document.
+    pub document_name: String,
+    /// Chunk text.
+    pub content: String,
+    /// Page number, when the extractor reported one.
+    pub page: Option<i32>,
+    /// Offset of the chunk in the source text, in characters.
+    pub char_offset: i32,
+    /// Raw score of the ranking that produced the row.
+    pub score: f64,
+}
+
+pg_row!(ScoredChunkRow, |row| {
+    chunk_id: ChunkId::new(row.try_get("chunk_id")?),
+    document_id: DocumentId::new(row.try_get("document_id")?),
+    document_name: row.try_get("document_name")?,
+    content: row.try_get("content")?,
+    page: row.try_get("page")?,
+    char_offset: row.try_get("char_offset")?,
+    score: row.try_get("score")?,
+});
+
 /// Extracts the `type` tag of a serialized [`lanting_types::RunEventKind`].
 ///
 /// [`lanting_types::RunEventKind`] is internally tagged, so a serialized value always
@@ -504,6 +718,28 @@ mod tests {
             assert_eq!(StepStatus::from_db(status.as_db()).unwrap(), status);
         }
         assert!(StepStatus::from_db("done").is_err());
+    }
+
+    #[test]
+    fn document_status_mapping_roundtrips() {
+        for status in [
+            DocumentStatus::Pending,
+            DocumentStatus::Indexing,
+            DocumentStatus::Ready,
+            DocumentStatus::Failed,
+        ] {
+            assert_eq!(DocumentStatus::from_db(status.as_db()).unwrap(), status);
+        }
+        assert!(DocumentStatus::from_db("queued").is_err());
+    }
+
+    #[test]
+    fn knowledge_ids_roundtrip_through_their_text_form() {
+        let id = DocumentId::new(Uuid::from_u128(0x1234));
+        assert_eq!(id.to_string(), "00000000-0000-0000-0000-000000001234");
+        assert_eq!(id.to_string().parse::<DocumentId>().unwrap(), id);
+        assert_eq!(id.into_inner(), Uuid::from_u128(0x1234));
+        assert!("not-a-uuid".parse::<ChunkId>().is_err());
     }
 
     #[test]

@@ -20,6 +20,10 @@ export function describeError(error: unknown): string {
       const code = e.code ?? "too_many_requests";
       return `配额已用完（${code}）：${e.message ?? "请求过于频繁"}`;
     }
+    if (e.status === 400) {
+      const code = e.code ?? "bad_request";
+      return `请求无效（${code}）：${e.message ?? ""}`;
+    }
     if (e.status === 401) return `未认证（401）：${e.message ?? ""}`;
     if (e.status === 403) return `无权限（403）：${e.message ?? ""}`;
     if (e.status === 404) return `资源不存在（404）：${e.message ?? ""}`;
@@ -50,4 +54,23 @@ export function sortSessions<T extends { pinned?: boolean | null }>(list: readon
 /** The unique key of a model in the picker (`provider:id`). */
 export function modelKey(model: { provider: string; id: string }): string {
   return `${model.provider}:${model.id}`;
+}
+
+/** Human readable byte size (`17 B`, `2.0 KB`). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Retrieval score with two decimals (`0.50`). */
+export function formatScore(score: number): string {
+  return Number.isFinite(score) ? score.toFixed(2) : "—";
+}
+
+/** Truncate a snippet for display, keeping the head and marking the cut. */
+export function truncateText(text: string, max = 160): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }

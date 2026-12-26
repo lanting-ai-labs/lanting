@@ -8,8 +8,10 @@
 //!
 //! The permission ladder is:
 //!
-//! * `viewer` — read only: projects, sessions and the usage summary;
-//! * `member` — may additionally write projects and sessions and create runs;
+//! * `viewer` — read only: projects, sessions, the usage summary and the
+//!   knowledge base;
+//! * `member` — may additionally write projects, sessions and knowledge and
+//!   create runs;
 //! * `admin` / `owner` — everything, including cancelling runs and managing
 //!   the BYOK credentials (which hold secret material and are admin only).
 //!
@@ -113,11 +115,15 @@ pub enum Action {
     ReadCredential,
     /// Store or revoke a BYOK credential.
     WriteCredential,
+    /// List collections and documents and search the knowledge base.
+    ReadKnowledge,
+    /// Create or delete collections, upload or delete documents.
+    WriteKnowledge,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 10] = [
+    pub const ALL: [Action; 12] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -128,6 +134,8 @@ impl Action {
         Action::ReadUsage,
         Action::ReadCredential,
         Action::WriteCredential,
+        Action::ReadKnowledge,
+        Action::WriteKnowledge,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -143,16 +151,19 @@ impl Action {
             Self::ReadUsage => "read_usage",
             Self::ReadCredential => "read_credential",
             Self::WriteCredential => "write_credential",
+            Self::ReadKnowledge => "read_knowledge",
+            Self::WriteKnowledge => "write_knowledge",
         }
     }
 }
 
 /// Whether `role` may perform `action` inside its own tenant and space.
 ///
-/// `viewer` is read only (projects, sessions and usage); `member` may
-/// additionally write projects and sessions and start runs; `admin` / `owner`
-/// may do everything, including cancelling runs and managing the BYOK
-/// credentials, which hold secret material and are therefore admin only.
+/// `viewer` is read only (projects, sessions, usage and the knowledge base);
+/// `member` may additionally write projects, sessions and knowledge and start
+/// runs; `admin` / `owner` may do everything, including cancelling runs and
+/// managing the BYOK credentials, which hold secret material and are therefore
+/// admin only.
 pub const fn can(role: Role, action: Action) -> bool {
     match role {
         Role::Owner | Role::Admin => true,
@@ -165,10 +176,12 @@ pub const fn can(role: Role, action: Action) -> bool {
                 | Action::CreateSession
                 | Action::CreateRun
                 | Action::ReadUsage
+                | Action::ReadKnowledge
+                | Action::WriteKnowledge
         ),
         Role::Viewer => matches!(
             action,
-            Action::ReadProject | Action::ReadSession | Action::ReadUsage
+            Action::ReadProject | Action::ReadSession | Action::ReadUsage | Action::ReadKnowledge
         ),
     }
 }
@@ -183,15 +196,19 @@ mod tests {
     /// Rows: owner, admin, member, viewer.
     /// Columns: read_project, write_project, read_session, write_session,
     /// create_session, create_run, cancel_run, read_usage, read_credential,
-    /// write_credential.
-    const EXPECTED: [[bool; 10]; 4] = [
-        [true, true, true, true, true, true, true, true, true, true],
-        [true, true, true, true, true, true, true, true, true, true],
+    /// write_credential, read_knowledge, write_knowledge.
+    const EXPECTED: [[bool; 12]; 4] = [
         [
-            true, true, true, true, true, true, false, true, false, false,
+            true, true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
-            true, false, true, false, false, false, false, true, false, false,
+            true, true, true, true, true, true, true, true, true, true, true, true,
+        ],
+        [
+            true, true, true, true, true, true, false, true, false, false, true, true,
+        ],
+        [
+            true, false, true, false, false, false, false, true, false, false, true, false,
         ],
     ];
 
@@ -266,8 +283,18 @@ mod tests {
                 "read_usage",
                 "read_credential",
                 "write_credential",
+                "read_knowledge",
+                "write_knowledge",
             ]
         );
+    }
+
+    #[test]
+    fn viewers_read_knowledge_but_do_not_write_it() {
+        assert!(can(Role::Viewer, Action::ReadKnowledge));
+        assert!(!can(Role::Viewer, Action::WriteKnowledge));
+        assert!(can(Role::Member, Action::ReadKnowledge));
+        assert!(can(Role::Member, Action::WriteKnowledge));
     }
 
     #[test]

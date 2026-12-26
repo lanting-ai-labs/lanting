@@ -1,0 +1,23 @@
+[package]
+name = "lanting-knowledge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+lanting-provider = { path = "../provider" }
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+lanting-store = { path = "../store" }
+lanting-types = { path = "../types" }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

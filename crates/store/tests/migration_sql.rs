@@ -11,6 +11,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0001_init.sql"),
     "\n",
     include_str!("../migrations/0002_projects_usage_credentials.sql"),
+    "\n",
+    include_str!("../migrations/0003_knowledge.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -27,6 +29,9 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "run_events",
     "usage_records",
     "provider_credentials",
+    "collections",
+    "documents",
+    "chunks",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared.
@@ -44,6 +49,14 @@ const INDEX_WHITELIST: &[(&str, &str)] = &[
         "idempotency key (run_id, step_index)",
     ),
     ("run_events_run_id_seq_key", "idempotency key (run_id, seq)"),
+    (
+        "chunks_embedding_hnsw_idx",
+        "pgvector HNSW index over a single column; the tenant predicate is a filter on top (ADR 0009)",
+    ),
+    (
+        "chunks_tsv_gin_idx",
+        "GIN index over the tsvector column; the tenant predicate is a filter on top (ADR 0009)",
+    ),
 ];
 
 /// The predicate every tenant scoped policy must use.
@@ -187,7 +200,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 13, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 16, "unexpected extra table in the migration");
 }
 
 #[test]
@@ -342,6 +355,142 @@ fn hot_path_indexes_exist() {
         columns_of("provider_credentials_tenant_space_idx"),
         "tenant_id, space_id, created_at DESC",
         "listing credentials needs (space_id, created_at) under tenant_id"
+    );
+}
+
+#[test]
+fn knowledge_tables_carry_the_expected_columns() {
+    let bodies: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+    let body_of = |table: &str| -> String {
+        bodies
+            .iter()
+            .find(|(created, _)| created == table)
+            .unwrap_or_else(|| panic!("{table} must be created"))
+            .1
+            .clone()
+    };
+
+    let collections = body_of("collections");
+    for column in [
+        "id uuid PRIMARY KEY",
+        "space_id uuid NOT NULL",
+        "name text NOT NULL",
+        "created_at timestamptz NOT NULL",
+    ] {
+        assert!(
+            collections.contains(column),
+            "collections must carry `{column}`; body was: {collections}"
+        );
+    }
+
+    let documents = body_of("documents");
+    for column in [
+        "id uuid PRIMARY KEY",
+        "space_id uuid NOT NULL",
+        "collection_id uuid",
+        "name text NOT NULL",
+        "mime text NOT NULL",
+        "byte_size bigint NOT NULL",
+        "content text NOT NULL",
+        "status text NOT NULL",
+        "error text",
+        "created_at timestamptz NOT NULL",
+        "updated_at timestamptz NOT NULL",
+    ] {
+        assert!(
+            documents.contains(column),
+            "documents must carry `{column}`; body was: {documents}"
+        );
+    }
+    for status in ["'pending'", "'indexing'", "'ready'", "'failed'"] {
+        assert!(
+            documents.contains(status),
+            "documents.status must accept {status}"
+        );
+    }
+
+    let chunks = body_of("chunks");
+    for column in [
+        "id uuid PRIMARY KEY",
+        "space_id uuid NOT NULL",
+        "document_id uuid NOT NULL",
+        "chunk_index integer NOT NULL",
+        "content text NOT NULL",
+        "page integer",
+        "char_offset integer NOT NULL",
+        "embedding vector(1536)",
+        "tsv tsvector",
+        "created_at timestamptz NOT NULL",
+    ] {
+        assert!(
+            chunks.contains(column),
+            "chunks must carry `{column}`; body was: {chunks}"
+        );
+    }
+
+    // The embedding has to stay nullable: a chunk of a document whose
+    // embedding failed is still searchable through `tsv`.
+    assert!(
+        !chunks.contains("embedding vector(1536) NOT NULL"),
+        "chunks.embedding must be nullable so a failed embedding does not lose the chunk"
+    );
+}
+
+#[test]
+fn knowledge_indexes_exist() {
+    let indexes: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+    let columns_of = |name: &str| -> String {
+        indexes
+            .iter()
+            .find(|(index, _)| index == name)
+            .unwrap_or_else(|| panic!("index {name} must exist"))
+            .1
+            .clone()
+    };
+
+    assert_eq!(
+        columns_of("collections_tenant_space_name_key"),
+        "tenant_id, space_id, name",
+        "collection names are unique per space"
+    );
+    assert_eq!(
+        columns_of("documents_tenant_space_status_idx"),
+        "tenant_id, space_id, status",
+        "the worker polls pending documents by (space, status)"
+    );
+    assert_eq!(
+        columns_of("chunks_tenant_document_chunk_key"),
+        "tenant_id, document_id, chunk_index",
+        "chunks are keyed by (document, chunk_index) under tenant_id"
+    );
+    assert!(
+        columns_of("chunks_embedding_hnsw_idx").contains("embedding vector_cosine_ops"),
+        "the dense index must be an HNSW index over vector_cosine_ops"
+    );
+    assert!(
+        columns_of("chunks_tsv_gin_idx").contains("tsv"),
+        "the lexical index must be a GIN index over tsv"
+    );
+
+    // The unique index is declared UNIQUE: the idempotency key has to be
+    // enforced by the database, not by the caller.
+    let statements = statements(MIGRATION);
+    let has_statement = |expected: &str| statements.iter().any(|statement| statement == expected);
+    assert!(
+        has_statement(
+            "CREATE UNIQUE INDEX chunks_tenant_document_chunk_key ON chunks (tenant_id, document_id, chunk_index)"
+        ),
+        "chunks (tenant_id, document_id, chunk_index) must be a UNIQUE index"
+    );
+    assert!(
+        has_statement("CREATE EXTENSION IF NOT EXISTS vector"),
+        "the knowledge migration must enable pgvector"
     );
 }
 
