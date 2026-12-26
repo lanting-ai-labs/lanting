@@ -7,43 +7,85 @@
 //! | Method | Path | Body | Response |
 //! | --- | --- | --- | --- |
 //! | `GET` | `/healthz` | — | `{"status":"ok"}` |
-//! | `GET` | `/sessions` | — | `Session[]` |
-//! | `POST` | `/sessions` | `{ "title"?: string }` | `Session` |
+//! | `GET` | `/projects` | — | `Project[]` |
+//! | `POST` | `/projects` | `{ "name", "instructions"?, "default_model"? }` | `Project` |
+//! | `PATCH` | `/projects/{id}` | same fields, any subset | `Project` |
+//! | `DELETE` | `/projects/{id}` | — | `204` |
+//! | `GET` | `/sessions?project_id=&archived=` | — | `Session[]` |
+//! | `POST` | `/sessions` | `{ "title"?, "project_id"? }` | `Session` |
+//! | `PATCH` | `/sessions/{id}` | `{ "title"?, "pinned"?, "archived"?, "project_id"? }` | `Session` |
+//! | `DELETE` | `/sessions/{id}` | — | `204` |
+//! | `GET` | `/sessions/search?q=&project_id=&archived=` | — | `Session[]` |
 //! | `POST` | `/sessions/{id}/runs` | `{ "input": { "type": "text", "text": string } }` | `Run` |
 //! | `POST` | `/runs/{id}/cancel` | — | `Run` |
 //! | `GET` | `/runs/{id}/events?from_seq=N` | — | `text/event-stream` |
+//! | `GET` | `/models` | — | `ModelInfo[]` |
+//! | `GET` | `/usage?from=&to=` | — | `{input_tokens, output_tokens, runs}` |
+//! | `POST` | `/credentials` | `{ "provider", "label", "api_key" }` | `Credential` |
+//! | `GET` | `/credentials` | — | `Credential[]` (redacted) |
+//! | `DELETE` | `/credentials/{id}` | — | `204` |
 //!
 //! Every handler except `/healthz` takes the [`Auth`] extractor and checks
-//! `authz::can` before touching storage.
+//! `lanting_authz::can` before touching storage.
+//!
+//! The `Session` response is the M0 shape with `pinned`, `archived` and
+//! `project_id` added; `id`, `title`, `created_at` and `updated_at` keep their
+//! names and types, so the existing client keeps working unchanged.
 
-use auth::{Auth, Principal};
-use authz::Action;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-use types::{RunId, SessionId};
+use chrono::{DateTime, Utc};
+use lanting_agent::Quota;
+use lanting_auth::{Auth, Principal};
+use lanting_authz::Action;
+use lanting_types::{ProjectId, RunId, SessionId};
+use serde::{Deserialize, Deserializer};
+use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
-use crate::state::{AppState, RunView, SessionView};
+use crate::state::{
+    AppState, CredentialView, NewProjectInput, ProjectPatch, ProjectView, RunView, SessionFilter,
+    SessionPatch, SessionView, UsageView,
+};
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
 pub async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// Query parameters of `GET /sessions`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionQuery {
+    /// Narrows the list to one project.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// `true` returns only the archived sessions, `false` and absent return
+    /// only the live ones (the M0 behaviour).
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
 /// `GET /sessions` — the sessions of the caller's space.
 pub async fn list_sessions(
     State(state): State<AppState>,
     Auth(principal): Auth,
+    Query(query): Query<SessionQuery>,
 ) -> Result<Json<Vec<SessionView>>, ApiError> {
     authorize(principal, Action::ReadSession)?;
 
     let sessions = state
         .backend
-        .list_sessions(principal.tenant_id, principal.space_id)
+        .list_sessions(
+            principal.tenant_id,
+            principal.space_id,
+            SessionFilter {
+                project_id: query.project_id,
+                archived: query.archived,
+            },
+        )
         .await?;
 
     Ok(Json(sessions))
@@ -55,6 +97,9 @@ pub struct CreateSessionRequest {
     /// Optional title; the client omits it for a new session.
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional project the session belongs to.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
 }
 
 /// `POST /sessions` — creates a session in the caller's space.
@@ -68,10 +113,116 @@ pub async fn create_session(
     let title = body.title.unwrap_or_default();
     let session = state
         .backend
-        .create_session(principal.tenant_id, principal.space_id, title.trim())
+        .create_session(
+            principal.tenant_id,
+            principal.space_id,
+            title.trim(),
+            body.project_id,
+        )
         .await?;
 
     Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// Request body of `PATCH /sessions/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateSessionRequest {
+    /// New title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New pinned flag.
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    /// New archived flag.
+    #[serde(default)]
+    pub archived: Option<bool>,
+    /// New project; `null` detaches the session from its project, omitting the
+    /// field leaves it alone.
+    #[serde(default, deserialize_with = "double_option")]
+    pub project_id: Option<Option<ProjectId>>,
+}
+
+/// `PATCH /sessions/{id}` — applies a partial update to a session.
+pub async fn update_session(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<UpdateSessionRequest>,
+) -> Result<Json<SessionView>, ApiError> {
+    authorize(principal, Action::WriteSession)?;
+
+    let session = state
+        .backend
+        .update_session(
+            principal.tenant_id,
+            session_id,
+            SessionPatch {
+                title: body.title.map(|title| title.trim().to_owned()),
+                pinned: body.pinned,
+                archived: body.archived,
+                project_id: body.project_id,
+            },
+        )
+        .await?;
+
+    Ok(Json(session))
+}
+
+/// `DELETE /sessions/{id}` — deletes a session and everything that hangs off
+/// it.
+pub async fn delete_session(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteSession)?;
+
+    state
+        .backend
+        .delete_session(principal.tenant_id, session_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query parameters of `GET /sessions/search`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchQuery {
+    /// Title fragment to look for, matched case insensitively.
+    #[serde(default)]
+    pub q: String,
+    /// Narrows the search to one project, like `GET /sessions`.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// `true` searches only the archived sessions, `false` and absent only the
+    /// live ones, exactly like `GET /sessions`.
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+/// `GET /sessions/search?q=&project_id=&archived=` — case insensitive title
+/// search, honouring the same project and archived filters as `GET /sessions`.
+pub async fn search_sessions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<SessionView>>, ApiError> {
+    authorize(principal, Action::ReadSession)?;
+
+    let sessions = state
+        .backend
+        .search_sessions(
+            principal.tenant_id,
+            principal.space_id,
+            SessionFilter {
+                project_id: query.project_id,
+                archived: query.archived,
+            },
+            query.q.trim(),
+        )
+        .await?;
+
+    Ok(Json(sessions))
 }
 
 /// The `input` of a run, as `apps/client/src/api.ts` sends it.
@@ -93,6 +244,11 @@ pub struct CreateRunRequest {
 }
 
 /// `POST /sessions/{id}/runs` — queues a run and stores its user message.
+///
+/// Before the run is created the daily run quota
+/// (`LANTING_QUOTA_MAX_RUNS_PER_DAY`) is checked: a space that already used its
+/// budget today gets `429 quota_exceeded`. `0` (the default) disables the
+/// check.
 pub async fn create_run(
     State(state): State<AppState>,
     Auth(principal): Auth,
@@ -111,6 +267,8 @@ pub async fn create_run(
         return Err(ApiError::bad_request("empty_input", "input text is empty"));
     }
 
+    enforce_quota(&state, principal).await?;
+
     let run = state
         .backend
         .create_run(
@@ -122,6 +280,32 @@ pub async fn create_run(
         .await?;
 
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+/// Refuses the run when the space already used its daily quota.
+async fn enforce_quota(state: &AppState, principal: Principal) -> Result<(), ApiError> {
+    if state.quota.is_unlimited() {
+        return Ok(());
+    }
+
+    let (from, to) = Quota::day_window(Utc::now());
+    let runs_today = state
+        .backend
+        .count_runs_between(principal.tenant_id, principal.space_id, from, to)
+        .await?;
+
+    if state.quota.exceeded(runs_today) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            format!(
+                "daily run quota of {} runs reached",
+                state.quota.max_runs_per_day()
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 /// `POST /runs/{id}/cancel` — records a cancellation marker; idempotent.
@@ -204,11 +388,335 @@ pub async fn run_events(
         .map_err(|err| ApiError::internal(format!("could not build the event stream: {err}")))
 }
 
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+/// `GET /projects` — the projects of the caller's space.
+pub async fn list_projects(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ProjectView>>, ApiError> {
+    authorize(principal, Action::ReadProject)?;
+
+    let projects = state
+        .backend
+        .list_projects(principal.tenant_id, principal.space_id)
+        .await?;
+
+    Ok(Json(projects))
+}
+
+/// Request body of `POST /projects`.
+#[derive(Debug, Deserialize)]
+pub struct CreateProjectRequest {
+    /// Human readable name.
+    pub name: String,
+    /// System instructions applied to sessions of the project.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Default model for runs started in the project.
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+/// `POST /projects` — creates a project in the caller's space.
+pub async fn create_project(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateProjectRequest>,
+) -> Result<(StatusCode, Json<ProjectView>), ApiError> {
+    authorize(principal, Action::WriteProject)?;
+
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("empty_name", "project name is empty"));
+    }
+
+    let project = state
+        .backend
+        .create_project(
+            principal.tenant_id,
+            principal.space_id,
+            NewProjectInput {
+                name: name.to_owned(),
+                instructions: body.instructions.unwrap_or_default(),
+                default_model: normalize_optional(body.default_model),
+            },
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// Request body of `PATCH /projects/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateProjectRequest {
+    /// New name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New instructions.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// New default model; `null` clears it, omitting the field leaves it alone.
+    #[serde(default, deserialize_with = "double_option")]
+    pub default_model: Option<Option<String>>,
+}
+
+/// `PATCH /projects/{id}` — applies a partial update to a project.
+pub async fn update_project(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<UpdateProjectRequest>,
+) -> Result<Json<ProjectView>, ApiError> {
+    authorize(principal, Action::WriteProject)?;
+
+    let name = match body.name {
+        Some(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("empty_name", "project name is empty"));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let project = state
+        .backend
+        .update_project(
+            principal.tenant_id,
+            project_id,
+            ProjectPatch {
+                name,
+                instructions: body.instructions,
+                default_model: body.default_model.map(normalize_optional),
+            },
+        )
+        .await?;
+
+    Ok(Json(project))
+}
+
+/// `DELETE /projects/{id}` — deletes a project; its sessions are detached.
+pub async fn delete_project(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(project_id): Path<ProjectId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteProject)?;
+
+    state
+        .backend
+        .delete_project(principal.tenant_id, project_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// `GET /models` — the model catalogue the clients offer in a model picker.
+///
+/// The data comes from `lanting_provider::known_models()`; every entry carries
+/// `{id, provider, display_name, capabilities}`.
+pub async fn list_models(
+    State(_state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<lanting_provider::ModelInfo>>, ApiError> {
+    // Listing models is a read; every role that may read a session may read
+    // the catalogue it picks a model from.
+    authorize(principal, Action::ReadSession)?;
+
+    Ok(Json(lanting_provider::known_models()))
+}
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+/// Query parameters of `GET /usage`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UsageQuery {
+    /// Start of the window (RFC 3339); defaults to the start of the UTC day of
+    /// `to`.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// End of the window (RFC 3339); defaults to now.
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+/// `GET /usage?from=&to=` — the token usage of the caller's space.
+pub async fn usage_summary(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<UsageView>, ApiError> {
+    authorize(principal, Action::ReadUsage)?;
+
+    let to = match query.to.as_deref() {
+        Some(raw) => parse_timestamp("to", raw)?,
+        None => Utc::now(),
+    };
+    let from = match query.from.as_deref() {
+        Some(raw) => parse_timestamp("from", raw)?,
+        None => Quota::day_window(to).0,
+    };
+    if from >= to {
+        return Err(ApiError::bad_request(
+            "invalid_range",
+            "`from` must be before `to`",
+        ));
+    }
+
+    let usage = state
+        .backend
+        .usage_summary(principal.tenant_id, principal.space_id, from, to)
+        .await?;
+
+    Ok(Json(usage))
+}
+
+fn parse_timestamp(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .map_err(|_| {
+            ApiError::bad_request(
+                "invalid_timestamp",
+                format!("`{field}` must be an RFC 3339 timestamp"),
+            )
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Credentials (BYOK)
+// ---------------------------------------------------------------------------
+
+/// Request body of `POST /credentials`.
+#[derive(Debug, Deserialize)]
+pub struct CreateCredentialRequest {
+    /// Provider the key is for, e.g. `openai`.
+    pub provider: String,
+    /// Human readable label chosen by the user.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The API key; sealed before it reaches the database and never echoed.
+    pub api_key: String,
+}
+
+/// `POST /credentials` — stores a BYOK API key sealed with the master key.
+///
+/// The response carries `{id, provider, label, created_at}` and never the key.
+/// When `LANTING_MASTER_KEY` is not configured BYOK is disabled and the request
+/// answers `503 byok_disabled` instead of storing a plaintext key.
+pub async fn create_credential(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateCredentialRequest>,
+) -> Result<(StatusCode, Json<CredentialView>), ApiError> {
+    authorize(principal, Action::WriteCredential)?;
+
+    if !state.backend.byok_enabled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "byok_disabled",
+            "BYOK credentials are disabled: LANTING_MASTER_KEY is not configured",
+        ));
+    }
+
+    let provider = body.provider.trim();
+    if provider.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_credential",
+            "provider is empty",
+        ));
+    }
+    let api_key = body.api_key.trim();
+    if api_key.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_credential",
+            "api_key is empty",
+        ));
+    }
+
+    let label = body.label.unwrap_or_default();
+    let credential = state
+        .backend
+        .create_credential(
+            principal.tenant_id,
+            principal.space_id,
+            provider,
+            label.trim(),
+            api_key,
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(credential)))
+}
+
+/// `GET /credentials` — lists the live credentials of the caller's space,
+/// redacted.
+pub async fn list_credentials(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<CredentialView>>, ApiError> {
+    authorize(principal, Action::ReadCredential)?;
+
+    let credentials = state
+        .backend
+        .list_credentials(principal.tenant_id, principal.space_id)
+        .await?;
+
+    Ok(Json(credentials))
+}
+
+/// `DELETE /credentials/{id}` — revokes a credential.
+pub async fn delete_credential(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(credential_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(principal, Action::WriteCredential)?;
+
+    state
+        .backend
+        .revoke_credential(principal.tenant_id, credential_id)
+        .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
 /// Refuses the request unless the caller's role may perform `action`.
 fn authorize(principal: Principal, action: Action) -> Result<(), ApiError> {
-    if authz::can(principal.role, action) {
+    if lanting_authz::can(principal.role, action) {
         Ok(())
     } else {
         Err(ApiError::forbidden(principal.role, action))
     }
+}
+
+/// Deserialises an optional field into `Option<Option<T>>`, so `null` becomes
+/// `Some(None)` while a missing field stays `None` (thanks to
+/// `#[serde(default)]`).
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Trims an optional string and turns the empty result into `None`.
+fn normalize_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }

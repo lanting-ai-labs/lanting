@@ -1,7 +1,7 @@
 //! Repository for `messages`.
 
+use lanting_types::{MessageId, Part, Role, RunId, SessionId};
 use sqlx::types::Json;
-use types::{MessageId, Part, Role, RunId, SessionId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};

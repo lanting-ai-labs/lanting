@@ -17,25 +17,19 @@
 //! ([`decode_openai_chunk`], [`OpenAiStreamDecoder`]) are separate so the
 //! decoding logic is testable offline from `.sse` fixtures.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::pin::Pin;
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures_util::StreamExt;
-use futures_util::stream::unfold;
+use lanting_types::{Part, Role};
 use serde_json::{Map, Value, json};
-use types::{Part, Role};
 
-use crate::sse::{SseFrame, SseParser};
+use crate::sse::SseFrame;
+use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
     ChatMessage, ChatRequest, EmbedRequest, EventStream, ModelCapabilities, ModelProvider,
     ProviderError, StreamEvent, ToolSpec,
 };
-
-/// Longest upstream error body kept in [`ProviderError::Http`].
-const MAX_ERROR_BODY: usize = 512;
 
 /// Adapter for OpenAI and any OpenAI compatible gateway.
 pub struct OpenAiProvider {
@@ -81,8 +75,26 @@ impl OpenAiProvider {
         &self.base_url
     }
 
-    fn endpoint(&self, path: &str) -> String {
+    pub(crate) fn endpoint(&self, path: &str) -> String {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
+    }
+
+    /// Sends a streaming request to `url` with a caller supplied body and
+    /// decoder.
+    ///
+    /// This is the extension point for [`crate::openai_compat`], which adjusts
+    /// the request body and the event mapping without duplicating the transport.
+    pub(crate) async fn stream_with<D>(
+        &self,
+        url: &str,
+        body: &Value,
+        decoder: D,
+    ) -> Result<EventStream, ProviderError>
+    where
+        D: FrameDecoder + 'static,
+    {
+        let request = self.client.post(url).bearer_auth(&self.api_key).json(body);
+        send_stream(request, decoder).await
     }
 }
 
@@ -95,75 +107,14 @@ fn normalize_base_url(base_url: &str) -> String {
     }
 }
 
-/// Capability presets for well known model families.
+/// Capability presets for well known OpenAI model families.
 ///
-/// Unknown models fall back to [`ModelCapabilities::conservative`] so the
-/// runtime never assumes a feature the gateway may reject.
+/// This is the OpenAI entry point of the capability matrix; the values live in
+/// [`crate::capabilities::capabilities_for`]. Unknown models fall back to
+/// [`ModelCapabilities::conservative`] so the runtime never assumes a feature
+/// the gateway may reject.
 pub fn openai_capabilities(model: &str) -> ModelCapabilities {
-    let name = model.to_ascii_lowercase();
-
-    if name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4") {
-        return ModelCapabilities {
-            tools: true,
-            vision: true,
-            reasoning: true,
-            prompt_cache: true,
-            max_context_tokens: 200_000,
-            max_output_tokens: 100_000,
-        };
-    }
-    if name.contains("gpt-5") {
-        return ModelCapabilities {
-            tools: true,
-            vision: true,
-            reasoning: true,
-            prompt_cache: true,
-            max_context_tokens: 400_000,
-            max_output_tokens: 128_000,
-        };
-    }
-    if name.contains("gpt-4.1") {
-        return ModelCapabilities {
-            tools: true,
-            vision: true,
-            reasoning: false,
-            prompt_cache: true,
-            max_context_tokens: 1_000_000,
-            max_output_tokens: 32_768,
-        };
-    }
-    if name.contains("gpt-4o") {
-        return ModelCapabilities {
-            tools: true,
-            vision: true,
-            reasoning: false,
-            prompt_cache: true,
-            max_context_tokens: 128_000,
-            max_output_tokens: 16_384,
-        };
-    }
-    if name.contains("gpt-4-turbo") {
-        return ModelCapabilities {
-            tools: true,
-            vision: true,
-            reasoning: false,
-            prompt_cache: true,
-            max_context_tokens: 128_000,
-            max_output_tokens: 4_096,
-        };
-    }
-    if name.contains("gpt-3.5") {
-        return ModelCapabilities {
-            tools: true,
-            vision: false,
-            reasoning: false,
-            prompt_cache: false,
-            max_context_tokens: 16_385,
-            max_output_tokens: 4_096,
-        };
-    }
-
-    ModelCapabilities::conservative()
+    crate::capabilities::capabilities_for("openai", model)
 }
 
 /// Encodes a [`ChatRequest`] into an OpenAI chat completion request body.
@@ -517,9 +468,19 @@ impl OpenAiStreamDecoder {
     }
 }
 
+impl FrameDecoder for OpenAiStreamDecoder {
+    fn decode(&mut self, frame: &SseFrame) -> Result<Vec<StreamEvent>, ProviderError> {
+        OpenAiStreamDecoder::decode(self, frame)
+    }
+
+    fn is_done(&self) -> bool {
+        OpenAiStreamDecoder::is_done(self)
+    }
+}
+
 /// Parses accumulated tool arguments; invalid JSON is preserved as a string so
 /// the runtime can report it instead of losing the payload.
-fn parse_tool_args(raw: &str) -> Value {
+pub(crate) fn parse_tool_args(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Value::Object(Map::new());
@@ -565,42 +526,6 @@ pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
         .collect())
 }
 
-fn truncate_body(body: &str) -> String {
-    if body.len() <= MAX_ERROR_BODY {
-        return body.to_owned();
-    }
-    let mut end = MAX_ERROR_BODY;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &body[..end])
-}
-
-/// Everything the stream task needs between polls.
-struct StreamState {
-    body: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
-    parser: SseParser,
-    decoder: OpenAiStreamDecoder,
-    queue: VecDeque<StreamEvent>,
-    done: bool,
-}
-
-impl StreamState {
-    fn ingest(&mut self, frames: Vec<SseFrame>) -> Result<(), ProviderError> {
-        for frame in frames {
-            let events = self.decoder.decode(&frame)?;
-            self.queue.extend(events);
-            if self.decoder.is_done() {
-                // Stop pulling bytes once the upstream sent `[DONE]`; queued
-                // events are still drained first.
-                self.done = true;
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl ModelProvider for OpenAiProvider {
     fn name(&self) -> &'static str {
@@ -629,67 +554,8 @@ impl ModelProvider for OpenAiProvider {
     async fn stream_chat(&self, req: ChatRequest) -> Result<EventStream, ProviderError> {
         let url = self.endpoint("chat/completions");
         let body = build_chat_body(&req);
-
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: truncate_body(&body),
-            });
-        }
-
-        let state = StreamState {
-            body: Box::pin(response.bytes_stream()),
-            parser: SseParser::new(),
-            decoder: OpenAiStreamDecoder::new(req.model),
-            queue: VecDeque::new(),
-            done: false,
-        };
-
-        let stream = unfold(state, |mut state| async move {
-            loop {
-                if let Some(event) = state.queue.pop_front() {
-                    return Some((Ok(event), state));
-                }
-                if state.done {
-                    return None;
-                }
-                match state.body.next().await {
-                    Some(Ok(chunk)) => {
-                        let frames = state.parser.push(&chunk);
-                        if let Err(err) = state.ingest(frames) {
-                            state.done = true;
-                            return Some((Err(err), state));
-                        }
-                    }
-                    Some(Err(err)) => {
-                        state.done = true;
-                        return Some((Err(ProviderError::Transport(err.to_string())), state));
-                    }
-                    None => {
-                        let frames = state.parser.finish();
-                        let result = state.ingest(frames);
-                        state.done = true;
-                        if let Err(err) = result {
-                            return Some((Err(err), state));
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Box::pin(stream))
+        let decoder = OpenAiStreamDecoder::new(req.model);
+        self.stream_with(&url, &body, decoder).await
     }
 
     async fn embed(&self, req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -725,7 +591,8 @@ impl ModelProvider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sse::parse_all;
+    use crate::sse::{SseParser, parse_all};
+    use crate::transport::MAX_ERROR_BODY;
 
     const TEXT_SSE: &[u8] = include_bytes!("../tests/fixtures/text.sse");
     const USAGE_SSE: &[u8] = include_bytes!("../tests/fixtures/usage.sse");

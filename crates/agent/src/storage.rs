@@ -2,15 +2,17 @@
 //!
 //! [`RunStorage`] is the small set of operations the executor needs. The
 //! production implementation, [`PgRunStorage`], goes through
-//! [`store::Store::begin_tenant`] for every call, so every statement runs
+//! [`lanting_store::Store::begin_tenant`] for every call, so every statement runs
 //! inside a transaction pinned to the tenant of the run. The trait exists so
 //! the executor's event sequence can be tested with an in-memory double
 //! instead of a database.
 
 use async_trait::async_trait;
+use lanting_store::{MessageRow, Store, StoreError, messages, runs};
+use lanting_types::{
+    EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, TenantId,
+};
 use serde_json::Value;
-use store::{MessageRow, Store, StoreError, messages, runs};
-use types::{EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, TenantId};
 
 /// The run row fields the executor needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +57,23 @@ pub struct NewAssistantMessage {
     pub parts: Vec<Part>,
 }
 
+/// The token usage of one finished run, as the executor reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewUsageRecord {
+    /// Session the run belonged to.
+    pub session_id: SessionId,
+    /// Run the usage is accounted for.
+    pub run_id: RunId,
+    /// Provider adapter that served the run.
+    pub provider: String,
+    /// Model the run executed against.
+    pub model: String,
+    /// Prompt tokens consumed (`0` when the provider reported no usage).
+    pub input_tokens: u32,
+    /// Completion tokens produced (`0` when the provider reported no usage).
+    pub output_tokens: u32,
+}
+
 /// Everything the executor reads or writes.
 #[async_trait]
 pub trait RunStorage: Send + Sync {
@@ -92,6 +111,13 @@ pub trait RunStorage: Send + Sync {
         tenant_id: TenantId,
         message: NewAssistantMessage,
     ) -> Result<MessageId, StoreError>;
+
+    /// Records the token usage of a finished run in `usage_records`.
+    async fn insert_usage(
+        &self,
+        tenant_id: TenantId,
+        usage: NewUsageRecord,
+    ) -> Result<(), StoreError>;
 }
 
 /// [`RunStorage`] backed by PostgreSQL.
@@ -182,5 +208,28 @@ impl RunStorage for PgRunStorage {
         tx.commit().await?;
 
         Ok(row.id)
+    }
+
+    async fn insert_usage(
+        &self,
+        tenant_id: TenantId,
+        usage: NewUsageRecord,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        lanting_store::usage::insert(
+            &mut tx,
+            lanting_store::usage::NewUsage {
+                session_id: usage.session_id,
+                run_id: usage.run_id,
+                provider: &usage.provider,
+                model: &usage.model,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+
+        Ok(())
     }
 }

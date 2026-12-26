@@ -1,0 +1,220 @@
+import { expect, open, test } from "nsh/test";
+import type { StubRequest, StubResponse } from "nsh/test";
+
+import {
+  MODELS,
+  PROJECT_ALPHA,
+  PROJECT_ID,
+  QUOTA_EXCEEDED_BODY,
+  SESSION_ALPHA,
+  SESSION_ALPHA_ID,
+  SESSION_BETA,
+  SESSION_BETA_ID,
+  USAGE_SUMMARY,
+} from "./src/api-fixtures";
+
+const BASE = "https://api.lanting.example";
+const SESSIONS_URL = `GET ${BASE}/sessions`;
+const PROJECTS_URL = `GET ${BASE}/projects`;
+const MODELS_URL = `GET ${BASE}/models`;
+const USAGE_URL = `GET ${BASE}/usage`;
+const SEARCH_URL = `GET ${BASE}/sessions/search?q=*`;
+const CREATE_RUN_URL = `POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`;
+
+type Routes = Record<
+  string,
+  StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
+>;
+
+function patchUrl(id: string): string {
+  return `PATCH ${BASE}/sessions/${id}`;
+}
+
+function baseRoutes(overrides: Routes = {}): Routes {
+  return {
+    [SESSIONS_URL]: { body: [SESSION_ALPHA, SESSION_BETA] },
+    [PROJECTS_URL]: { body: [PROJECT_ALPHA] },
+    [MODELS_URL]: { body: MODELS },
+    [USAGE_URL]: { body: USAGE_SUMMARY },
+    ...overrides,
+  };
+}
+
+function openDesktop(overrides: Routes = {}) {
+  return open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: { "auth.token": "test-token" },
+    network: baseRoutes(overrides),
+  });
+}
+
+test("重命名会话后列表更新", async () => {
+  const app = await openDesktop({
+    [patchUrl(SESSION_ALPHA_ID)]: { body: { ...SESSION_ALPHA, title: "重命名后的会话" } },
+  });
+  await app.waitFor(`id:session-title-${SESSION_ALPHA_ID}`);
+
+  await app.press(`id:session-rename-${SESSION_ALPHA_ID}`);
+  await app.waitFor("id:rename-input");
+  await app.clear("id:rename-input");
+  await app.type("id:rename-input", "重命名后的会话");
+  await app.press("id:rename-save");
+
+  await app.waitFor("text:重命名后的会话");
+  expect(app.texts()).not.toContain("已有会话");
+
+  const patch = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" && request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}`,
+    );
+  expect(patch).toBeDefined();
+  expect(JSON.parse(patch?.body ?? "{}")).toEqual({ title: "重命名后的会话" });
+});
+
+test("置顶后会话排到列表最前", async () => {
+  const app = await openDesktop({
+    [patchUrl(SESSION_BETA_ID)]: { body: { ...SESSION_BETA, pinned: true } },
+  });
+
+  await app.waitUntil(() => {
+    const alpha = app.layout(`id:session-row-${SESSION_ALPHA_ID}`);
+    const beta = app.layout(`id:session-row-${SESSION_BETA_ID}`);
+    return alpha !== null && beta !== null && beta.y > alpha.y;
+  });
+
+  await app.press(`id:session-pin-${SESSION_BETA_ID}`);
+  await app.waitUntil(() => {
+    const alpha = app.layout(`id:session-row-${SESSION_ALPHA_ID}`);
+    const beta = app.layout(`id:session-row-${SESSION_BETA_ID}`);
+    return alpha !== null && beta !== null && beta.y < alpha.y;
+  });
+
+  const alpha = app.layout(`id:session-row-${SESSION_ALPHA_ID}`);
+  const beta = app.layout(`id:session-row-${SESSION_BETA_ID}`);
+  expect(alpha).toBeDefined();
+  expect(beta).toBeDefined();
+  expect(beta!.y).toBeLessThan(alpha!.y);
+
+  const patch = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" && request.url === `${BASE}/sessions/${SESSION_BETA_ID}`,
+    );
+  expect(JSON.parse(patch?.body ?? "{}")).toEqual({ pinned: true });
+});
+
+test("归档后会话从默认列表消失", async () => {
+  const app = await openDesktop({
+    [patchUrl(SESSION_BETA_ID)]: { body: { ...SESSION_BETA, archived: true } },
+  });
+  await app.waitFor(`id:session-row-${SESSION_BETA_ID}`);
+
+  await app.press(`id:session-archive-${SESSION_BETA_ID}`);
+  await app.waitFor(`id:session-row-${SESSION_BETA_ID}`, { state: "gone" });
+
+  expect(app.shows(`id:session-row-${SESSION_ALPHA_ID}`)).toBe(true);
+  const patch = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" && request.url === `${BASE}/sessions/${SESSION_BETA_ID}`,
+    );
+  expect(JSON.parse(patch?.body ?? "{}")).toEqual({ archived: true });
+});
+
+test("搜索输入调用 /sessions/search 并替换列表", async () => {
+  const app = await openDesktop({
+    [SEARCH_URL]: (request) => {
+      const query = decodeURIComponent(request.url.split("q=")[1] ?? "");
+      return { body: query === "beta" ? [SESSION_BETA] : [] };
+    },
+  });
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+
+  await app.type("id:session-search", "beta");
+  await app.waitFor(`id:session-row-${SESSION_BETA_ID}`);
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`, { state: "gone" });
+
+  const searchRequests = app
+    .requests()
+    .filter((request) => request.url.startsWith(`${BASE}/sessions/search?q=`));
+  expect(searchRequests.some((request) => request.url === `${BASE}/sessions/search?q=beta`)).toBe(
+    true,
+  );
+
+  await app.clear("id:session-search");
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+});
+
+test("搜索带上当前项目的 project_id", async () => {
+  const app = await openDesktop({
+    [`GET ${BASE}/sessions?project_id=${PROJECT_ID}`]: { body: [SESSION_BETA] },
+    [SEARCH_URL]: (request) => {
+      const query = decodeURIComponent(request.url.split("q=")[1] ?? "");
+      return { body: query.startsWith("alpha") ? [SESSION_ALPHA] : [] };
+    },
+  });
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+
+  await app.press("id:project-trigger");
+  await app.press("text:研究项目");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.url === `${BASE}/sessions?project_id=${PROJECT_ID}`),
+  );
+
+  await app.type("id:session-search", "alpha");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.url === `${BASE}/sessions/search?q=alpha&project_id=${PROJECT_ID}`,
+      ),
+  );
+});
+
+test("模型选择器按 provider 分组并记住选择", async () => {
+  const app = await openDesktop();
+  await app.waitFor("id:model-trigger");
+
+  await app.press("id:model-trigger");
+  await app.waitFor("text:openai");
+  await app.waitFor("text:anthropic");
+  await app.waitFor("text:Gemini 2.5 Pro");
+
+  const texts = app.texts();
+  expect(texts).toContain("openai");
+  expect(texts).toContain("anthropic");
+  expect(texts).toContain("gemini");
+  expect(texts).toContain("GPT-4o");
+  expect(texts).toContain("Claude Sonnet 4.5");
+
+  await app.press("text:Claude Sonnet 4.5");
+  await app.waitUntil(() => app.storage()["ui.model"] === "anthropic:claude-sonnet-4-5");
+  expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
+});
+
+test("429 quota_exceeded 在 UI 上显示为错误条", async () => {
+  const app = await openDesktop({
+    [CREATE_RUN_URL]: { status: 429, body: QUOTA_EXCEEDED_BODY },
+  });
+  await app.waitFor(`id:session-title-${SESSION_ALPHA_ID}`);
+
+  await app.type("id:message-input", "hi");
+  await app.press("id:send-message");
+
+  await app.waitFor("id:dismiss-error");
+  await app.waitFor("text:/quota_exceeded/");
+  expect(app.texts().some((text) => text.includes("配额已用完（quota_exceeded）"))).toBe(true);
+  expect(app.shows("id:stop-run")).toBe(false);
+
+  await app.press("id:dismiss-error");
+  await app.waitFor("id:dismiss-error", { state: "gone" });
+});

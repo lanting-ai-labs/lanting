@@ -16,10 +16,11 @@
 //! role is a superuser. The credentials above are the local placeholders from
 //! `deploy/docker-compose.yml`, not secrets.
 
+use chrono::{Duration, Utc};
+use lanting_store::{Store, credentials, events, messages, runs, sessions, spaces, tenants, usage};
+use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use store::{Store, events, messages, runs, sessions, spaces, tenants};
-use types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
@@ -191,6 +192,47 @@ async fn seed_tenant(db: &TestDb) -> Seeded {
     }
 }
 
+/// Records one usage row and one BYOK credential in `seeded`'s tenant and
+/// returns the id of the credential.
+async fn seed_m1_rows(db: &TestDb, seeded: &Seeded) -> Uuid {
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+
+    usage::insert(
+        &mut tx,
+        usage::NewUsage {
+            session_id: seeded.session,
+            run_id: seeded.run,
+            provider: "openai",
+            model: "demo-model",
+            input_tokens: 10,
+            output_tokens: 5,
+        },
+    )
+    .await
+    .expect("insert usage record");
+
+    let credential = credentials::insert(
+        &mut tx,
+        credentials::NewCredential {
+            space_id: seeded.space,
+            provider: "openai",
+            label: "test key",
+            ciphertext: b"placeholder-ciphertext",
+            nonce: b"placeholder!",
+        },
+    )
+    .await
+    .expect("insert credential");
+
+    tx.commit().await.expect("commit");
+
+    credential.id
+}
+
 #[tokio::test]
 async fn tenant_context_hides_the_rows_of_another_tenant() {
     let Some(db) = TestDb::connect().await else {
@@ -258,9 +300,17 @@ async fn tenant_context_hides_the_rows_of_another_tenant() {
     );
 
     // A list call never crosses the tenant boundary either.
-    let listed = sessions::list(&mut tx, None, true, 200)
-        .await
-        .expect("list sessions");
+    let listed = sessions::list(
+        &mut tx,
+        sessions::SessionFilter {
+            space_id: None,
+            project_id: None,
+            archived: None,
+            limit: 200,
+        },
+    )
+    .await
+    .expect("list sessions");
     assert!(listed.iter().all(|row| row.tenant_id == a.tenant));
     assert!(!listed.iter().any(|row| row.id == b.session));
 
@@ -357,5 +407,150 @@ async fn with_check_rejects_writes_for_another_tenant() {
         b.tenant
     );
 
+    tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn the_m1_tables_hide_the_rows_of_another_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let credential = seed_m1_rows(&db, &a).await;
+
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+
+    // Tenant A sees its own usage row and credential.
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    assert_eq!(
+        usage::count_runs(&mut tx, a.space, from, to)
+            .await
+            .expect("own usage"),
+        1,
+        "tenant A must see its own usage record"
+    );
+    assert_eq!(
+        credentials::list_redacted(&mut tx, Some(a.space), 200)
+            .await
+            .expect("own credentials")
+            .len(),
+        1,
+        "tenant A must see its own credential"
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    // The same rows are invisible in tenant B, both through the explicit
+    // `tenant_id` predicate and through the row level security policy.
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert_eq!(
+        usage::count_runs(&mut tx, a.space, from, to)
+            .await
+            .expect("usage of tenant A"),
+        0,
+        "usage records of tenant A must not leak into tenant B"
+    );
+    assert!(
+        credentials::list_redacted(&mut tx, None, 200)
+            .await
+            .expect("credentials of tenant B")
+            .is_empty(),
+        "provider credentials of tenant A must not leak into tenant B"
+    );
+    assert!(
+        credentials::get_ciphertext(&mut tx, credential)
+            .await
+            .expect_err("credential of another tenant must not be readable")
+            .is_not_found(),
+        "the ciphertext of tenant A's credential must stay invisible in tenant B"
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+/// Opens a raw transaction on `pool` with `tenant` installed as the row level
+/// security context, so a write can be attempted outside the repository layer.
+async fn raw_tx_with_tenant(
+    pool: &PgPool,
+    tenant: TenantId,
+) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin raw transaction");
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("install tenant context");
+    tx
+}
+
+/// Asserts that `result` is a `WITH CHECK` violation on `table`.
+fn assert_rls_violation<T: std::fmt::Debug>(result: Result<T, sqlx::Error>, table: &str) {
+    match result {
+        Ok(value) => panic!("WITH CHECK must reject a {table} row of another tenant: {value:?}"),
+        Err(err) => assert!(
+            err.to_string().contains("row-level security"),
+            "expected a row level security violation on {table}, got: {err}"
+        ),
+    }
+}
+
+#[tokio::test]
+async fn with_check_rejects_cross_tenant_writes_to_the_m1_tables() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+
+    let pool = db.probe_pool();
+    if !rls_enforced(pool).await {
+        println!(
+            "skipping: the connected role is a superuser or may bypass row level security, \
+             so the policies are not applied; set {TEST_APP_DATABASE_URL_ENV} to a connection \
+             for a role that is subject to row level security to run this probe"
+        );
+        return;
+    }
+
+    let mut tx = raw_tx_with_tenant(pool, a.tenant).await;
+    let usage_insert = sqlx::query(
+        "INSERT INTO usage_records
+             (id, tenant_id, space_id, session_id, run_id, provider, model, input_tokens, output_tokens)
+         VALUES ($1, $2, $3, $4, $5, 'openai', 'demo-model', 1, 1)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(b.tenant.into_inner())
+    .bind(b.space.into_inner())
+    .bind(b.session.into_inner())
+    .bind(b.run.into_inner())
+    .execute(&mut *tx)
+    .await;
+    assert_rls_violation(usage_insert, "usage_records");
+    tx.rollback().await.expect("rollback");
+
+    let mut tx = raw_tx_with_tenant(pool, a.tenant).await;
+    let credential_insert = sqlx::query(
+        "INSERT INTO provider_credentials
+             (id, tenant_id, space_id, provider, label, ciphertext, nonce)
+         VALUES ($1, $2, $3, 'openai', 'cross tenant', $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(b.tenant.into_inner())
+    .bind(b.space.into_inner())
+    .bind(b"placeholder-ciphertext".as_slice())
+    .bind(b"placeholder!".as_slice())
+    .execute(&mut *tx)
+    .await;
+    assert_rls_violation(credential_insert, "provider_credentials");
     tx.rollback().await.expect("rollback");
 }

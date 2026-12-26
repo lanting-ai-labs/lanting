@@ -1,0 +1,53 @@
+/** A message row in the chat transcript. */
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "tool";
+  text: string;
+  streaming: boolean;
+  title?: string;
+  detail?: string;
+  collapsed?: boolean;
+}
+
+/** Turn any thrown value into the message the error bar shows. */
+export function describeError(error: unknown): string {
+  if (error !== null && typeof error === "object") {
+    const e = error as { code?: string; message?: string; status?: number };
+    if (e.code === "ERR_ACCESS_DENIED") {
+      return `网络请求被 capabilities 白名单拒绝（ERR_ACCESS_DENIED）：${e.message ?? ""}`;
+    }
+    if (e.status === 429) {
+      const code = e.code ?? "too_many_requests";
+      return `配额已用完（${code}）：${e.message ?? "请求过于频繁"}`;
+    }
+    if (e.status === 401) return `未认证（401）：${e.message ?? ""}`;
+    if (e.status === 403) return `无权限（403）：${e.message ?? ""}`;
+    if (e.status === 404) return `资源不存在（404）：${e.message ?? ""}`;
+    if (e.status === 503 && e.code === "byok_disabled") {
+      return `BYOK 未开启（byok_disabled）：${e.message ?? ""}`;
+    }
+    if (e.message) return e.message;
+    if (e.code) return e.code;
+  }
+  return String(error);
+}
+
+/** Pretty-print a tool argument or result. */
+export function formatDetail(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** Stable sort with pinned sessions first, keeping the server order otherwise. */
+export function sortSessions<T extends { pinned?: boolean | null }>(list: readonly T[]): T[] {
+  return [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+}
+
+/** The unique key of a model in the picker (`provider:id`). */
+export function modelKey(model: { provider: string; id: string }): string {
+  return `${model.provider}:${model.id}`;
+}

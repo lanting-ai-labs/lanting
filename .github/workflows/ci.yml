@@ -57,18 +57,23 @@ jobs:
           command: check licenses
 
       # The roles and the schema are created here, in the same order as
-      # deploy/docker-compose.yml: bootstrap the roles, apply the migration,
-      # then grant the application role its DML rights (a GRANT executed before
-      # the tables exist is a no-op). `lanting_app` is the role the row level
-      # security probes connect as; the superuser `lanting` is only used for DDL.
+      # deploy/docker-compose.yml: bootstrap the roles, apply every migration in
+      # filename order, then grant the application role its DML rights (a GRANT
+      # executed before the tables exist is a no-op). The loop picks up whatever
+      # is in crates/store/migrations/, so a new migration needs no change here.
+      # `lanting_app` is the role the row level security probes connect as; the
+      # superuser `lanting` is only used for DDL.
       - name: Prepare the application role
         env:
           PGPASSWORD: lanting
         run: |
+          set -euo pipefail
           psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
             -f crates/store/sql/bootstrap_roles.sql
-          psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
-            -f crates/store/migrations/0001_init.sql
+          for f in crates/store/migrations/*.sql; do
+            echo "applying migration: $f"
+            psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 -f "$f"
+          done
           psql -h localhost -U lanting -d lanting_test -v ON_ERROR_STOP=1 \
             -f crates/store/sql/99-grants.sql
 
@@ -79,3 +84,19 @@ jobs:
           # crates/store/sql/bootstrap_roles.sql, not a secret.
           LANTING_TEST_APP_DATABASE_URL: postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting_test
         run: cargo test --workspace
+
+      # The NSH client is checked and tested in the same job: a type error or a
+      # failing client case has to fail CI, not just the Rust workspace. `nsh`
+      # is pinned to 0.10.0 (the version documented in apps/client/README.md)
+      # so a new release cannot turn the job red on its own.
+      - name: Install mise
+        uses: jdx/mise-action@v2
+
+      - name: Install nsh
+        run: mise install nsh@0.10.0
+
+      - name: Check the client
+        run: mise x nsh@0.10.0 -- nsh check apps/client
+
+      - name: Test the client
+        run: mise x nsh@0.10.0 -- nsh test apps/client

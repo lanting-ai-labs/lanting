@@ -4,8 +4,8 @@
 //! Everything in this module is a plain function so the runtime's decisions can
 //! be unit tested without a database, a network or a clock.
 
-use provider::{ChatMessage, ChatRequest, StreamEvent};
-use types::{Part, Role, RunEventKind};
+use lanting_provider::{ChatMessage, ChatRequest, StreamEvent};
+use lanting_types::{Part, Role, RunEventKind};
 
 /// Translates one normalized [`StreamEvent`] into the [`RunEventKind`] that is
 /// stored in `run_events` and pushed to the client.

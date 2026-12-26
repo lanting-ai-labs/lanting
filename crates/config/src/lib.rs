@@ -31,7 +31,8 @@ const ENV_LOG_LEVEL: &str = "LANTING_LOG_LEVEL";
 /// a superuser bypasses row level security, which would silently disable the
 /// tenant isolation of `crates/store`. The credential is the obvious local
 /// placeholder from `deploy/docker-compose.yml` (local development only).
-const DEFAULT_DATABASE_URL: &str = "postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting";
+const DEFAULT_DATABASE_URL: &str =
+    "postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting";
 const DEFAULT_REDIS_URL: &str = "redis://localhost:6379";
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_S3_REGION: &str = "us-east-1";

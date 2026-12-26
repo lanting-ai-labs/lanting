@@ -16,13 +16,16 @@
 //! constant time and, on success, the [`Principal`] is handed to the handlers
 //! through the [`Auth`] extractor.
 //!
-//! # M1: real OIDC verification
+//! # M2: real OIDC verification (not wired up yet)
 //!
-//! TODO(M1): replace the dev token check in [`AuthState::authenticate`] with
-//! real OIDC verification. The seams are already in place:
+//! M1 still authenticates with the dev bearer token above: OIDC is **not**
+//! integrated yet and is deferred to M2. TODO(M2): replace the dev token check
+//! in [`AuthState::authenticate`] with real OIDC verification. The seams are
+//! already in place:
 //!
-//! * `config::Config::oidc_issuer` / `oidc_audience` carry the expected `iss`
-//!   and `aud` claims (both `None` in M0, so nothing is hard coded here);
+//! * `lanting_config::Config::oidc_issuer` / `oidc_audience` carry the expected `iss`
+//!   and `aud` claims (both `None` while OIDC is unwired, so nothing is hard
+//!   coded here);
 //! * [`AuthState::authenticate`] is the single place that turns a bearer token
 //!   into a [`Principal`];
 //! * the `jsonwebtoken` crate is already in `[workspace.dependencies]` for
@@ -38,16 +41,16 @@ use std::env;
 use std::fmt;
 use std::sync::Arc;
 
-use authz::Role;
 use axum::Json;
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use lanting_authz::Role;
+use lanting_types::{SpaceId, TenantId, UserId};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use types::{SpaceId, TenantId, UserId};
 use uuid::Uuid;
 
 /// Environment variable holding the expected development bearer token.
@@ -345,8 +348,9 @@ impl AuthState {
 
     /// Turns an `Authorization` header value into a [`Principal`].
     ///
-    /// This is the single seam where M0's dev token check will be replaced by
-    /// OIDC verification in M1; see the crate documentation.
+    /// This is the single seam where the dev token check will be replaced by
+    /// OIDC verification in M2; OIDC is not integrated yet, see the crate
+    /// documentation.
     pub fn authenticate(&self, authorization: Option<&str>) -> Result<Principal, AuthError> {
         let header = authorization.ok_or(AuthError::MissingToken)?;
         let token = bearer_token(header).ok_or(AuthError::MissingToken)?;

@@ -1,7 +1,7 @@
 //! Repository for `runs` and the append only event log.
 
+use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId};
 use serde_json::Value;
-use types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};

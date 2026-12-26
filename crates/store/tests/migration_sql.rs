@@ -4,7 +4,14 @@
 //! bootstrap script and assert the invariants the isolation model rests on, so
 //! a regression shows up in CI without a Postgres instance.
 
-const MIGRATION: &str = include_str!("../migrations/0001_init.sql");
+/// Every migration, in the order `sqlx::migrate` applies them. The invariants
+/// below are checked over the whole schema, not one file at a time, so a new
+/// migration cannot add a table without the policies and indexes.
+const MIGRATION: &str = concat!(
+    include_str!("../migrations/0001_init.sql"),
+    "\n",
+    include_str!("../migrations/0002_projects_usage_credentials.sql"),
+);
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
 /// Tables that must be protected by row level security.
@@ -18,6 +25,8 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "runs",
     "run_steps",
     "run_events",
+    "usage_records",
+    "provider_credentials",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared.
@@ -178,7 +187,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 11, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 13, "unexpected extra table in the migration");
 }
 
 #[test]
@@ -196,6 +205,72 @@ fn tenant_scoped_tables_carry_a_not_null_tenant_id() {
         assert!(
             body.contains("tenant_id uuid NOT NULL"),
             "{table} must carry a `tenant_id uuid NOT NULL` column"
+        );
+    }
+}
+
+#[test]
+fn usage_records_carries_the_accounting_columns() {
+    let bodies: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+
+    let (_, body) = bodies
+        .iter()
+        .find(|(created, _)| created == "usage_records")
+        .expect("usage_records must be created");
+
+    for column in [
+        "id uuid PRIMARY KEY",
+        "space_id uuid NOT NULL",
+        "session_id uuid NOT NULL",
+        "run_id uuid NOT NULL",
+        "provider text NOT NULL",
+        "model text NOT NULL",
+        "input_tokens bigint NOT NULL",
+        "output_tokens bigint NOT NULL",
+        "created_at timestamptz NOT NULL",
+    ] {
+        assert!(
+            body.contains(column),
+            "usage_records must carry `{column}`; body was: {body}"
+        );
+    }
+}
+
+#[test]
+fn provider_credentials_stores_ciphertext_and_a_nonce_only() {
+    let bodies: Vec<(String, String)> = statements(MIGRATION)
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+
+    let (_, body) = bodies
+        .iter()
+        .find(|(created, _)| created == "provider_credentials")
+        .expect("provider_credentials must be created");
+
+    for column in [
+        "space_id uuid NOT NULL",
+        "provider text NOT NULL",
+        "label text NOT NULL",
+        "ciphertext bytea NOT NULL",
+        "nonce bytea NOT NULL",
+        "created_at timestamptz NOT NULL",
+        "revoked_at timestamptz",
+    ] {
+        assert!(
+            body.contains(column),
+            "provider_credentials must carry `{column}`; body was: {body}"
+        );
+    }
+
+    // The plaintext key must never be a column of the table.
+    for forbidden in ["api_key", "plaintext", "secret text"] {
+        assert!(
+            !body.contains(forbidden),
+            "provider_credentials must not store `{forbidden}` in the clear"
         );
     }
 }
@@ -257,6 +332,16 @@ fn hot_path_indexes_exist() {
         columns_of("messages_tenant_session_created_idx"),
         "tenant_id, session_id, created_at",
         "replaying a session needs (session_id, created_at) under tenant_id"
+    );
+    assert_eq!(
+        columns_of("usage_records_tenant_space_created_idx"),
+        "tenant_id, space_id, created_at DESC",
+        "the usage summary and the daily quota need (space_id, created_at) under tenant_id"
+    );
+    assert_eq!(
+        columns_of("provider_credentials_tenant_space_idx"),
+        "tenant_id, space_id, created_at DESC",
+        "listing credentials needs (space_id, created_at) under tenant_id"
     );
 }
 

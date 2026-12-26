@@ -3,14 +3,16 @@
 //! Every statement filters on `tenant_id` as well as relying on row level
 //! security, so a missing tenant context can never widen the result set.
 
-use types::{ProjectId, SessionId, SpaceId};
+use lanting_types::{ProjectId, SessionId, SpaceId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 use crate::models::SessionRow;
+use crate::projects;
 use crate::tx::TenantTx;
 
-/// The maximum number of sessions a single [`list`] call returns.
+/// The maximum number of sessions a single [`list`] or [`search`] call
+/// returns.
 pub const MAX_LIST_LIMIT: i64 = 200;
 
 /// Fields required to create a session.
@@ -24,10 +26,49 @@ pub struct NewSession<'a> {
     pub title: &'a str,
 }
 
+/// Filters of a session list query.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionFilter {
+    /// Narrows the list to one space.
+    pub space_id: Option<SpaceId>,
+    /// Narrows the list to the sessions of one project.
+    pub project_id: Option<ProjectId>,
+    /// `None` keeps the M0 behaviour and hides archived sessions;
+    /// `Some(false)` hides them explicitly, `Some(true)` returns only the
+    /// archived ones.
+    pub archived: Option<bool>,
+    /// Upper bound on the number of rows, clamped to `1..=MAX_LIST_LIMIT`.
+    pub limit: i64,
+}
+
+/// A partial update of a session.
+///
+/// `None` leaves a field untouched. `project_id` is doubly optional so the
+/// caller can tell "leave the project alone" (`None`) from "detach the session
+/// from its project" (`Some(None)`).
+#[derive(Clone, Debug, Default)]
+pub struct SessionUpdate<'a> {
+    /// New title.
+    pub title: Option<&'a str>,
+    /// New pinned flag.
+    pub pinned: Option<bool>,
+    /// New archived flag.
+    pub archived: Option<bool>,
+    /// New project; `Some(None)` clears it.
+    pub project_id: Option<Option<ProjectId>>,
+}
+
 /// Creates a session in the tenant of `tx` and returns the stored row.
+///
+/// A `project_id` has to name a project of the same space, otherwise the call
+/// fails with [`StoreError::NotFound`].
 pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<SessionRow> {
     let id = SessionId::new(Uuid::new_v4());
     let tenant_id = tx.tenant_id();
+
+    if let Some(project_id) = new.project_id {
+        ensure_project_in_space(tx, project_id, new.space_id).await?;
+    }
 
     let row = sqlx::query_as::<_, SessionRow>(
         "INSERT INTO sessions (id, tenant_id, space_id, project_id, title)
@@ -60,35 +101,154 @@ pub async fn get(tx: &mut TenantTx<'_>, id: SessionId) -> Result<SessionRow> {
     row.ok_or_else(|| StoreError::not_found("session", id))
 }
 
-/// Lists sessions of the tenant, newest first.
+/// Lists sessions of the tenant, most recently updated first.
 ///
-/// `space_id` narrows the list to one space; `include_archived` decides
-/// whether archived sessions are returned.
-pub async fn list(
-    tx: &mut TenantTx<'_>,
-    space_id: Option<SpaceId>,
-    include_archived: bool,
-    limit: i64,
-) -> Result<Vec<SessionRow>> {
+/// `filter.archived` selects the archived state: `None` (the M0 default) hides
+/// archived sessions, `Some(false)` hides them explicitly and `Some(true)`
+/// returns only archived ones.
+pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<SessionRow>> {
     let tenant_id = tx.tenant_id();
-    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let limit = filter.limit.clamp(1, MAX_LIST_LIMIT);
+    let archived = filter.archived.unwrap_or(false);
 
     let rows = sqlx::query_as::<_, SessionRow>(
         "SELECT * FROM sessions
           WHERE tenant_id = $1
             AND ($2::uuid IS NULL OR space_id = $2)
-            AND ($3::boolean OR NOT archived)
+            AND ($3::uuid IS NULL OR project_id = $3)
+            AND archived = $4
           ORDER BY updated_at DESC, id
-          LIMIT $4",
+          LIMIT $5",
     )
     .bind(tenant_id.into_inner())
-    .bind(space_id.map(SpaceId::into_inner))
-    .bind(include_archived)
+    .bind(filter.space_id.map(SpaceId::into_inner))
+    .bind(filter.project_id.map(ProjectId::into_inner))
+    .bind(archived)
     .bind(limit)
     .fetch_all(tx.conn())
     .await?;
 
     Ok(rows)
+}
+
+/// The statement behind [`search`].
+///
+/// The `project_id` and `archived` predicates mirror [`list`], so a search can
+/// never surface an archived session or one of another project when the caller
+/// filtered them out.
+const SEARCH_SQL: &str = r"SELECT * FROM sessions
+           WHERE tenant_id = $1
+             AND ($2::uuid IS NULL OR space_id = $2)
+             AND ($3::uuid IS NULL OR project_id = $3)
+             AND archived = $4
+             AND title ILIKE $5 ESCAPE '\'
+           ORDER BY updated_at DESC, id
+           LIMIT $6";
+
+/// Searches the sessions of the tenant by title, case insensitive.
+///
+/// `query` is matched with `ILIKE '%query%'`; `%`, `_` and `\` are escaped so
+/// the caller's text is matched literally. An empty query matches nothing.
+/// `project_id` narrows the result to one project; `archived` has the same
+/// meaning as in [`list`]: `None` (the M0 default) hides archived sessions,
+/// `Some(false)` hides them explicitly and `Some(true)` returns only the
+/// archived ones. Results are ordered most recently updated first and capped
+/// at `limit`.
+pub async fn search(
+    tx: &mut TenantTx<'_>,
+    space_id: Option<SpaceId>,
+    project_id: Option<ProjectId>,
+    archived: Option<bool>,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<SessionRow>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tenant_id = tx.tenant_id();
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let archived = archived.unwrap_or(false);
+    let pattern = like_pattern(query.trim());
+
+    let rows = sqlx::query_as::<_, SessionRow>(SEARCH_SQL)
+        .bind(tenant_id.into_inner())
+        .bind(space_id.map(SpaceId::into_inner))
+        .bind(project_id.map(ProjectId::into_inner))
+        .bind(archived)
+        .bind(pattern)
+        .bind(limit)
+        .fetch_all(tx.conn())
+        .await?;
+
+    Ok(rows)
+}
+
+/// Applies `patch` to a session and bumps `updated_at`.
+///
+/// A session that does not exist in this tenant yields
+/// [`StoreError::NotFound`]; a `project_id` that does not name a project of
+/// the session's space does too.
+pub async fn update(
+    tx: &mut TenantTx<'_>,
+    id: SessionId,
+    patch: SessionUpdate<'_>,
+) -> Result<SessionRow> {
+    let tenant_id = tx.tenant_id();
+
+    let session = get(tx, id).await?;
+    if let Some(Some(project_id)) = patch.project_id {
+        ensure_project_in_space(tx, project_id, session.space_id).await?;
+    }
+
+    let (set_project, project_id) = match patch.project_id {
+        Some(value) => (true, value),
+        None => (false, None),
+    };
+
+    let row = sqlx::query_as::<_, SessionRow>(
+        "UPDATE sessions
+            SET title = COALESCE($3, title),
+                pinned = COALESCE($4, pinned),
+                archived = COALESCE($5, archived),
+                project_id = CASE WHEN $6 THEN $7 ELSE project_id END,
+                updated_at = now()
+          WHERE tenant_id = $1 AND id = $2
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(patch.title)
+    .bind(patch.pinned)
+    .bind(patch.archived)
+    .bind(set_project)
+    .bind(project_id.map(ProjectId::into_inner))
+    .fetch_optional(tx.conn())
+    .await?;
+
+    row.ok_or_else(|| StoreError::not_found("session", id))
+}
+
+/// Deletes a session and, through the foreign keys, its messages, runs,
+/// run events and usage records.
+///
+/// Returns [`StoreError::NotFound`] when the session does not exist in this
+/// tenant.
+pub async fn delete(tx: &mut TenantTx<'_>, id: SessionId) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+
+    let deleted = sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant_id.into_inner())
+        .bind(id.into_inner())
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+
+    if deleted == 0 {
+        return Err(StoreError::not_found("session", id));
+    }
+
+    Ok(())
 }
 
 /// Sets the title of a session and bumps `updated_at`.
@@ -131,4 +291,64 @@ pub async fn set_archived(
     .await?;
 
     row.ok_or_else(|| StoreError::not_found("session", id))
+}
+
+/// Makes sure `project_id` names a project of `space_id` in this tenant.
+async fn ensure_project_in_space(
+    tx: &mut TenantTx<'_>,
+    project_id: ProjectId,
+    space_id: SpaceId,
+) -> Result<()> {
+    let project = projects::get(tx, project_id).await?;
+    if project.space_id != space_id {
+        return Err(StoreError::not_found("project", project_id));
+    }
+
+    Ok(())
+}
+
+/// Wraps `query` into an `ILIKE` pattern that matches it literally.
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+
+    pattern
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_pattern_wraps_and_escapes_wildcards() {
+        assert_eq!(like_pattern("hello"), "%hello%");
+        assert_eq!(like_pattern("50%"), "%50\\%%");
+        assert_eq!(like_pattern("a_b"), "%a\\_b%");
+        assert_eq!(like_pattern("back\\slash"), "%back\\\\slash%");
+    }
+
+    #[test]
+    fn the_search_statement_filters_on_archived_and_project() {
+        // A search must honour the same project and archived filters as the
+        // session list, otherwise it leaks archived sessions of other projects.
+        assert!(
+            SEARCH_SQL.contains("AND ($3::uuid IS NULL OR project_id = $3)"),
+            "search must filter on project_id"
+        );
+        assert!(
+            SEARCH_SQL.contains("AND archived = $4"),
+            "search must filter on archived"
+        );
+        assert!(
+            SEARCH_SQL.contains(r"AND title ILIKE $5 ESCAPE '\'"),
+            "search must still match the title literally"
+        );
+    }
 }

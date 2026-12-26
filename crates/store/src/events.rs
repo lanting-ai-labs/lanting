@@ -1,6 +1,6 @@
 //! Read side of the append only event log.
 
-use types::{EventSeq, RunId};
+use lanting_types::{EventSeq, RunId};
 
 use crate::error::Result;
 use crate::models::EventRow;

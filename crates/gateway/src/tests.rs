@@ -1,24 +1,25 @@
 //! Gateway tests that do not need a database: the router is built on an
-//! in-memory [`Backend`] so the auth, authz and SSE paths can be exercised end
-//! to end.
+//! in-memory [`Backend`] so the auth, authz, quota, SSE and M1 CRUD paths can
+//! be exercised end to end.
 
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use agent::CancelRegistry;
 use async_trait::async_trait;
-use auth::{AuthConfig, AuthState, GeneratedIds};
-use authz::Role;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
-use store::{EventRow, StoreError};
-use tower::ServiceExt;
-use types::{
-    EventSeq, MessageId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
+use lanting_agent::{CancelRegistry, Quota};
+use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
+use lanting_authz::Role;
+use lanting_store::{EventRow, StoreError};
+use lanting_types::{
+    EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
+    UserId,
 };
+use serde_json::{Value, json};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
@@ -45,6 +46,14 @@ fn run_id() -> RunId {
     RunId::new(Uuid::from_u128(0x0d))
 }
 
+fn project_id() -> ProjectId {
+    ProjectId::new(Uuid::from_u128(0x0f))
+}
+
+fn credential_id() -> Uuid {
+    Uuid::from_u128(0xc0de)
+}
+
 fn auth_state(role: Role) -> AuthState {
     AuthState::new(AuthConfig {
         token: TOKEN.to_owned(),
@@ -56,12 +65,28 @@ fn auth_state(role: Role) -> AuthState {
     })
 }
 
+/// A credential as the mock stores it: the redacted view plus its revocation
+/// stamp, mirroring the `revoked_at` column of `provider_credentials`.
+#[derive(Clone, Debug)]
+struct StoredCredential {
+    view: CredentialView,
+    /// `Some` once the credential was revoked; the row is kept, like the real
+    /// `credentials::revoke` does.
+    revoked_at: Option<DateTime<Utc>>,
+}
+
 /// In-memory [`Backend`] recording what the handlers asked for.
-#[derive(Default)]
 struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
     runs: Mutex<Vec<RunView>>,
     events: Mutex<Vec<EventRow>>,
+    projects: Mutex<Vec<ProjectView>>,
+    credentials: Mutex<Vec<StoredCredential>>,
+    usage: Mutex<UsageView>,
+    /// What `count_runs_between` reports, i.e. the runs already used today.
+    runs_today: Mutex<i64>,
+    /// Whether `POST /credentials` is allowed to seal a key.
+    byok: bool,
     /// When set, `get_run` reports a run as cancelled once its marker is
     /// present — the stand-in for a worker that has observed the marker.
     observer: Option<Arc<CancelRegistry>>,
@@ -70,13 +95,48 @@ struct MockBackend {
     reads_left: Mutex<Option<usize>>,
 }
 
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            projects: Mutex::new(Vec::new()),
+            credentials: Mutex::new(Vec::new()),
+            usage: Mutex::new(UsageView::default()),
+            runs_today: Mutex::new(0),
+            byok: true,
+            observer: None,
+            reads_left: Mutex::new(None),
+        }
+    }
+}
+
 impl MockBackend {
     fn with_session(self, id: SessionId) -> Self {
-        self.sessions.lock().unwrap().push(SessionView {
+        self.with_session_view(SessionView {
             id,
             title: "seeded".to_owned(),
+            pinned: false,
+            archived: false,
+            project_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
+        })
+    }
+
+    fn with_session_view(self, view: SessionView) -> Self {
+        self.sessions.lock().unwrap().push(view);
+        self
+    }
+
+    fn with_project(self, id: ProjectId, name: &str) -> Self {
+        self.projects.lock().unwrap().push(ProjectView {
+            id,
+            name: name.to_owned(),
+            instructions: String::new(),
+            default_model: None,
+            created_at: timestamp(),
         });
         self
     }
@@ -89,6 +149,23 @@ impl MockBackend {
             created_at: timestamp(),
         });
         self
+    }
+
+    fn with_usage(self, usage: UsageView) -> Self {
+        *self.usage.lock().unwrap() = usage;
+        self
+    }
+
+    fn with_runs_today(self, runs: i64) -> Self {
+        *self.runs_today.lock().unwrap() = runs;
+        self
+    }
+
+    fn without_byok(self) -> Self {
+        Self {
+            byok: false,
+            ..self
+        }
     }
 
     /// Makes `get_run` follow the cancellation markers of `observer`.
@@ -129,8 +206,20 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        filter: SessionFilter,
     ) -> Result<Vec<SessionView>, StoreError> {
-        Ok(self.sessions.lock().unwrap().clone())
+        let want_archived = filter.archived.unwrap_or(false);
+        let sessions = self.sessions.lock().unwrap();
+        Ok(sessions
+            .iter()
+            .filter(|session| session.archived == want_archived)
+            .filter(|session| {
+                filter
+                    .project_id
+                    .is_none_or(|project| session.project_id == Some(project))
+            })
+            .cloned()
+            .collect())
     }
 
     async fn create_session(
@@ -138,15 +227,86 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         title: &str,
+        project_id: Option<ProjectId>,
     ) -> Result<SessionView, StoreError> {
         let view = SessionView {
             id: session_id(),
             title: title.to_owned(),
+            pinned: false,
+            archived: false,
+            project_id,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
         self.sessions.lock().unwrap().push(view.clone());
         Ok(view)
+    }
+
+    async fn update_session(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+        patch: SessionPatch,
+    ) -> Result<SessionView, StoreError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        if let Some(title) = patch.title {
+            session.title = title;
+        }
+        if let Some(pinned) = patch.pinned {
+            session.pinned = pinned;
+        }
+        if let Some(archived) = patch.archived {
+            session.archived = archived;
+        }
+        if let Some(project_id) = patch.project_id {
+            session.project_id = project_id;
+        }
+        session.updated_at = timestamp();
+        Ok(session.clone())
+    }
+
+    async fn delete_session(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<(), StoreError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|session| session.id != session_id);
+        if sessions.len() == before {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        Ok(())
+    }
+
+    async fn search_sessions(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        filter: SessionFilter,
+        query: &str,
+    ) -> Result<Vec<SessionView>, StoreError> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = query.to_lowercase();
+        let want_archived = filter.archived.unwrap_or(false);
+        let sessions = self.sessions.lock().unwrap();
+        Ok(sessions
+            .iter()
+            .filter(|session| session.archived == want_archived)
+            .filter(|session| {
+                filter
+                    .project_id
+                    .is_none_or(|project| session.project_id == Some(project))
+            })
+            .filter(|session| session.title.to_lowercase().contains(&needle))
+            .cloned()
+            .collect())
     }
 
     async fn create_run(
@@ -209,12 +369,152 @@ impl Backend for MockBackend {
         rows.truncate(limit.max(0) as usize);
         Ok(rows)
     }
+
+    async fn list_projects(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<ProjectView>, StoreError> {
+        Ok(self.projects.lock().unwrap().clone())
+    }
+
+    async fn create_project(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        new: NewProjectInput,
+    ) -> Result<ProjectView, StoreError> {
+        let view = ProjectView {
+            id: project_id(),
+            name: new.name,
+            instructions: new.instructions,
+            default_model: new.default_model,
+            created_at: timestamp(),
+        };
+        self.projects.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_project(
+        &self,
+        _tenant_id: TenantId,
+        project_id: ProjectId,
+        patch: ProjectPatch,
+    ) -> Result<ProjectView, StoreError> {
+        let mut projects = self.projects.lock().unwrap();
+        let project = projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        if let Some(name) = patch.name {
+            project.name = name;
+        }
+        if let Some(instructions) = patch.instructions {
+            project.instructions = instructions;
+        }
+        if let Some(default_model) = patch.default_model {
+            project.default_model = default_model;
+        }
+        Ok(project.clone())
+    }
+
+    async fn delete_project(
+        &self,
+        _tenant_id: TenantId,
+        project_id: ProjectId,
+    ) -> Result<(), StoreError> {
+        let mut projects = self.projects.lock().unwrap();
+        let before = projects.len();
+        projects.retain(|project| project.id != project_id);
+        if projects.len() == before {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        Ok(())
+    }
+
+    async fn count_runs_between(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        Ok(*self.runs_today.lock().unwrap())
+    }
+
+    async fn usage_summary(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<UsageView, StoreError> {
+        Ok(*self.usage.lock().unwrap())
+    }
+
+    fn byok_enabled(&self) -> bool {
+        self.byok
+    }
+
+    async fn create_credential(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        provider: &str,
+        label: &str,
+        _api_key: &str,
+    ) -> Result<CredentialView, StoreError> {
+        let view = CredentialView {
+            id: credential_id(),
+            provider: provider.to_owned(),
+            label: label.to_owned(),
+            created_at: timestamp(),
+        };
+        self.credentials.lock().unwrap().push(StoredCredential {
+            view: view.clone(),
+            revoked_at: None,
+        });
+        Ok(view)
+    }
+
+    async fn list_credentials(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<CredentialView>, StoreError> {
+        let credentials = self.credentials.lock().unwrap();
+        Ok(credentials
+            .iter()
+            .filter(|credential| credential.revoked_at.is_none())
+            .map(|credential| credential.view.clone())
+            .collect())
+    }
+
+    async fn revoke_credential(
+        &self,
+        _tenant_id: TenantId,
+        credential_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut credentials = self.credentials.lock().unwrap();
+        let credential = credentials
+            .iter_mut()
+            .find(|credential| credential.view.id == credential_id)
+            .ok_or_else(|| StoreError::not_found("credential", credential_id))?;
+        // The real `credentials::revoke` stamps `revoked_at` with COALESCE and
+        // keeps the row: revoking twice succeeds and keeps the first stamp.
+        credential.revoked_at = Some(credential.revoked_at.unwrap_or_else(timestamp));
+        Ok(())
+    }
 }
 
 fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {
     let cancel = Arc::new(CancelRegistry::memory());
     let state = AppState::new(Arc::new(backend), auth_state(role), None, cancel.clone());
     (state, cancel)
+}
+
+fn state_with_quota(role: Role, backend: MockBackend, quota: Quota) -> AppState {
+    state(role, backend).0.with_quota(quota)
 }
 
 fn router(role: Role, backend: MockBackend) -> Router {
@@ -297,6 +597,10 @@ async fn a_viewer_may_read_but_not_create() {
     assert_eq!(sessions.as_array().unwrap().len(), 1);
     assert_eq!(sessions[0]["id"], json!(session_id().to_string()));
     assert_eq!(sessions[0]["title"], json!("seeded"));
+    // The M1 fields are part of the session shape.
+    assert_eq!(sessions[0]["pinned"], json!(false));
+    assert_eq!(sessions[0]["archived"], json!(false));
+    assert!(sessions[0].as_object().unwrap().contains_key("project_id"));
 
     let response = app
         .oneshot(request("POST", "/sessions", Some(TOKEN), Some(json!({}))))
@@ -581,7 +885,7 @@ async fn the_event_stream_replays_history_and_ends_on_a_terminal_event() {
     assert_eq!(frames.len(), 3, "body was {body:?}");
 
     // The whole wire format, pinned: `id:` is the seq, `event:` is the dot
-    // named event, `data:` is the `types::RunEvent` envelope that
+    // named event, `data:` is the `lanting_types::RunEvent` envelope that
     // `normalizeRunEvent` in `apps/client/src/sse.ts` accepts.
     assert_eq!(
         body,
@@ -666,4 +970,725 @@ async fn the_event_stream_is_guarded_by_auth_and_existence() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn projects_roundtrip_through_the_api() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({
+                "name": "  Demo project  ",
+                "instructions": "be brief",
+                "default_model": "mock-model"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let project = body_json(response).await;
+    assert_eq!(project["id"], json!(project_id().to_string()));
+    assert_eq!(project["name"], json!("Demo project"));
+    assert_eq!(project["instructions"], json!("be brief"));
+    assert_eq!(project["default_model"], json!("mock-model"));
+    assert!(project["created_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/projects", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/projects/{}", project_id()),
+            Some(TOKEN),
+            Some(json!({ "name": "renamed", "default_model": null })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["name"], json!("renamed"));
+    assert_eq!(updated["instructions"], json!("be brief"));
+    assert_eq!(updated["default_model"], Value::Null);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/projects/{}", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let unknown = ProjectId::new(Uuid::from_u128(0xdead));
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/projects/{unknown}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_viewer_may_read_projects_but_not_write_them() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_project(project_id(), "seeded"),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/projects", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await[0]["name"], json!("seeded"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({ "name": "nope" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            &format!("/projects/{}", project_id()),
+            Some(TOKEN),
+            Some(json!({ "name": "nope" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_project_without_a_name_is_400() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({ "name": "   " })),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("empty_name"));
+}
+
+// ---------------------------------------------------------------------------
+// Sessions (M1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_session_can_be_patched_pinned_archived_and_reparented() {
+    let app = router(
+        Role::Member,
+        MockBackend::default().with_session(session_id()),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "  renamed  ",
+                "pinned": true,
+                "archived": true,
+                "project_id": project_id()
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = body_json(response).await;
+    assert_eq!(session["title"], json!("renamed"));
+    assert_eq!(session["pinned"], json!(true));
+    assert_eq!(session["archived"], json!(true));
+    assert_eq!(session["project_id"], json!(project_id().to_string()));
+
+    // Omitting a field leaves it alone; `null` detaches the project.
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            Some(json!({ "project_id": null })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = body_json(response).await;
+    assert_eq!(session["pinned"], json!(true));
+    assert_eq!(session["project_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_session_list_honours_the_project_and_archived_filters() {
+    let in_project = SessionView {
+        id: SessionId::new(Uuid::from_u128(0x21)),
+        title: "in project".to_owned(),
+        pinned: false,
+        archived: false,
+        project_id: Some(project_id()),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    let archived = SessionView {
+        id: SessionId::new(Uuid::from_u128(0x22)),
+        title: "archived".to_owned(),
+        pinned: false,
+        archived: true,
+        project_id: Some(project_id()),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session_view(in_project)
+            .with_session_view(archived),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions?project_id={}", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["title"], json!("in project"));
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/sessions?project_id={}&archived=true", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["title"], json!("archived"));
+}
+
+#[tokio::test]
+async fn sessions_can_be_searched_and_deleted() {
+    let app = router(
+        Role::Member,
+        MockBackend::default().with_session(session_id()),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/sessions/search?q=SEE", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["id"], json!(session_id().to_string()));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_session_search_honours_the_project_and_archived_filters() {
+    let in_project = SessionView {
+        id: SessionId::new(Uuid::from_u128(0x31)),
+        title: "report in project".to_owned(),
+        pinned: false,
+        archived: false,
+        project_id: Some(project_id()),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    let no_project = SessionView {
+        id: SessionId::new(Uuid::from_u128(0x32)),
+        title: "report elsewhere".to_owned(),
+        pinned: false,
+        archived: false,
+        project_id: None,
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    let archived = SessionView {
+        id: SessionId::new(Uuid::from_u128(0x33)),
+        title: "report archived".to_owned(),
+        pinned: false,
+        archived: true,
+        project_id: Some(project_id()),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session_view(in_project)
+            .with_session_view(no_project)
+            .with_session_view(archived),
+    );
+
+    // Archived sessions are hidden unless asked for, like `GET /sessions`.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/sessions/search?q=report",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 2);
+    assert!(
+        !sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["title"] == json!("report archived"))
+    );
+
+    // `project_id` narrows the search to the current project.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/search?q=report&project_id={}", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["title"], json!("report in project"));
+
+    // `archived=true` searches the archive instead.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/sessions/search?q=report&archived=true",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["title"], json!("report archived"));
+
+    // Both filters combine.
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/sessions/search?q=report&project_id={}&archived=true",
+                project_id()
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["title"], json!("report archived"));
+}
+
+#[tokio::test]
+async fn a_viewer_may_not_patch_or_delete_a_session() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_session(session_id()),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            Some(json!({ "pinned": true })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// Models and usage
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_model_catalogue_is_served() {
+    let app = router(Role::Viewer, MockBackend::default());
+
+    let response = app
+        .oneshot(request("GET", "/models", Some(TOKEN), None))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let models = body_json(response).await;
+    let models = models.as_array().expect("a JSON array of models");
+    assert!(!models.is_empty(), "the catalogue must not be empty");
+    for model in models {
+        assert!(model["id"].is_string());
+        assert!(model["provider"].is_string());
+        assert!(model["display_name"].is_string());
+        assert!(model["capabilities"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn the_usage_endpoint_returns_the_totals() {
+    let app = router(
+        Role::Viewer,
+        MockBackend::default().with_usage(UsageView {
+            input_tokens: 120,
+            output_tokens: 30,
+            runs: 3,
+        }),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/usage?from=2023-11-14T00:00:00Z&to=2023-11-15T00:00:00Z",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        json!({ "input_tokens": 120, "output_tokens": 30, "runs": 3 })
+    );
+
+    // No query parameters defaults to the current UTC day.
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/usage", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A malformed timestamp or an inverted window is a 400.
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/usage?from=yesterday", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_timestamp")
+    );
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/usage?from=2023-11-15T00:00:00Z&to=2023-11-14T00:00:00Z",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["code"], json!("invalid_range"));
+}
+
+// ---------------------------------------------------------------------------
+// Credentials (BYOK)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn credentials_are_created_redacted_listed_and_revoked() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({
+                "provider": "openai",
+                "label": "  team key  ",
+                "api_key": "placeholder-api-key-not-a-secret"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = body_json(response).await;
+    assert_eq!(body["id"], json!(credential_id().to_string()));
+    assert_eq!(body["provider"], json!("openai"));
+    assert_eq!(body["label"], json!("team key"));
+    assert!(body["created_at"].is_string());
+    // The plaintext key is never echoed.
+    assert!(!body.to_string().contains("placeholder-api-key"));
+    assert!(!body.as_object().unwrap().contains_key("api_key"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/credentials", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let credentials = body_json(response).await;
+    assert_eq!(credentials.as_array().unwrap().len(), 1);
+    assert!(!credentials.to_string().contains("placeholder-api-key"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/credentials/{}", credential_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Revoking keeps the row (`revoked_at` is stamped, see
+    // `crates/store/src/credentials.rs`), so it disappears from the list and a
+    // second DELETE is still a 204 instead of a 404.
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/credentials", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/credentials/{}", credential_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_empty_credential_is_400() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({ "provider": "openai", "label": "x", "api_key": "  " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_credential")
+    );
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({ "provider": "  ", "label": "x", "api_key": "placeholder-api-key" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn byok_is_disabled_without_a_master_key() {
+    let app = router(Role::Owner, MockBackend::default().without_byok());
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({ "provider": "openai", "label": "x", "api_key": "placeholder-api-key" })),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], json!("byok_disabled"));
+}
+
+#[tokio::test]
+async fn credentials_are_admin_only() {
+    let app = router(Role::Member, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/credentials", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({ "provider": "openai", "label": "x", "api_key": "placeholder-api-key" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// Daily run quota
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_daily_quota_refuses_a_run_with_429() {
+    let app = build_router(state_with_quota(
+        Role::Owner,
+        MockBackend::default().with_runs_today(2),
+        Quota::new(2),
+    ));
+    let session = session_id();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session}/runs"),
+            Some(TOKEN),
+            Some(json!({ "input": { "type": "text", "text": "hello" } })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], json!("quota_exceeded"));
+    assert!(body["message"].as_str().unwrap().contains("quota"));
+
+    // One run below the limit still passes.
+    let app = build_router(state_with_quota(
+        Role::Owner,
+        MockBackend::default().with_runs_today(1),
+        Quota::new(2),
+    ));
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session}/runs"),
+            Some(TOKEN),
+            Some(json!({ "input": { "type": "text", "text": "hello" } })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn the_default_quota_is_unlimited() {
+    // No quota configured: even a large usage count does not block a run.
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_runs_today(1_000_000),
+    );
+    let session = session_id();
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session}/runs"),
+            Some(TOKEN),
+            Some(json!({ "input": { "type": "text", "text": "hello" } })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
 }

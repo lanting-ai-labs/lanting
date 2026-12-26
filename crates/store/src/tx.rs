@@ -1,6 +1,6 @@
 //! Tenant scoped transaction.
 
-use types::TenantId;
+use lanting_types::TenantId;
 
 use crate::error::Result;
 

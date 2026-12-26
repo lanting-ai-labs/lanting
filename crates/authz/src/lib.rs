@@ -8,9 +8,10 @@
 //!
 //! The permission ladder is:
 //!
-//! * `viewer` — read only;
-//! * `member` — may create sessions and runs on top of reading;
-//! * `admin` / `owner` — everything, including cancelling runs.
+//! * `viewer` — read only: projects, sessions and the usage summary;
+//! * `member` — may additionally write projects and sessions and create runs;
+//! * `admin` / `owner` — everything, including cancelling runs and managing
+//!   the BYOK credentials (which hold secret material and are admin only).
 //!
 //! Tenant and space isolation is enforced by PostgreSQL row level security
 //! (see `crates/store`), not here: this crate only answers "may this role
@@ -92,48 +93,83 @@ impl FromStr for Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// List or read projects.
+    ReadProject,
+    /// Create, update or delete a project.
+    WriteProject,
     /// List or read sessions and their run events.
     ReadSession,
+    /// Update or delete a session.
+    WriteSession,
     /// Create a session.
     CreateSession,
     /// Start a run in a session.
     CreateRun,
     /// Ask the gateway to cancel a run.
     CancelRun,
+    /// Read the token usage summary.
+    ReadUsage,
+    /// List the BYOK credentials (redacted).
+    ReadCredential,
+    /// Store or revoke a BYOK credential.
+    WriteCredential,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 4] = [
+    pub const ALL: [Action; 10] = [
+        Action::ReadProject,
+        Action::WriteProject,
         Action::ReadSession,
+        Action::WriteSession,
         Action::CreateSession,
         Action::CreateRun,
         Action::CancelRun,
+        Action::ReadUsage,
+        Action::ReadCredential,
+        Action::WriteCredential,
     ];
 
     /// Stable snake_case name used in error messages.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ReadProject => "read_project",
+            Self::WriteProject => "write_project",
             Self::ReadSession => "read_session",
+            Self::WriteSession => "write_session",
             Self::CreateSession => "create_session",
             Self::CreateRun => "create_run",
             Self::CancelRun => "cancel_run",
+            Self::ReadUsage => "read_usage",
+            Self::ReadCredential => "read_credential",
+            Self::WriteCredential => "write_credential",
         }
     }
 }
 
 /// Whether `role` may perform `action` inside its own tenant and space.
 ///
-/// `viewer` is read only, `member` may additionally create sessions and runs,
-/// and `admin` / `owner` may do everything.
+/// `viewer` is read only (projects, sessions and usage); `member` may
+/// additionally write projects and sessions and start runs; `admin` / `owner`
+/// may do everything, including cancelling runs and managing the BYOK
+/// credentials, which hold secret material and are therefore admin only.
 pub const fn can(role: Role, action: Action) -> bool {
     match role {
         Role::Owner | Role::Admin => true,
         Role::Member => matches!(
             action,
-            Action::ReadSession | Action::CreateSession | Action::CreateRun
+            Action::ReadProject
+                | Action::WriteProject
+                | Action::ReadSession
+                | Action::WriteSession
+                | Action::CreateSession
+                | Action::CreateRun
+                | Action::ReadUsage
         ),
-        Role::Viewer => matches!(action, Action::ReadSession),
+        Role::Viewer => matches!(
+            action,
+            Action::ReadProject | Action::ReadSession | Action::ReadUsage
+        ),
     }
 }
 
@@ -145,12 +181,18 @@ mod tests {
     /// cannot pass unnoticed.
     ///
     /// Rows: owner, admin, member, viewer.
-    /// Columns: read_session, create_session, create_run, cancel_run.
-    const EXPECTED: [[bool; 4]; 4] = [
-        [true, true, true, true],
-        [true, true, true, true],
-        [true, true, true, false],
-        [true, false, false, false],
+    /// Columns: read_project, write_project, read_session, write_session,
+    /// create_session, create_run, cancel_run, read_usage, read_credential,
+    /// write_credential.
+    const EXPECTED: [[bool; 10]; 4] = [
+        [true, true, true, true, true, true, true, true, true, true],
+        [true, true, true, true, true, true, true, true, true, true],
+        [
+            true, true, true, true, true, true, false, true, false, false,
+        ],
+        [
+            true, false, true, false, false, false, false, true, false, false,
+        ],
     ];
 
     #[test]
@@ -213,7 +255,46 @@ mod tests {
         let names: Vec<&str> = Action::ALL.into_iter().map(Action::as_str).collect();
         assert_eq!(
             names,
-            vec!["read_session", "create_session", "create_run", "cancel_run"]
+            vec![
+                "read_project",
+                "write_project",
+                "read_session",
+                "write_session",
+                "create_session",
+                "create_run",
+                "cancel_run",
+                "read_usage",
+                "read_credential",
+                "write_credential",
+            ]
         );
+    }
+
+    #[test]
+    fn credentials_are_admin_only() {
+        for role in [Role::Owner, Role::Admin] {
+            assert!(can(role, Action::ReadCredential));
+            assert!(can(role, Action::WriteCredential));
+        }
+        for role in [Role::Member, Role::Viewer] {
+            assert!(!can(role, Action::ReadCredential));
+            assert!(!can(role, Action::WriteCredential));
+        }
+    }
+
+    #[test]
+    fn members_manage_projects_and_sessions_and_read_usage() {
+        for action in [
+            Action::ReadProject,
+            Action::WriteProject,
+            Action::ReadSession,
+            Action::WriteSession,
+            Action::ReadUsage,
+        ] {
+            assert!(
+                can(Role::Member, action),
+                "member should be allowed {action:?}"
+            );
+        }
     }
 }

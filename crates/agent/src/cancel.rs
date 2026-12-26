@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use types::RunId;
+use lanting_types::RunId;
 
 /// How long the Redis cancellation marker lives.
 pub const CANCEL_MARKER_TTL: Duration = Duration::from_secs(3_600);

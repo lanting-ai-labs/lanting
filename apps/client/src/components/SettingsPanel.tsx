@@ -1,0 +1,192 @@
+import { Scroll, signal, Text, View } from "nsh";
+import { AlertDialog, Button, Input } from "nsh/base";
+
+import {
+  createCredential,
+  deleteCredential,
+  listCredentials,
+} from "../api";
+import type { Credential } from "../api";
+import { describeError } from "../format";
+
+export interface SettingsPanelProps {
+  onClose?: () => void;
+}
+
+const fieldStyle = {
+  paddingHorizontal: 10,
+  paddingVertical: 8,
+  borderWidth: 1,
+  borderColor: "#d0d7de",
+  borderRadius: 8,
+};
+
+export function SettingsPanel(props: SettingsPanelProps) {
+  const credentials = signal<Credential[]>([]);
+  const provider = signal("openai");
+  const label = signal("");
+  const apiKey = signal("");
+  const message = signal<string | null>(null);
+  const busy = signal(false);
+
+  const loadCredentials = async (): Promise<void> => {
+    try {
+      const list = await listCredentials();
+      credentials.set(list);
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const addCredential = async (): Promise<void> => {
+    const providerValue = provider().trim();
+    const keyValue = apiKey().trim();
+    if (!providerValue || !keyValue) {
+      message.set("请填写 provider 和 API key");
+      return;
+    }
+    message.set(null);
+    busy.set(true);
+    try {
+      const created = await createCredential({
+        provider: providerValue,
+        label: label().trim() || undefined,
+        api_key: keyValue,
+      });
+      credentials.update((list) => [...list, created]);
+      apiKey.set("");
+      label.set("");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const removeCredential = async (id: string): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除凭据？",
+      description: "删除后需要重新录入 API key。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    message.set(null);
+    try {
+      await deleteCredential(id);
+      credentials.update((list) => list.filter((item) => item.id !== id));
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  void loadCredentials();
+
+  return (
+    <View style={{ flex: 1 }}>
+      <View class="flex-row items-center justify-between border-b border-border px-3 py-2">
+        <Text class="text-base font-semibold text-foreground">设置</Text>
+        <If when={props.onClose}>
+          <Button
+            testID="settings-close"
+            onPress={() => props.onClose?.()}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-sm text-foreground">关闭</Text>
+          </Button>
+        </If>
+      </View>
+
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+        <View class="gap-1">
+          <Text class="text-sm font-medium text-foreground">模型</Text>
+          <Text class="text-xs text-muted-foreground">
+            模型目录来自 GET /models。当前模型选择只保存在本机（ui.model），创建 run 时暂不发送给服务端。
+          </Text>
+        </View>
+
+        <View class="gap-2 rounded-(--radius) border border-border p-3">
+          <Text class="text-sm font-medium text-foreground">BYOK 凭据</Text>
+          <If when={message()}>
+            {(text) => (
+              <View class="rounded-(--radius) border border-destructive/30 bg-destructive/10 px-2 py-1.5">
+                <Text class="text-xs text-destructive">{text()}</Text>
+              </View>
+            )}
+          </If>
+          <Input
+            testID="credential-provider"
+            value={provider()}
+            onChange={({ value }) => provider.set(value)}
+            placeholder="provider（如 openai）"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Input
+            testID="credential-label"
+            value={label()}
+            onChange={({ value }) => label.set(value)}
+            placeholder="标签（可选）"
+            style={fieldStyle}
+          />
+          <Input
+            testID="credential-key"
+            value={apiKey()}
+            onChange={({ value }) => apiKey.set(value)}
+            placeholder="API key"
+            masked
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Button
+            testID="credential-add"
+            onPress={() => {
+              void addCredential();
+            }}
+            disabled={busy()}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">保存凭据</Text>
+          </Button>
+
+          <If
+            when={credentials().length === 0}
+            else={
+              <View class="gap-2">
+                <Each of={credentials()} key={(credential) => credential.id}>
+                  {(credential) => (
+                    <View class="flex-row items-center justify-between rounded-(--radius) border border-border px-2 py-1.5">
+                      <Text class="flex-1 text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                        {credential().provider}
+                        {credential().label ? ` · ${credential().label}` : ""}
+                      </Text>
+                      <Button
+                        testID={`credential-delete-${credential().id}`}
+                        onPress={() => {
+                          void removeCredential(credential().id);
+                        }}
+                        class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                      >
+                        <Text class="text-xs text-destructive">删除</Text>
+                      </Button>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            }
+          >
+            <Text class="text-sm text-muted-foreground">暂无凭据</Text>
+          </If>
+        </View>
+
+        <Text class="text-xs text-muted-foreground">
+          服务端未配置主密钥时，保存凭据会返回 503 byok_disabled，并在上方显示错误。
+        </Text>
+      </Scroll>
+    </View>
+  );
+}

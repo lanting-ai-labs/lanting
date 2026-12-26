@@ -7,11 +7,11 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use agent::CancelRegistry;
-use auth::{AuthConfig, AuthState};
-use config::Config;
-use gateway::{AppState, PgBackend, build_router};
-use store::{Store, provisioning};
+use lanting_agent::{CancelRegistry, Quota};
+use lanting_auth::{AuthConfig, AuthState};
+use lanting_config::Config;
+use lanting_gateway::{AppState, PgBackend, build_router};
+use lanting_store::{Store, provisioning};
 use tracing_subscriber::EnvFilter;
 
 /// Environment variable overriding the model new runs are created against.
@@ -29,7 +29,9 @@ async fn main() -> ExitCode {
     let store = match Store::connect(&config.database_url).await {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("lanting server: could not connect to the database at LANTING_DATABASE_URL: {err}");
+            eprintln!(
+                "lanting server: could not connect to the database at LANTING_DATABASE_URL: {err}"
+            );
             return ExitCode::from(1);
         }
     };
@@ -62,7 +64,13 @@ async fn main() -> ExitCode {
     let redis = open_redis(&config.redis_url).await;
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let backend = Arc::new(PgBackend::new(store).with_model(default_model()));
-    let state = AppState::new(backend, AuthState::new(auth_config), redis, cancel);
+    let quota = Quota::from_env();
+    tracing::info!(
+        max_runs_per_day = quota.max_runs_per_day(),
+        "daily run quota"
+    );
+    let state =
+        AppState::new(backend, AuthState::new(auth_config), redis, cancel).with_quota(quota);
     let router = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(&config.bind_addr).await {
@@ -101,7 +109,7 @@ fn default_model() -> String {
     std::env::var(ENV_DEFAULT_MODEL)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| gateway::DEFAULT_MODEL.to_owned())
+        .unwrap_or_else(|| lanting_gateway::DEFAULT_MODEL.to_owned())
 }
 
 /// Opens the Redis client and checks that it is reachable.

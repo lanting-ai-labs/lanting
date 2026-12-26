@@ -1,6 +1,6 @@
 //! Repository for `spaces`.
 
-use types::SpaceId;
+use lanting_types::SpaceId;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};

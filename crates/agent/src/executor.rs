@@ -20,15 +20,19 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use provider::{ChatMessage, ModelProvider};
-use store::Store;
-use types::{EventSeq, MessageId, Part, Role, RunEvent, RunEventKind, RunId, RunStatus, TenantId};
+use lanting_provider::{ChatMessage, ModelProvider};
+use lanting_store::Store;
+use lanting_types::{
+    EventSeq, MessageId, Part, Role, RunEvent, RunEventKind, RunId, RunStatus, TenantId,
+};
 
 use crate::cancel::CancelCheck;
 use crate::error::AgentError;
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 use crate::publisher::EventPublisher;
-use crate::storage::{NewAssistantMessage, PgRunStorage, RunStorage, StoredMessage};
+use crate::storage::{
+    NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage, StoredMessage,
+};
 
 /// How long deltas may be buffered before they are appended.
 pub const DEFAULT_BATCH_DELAY: Duration = Duration::from_millis(100);
@@ -150,12 +154,23 @@ impl RunExecutor {
 
         let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
         let mut kinds: Vec<RunEventKind> = Vec::new();
+        // Token accounting reported by the provider; `None` when the stream
+        // never emitted a `Usage` event, which is recorded as zero tokens.
+        let mut usage: Option<(u32, u32)> = None;
 
         // A run may have been cancelled while it was still queued; do not spend
         // an upstream call on it.
         if self.cancel.is_cancelled(run_id).await {
             return self
-                .cancel_run(storage, tenant_id, run_id, &mut batcher, appended)
+                .cancel_run(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    &run,
+                    &mut batcher,
+                    appended,
+                    usage,
+                )
                 .await;
         }
 
@@ -167,9 +182,11 @@ impl RunExecutor {
                         storage,
                         tenant_id,
                         run_id,
+                        &run,
                         CODE_PROVIDER_ERROR,
                         err.to_string(),
                         appended,
+                        usage,
                     )
                     .await;
             }
@@ -179,7 +196,15 @@ impl RunExecutor {
             // Cancellation is cooperative and checked once per step.
             if self.cancel.is_cancelled(run_id).await {
                 return self
-                    .cancel_run(storage, tenant_id, run_id, &mut batcher, appended)
+                    .cancel_run(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        &run,
+                        &mut batcher,
+                        appended,
+                        usage,
+                    )
                     .await;
             }
 
@@ -204,14 +229,23 @@ impl RunExecutor {
                             storage,
                             tenant_id,
                             run_id,
+                            &run,
                             CODE_PROVIDER_ERROR,
                             err.to_string(),
                             appended,
+                            usage,
                         )
                         .await;
                 }
                 Ok(Some(Ok(event))) => {
                     if let Some(kind) = map_stream_event(event) {
+                        if let RunEventKind::Usage {
+                            input_tokens,
+                            output_tokens,
+                        } = &kind
+                        {
+                            usage = Some((*input_tokens, *output_tokens));
+                        }
                         batcher.push(kind.clone());
                         kinds.push(kind);
                         if batcher.should_flush() {
@@ -254,12 +288,57 @@ impl RunExecutor {
         storage
             .set_status(tenant_id, run_id, RunStatus::Completed, None)
             .await?;
+        self.record_usage(storage, tenant_id, run_id, &run, usage)
+            .await?;
 
         Ok(RunOutcome {
             status: RunStatus::Completed,
             message_id: Some(message_id),
             events: appended,
         })
+    }
+
+    /// Writes the token usage of a finished run to `usage_records`.
+    ///
+    /// A stream that never emitted a `Usage` event is recorded as zero tokens
+    /// and logged as a warning, so the accounting table always has one row per
+    /// finished run and the daily quota can count it.
+    async fn record_usage(
+        &self,
+        storage: &dyn RunStorage,
+        tenant_id: TenantId,
+        run_id: RunId,
+        run: &RunRecord,
+        usage: Option<(u32, u32)>,
+    ) -> Result<(), AgentError> {
+        let (input_tokens, output_tokens) = match usage {
+            Some(tokens) => tokens,
+            None => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    session_id = %run.session_id,
+                    model = %run.model,
+                    "run finished without a usage event; recording zero tokens"
+                );
+                (0, 0)
+            }
+        };
+
+        storage
+            .insert_usage(
+                tenant_id,
+                NewUsageRecord {
+                    session_id: run.session_id,
+                    run_id,
+                    provider: self.provider.name().to_owned(),
+                    model: run.model.clone(),
+                    input_tokens,
+                    output_tokens,
+                },
+            )
+            .await?;
+
+        Ok(())
     }
 
     async fn flush(
@@ -304,13 +383,16 @@ impl RunExecutor {
 
     /// Ends a cancelled run: flushes what was already produced, appends
     /// `run_error { code: "cancelled" }` and marks the run `cancelled`.
+    #[allow(clippy::too_many_arguments)]
     async fn cancel_run(
         &self,
         storage: &dyn RunStorage,
         tenant_id: TenantId,
         run_id: RunId,
+        run: &RunRecord,
         batcher: &mut EventBatcher,
         appended: usize,
+        usage: Option<(u32, u32)>,
     ) -> Result<RunOutcome, AgentError> {
         let appended = appended
             + self.flush(storage, tenant_id, run_id, batcher).await?.len()
@@ -334,6 +416,8 @@ impl RunExecutor {
                 Some(serde_json::json!({ "code": CODE_CANCELLED })),
             )
             .await?;
+        self.record_usage(storage, tenant_id, run_id, run, usage)
+            .await?;
 
         Ok(RunOutcome {
             status: RunStatus::Cancelled,
@@ -342,14 +426,17 @@ impl RunExecutor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fail(
         &self,
         storage: &dyn RunStorage,
         tenant_id: TenantId,
         run_id: RunId,
+        run: &RunRecord,
         code: &str,
         message: String,
         appended: usize,
+        usage: Option<(u32, u32)>,
     ) -> Result<RunOutcome, AgentError> {
         let appended = appended
             + self
@@ -371,6 +458,8 @@ impl RunExecutor {
                 RunStatus::Failed,
                 Some(serde_json::json!({ "code": code, "message": message })),
             )
+            .await?;
+        self.record_usage(storage, tenant_id, run_id, run, usage)
             .await?;
 
         Ok(RunOutcome {
@@ -463,13 +552,13 @@ mod tests {
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use provider::{
+    use lanting_provider::{
         ChatRequest, EmbedRequest, EventStream, MockProvider, ModelCapabilities, ProviderError,
         ScriptedTurn, StreamEvent,
     };
+    use lanting_store::StoreError;
+    use lanting_types::SessionId;
     use serde_json::{Value, json};
-    use store::StoreError;
-    use types::SessionId;
     use uuid::Uuid;
 
     use super::*;
@@ -546,6 +635,7 @@ mod tests {
         events: Mutex<Vec<RunEventKind>>,
         append_calls: AtomicUsize,
         inserted: Mutex<Vec<NewAssistantMessage>>,
+        usage: Mutex<Vec<NewUsageRecord>>,
         next_seq: AtomicI64,
         next_message: AtomicUsize,
     }
@@ -563,6 +653,7 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 append_calls: AtomicUsize::new(0),
                 inserted: Mutex::new(Vec::new()),
+                usage: Mutex::new(Vec::new()),
                 next_seq: AtomicI64::new(0),
                 next_message: AtomicUsize::new(0),
             }
@@ -593,6 +684,10 @@ mod tests {
 
         fn inserted_messages(&self) -> Vec<NewAssistantMessage> {
             self.inserted.lock().unwrap().clone()
+        }
+
+        fn usage_records(&self) -> Vec<NewUsageRecord> {
+            self.usage.lock().unwrap().clone()
         }
     }
 
@@ -650,6 +745,15 @@ mod tests {
             let index = self.next_message.fetch_add(1, Ordering::SeqCst) as u128;
             self.inserted.lock().unwrap().push(message);
             Ok(MessageId::new(Uuid::from_u128(0x9000 + index)))
+        }
+
+        async fn insert_usage(
+            &self,
+            _tenant_id: TenantId,
+            usage: NewUsageRecord,
+        ) -> Result<(), StoreError> {
+            self.usage.lock().unwrap().push(usage);
+            Ok(())
         }
     }
 
@@ -829,6 +933,91 @@ mod tests {
                     args: json!({ "cmd": "ls" }),
                 },
             ]
+        );
+
+        // The `Usage` event of the stream is written to `usage_records`.
+        let usage = storage.usage_records();
+        assert_eq!(
+            usage,
+            vec![NewUsageRecord {
+                session_id: session_id(),
+                run_id,
+                provider: "fixed".to_owned(),
+                model: "mock-model".to_owned(),
+                input_tokens: 5,
+                output_tokens: 6,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_usage_event_records_zero_tokens() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(MockProvider::new(vec![ScriptedTurn::text("hello")]));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher, Arc::new(NeverCancel));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("the run executes");
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(
+            storage.usage_records(),
+            vec![NewUsageRecord {
+                session_id: session_id(),
+                run_id,
+                provider: "mock".to_owned(),
+                model: "mock-model".to_owned(),
+                input_tokens: 0,
+                output_tokens: 0,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_records_the_usage_it_already_reported() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
+        let provider = Arc::new(FixedProvider::new(vec![
+            StreamEvent::Started {
+                model: "fixed".to_owned(),
+            },
+            StreamEvent::Usage {
+                input_tokens: 11,
+                output_tokens: 12,
+            },
+            StreamEvent::TextDelta {
+                text: "more".to_owned(),
+            },
+            StreamEvent::Finished {
+                stop_reason: "stop".to_owned(),
+            },
+        ]));
+        let publisher = Arc::new(MemoryPublisher::new());
+        // The pre-stream check, the check before `Started` and the check
+        // before `Usage` see no marker; the `Usage` event is consumed and the
+        // check before the following delta cancels the run.
+        let executor = RunExecutor::new(provider, publisher, Arc::new(CancelAfter::new(4)));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("a cancelled run is not an execution error");
+
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+        assert_eq!(
+            storage.usage_records(),
+            vec![NewUsageRecord {
+                session_id: session_id(),
+                run_id,
+                provider: "fixed".to_owned(),
+                model: "mock-model".to_owned(),
+                input_tokens: 11,
+                output_tokens: 12,
+            }]
         );
     }
 

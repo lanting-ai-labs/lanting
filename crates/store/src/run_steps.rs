@@ -3,8 +3,8 @@
 //! `(run_id, step_index)` is the idempotency key of a step: replaying a run
 //! re-uses the same row instead of creating a duplicate.
 
+use lanting_types::{RunId, StepId};
 use serde_json::Value;
-use types::{RunId, StepId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};

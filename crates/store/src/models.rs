@@ -6,12 +6,12 @@
 //! offline without a database).
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sqlx::types::Json;
-use types::{
+use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
     TenantId,
 };
+use serde_json::Value;
+use sqlx::types::Json;
 use uuid::Uuid;
 
 /// Implements [`sqlx::FromRow`] for a row struct.
@@ -200,6 +200,107 @@ pg_row!(SessionRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `projects`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRow {
+    /// Project identifier.
+    pub id: ProjectId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the project lives in.
+    pub space_id: SpaceId,
+    /// Human readable name.
+    pub name: String,
+    /// System instructions applied to sessions of the project.
+    pub instructions: String,
+    /// Default model for runs started in the project, when one is chosen.
+    pub default_model: Option<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(ProjectRow, |row| {
+    id: ProjectId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    instructions: row.try_get("instructions")?,
+    default_model: row.try_get("default_model")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A row of `usage_records`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageRecordRow {
+    /// Storage identifier of the record.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the run belonged to.
+    pub space_id: SpaceId,
+    /// Session the run belonged to.
+    pub session_id: SessionId,
+    /// Run the usage was accounted for.
+    pub run_id: RunId,
+    /// Provider adapter that served the run.
+    pub provider: String,
+    /// Model the run executed against.
+    pub model: String,
+    /// Prompt tokens consumed.
+    pub input_tokens: i64,
+    /// Completion tokens produced.
+    pub output_tokens: i64,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(UsageRecordRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    run_id: RunId::new(row.try_get("run_id")?),
+    provider: row.try_get("provider")?,
+    model: row.try_get("model")?,
+    input_tokens: row.try_get("input_tokens")?,
+    output_tokens: row.try_get("output_tokens")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A row of `provider_credentials`, **without** the ciphertext and nonce.
+///
+/// `list_redacted` and `insert` only ever select these columns, so the secret
+/// material cannot leak through the metadata path by accident. The ciphertext
+/// is fetched explicitly, one row at a time, with
+/// [`credentials::get_ciphertext`](crate::credentials::get_ciphertext).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CredentialRow {
+    /// Credential identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the credential belongs to.
+    pub space_id: SpaceId,
+    /// Provider the credential is for, e.g. `openai`.
+    pub provider: String,
+    /// Human readable label chosen by the user.
+    pub label: String,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+    /// When the credential was revoked, if it was.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+pg_row!(CredentialRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    provider: row.try_get("provider")?,
+    label: row.try_get("label")?,
+    created_at: row.try_get("created_at")?,
+    revoked_at: row.try_get("revoked_at")?,
+});
+
 /// A row of `messages`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MessageRow {
@@ -346,9 +447,9 @@ pg_row!(EventRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
-/// Extracts the `type` tag of a serialized [`types::RunEventKind`].
+/// Extracts the `type` tag of a serialized [`lanting_types::RunEventKind`].
 ///
-/// [`types::RunEventKind`] is internally tagged, so a serialized value always
+/// [`lanting_types::RunEventKind`] is internally tagged, so a serialized value always
 /// carries a `type` field; `unknown` is only a defensive fallback.
 pub(crate) fn event_kind_tag(payload: &Value) -> String {
     payload
@@ -360,7 +461,7 @@ pub(crate) fn event_kind_tag(payload: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use types::RunEventKind;
+    use lanting_types::RunEventKind;
 
     use super::*;
 

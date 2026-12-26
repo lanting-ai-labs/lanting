@@ -12,5 +12,5 @@ use thiserror::Error;
 pub enum AgentError {
     /// A database operation failed.
     #[error("storage error: {0}")]
-    Storage(#[from] store::StoreError),
+    Storage(#[from] lanting_store::StoreError),
 }

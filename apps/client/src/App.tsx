@@ -1,45 +1,48 @@
-import { cleanup, List, signal, Text, View } from "nsh";
-import { Button, Input, TextView } from "nsh/base";
+import { cleanup, keyboardFrame, signal, Storage, Text, View, windowSize } from "nsh";
+import { AlertDialog, Button, Dialog } from "nsh/base";
 
-import { cancelRun, createRun, createSession, listSessions, readToken } from "./api";
-import type { Session } from "./api";
+import {
+  cancelRun,
+  createProject,
+  createRun,
+  createSession,
+  deleteSession,
+  getUsage,
+  listModels,
+  listProjects,
+  listSessions,
+  readToken,
+  searchSessions,
+  updateSession,
+} from "./api";
+import type { ModelInfo, Project, Session, UsageSummary } from "./api";
+import { MODEL_STORAGE_KEY } from "./config";
+import { describeError, formatDetail, sortSessions } from "./format";
+import type { ChatMessage } from "./format";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
+import { ChatPanel } from "./components/ChatPanel";
+import { MobileTabs } from "./components/MobileTabs";
+import type { MobileSection } from "./components/MobileTabs";
+import { SessionSidebar } from "./components/SessionSidebar";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { TopBar } from "./components/TopBar";
 
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant" | "tool";
-  text: string;
-  streaming: boolean;
-  title?: string;
-  detail?: string;
-  collapsed?: boolean;
-}
-
-function describeError(error: unknown): string {
-  if (error !== null && typeof error === "object") {
-    const e = error as { code?: string; message?: string };
-    if (e.code === "ERR_ACCESS_DENIED") {
-      return `网络请求被 capabilities 白名单拒绝（ERR_ACCESS_DENIED）：${e.message ?? ""}`;
-    }
-    if (e.message) return e.message;
-    if (e.code) return e.code;
-  }
-  return String(error);
-}
-
-function formatDetail(value: unknown): string {
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
+const NARROW_BREAKPOINT = 720;
 
 export function App() {
   const sessions = signal<Session[]>([]);
   const activeSessionId = signal<string | null>(null);
+  const projects = signal<Project[]>([]);
+  const activeProjectId = signal<string | null>(null);
+  const showArchived = signal(false);
+  const searchQuery = signal("");
+  const models = signal<ModelInfo[]>([]);
+  const selectedModel = signal<string | null>(null);
+  const usage = signal<UsageSummary | null>(null);
+  const section = signal<MobileSection>("chat");
+  const settingsOpen = signal(false);
+
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
   const errorText = signal<string | null>(null);
@@ -51,6 +54,16 @@ export function App() {
   let deltaBuffer: DeltaBuffer | null = null;
   let activeAssistantId: string | null = null;
   let nextLocalId = 0;
+  let listSeq = 0;
+
+  const narrow = (): boolean => windowSize().width < NARROW_BREAKPOINT;
+
+  const currentSessionTitle = (): string | null => {
+    const id = activeSessionId();
+    if (!id) return null;
+    const found = sessions().find((session) => session.id === id);
+    return found ? found.title || found.id : null;
+  };
 
   const localId = (prefix: string): string => {
     nextLocalId += 1;
@@ -72,6 +85,14 @@ export function App() {
     }
   };
 
+  const refreshUsage = async (): Promise<void> => {
+    try {
+      usage.set(await getUsage());
+    } catch {
+      // Usage is a badge; a failed read never blocks the chat.
+    }
+  };
+
   const handleEvent = (event: RunEvent): void => {
     statusText.set(null);
     switch (event.type) {
@@ -84,13 +105,16 @@ export function App() {
         deltaBuffer?.flush();
         deltaBuffer = null;
         finishStreaming();
+        activeAssistantId = null;
         running.set(false);
         currentRunId.set(null);
+        void refreshUsage();
         break;
       case "run.error":
         deltaBuffer?.flush();
         deltaBuffer = null;
         finishStreaming();
+        activeAssistantId = null;
         running.set(false);
         currentRunId.set(null);
         errorText.set(event.message ?? event.code ?? "运行失败");
@@ -180,8 +204,10 @@ export function App() {
       if (!token) throw new Error("未登录：Storage 中没有 auth.token");
       let sessionId = activeSessionId();
       if (!sessionId) {
-        const created = await createSession(text.slice(0, 40));
-        sessions.update((list) => [created, ...list]);
+        const created = await createSession(text.slice(0, 40), {
+          projectId: activeProjectId(),
+        });
+        sessions.update((list) => sortSessions([created, ...list]));
         sessionId = created.id;
         activeSessionId.set(created.id);
       }
@@ -200,42 +226,234 @@ export function App() {
     }
   };
 
+  const applySessions = (list: Session[], opts: { keepActive?: boolean } = {}): void => {
+    const sorted = sortSessions(list);
+    sessions.set(sorted);
+    const active = activeSessionId();
+    if (active && sorted.some((session) => session.id === active)) return;
+    if (opts.keepActive && active) return;
+    activeSessionId.set(sorted.length > 0 ? sorted[0].id : null);
+  };
+
+  const loadSessions = async (): Promise<void> => {
+    const seq = ++listSeq;
+    const query = searchQuery().trim();
+    try {
+      const list =
+        query.length > 0
+          ? await searchSessions(query, { projectId: activeProjectId() })
+          : await listSessions({
+              projectId: activeProjectId(),
+              archived: showArchived() ? true : undefined,
+            });
+      if (seq !== listSeq) return;
+      applySessions(list, { keepActive: query.length > 0 });
+    } catch (error) {
+      if (seq !== listSeq) return;
+      errorText.set(describeError(error));
+    }
+  };
+
+  const loadProjects = async (): Promise<void> => {
+    try {
+      projects.set(await listProjects());
+    } catch {
+      // The project picker falls back to "全部项目".
+    }
+  };
+
+  const loadModels = async (): Promise<void> => {
+    try {
+      models.set(await listModels());
+    } catch {
+      // The model picker stays empty; the local choice still shows.
+    }
+  };
+
+  const loadStoredModel = async (): Promise<void> => {
+    try {
+      const stored = await Storage.getItem(MODEL_STORAGE_KEY);
+      if (stored) selectedModel.set(stored);
+    } catch (error) {
+      console.warn("read model failed:", describeError(error));
+    }
+  };
+
+  const selectModel = (value: string | null): void => {
+    selectedModel.set(value);
+    if (value) {
+      void Storage.setItem(MODEL_STORAGE_KEY, value).catch((error) =>
+        console.warn("save model failed:", describeError(error)),
+      );
+    } else {
+      void Storage.removeItem(MODEL_STORAGE_KEY).catch((error) =>
+        console.warn("clear model failed:", describeError(error)),
+      );
+    }
+  };
+
+  const applySessionUpdate = (updated: Session): void => {
+    const searching = searchQuery().trim().length > 0;
+    const shouldStay = searching || (showArchived() ? Boolean(updated.archived) : !updated.archived);
+    if (!shouldStay) {
+      const remaining = sortSessions(
+        sessions().filter((session) => session.id !== updated.id),
+      );
+      sessions.set(remaining);
+      if (activeSessionId() === updated.id) {
+        activeSessionId.set(remaining.length > 0 ? remaining[0].id : null);
+        messages.set([]);
+      }
+      return;
+    }
+    sessions.update((list) =>
+      sortSessions(list.map((session) => (session.id === updated.id ? updated : session))),
+    );
+  };
+
+  const renameSession = async (id: string, title: string): Promise<void> => {
+    errorText.set(null);
+    try {
+      const updated = await updateSession(id, { title });
+      const existing = sessions().find((session) => session.id === id);
+      applySessionUpdate({ ...(existing ?? { id }), ...updated });
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const togglePin = async (session: Session): Promise<void> => {
+    errorText.set(null);
+    try {
+      const updated = await updateSession(session.id, { pinned: !session.pinned });
+      applySessionUpdate({
+        ...session,
+        ...updated,
+        pinned: updated.pinned ?? !session.pinned,
+      });
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const toggleArchive = async (session: Session): Promise<void> => {
+    errorText.set(null);
+    try {
+      const updated = await updateSession(session.id, { archived: !session.archived });
+      applySessionUpdate({
+        ...session,
+        ...updated,
+        archived: updated.archived ?? !session.archived,
+      });
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const confirmDeleteSession = async (session: Session): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除会话？",
+      description: `“${session.title || session.id}” 删除后无法恢复。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    errorText.set(null);
+    try {
+      await deleteSession(session.id);
+      const remaining = sortSessions(
+        sessions().filter((item) => item.id !== session.id),
+      );
+      sessions.set(remaining);
+      if (activeSessionId() === session.id) {
+        activeSessionId.set(remaining.length > 0 ? remaining[0].id : null);
+        messages.set([]);
+      }
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
   const newSession = async (): Promise<void> => {
     if (running()) stop();
+    errorText.set(null);
     try {
-      const created = await createSession();
-      sessions.update((list) => [created, ...list]);
+      const created = await createSession(undefined, { projectId: activeProjectId() });
+      sessions.update((list) => sortSessions([created, ...list]));
       activeSessionId.set(created.id);
       messages.set([]);
-      errorText.set(null);
+      if (narrow()) section.set("chat");
     } catch (error) {
       errorText.set(describeError(error));
     }
   };
 
   const selectSession = (id: string): void => {
-    if (id === activeSessionId()) return;
+    if (id === activeSessionId()) {
+      if (narrow()) section.set("chat");
+      return;
+    }
     if (running()) stop();
     activeSessionId.set(id);
     messages.set([]);
     errorText.set(null);
     statusText.set(null);
+    if (narrow()) section.set("chat");
+  };
+
+  const handleSearchChange = (value: string): void => {
+    searchQuery.set(value);
+    errorText.set(null);
+    void loadSessions();
+  };
+
+  const toggleArchived = (): void => {
+    showArchived.update((value) => !value);
+    searchQuery.set("");
+    errorText.set(null);
+    void loadSessions();
+  };
+
+  const selectProject = (projectId: string | null): void => {
+    activeProjectId.set(projectId);
+    searchQuery.set("");
+    errorText.set(null);
+    void loadSessions();
+  };
+
+  const createProjectAction = async (name: string, instructions: string): Promise<boolean> => {
+    errorText.set(null);
+    try {
+      const created = await createProject({
+        name,
+        instructions: instructions.length > 0 ? instructions : undefined,
+      });
+      projects.update((list) => [...list, created]);
+      activeProjectId.set(created.id);
+      searchQuery.set("");
+      await loadSessions();
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
   };
 
   const toggleTool = (id: string): void => {
     updateMessage(id, (message) => ({ ...message, collapsed: !message.collapsed }));
   };
 
-  const loadSessions = async (): Promise<void> => {
-    try {
-      const list = await listSessions();
-      sessions.set(list);
-      if (!activeSessionId() && list.length > 0) activeSessionId.set(list[0].id);
-    } catch (error) {
-      errorText.set(describeError(error));
-    }
-  };
+  const showSidebar = (): boolean => !narrow() || section() === "sessions";
+  const showMain = (): boolean => !narrow() || section() === "chat";
+  const showMobileSettings = (): boolean => narrow() && section() === "settings";
+
   loadSessions();
+  void loadProjects();
+  void loadModels();
+  void refreshUsage();
+  void loadStoredModel();
 
   cleanup(() => {
     deltaBuffer?.clear();
@@ -245,179 +463,107 @@ export function App() {
   });
 
   return (
-    <View class="flex-1 flex-row bg-background">
-      <View class="w-64 border-r border-border bg-muted/30">
-        <View class="flex-row items-center justify-between px-3 py-3">
-          <Text class="text-base font-semibold text-foreground">会话</Text>
-          <Button
-            testID="new-session"
-            onPress={newSession}
-            class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
-          >
-            <Text class="text-sm text-primary-foreground">新会话</Text>
-          </Button>
-        </View>
-        <List
-          each={sessions()}
-          keyExtractor={(session) => session.id}
-          estimatedItemSize={44}
-          style={{ flex: 1 }}
-          empty={
-            <View class="p-3">
-              <Text class="text-sm text-muted-foreground">暂无会话</Text>
-            </View>
-          }
-        >
-          {(session) => (
-            <View
-              onPress={() => selectSession(session().id)}
-              class={
-                session().id === activeSessionId()
-                  ? "bg-primary/10 px-3 py-2.5"
-                  : "px-3 py-2.5 active:bg-muted"
-              }
-            >
-              <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                {session().title || session().id}
-              </Text>
-            </View>
-          )}
-        </List>
-      </View>
-
-      <View class="flex-1">
-        <If when={errorText()}>
-          {(message) => (
-            <View class="flex-row items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2">
-              <Text class="flex-1 text-sm text-destructive">{message()}</Text>
-              <Button
-                testID="dismiss-error"
-                onPress={() => errorText.set(null)}
-                class="px-2 py-1"
-              >
-                <Text class="text-sm text-destructive">关闭</Text>
-              </Button>
-            </View>
-          )}
-        </If>
-        <If when={statusText()}>
-          {(status) => (
-            <View class="border-b border-border bg-muted px-4 py-1.5">
-              <Text class="text-xs text-muted-foreground">{status()}</Text>
-            </View>
-          )}
-        </If>
-
-        <List
-          testID="messages"
-          each={messages()}
-          keyExtractor={(message) => message.id}
-          estimatedItemSize={72}
-          style={{ flex: 1 }}
-          contentStyle={{ padding: 12, gap: 8 }}
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 80 }}
-          empty={
-            <View class="items-center justify-center p-6">
-              <Text class="text-sm text-muted-foreground">发送一条消息开始对话</Text>
-            </View>
-          }
-        >
-          {(message) => <MessageRow message={message} onToggleTool={toggleTool} />}
-        </List>
-
-        <View class="flex-row items-end gap-2 border-t border-border p-3">
-          <Input
-            testID="message-input"
-            value={draft()}
-            onChange={({ value }) => draft.set(value)}
-            onSubmit={() => {
-              void send();
-            }}
-            placeholder="输入消息，回车发送"
-            returnKeyType="send"
-            submitBehavior="submit"
-            style={{
-              flex: 1,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              borderWidth: 1,
-              borderColor: "#d0d7de",
-              borderRadius: 8,
-            }}
-          />
-          <If
-            when={running()}
-            else={
-              <Button
-                testID="send-message"
-                onPress={() => {
-                  void send();
-                }}
-                disabled={draft().trim().length === 0}
-                class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
-              >
-                <Text class="text-sm text-primary-foreground">发送</Text>
-              </Button>
-            }
-          >
+    <View class="flex-1 bg-background">
+      <If when={errorText()}>
+        {(message) => (
+          <View class="flex-row items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2">
+            <Text class="flex-1 text-sm text-destructive">{message()}</Text>
             <Button
-              testID="stop-run"
-              onPress={stop}
-              class="rounded-(--radius) bg-destructive px-4 py-2.5"
+              testID="dismiss-error"
+              onPress={() => errorText.set(null)}
+              class="px-2 py-1"
             >
-              <Text class="text-sm text-primary-foreground">停止</Text>
+              <Text class="text-sm text-destructive">关闭</Text>
             </Button>
-          </If>
-        </View>
-      </View>
-    </View>
-  );
-}
+          </View>
+        )}
+      </If>
+      <If when={statusText()}>
+        {(status) => (
+          <View class="border-b border-border bg-muted px-4 py-1.5">
+            <Text class="text-xs text-muted-foreground">{status()}</Text>
+          </View>
+        )}
+      </If>
 
-function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: string) => void }) {
-  return (
-    <If
-      when={props.message().role === "tool"}
-      else={
-        <View class={props.message().role === "user" ? "items-end" : "items-start"}>
-          <View
-            class={
-              props.message().role === "user"
-                ? "max-w-[80%] rounded-(--radius) bg-muted px-3 py-2"
-                : "w-full"
-            }
-          >
-            <TextView
-              markdown={props.message().text}
-              options={{ streaming: props.message().streaming }}
-              selectable
-              class={props.message().role === "user" ? "text-sm text-foreground" : "text-foreground"}
+      <View class="flex-1 flex-row">
+        <If when={showSidebar()}>
+          <SessionSidebar
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            projects={projects}
+            activeProjectId={activeProjectId}
+            showArchived={showArchived}
+            searchQuery={searchQuery}
+            narrow={narrow}
+            onSelectSession={selectSession}
+            onNewSession={() => {
+              void newSession();
+            }}
+            onRenameSession={renameSession}
+            onTogglePin={togglePin}
+            onToggleArchive={toggleArchive}
+            onDeleteSession={confirmDeleteSession}
+            onSearchChange={handleSearchChange}
+            onToggleArchived={toggleArchived}
+            onSelectProject={selectProject}
+            onCreateProject={createProjectAction}
+          />
+        </If>
+
+        <If when={showMain()}>
+          <View class="flex-1">
+            <TopBar
+              models={models}
+              selectedModel={selectedModel}
+              usage={usage}
+              narrow={narrow}
+              onSelectModel={selectModel}
+              onOpenSettings={() => settingsOpen.set(true)}
+            />
+            <ChatPanel
+              title={currentSessionTitle}
+              messages={messages}
+              draft={draft}
+              running={running}
+              narrow={narrow}
+              onDraftChange={(value) => draft.set(value)}
+              onSend={() => {
+                void send();
+              }}
+              onStop={stop}
+              onToggleTool={toggleTool}
             />
           </View>
-        </View>
-      }
-    >
-      <ToolRow message={props.message} onToggle={props.onToggleTool} />
-    </If>
-  );
-}
+        </If>
 
-function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => void }) {
-  return (
-    <View class="rounded-(--radius) border border-border bg-muted/40">
-      <View
-        onPress={() => props.onToggle(props.message().id)}
-        class="flex-row items-center gap-2 px-3 py-2 active:bg-muted"
-      >
-        <Text class="text-xs text-muted-foreground">{props.message().collapsed ? "▸" : "▾"}</Text>
-        <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {props.message().title ?? ""}
-        </Text>
+        <If when={showMobileSettings()}>
+          <View class="flex-1">
+            <SettingsPanel />
+          </View>
+        </If>
       </View>
-      <If when={!props.message().collapsed}>
-        <View class="border-t border-border px-3 py-2">
-          <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
-        </View>
+
+      <If when={narrow() && keyboardFrame().height === 0}>
+        <MobileTabs section={section} onChange={(next) => section.set(next)} />
+      </If>
+
+      <If when={settingsOpen()}>
+        <Dialog
+          testID="settings-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) settingsOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="设置"
+          class="m-auto w-[560px] gap-2 rounded-(--radius) bg-background p-4"
+        >
+          <View style={{ height: 420 }}>
+            <SettingsPanel onClose={() => settingsOpen.set(false)} />
+          </View>
+        </Dialog>
       </If>
     </View>
   );

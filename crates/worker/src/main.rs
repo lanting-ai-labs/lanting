@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agent::{CancelRegistry, EventPublisher, MemoryPublisher, RedisPublisher, RunExecutor};
-use auth::AuthConfig;
-use config::Config;
-use provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
-use store::{RunRow, Store, provisioning, runs};
+use lanting_agent::{
+    CancelRegistry, EventPublisher, MemoryPublisher, Quota, RedisPublisher, RunExecutor,
+};
+use lanting_auth::AuthConfig;
+use lanting_config::Config;
+use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
+use lanting_store::{RunRow, Store, provisioning, runs, usage};
+use lanting_types::{SpaceId, TenantId};
 use tracing_subscriber::EnvFilter;
-use types::TenantId;
 
 /// How long the worker idles when the queue is empty.
 const IDLE_BACKOFF: Duration = Duration::from_millis(500);
@@ -42,7 +44,9 @@ async fn main() -> ExitCode {
     let store = match Store::connect(&config.database_url).await {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("lanting worker: could not connect to the database at LANTING_DATABASE_URL: {err}");
+            eprintln!(
+                "lanting worker: could not connect to the database at LANTING_DATABASE_URL: {err}"
+            );
             return ExitCode::from(1);
         }
     };
@@ -81,8 +85,16 @@ async fn main() -> ExitCode {
     let provider = build_provider();
     let provider_name = provider.name();
     let executor = RunExecutor::new(provider, publisher, cancel);
+    // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
+    // refuses to create a run over the limit, the worker refuses to claim one.
+    let quota = Quota::from_env();
 
-    tracing::info!(tenant_id = %tenant_id, provider = provider_name, "lanting worker started");
+    tracing::info!(
+        tenant_id = %tenant_id,
+        provider = provider_name,
+        max_runs_per_day = quota.max_runs_per_day(),
+        "lanting worker started"
+    );
 
     // A dedicated task flips the flag so a run in flight is never interrupted.
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -97,6 +109,19 @@ async fn main() -> ExitCode {
     }
 
     while !shutdown.load(Ordering::SeqCst) {
+        // M0: one space per tenant, so the space of the principal is the space
+        // of every run `claim_next` can return (see `quota_allows`).
+        if !quota.is_unlimited()
+            && !quota_allows(&store, tenant_id, principal.space_id, quota).await
+        {
+            tracing::warn!(
+                limit = quota.max_runs_per_day(),
+                "daily run quota reached; not claiming a run"
+            );
+            tokio::time::sleep(IDLE_BACKOFF).await;
+            continue;
+        }
+
         match claim_next(&store, tenant_id).await {
             Ok(Some(run)) => execute(&executor, &store, &run, tenant_id).await,
             Ok(None) => tokio::time::sleep(IDLE_BACKOFF).await,
@@ -111,11 +136,51 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether `space_id` may still start a run today.
+///
+/// M0 assumption: a tenant owns a single space, so counting the runs of
+/// `principal.space_id` counts exactly the runs [`claim_next`] hands out. Once
+/// a tenant can own several spaces the quota has to be resolved per run
+/// (run → session → space) instead; see the `TODO(M2)` on [`claim_next`].
+///
+/// A storage failure is treated as "allowed" with a warning: the gateway is
+/// the primary quota gate, and a transient database error must not stall the
+/// worker loop.
+async fn quota_allows(store: &Store, tenant_id: TenantId, space_id: SpaceId, quota: Quota) -> bool {
+    let (from, to) = Quota::today();
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not open a transaction for the quota check");
+            return true;
+        }
+    };
+
+    match usage::count_runs(&mut tx, space_id, from, to).await {
+        Ok(runs) => {
+            if let Err(err) = tx.commit().await {
+                tracing::warn!(error = %err, "could not commit the quota check");
+            }
+            !quota.exceeded(runs)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "could not count the runs of today for the quota check");
+            true
+        }
+    }
+}
+
 /// Claims the oldest queued run of `tenant_id`, if any.
+///
+/// The claim is tenant wide while [`quota_allows`] counts the runs of one
+/// space; the two only agree under the M0 assumption of one space per tenant.
+/// TODO(M2): resolve the quota per run (run → session → space) — claim per
+/// space, or look up the space of the claimed run and requeue it when that
+/// space is over quota — before a tenant can own more than one space.
 async fn claim_next(
     store: &Store,
     tenant_id: TenantId,
-) -> Result<Option<RunRow>, store::StoreError> {
+) -> Result<Option<RunRow>, lanting_store::StoreError> {
     let mut tx = store.begin_tenant(tenant_id).await?;
     let run = runs::claim_next(&mut tx).await?;
     tx.commit().await?;
@@ -175,8 +240,10 @@ async fn open_redis(redis_url: &str) -> Option<redis::Client> {
 /// note that its script holds a single turn, so only the first run of such a
 /// process succeeds.
 ///
-/// TODO(M1): move the provider settings into `config::Config` and pick the
-/// provider per run from the run's model.
+/// TODO(M2): move the provider settings into `lanting_config::Config` and pick
+/// the provider per run from the run's model. Today the provider is chosen once
+/// at startup from the environment: model selection only lives in the client
+/// (`ui.model`) and `POST /sessions/{id}/runs` does not accept a `model` yet.
 fn build_provider() -> Arc<dyn ModelProvider> {
     let api_key = std::env::var(ENV_OPENAI_API_KEY)
         .ok()

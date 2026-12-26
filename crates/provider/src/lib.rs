@@ -1,32 +1,49 @@
-//! Model provider abstraction layer (M0).
+//! Model provider abstraction layer.
 //!
 //! The crate owns everything between the agent runtime and an upstream model
 //! API:
 //!
 //! * [`ModelProvider`] — the transport agnostic trait every adapter implements;
 //! * [`StreamEvent`] — a *normalized* streaming vocabulary that maps one to one
-//!   onto `types::RunEventKind`, so the runtime never has to know which vendor
+//!   onto `lanting_types::RunEventKind`, so the runtime never has to know which vendor
 //!   produced a chunk;
 //! * [`sse`] — an incremental, transport decoupled Server-Sent Events parser;
-//! * [`openai`] — an adapter for OpenAI and any OpenAI compatible gateway;
+//! * [`openai`] — an adapter for OpenAI;
+//! * [`anthropic`] — an adapter for the Anthropic Messages API;
+//! * [`gemini`] — an adapter for Gemini `streamGenerateContent`;
+//! * [`openai_compat`] — an adapter for OpenAI compatible gateways (vLLM,
+//!   Ollama, OpenRouter, DeepSeek);
+//! * [`capabilities`] — the capability matrix and the model catalogue;
+//! * [`registry`] — the provider factory and cache;
 //! * [`mock`] — a scripted, offline adapter used by runtime tests.
 //!
-//! Message content reuses `types::Part` / `types::Role`; no second message
+//! Message content reuses `lanting_types::Part` / `lanting_types::Role`; no second message
 //! model is introduced here.
 
 use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures_util::Stream;
+use lanting_types::{Part, Role};
 use serde::{Deserialize, Serialize};
-use types::{Part, Role};
 
+pub mod anthropic;
+pub mod capabilities;
+pub mod gemini;
 pub mod mock;
 pub mod openai;
+pub mod openai_compat;
+pub mod registry;
 pub mod sse;
+mod transport;
 
+pub use anthropic::AnthropicProvider;
+pub use capabilities::{ModelInfo, capabilities_for, known_models};
+pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedTurn};
 pub use openai::OpenAiProvider;
+pub use openai_compat::{CapabilitiesProfile, CompatOptions, OpenAiCompatProvider};
+pub use registry::{ProviderRegistry, build_provider};
 pub use sse::{SseFrame, SseParser};
 
 /// What a model can do, as far as the runtime is concerned.
@@ -75,7 +92,7 @@ impl Default for ModelCapabilities {
 pub struct ChatMessage {
     /// Author role.
     pub role: Role,
-    /// Ordered content parts (see `types::Part`).
+    /// Ordered content parts (see `lanting_types::Part`).
     pub parts: Vec<Part>,
 }
 
@@ -125,7 +142,7 @@ pub struct EmbedRequest {
 
 /// A normalized streaming event.
 ///
-/// Every variant maps directly onto a `types::RunEventKind` (or onto a run
+/// Every variant maps directly onto a `lanting_types::RunEventKind` (or onto a run
 /// bookkeeping step) so the runtime can translate without vendor knowledge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {

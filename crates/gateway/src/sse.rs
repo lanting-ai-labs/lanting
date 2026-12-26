@@ -21,7 +21,7 @@
 //!
 //! ```
 //!
-//! The `data:` payload is the `types::RunEvent` envelope (`run_id`, `seq`,
+//! The `data:` payload is the `lanting_types::RunEvent` envelope (`run_id`, `seq`,
 //! `kind`, `created_at`); `normalizeRunEvent` in the client accepts it and
 //! derives the dot named `type` from `kind.type`.
 
@@ -32,9 +32,9 @@ use std::time::Duration;
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use lanting_types::{RunEvent, RunEventKind, RunId, TenantId};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use types::{RunEvent, RunEventKind, RunId, TenantId};
 
 use crate::state::Backend;
 
@@ -125,7 +125,7 @@ pub fn resolve_from_seq(query: Option<i64>, last_event_id: Option<&str>) -> i64 
 /// A payload that no longer decodes into a [`RunEventKind`] (an event type
 /// written by a newer build) is forwarded verbatim under a dot named event
 /// instead of being dropped.
-pub fn frame_for_row(row: &store::EventRow) -> String {
+pub fn frame_for_row(row: &lanting_store::EventRow) -> String {
     let seq = row.seq.into_inner();
 
     match serde_json::from_value::<RunEventKind>(row.payload.clone()) {
@@ -183,7 +183,11 @@ async fn stream_run_events(
     let (wake_tx, mut wake_rx) = mpsc::channel::<()>(4);
     let mut live = match redis {
         Some(client) => {
-            tokio::spawn(forward_redis(client, agent::event_channel(run_id), wake_tx));
+            tokio::spawn(forward_redis(
+                client,
+                lanting_agent::event_channel(run_id),
+                wake_tx,
+            ));
             true
         }
         None => false,
@@ -286,16 +290,16 @@ pub fn last_event_id(headers: &axum::http::HeaderMap) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use lanting_types::{EventSeq, MessageId, RunEventKind};
     use serde_json::json;
-    use types::{EventSeq, MessageId, RunEventKind};
     use uuid::Uuid;
 
     use super::*;
 
-    fn row(seq: i64, kind: RunEventKind) -> store::EventRow {
+    fn row(seq: i64, kind: RunEventKind) -> lanting_store::EventRow {
         let payload = serde_json::to_value(&kind).unwrap();
         let tag = payload["type"].as_str().unwrap().to_owned();
-        store::EventRow {
+        lanting_store::EventRow {
             id: seq,
             tenant_id: TenantId::new(Uuid::from_u128(1)),
             run_id: RunId::new(Uuid::from_u128(2)),
@@ -363,7 +367,7 @@ mod tests {
             }),
             event_name(&RunEventKind::SubrunFinished {
                 run_id: RunId::new(Uuid::from_u128(9)),
-                status: types::RunStatus::Completed,
+                status: lanting_types::RunStatus::Completed,
             }),
             event_name(&RunEventKind::Usage {
                 input_tokens: 1,
@@ -428,7 +432,7 @@ mod tests {
             },
             RunEventKind::SubrunFinished {
                 run_id: RunId::new(Uuid::from_u128(9)),
-                status: types::RunStatus::Completed,
+                status: lanting_types::RunStatus::Completed,
             },
             RunEventKind::Usage {
                 input_tokens: 1,

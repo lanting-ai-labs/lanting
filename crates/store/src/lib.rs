@@ -17,13 +17,20 @@
 //!   transaction. The pool is private, so there is no way to query around the
 //!   policies.
 //!
+//! # Repositories
+//!
+//! `tenants`, `spaces`, `projects`, `sessions`, `messages`, `runs`,
+//! `run_steps`, `events`, `usage` and `credentials` mirror the tables of the
+//! same name. [`crypto`] seals the BYOK provider keys before `credentials`
+//! writes them.
+//!
 //! # Example
 //!
 //! ```no_run
-//! use store::{Store, messages, sessions};
-//! use types::{Part, Role, SpaceId, TenantId};
+//! use lanting_store::{Store, messages, sessions};
+//! use lanting_types::{Part, Role, SpaceId, TenantId};
 //!
-//! # async fn demo(store: &Store, tenant: TenantId, space: SpaceId) -> Result<(), store::StoreError> {
+//! # async fn demo(store: &Store, tenant: TenantId, space: SpaceId) -> Result<(), lanting_store::StoreError> {
 //! let mut tx = store.begin_tenant(tenant).await?;
 //! let session = sessions::create(
 //!     &mut tx,
@@ -48,15 +55,18 @@
 use std::path::Path;
 use std::time::Duration;
 
+use lanting_types::TenantId;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use types::TenantId;
 
+pub mod credentials;
+pub mod crypto;
 pub mod error;
 pub mod events;
 pub mod messages;
 pub mod models;
+pub mod projects;
 pub mod provisioning;
 pub mod run_steps;
 pub mod runs;
@@ -64,10 +74,12 @@ pub mod sessions;
 pub mod spaces;
 pub mod tenants;
 mod tx;
+pub mod usage;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    EventRow, MessageRow, RunRow, SessionRow, SpaceRow, StepRow, StepStatus, TenantRow,
+    CredentialRow, EventRow, MessageRow, ProjectRow, RunRow, SessionRow, SpaceRow, StepRow,
+    StepStatus, TenantRow, UsageRecordRow,
 };
 pub use tx::TenantTx;
 

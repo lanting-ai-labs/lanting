@@ -23,8 +23,8 @@
 //!   handle this crate exposes, and keeping every statement of the
 //!   provisioning in one transaction makes it atomic.
 
-use authz::Role;
-use types::{SpaceId, TenantId, UserId};
+use lanting_authz::Role;
+use lanting_types::{SpaceId, TenantId, UserId};
 use uuid::Uuid;
 
 use crate::Store;

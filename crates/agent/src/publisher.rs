@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use types::{RunEvent, RunId};
+use lanting_types::{RunEvent, RunId};
 
 use crate::cancel::event_channel;
 
@@ -109,7 +109,7 @@ impl EventPublisher for MemoryPublisher {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use types::{EventSeq, RunEventKind};
+    use lanting_types::{EventSeq, RunEventKind};
     use uuid::Uuid;
 
     use super::*;

@@ -57,20 +57,54 @@ flowchart LR
 
 ## 2. crate 职责（对应 `crates/` 当前实际内容）
 
-| crate | 类型 | 职责 | 当前状态（M0） |
+包名统一带 `lanting-` 前缀，目录名仍是 `crates/<name>`（如 `crates/types` → 包 `lanting-types`）。
+
+| crate | 类型 | 职责 | 当前状态（M1） |
 |---|---|---|---|
-| `types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
-| `config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测 |
-| `store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/0001_init.sql`，11 张表 + 索引 + RLS 策略）、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `sessions` / `messages` / `runs` / `run_steps` / `events`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储；静态 SQL 测试无库可跑，集成测试无库自跳过 |
-| `auth` | lib | 认证：**M0 是 dev bearer token**（`LANTING_DEV_TOKEN`，默认 `dev-token`；租户 / 空间 / 用户可由环境变量给出，缺省由 token 确定性派生）；OIDC / JWT 校验、JWKS 拉取与缓存是 M1 的 TODO（`AuthState::authenticate` 是唯一接缝） | M0 已实现（dev token）；OIDC 待 M1 |
-| `authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测 |
-| `provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、OpenAI 兼容适配器 `OpenAiProvider`（解码与传输分离，用 `.sse` fixture 离线测试）、离线 `MockProvider` | 已实现：SSE 解析 + OpenAI 适配 + mock |
-| `agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器；工具执行循环 / 审批尚未实现 |
-| `gateway` | lib | NSH 网关：6 条路由（`/healthz`、`/sessions` GET/POST、`/sessions/{id}/runs`、`/runs/{id}/cancel`、`/runs/{id}/events`）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS | 已实现：6 条路由 + SSE |
-| `server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束 | 已实现 |
-| `worker` | bin | 后台 worker 进程入口：claim run、执行、写 `run_events`；Ctrl-C 等当前 run 收尾再退出 | 已实现 |
+| `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
+| `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
+| `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，两张表同样 `ENABLE` + `FORCE ROW LEVEL SECURITY`）、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
+| `lanting-auth` | lib | 认证：**仍是 dev bearer token**（`LANTING_DEV_TOKEN`，默认 `dev-token`；租户 / 空间 / 用户可由环境变量给出，缺省由 token 确定性派生；角色由 `LANTING_DEV_ROLE` 给出，默认 `owner`）；OIDC / JWT 校验、JWKS 拉取与缓存仍待办（`AuthState::authenticate` 是唯一接缝） | dev token 已实现；OIDC 待办 |
+| `lanting-authz` | lib | 授权：`Role`（owner / admin / member / viewer）× `Action` 的判定矩阵 `can`；M1 把 `Action` 扩到 10 个（project / session / run 之外新增 `ReadUsage`、`ReadCredential`、`WriteCredential`）；租户与空间隔离不在这里，由 RLS 负责 | 已实现，带单测 |
+| `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
+| `lanting-agent` | lib | run 执行器 `RunExecutor`：状态迁移、事件批量落库（100 ms 或 1 KB）、`run_events` 先落库再发布、每步检查取消、增量折叠为一条 assistant message、收尾时把 token 用量写进 `usage_records`（没有 `usage` 事件则记 0）；配额 `Quota`（`LANTING_QUOTA_MAX_RUNS_PER_DAY`，`0` 为不限，见 ADR 0008）；`RunStorage` 抽象 + `PgRunStorage` | 已实现：run 执行器 + 配额 + 用量落库；工具执行循环 / 审批尚未实现 |
+| `lanting-gateway` | lib | NSH 网关：18 条路由（见 §5）、auth 提取器 + authz 检查、SSE 重放 + tail（Redis 唤醒，缺 Redis 时轮询）、CORS、`POST /sessions/{id}/runs` 的每日配额检查（`429 quota_exceeded`）、`POST /credentials` 的 BYOK 封存（未配主密钥时 `503 byok_disabled`） | 已实现：18 条路由 + SSE + 配额 + BYOK |
+| `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
+| `lanting-worker` | bin | 后台 worker 进程入口：claim run、执行、写 `run_events`；领取前再查一次每日配额（网关之外的第二道防线）；Ctrl-C 等当前 run 收尾再退出 | 已实现 |
 
 上表只列**已存在**的 crate。后续里程碑新增的 crate 落地时再补进来。
+
+### 2.1 数据表（`crates/store/migrations/`）
+
+| 迁移 | 新增内容 |
+|---|---|
+| `0001_init.sql` | `tenants` / `users` / `spaces` / `memberships` / `api_keys` / `projects` / `sessions` / `runs` / `messages` / `run_steps` / `run_events` 共 11 张表 + 索引 + RLS 策略 |
+| `0002_projects_usage_credentials.sql` | `usage_records`（每完成一个 run 一行，`/usage` 求和与配额计数都读它）、`provider_credentials`（只存密文 + nonce，见 ADR 0007），两张表都带 `tenant_id` 与 RLS 策略 |
+
+迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
+`crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
+
+### 2.2 环境变量（逐项对应读取它的 crate）
+
+| 变量 | 读取方 | 说明 |
+|---|---|---|
+| `LANTING_DATABASE_URL` | `lanting-config` | 缺省 `postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting` |
+| `LANTING_REDIS_URL` | `lanting-config` | 缺省 `redis://localhost:6379` |
+| `LANTING_BIND_ADDR` | `lanting-config` | 缺省 `127.0.0.1:8080` |
+| `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` | `lanting-config` | 未配置时走本地 dev 模式 |
+| `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
+| `LANTING_LOG_LEVEL` | `lanting-config` | 缺省 `info` |
+| `LANTING_DEV_TOKEN` | `lanting-auth` | 缺省 `dev-token` |
+| `LANTING_DEV_TENANT_ID` / `LANTING_DEV_SPACE_ID` / `LANTING_DEV_USER_ID` | `lanting-auth` | 缺省由 token 确定性派生 |
+| `LANTING_DEV_ROLE` | `lanting-auth` | 缺省 `owner` |
+| `LANTING_MASTER_KEY` | `lanting-store::crypto` | 32 字节（64 位 hex 或 base64）；缺失 / 非法时 **BYOK 禁用**，`POST /credentials` 返回 `503 byok_disabled` |
+| `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `lanting-agent::quota`（网关与 worker 都读） | 每 space 每 UTC 日的 run 上限；未设 / `0` 为不限 |
+| `LANTING_DEFAULT_MODEL` | `lanting-server` | 新 run 的模型；缺省 `mock-model` |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker` | 未配 key 时 worker 用离线 `MockProvider` |
+| `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
+
+除测试变量外，所有变量都是**可选**的：缺省即本地开发默认值，且仓库里没有任何
+密钥字面量（主密钥只从环境变量读，见 ADR 0007）。
 
 ## 3. 目录结构
 
@@ -127,18 +161,24 @@ sequenceDiagram
 
     C->>G: POST /sessions/{id}/runs（Authorization: Bearer <dev token>）
     G->>G: auth 校验 dev bearer token → Principal(tenant, space, user, role)<br/>authz::can(role, Action::CreateRun)
-    G->>P: BEGIN; set_config('app.tenant_id', …, true)
-    G->>P: INSERT runs（status = 'queued'）
-    G->>P: INSERT messages（role = 'user'，run_id = 本次 run）
-    G->>P: COMMIT
-    G-->>C: 201 Run（id / session_id / status / created_at 完整对象）
+    G->>P: 配额检查：COUNT(DISTINCT run_id) FROM usage_records<br/>（本 space、今日 UTC 窗口，租户上下文内）
+    alt 已达 LANTING_QUOTA_MAX_RUNS_PER_DAY（0 为不限）
+        G-->>C: 429 quota_exceeded（不建 run）
+    else 未超限
+        G->>P: BEGIN; set_config('app.tenant_id', …, true)
+        G->>P: INSERT runs（status = 'queued'）
+        G->>P: INSERT messages（role = 'user'，run_id = 本次 run）
+        G->>P: COMMIT
+        G-->>C: 201 Run（id / session_id / status / created_at 完整对象）
+    end
 
     C->>G: GET /runs/{run_id}/events?from_seq=0
     G-->>C: SSE 流：先重放 run_events 历史，再 tail（心跳 + 事件，id = seq）
 
+    W->>P: 领取前再查一次配额（网关之外的第二道防线，超限则不 claim）
     W->>P: claim：FOR UPDATE SKIP LOCKED 选中 queued 并置 streaming
     W->>P: 写 run.started
-    W->>M: stream_chat（规范 parts）
+    W->>M: stream_chat（规范 parts，按模型能力降级）
     loop 每个增量
         M-->>W: delta chunk
         W->>P: 批量写 run_events（seq 单调递增，100 ms 或 1 KB 一批）
@@ -148,8 +188,9 @@ sequenceDiagram
         G-->>C: SSE event（id: seq）
         C->>C: 帧节流合并后 set，渲染增量
     end
-    Note over W,P: M0 不执行工具：tool call 只落一条 tool.call 事件；<br/>工具循环 / 审批 / 远程电脑在后续里程碑
+    Note over W,P: 仍不执行工具：tool call 只落一条 tool.call 事件；<br/>工具循环 / 审批 / 远程电脑在后续里程碑
     W->>P: 折叠增量写入 assistant message，run 置 completed，写 run.completed
+    W->>P: 写 usage_records（provider / model / input_tokens / output_tokens）
     W->>R: PUBLISH run:{run_id}
     G-->>C: SSE run.completed，关闭流
 
@@ -169,24 +210,62 @@ sequenceDiagram
    一致（ADR 0003）。
 4. **`seq` 即游标**：SSE 的 `id:` 就是 `seq`，`from_seq` 重放支撑三端同步与
    断线恢复。
-5. **鉴权在 M0 是 dev bearer token**：`crates/auth` 用常量时间比较
+5. **配额在建 run 之前查、在领取之前再查一次**：网关回 `429 quota_exceeded`，
+   worker 超限就不 claim。口径是 `usage_records` 当日 `COUNT(DISTINCT run_id)`，
+   两处共用 `Quota::day_window` 对「今天」的定义，所以并发下允许短时间轻微超出
+   （ADR 0008）。
+6. **用量只在 run 收尾时落一条 `usage_records`**：`GET /usage` 的求和与配额计数
+   读的是同一张表，没有第二份计数。
+7. **鉴权仍是 dev bearer token**：`crates/auth` 用常量时间比较
    `LANTING_DEV_TOKEN`（默认 `dev-token`），租户 / 空间 / 用户缺省由 token 确定性
-   派生；OIDC / JWKS 校验是 M1 的 TODO，接缝在 `AuthState::authenticate`。
+   派生，角色由 `LANTING_DEV_ROLE` 给出；OIDC / JWKS 校验仍待办，接缝在
+   `AuthState::authenticate`。
 
-## 5. 本地开发
+## 5. 网关路由（`crates/gateway`）
+
+| 方法 | 路径 | 请求体 / 查询 | 响应 | authz |
+|---|---|---|---|---|
+| `GET` | `/healthz` | — | `{"status":"ok"}` | 无（唯一免鉴权的路由） |
+| `GET` | `/projects` | — | `Project[]` | `ReadProject` |
+| `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
+| `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
+| `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
+| `GET` | `/sessions` | `?project_id=&archived=` | `Session[]` | `ReadSession` |
+| `POST` | `/sessions` | `{title?, project_id?}` | `Session`（201） | `CreateSession` |
+| `GET` | `/sessions/search` | `?q=&project_id=&archived=` | `Session[]` | `ReadSession` |
+| `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
+| `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
+| `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
+| `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |
+| `GET` | `/models` | — | `ModelInfo[]`（含能力矩阵） | `ReadSession` |
+| `GET` | `/usage` | `?from=&to=`（RFC 3339，缺省今日） | `{input_tokens, output_tokens, runs}` | `ReadUsage` |
+| `GET` | `/credentials` | — | `Credential[]`（脱敏，永不含密钥） | `ReadCredential` |
+| `POST` | `/credentials` | `{provider, label?, api_key}` | `Credential`（201）／`503 byok_disabled` | `WriteCredential` |
+| `DELETE` | `/credentials/{id}` | — | 204（吊销，行保留） | `WriteCredential` |
+
+失败统一回 `{"code": "...", "message": "..."}`：`429 quota_exceeded` 表示本 space
+今日配额用尽，`503 byok_disabled` 表示部署没有配 `LANTING_MASTER_KEY`（BYOK 被禁用
+而不是降级存明文，见 ADR 0007）。
+
+## 6. 本地开发
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d   # postgres + redis + minio
-cargo run -p server                                 # 需要另一个终端再起 worker
-cargo run -p worker
+cargo run -p lanting-server                         # 需要另一个终端再起 worker
+cargo run -p lanting-worker
 ```
 
 `deploy/docker-compose.yml` 里的口令是明显的占位值，仅用于本地开发；Zitadel
-（OIDC）在 M0 可先不启用，登录走本地 dev 模式。
+（OIDC）在 M0 可先不启用，登录走本地 dev 模式。BYOK 要可用需先导出一个 32 字节的
+`LANTING_MASTER_KEY`（生成方式见 `README.md`），不导出时 `/credentials` 返回 503。
 
-容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行三个脚本：
-`00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→ `0001_init.sql`
-（建表 + RLS 策略）→ `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL
-TABLES` 必须在建表之后才不是空操作）。服务端与 worker 默认连 `lanting_app`
-（`LANTING_DATABASE_URL` 的默认值），**不要改成超级用户 `lanting`**：超级用户会绕过
-RLS，租户隔离会静默失效。完整步骤见 `README.md` 的「快速开始」。
+容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
+`00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
+`crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
+`0001_init.sql`、`0002_projects_usage_credentials.sql`，建表 + RLS 策略）→
+`99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后
+才不是空操作）。迁移目录是整目录挂载，新增迁移不需要改 compose。服务端与 worker
+默认连 `lanting_app`（`LANTING_DATABASE_URL` 的默认值），**不要改成超级用户
+`lanting`**：超级用户会绕过 RLS，租户隔离会静默失效。完整步骤见 `README.md`
+的「快速开始」。

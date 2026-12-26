@@ -1,0 +1,544 @@
+//! Capability matrix: what each known model can do.
+//!
+//! [`capabilities_for`] is the single lookup the adapters and the gateway use.
+//! Values follow the vendors' published documentation where it is stable;
+//! numbers carrying the marker `估算，需按厂商文档复核` are best-effort estimates
+//! and must be re-checked against the vendor documentation before they are
+//! relied on for context budgeting or billing.
+//!
+//! Unknown models and unknown providers always fall back to
+//! [`ModelCapabilities::conservative`], so the runtime never sends a feature the
+//! upstream may reject.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ModelCapabilities;
+
+/// One model advertised by [`known_models`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Model identifier as it must be sent upstream.
+    pub id: String,
+    /// Provider name understood by [`crate::registry::build_provider`].
+    pub provider: String,
+    /// Human readable label for model pickers.
+    pub display_name: String,
+    /// Capabilities reported for this model.
+    pub capabilities: ModelCapabilities,
+}
+
+/// Returns the capabilities of `model` as served by `provider`.
+///
+/// `provider` is one of `openai`, `anthropic` (`claude`), `gemini` (`google`)
+/// or `openai-compat` (any OpenAI compatible gateway, including OpenRouter,
+/// vLLM and Ollama); anything else yields the conservative default.
+pub fn capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = normalize_model_id(model);
+
+    match provider.as_str() {
+        "openai" => openai_family(&model).unwrap_or_else(ModelCapabilities::conservative),
+        "anthropic" | "claude" => {
+            anthropic_family(&model).unwrap_or_else(ModelCapabilities::conservative)
+        }
+        "gemini" | "google" => {
+            gemini_family(&model).unwrap_or_else(ModelCapabilities::conservative)
+        }
+        "openai-compat" | "openai_compat" | "openai-compatible" | "compat" => {
+            open_weight_family(&model)
+                .or_else(|| known_family(&model))
+                .unwrap_or_else(ModelCapabilities::conservative)
+        }
+        _ => ModelCapabilities::conservative(),
+    }
+}
+
+/// Lists the models the gateway may advertise through `GET /models`.
+///
+/// Every entry's [`ModelInfo::capabilities`] is exactly what
+/// [`capabilities_for`] returns for its `(provider, id)` pair.
+pub fn known_models() -> Vec<ModelInfo> {
+    const ENTRIES: &[(&str, &str, &str)] = &[
+        ("openai", "gpt-4o", "GPT-4o"),
+        ("openai", "gpt-4o-mini", "GPT-4o mini"),
+        ("openai", "gpt-4.1", "GPT-4.1"),
+        ("openai", "gpt-4.1-mini", "GPT-4.1 mini"),
+        ("openai", "o3", "o3"),
+        ("openai", "o4-mini", "o4-mini"),
+        ("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5"),
+        ("anthropic", "claude-opus-4-1", "Claude Opus 4.1"),
+        ("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5"),
+        ("anthropic", "claude-3-5-haiku-latest", "Claude 3.5 Haiku"),
+        ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
+        ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
+        ("openai-compat", "llama3.1:8b", "Llama 3.1 8B (local)"),
+        ("openai-compat", "qwen2.5:7b", "Qwen 2.5 7B (local)"),
+        ("openai-compat", "deepseek-chat", "DeepSeek Chat"),
+        ("openai-compat", "deepseek-reasoner", "DeepSeek Reasoner"),
+    ];
+
+    ENTRIES
+        .iter()
+        .map(|(provider, id, display_name)| ModelInfo {
+            id: (*id).to_owned(),
+            provider: (*provider).to_owned(),
+            display_name: (*display_name).to_owned(),
+            capabilities: capabilities_for(provider, id),
+        })
+        .collect()
+}
+
+/// Normalises a model id for family matching.
+///
+/// Lower cases, strips a vendor prefix (`anthropic/claude-sonnet-4-5` as used
+/// by OpenRouter) and a tag suffix (`llama3.1:8b` as used by Ollama).
+fn normalize_model_id(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    let without_vendor = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let without_tag = without_vendor.split(':').next().unwrap_or(without_vendor);
+    without_tag.to_owned()
+}
+
+/// Matches a model id against every family table, for gateways that proxy
+/// several vendors behind one OpenAI compatible endpoint.
+fn known_family(name: &str) -> Option<ModelCapabilities> {
+    openai_family(name)
+        .or_else(|| anthropic_family(name))
+        .or_else(|| gemini_family(name))
+}
+
+fn openai_family(name: &str) -> Option<ModelCapabilities> {
+    if name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4") {
+        // The mini checkpoints (`o1-mini`, `o3-mini`) are text-only; the full
+        // `o1` / `o3` / `o4` checkpoints accept images.
+        let vision = !(name.starts_with("o1-mini") || name.starts_with("o3-mini"));
+        return Some(ModelCapabilities {
+            tools: true,
+            vision,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 200_000,
+            max_output_tokens: 100_000,
+        });
+    }
+    if name.contains("gpt-5") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 400_000,
+            max_output_tokens: 128_000,
+        });
+    }
+    if name.contains("gpt-4.1") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            // 1,047,576 documented; rounded down on purpose.
+            max_context_tokens: 1_000_000,
+            max_output_tokens: 32_768,
+        });
+    }
+    if name.contains("gpt-4o") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 16_384,
+        });
+    }
+    if name.contains("gpt-4-turbo") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 4_096,
+        });
+    }
+    if name.contains("gpt-3.5") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: false,
+            reasoning: false,
+            prompt_cache: false,
+            max_context_tokens: 16_385,
+            max_output_tokens: 4_096,
+        });
+    }
+    None
+}
+
+fn anthropic_family(name: &str) -> Option<ModelCapabilities> {
+    if !name.contains("claude") {
+        return None;
+    }
+
+    // 200k context is the documented limit of every Claude 3 and Claude 4
+    // model; all of them accept images and expose prompt caching hints.
+    let claude = |reasoning: bool, max_output_tokens: u32| ModelCapabilities {
+        tools: true,
+        vision: true,
+        reasoning,
+        prompt_cache: true,
+        max_context_tokens: 200_000,
+        max_output_tokens,
+    };
+
+    if name.contains("opus-4") {
+        // 估算，需按厂商文档复核：Opus 4.1 的输出上限为 32k，Opus 4.5 提到 64k。
+        return Some(claude(true, 32_000));
+    }
+    if name.contains("sonnet-4") {
+        return Some(claude(true, 64_000));
+    }
+    if name.contains("haiku-4") {
+        // 估算，需按厂商文档复核：Haiku 4.5 的输出上限为 64k。
+        return Some(claude(true, 32_000));
+    }
+    if name.contains("3-7-sonnet") {
+        return Some(claude(true, 64_000));
+    }
+    if name.contains("3-5-sonnet") || name.contains("3-5-haiku") {
+        return Some(claude(false, 8_192));
+    }
+    if name.contains("3-opus") || name.contains("3-haiku") {
+        return Some(claude(false, 4_096));
+    }
+    // Any other Claude id: keep the family defaults but do not claim reasoning.
+    Some(claude(false, 4_096))
+}
+
+fn gemini_family(name: &str) -> Option<ModelCapabilities> {
+    if !name.contains("gemini") {
+        return None;
+    }
+
+    if name.contains("2.5-pro") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 1_048_576,
+            max_output_tokens: 65_536,
+        });
+    }
+    if name.contains("2.5-flash") {
+        // 估算，需按厂商文档复核：2.5 Flash 的思考预算默认关闭，但模型可以输出
+        // thought parts，因此这里把 reasoning 记为 true。
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 1_048_576,
+            max_output_tokens: 65_536,
+        });
+    }
+    if name.contains("2.0-flash") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 1_048_576,
+            max_output_tokens: 8_192,
+        });
+    }
+    if name.contains("1.5-pro") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 2_097_152,
+            max_output_tokens: 8_192,
+        });
+    }
+    if name.contains("1.5-flash") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: false,
+            prompt_cache: true,
+            max_context_tokens: 1_048_576,
+            max_output_tokens: 8_192,
+        });
+    }
+    None
+}
+
+/// Open-weight families served by OpenAI compatible gateways (vLLM, Ollama,
+/// OpenRouter, DeepSeek). The limits depend on the deployment, so the numbers
+/// below are the documented *upstream* limits of the reference checkpoints and
+/// are deliberately conservative.
+fn open_weight_family(name: &str) -> Option<ModelCapabilities> {
+    if name.starts_with("llama") {
+        // Llama 3.1 and later reach 128k; the original Llama 3 stops at 8k.
+        let long_context = name.contains("3.1")
+            || name.contains("3.2")
+            || name.contains("3.3")
+            || name.starts_with("llama4");
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: name.contains("vision"),
+            reasoning: false,
+            prompt_cache: false,
+            max_context_tokens: if long_context { 128_000 } else { 8_192 },
+            // 估算，需按厂商文档复核：推理引擎的默认输出上限各不相同。
+            max_output_tokens: 4_096,
+        });
+    }
+    if name.starts_with("qwen") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: name.contains("vl") || name.contains("vision"),
+            reasoning: name.starts_with("qwen3"),
+            prompt_cache: false,
+            // 估算，需按厂商文档复核：Qwen2.5 原生 32k，Qwen3 可扩展到 128k。
+            max_context_tokens: 32_768,
+            // 估算，需按厂商文档复核。
+            max_output_tokens: 8_192,
+        });
+    }
+    if name.starts_with("deepseek") {
+        if name.contains("reasoner") || name.starts_with("deepseek-r1") {
+            return Some(ModelCapabilities {
+                // 保守：R1 系列对工具调用的支持随版本变化，先按不支持处理。
+                tools: false,
+                vision: false,
+                reasoning: true,
+                prompt_cache: true,
+                // 估算，需按厂商文档复核。
+                max_context_tokens: 128_000,
+                // 估算，需按厂商文档复核。
+                max_output_tokens: 64_000,
+            });
+        }
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: false,
+            reasoning: false,
+            prompt_cache: true,
+            // 估算，需按厂商文档复核。
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+        });
+    }
+    if name.starts_with("mistral") || name.starts_with("mixtral") || name.starts_with("codestral") {
+        return Some(ModelCapabilities {
+            tools: true,
+            vision: false,
+            reasoning: false,
+            prompt_cache: false,
+            // 估算，需按厂商文档复核。
+            max_context_tokens: 32_768,
+            max_output_tokens: 8_192,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_families_are_recognised() {
+        let gpt4o = capabilities_for("openai", "gpt-4o");
+        assert!(gpt4o.tools && gpt4o.vision && !gpt4o.reasoning && gpt4o.prompt_cache);
+        assert_eq!(gpt4o.max_context_tokens, 128_000);
+        assert_eq!(gpt4o.max_output_tokens, 16_384);
+
+        let gpt41 = capabilities_for("openai", "gpt-4.1-mini");
+        assert!(gpt41.tools && gpt41.vision && !gpt41.reasoning);
+        assert_eq!(gpt41.max_context_tokens, 1_000_000);
+        assert_eq!(gpt41.max_output_tokens, 32_768);
+
+        let o3 = capabilities_for("openai", "o3");
+        assert!(o3.reasoning && o3.tools && o3.vision);
+        assert_eq!(o3.max_context_tokens, 200_000);
+        assert_eq!(o3.max_output_tokens, 100_000);
+    }
+
+    #[test]
+    fn o3_mini_is_text_only() {
+        let caps = capabilities_for("openai", "o3-mini");
+        assert!(caps.reasoning && caps.tools);
+        assert!(!caps.vision);
+        assert_eq!(caps.max_context_tokens, 200_000);
+    }
+
+    #[test]
+    fn anthropic_families_are_recognised() {
+        let sonnet = capabilities_for("anthropic", "claude-sonnet-4-5");
+        assert!(sonnet.tools && sonnet.vision && sonnet.reasoning && sonnet.prompt_cache);
+        assert_eq!(sonnet.max_context_tokens, 200_000);
+        assert_eq!(sonnet.max_output_tokens, 64_000);
+
+        let opus = capabilities_for("anthropic", "claude-opus-4-1");
+        assert!(opus.reasoning && opus.tools);
+        assert_eq!(opus.max_context_tokens, 200_000);
+        assert_eq!(opus.max_output_tokens, 32_000);
+
+        let haiku = capabilities_for("anthropic", "claude-3-5-haiku-latest");
+        assert!(haiku.tools && !haiku.reasoning);
+        assert_eq!(haiku.max_output_tokens, 8_192);
+
+        let opus3 = capabilities_for("anthropic", "claude-3-opus-20240229");
+        assert!(!opus3.reasoning);
+        assert_eq!(opus3.max_output_tokens, 4_096);
+    }
+
+    #[test]
+    fn gemini_families_are_recognised() {
+        let pro = capabilities_for("gemini", "gemini-2.5-pro");
+        assert!(pro.tools && pro.vision && pro.reasoning && pro.prompt_cache);
+        assert_eq!(pro.max_context_tokens, 1_048_576);
+        assert_eq!(pro.max_output_tokens, 65_536);
+
+        let flash = capabilities_for("gemini", "gemini-2.5-flash");
+        assert!(flash.reasoning);
+        assert_eq!(flash.max_context_tokens, 1_048_576);
+
+        let flash2 = capabilities_for("gemini", "gemini-2.0-flash");
+        assert!(!flash2.reasoning);
+        assert_eq!(flash2.max_output_tokens, 8_192);
+
+        let old = capabilities_for("gemini", "gemini-1.5-pro");
+        assert_eq!(old.max_context_tokens, 2_097_152);
+    }
+
+    #[test]
+    fn open_weight_families_are_recognised() {
+        let llama = capabilities_for("openai-compat", "llama3.1:8b");
+        assert!(llama.tools && !llama.vision && !llama.reasoning && !llama.prompt_cache);
+        assert_eq!(llama.max_context_tokens, 128_000);
+
+        let llama3 = capabilities_for("openai-compat", "llama3:8b");
+        assert_eq!(llama3.max_context_tokens, 8_192);
+
+        let vision = capabilities_for("openai-compat", "llama3.2-vision:11b");
+        assert!(vision.vision);
+
+        let qwen = capabilities_for("openai-compat", "Qwen/Qwen2.5-7B-Instruct");
+        assert!(qwen.tools && !qwen.vision && !qwen.reasoning);
+        assert_eq!(qwen.max_context_tokens, 32_768);
+
+        let qwen3 = capabilities_for("openai-compat", "qwen3:8b");
+        assert!(qwen3.reasoning);
+
+        let qwen_vl = capabilities_for("openai-compat", "qwen2.5-vl:7b");
+        assert!(qwen_vl.vision);
+    }
+
+    #[test]
+    fn deepseek_models_are_recognised() {
+        let chat = capabilities_for("openai-compat", "deepseek-chat");
+        assert!(chat.tools && !chat.reasoning && chat.prompt_cache);
+        assert_eq!(chat.max_context_tokens, 128_000);
+
+        let reasoner = capabilities_for("openai-compat", "deepseek-reasoner");
+        assert!(reasoner.reasoning && !reasoner.tools);
+        assert_eq!(reasoner.max_output_tokens, 64_000);
+    }
+
+    #[test]
+    fn unknown_models_and_providers_fall_back_to_conservative() {
+        assert_eq!(
+            capabilities_for("openai", "some-unknown-model"),
+            ModelCapabilities::conservative()
+        );
+        assert_eq!(
+            capabilities_for("anthropic", "gpt-4o"),
+            ModelCapabilities::conservative(),
+            "a model id only matches inside its own provider table"
+        );
+        assert_eq!(
+            capabilities_for("mystery-vendor", "gpt-4o"),
+            ModelCapabilities::conservative()
+        );
+        assert_eq!(
+            capabilities_for("openai-compat", "totally-local-model"),
+            ModelCapabilities::conservative()
+        );
+    }
+
+    #[test]
+    fn vendor_prefixes_and_tags_are_stripped() {
+        assert_eq!(
+            capabilities_for("openai-compat", "anthropic/claude-sonnet-4-5"),
+            capabilities_for("anthropic", "claude-sonnet-4-5")
+        );
+        assert_eq!(
+            capabilities_for("openai-compat", "openai/gpt-4o"),
+            capabilities_for("openai", "gpt-4o")
+        );
+        assert_eq!(
+            capabilities_for("openai-compat", "google/gemini-2.5-pro"),
+            capabilities_for("gemini", "gemini-2.5-pro")
+        );
+        assert_eq!(
+            capabilities_for("openai-compat", "LLAMA3.1:latest"),
+            capabilities_for("openai-compat", "llama3.1:8b")
+        );
+    }
+
+    #[test]
+    fn known_models_match_the_matrix_and_have_no_duplicates() {
+        let models = known_models();
+        assert!(models.len() >= 10);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for info in &models {
+            assert!(
+                seen.insert((info.provider.clone(), info.id.clone())),
+                "duplicate model entry {} / {}",
+                info.provider,
+                info.id
+            );
+            assert!(!info.display_name.is_empty());
+            assert_eq!(
+                info.capabilities,
+                capabilities_for(&info.provider, &info.id),
+                "{} / {} disagrees with capabilities_for",
+                info.provider,
+                info.id
+            );
+            assert_ne!(
+                info.capabilities,
+                ModelCapabilities::conservative(),
+                "{} / {} has no known capabilities",
+                info.provider,
+                info.id
+            );
+        }
+
+        for provider in ["openai", "anthropic", "gemini", "openai-compat"] {
+            assert!(
+                models.iter().any(|info| info.provider == provider),
+                "no model listed for {provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_info_roundtrips_through_serde() {
+        let info = known_models().remove(0);
+        let encoded = serde_json::to_string(&info).unwrap();
+        let decoded: ModelInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, info);
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(value["id"].is_string());
+        assert!(value["provider"].is_string());
+        assert!(value["capabilities"]["max_context_tokens"].is_number());
+    }
+}

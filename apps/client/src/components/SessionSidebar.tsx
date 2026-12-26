@@ -1,0 +1,329 @@
+import { List, signal, Text, View } from "nsh";
+import type { Accessor } from "nsh";
+import { Button, Dialog, Input, Select } from "nsh/base";
+import type { SelectItem } from "nsh/base";
+
+import type { Project, Session } from "../api";
+
+const ALL_PROJECTS = "__all__";
+
+const fieldStyle = {
+  paddingHorizontal: 10,
+  paddingVertical: 8,
+  borderWidth: 1,
+  borderColor: "#d0d7de",
+  borderRadius: 8,
+};
+
+export interface SessionSidebarProps {
+  sessions: Accessor<Session[]>;
+  activeSessionId: Accessor<string | null>;
+  projects: Accessor<Project[]>;
+  activeProjectId: Accessor<string | null>;
+  showArchived: Accessor<boolean>;
+  searchQuery: Accessor<string>;
+  narrow: Accessor<boolean>;
+  onSelectSession: (id: string) => void;
+  onNewSession: () => void;
+  onRenameSession: (id: string, title: string) => Promise<void>;
+  onTogglePin: (session: Session) => Promise<void>;
+  onToggleArchive: (session: Session) => Promise<void>;
+  onDeleteSession: (session: Session) => Promise<void>;
+  onSearchChange: (query: string) => void;
+  onToggleArchived: () => void;
+  onSelectProject: (projectId: string | null) => void;
+  onCreateProject: (name: string, instructions: string) => Promise<boolean>;
+}
+
+export function SessionSidebar(props: SessionSidebarProps) {
+  const renamingId = signal<string | null>(null);
+  const renameDraft = signal("");
+
+  const projectDialogOpen = signal(false);
+  const projectName = signal("");
+  const projectInstructions = signal("");
+
+  const projectItems = (): SelectItem[] => [
+    { value: ALL_PROJECTS, title: "全部项目" },
+    ...props.projects().map((project) => ({ value: project.id, title: project.name })),
+  ];
+
+  const activeProjectName = (): string => {
+    const id = props.activeProjectId();
+    if (!id) return "全部项目";
+    const found = props.projects().find((project) => project.id === id);
+    return found ? found.name : id;
+  };
+
+  const startRename = (session: Session): void => {
+    renamingId.set(session.id);
+    renameDraft.set(session.title ?? "");
+  };
+
+  const cancelRename = (): void => {
+    renamingId.set(null);
+    renameDraft.set("");
+  };
+
+  const commitRename = async (): Promise<void> => {
+    const id = renamingId();
+    if (!id) return;
+    const title = renameDraft().trim();
+    renamingId.set(null);
+    renameDraft.set("");
+    if (!title) return;
+    await props.onRenameSession(id, title);
+  };
+
+  const submitProject = async (): Promise<void> => {
+    const name = projectName().trim();
+    if (!name) return;
+    const ok = await props.onCreateProject(name, projectInstructions().trim());
+    if (!ok) return;
+    projectName.set("");
+    projectInstructions.set("");
+    projectDialogOpen.set(false);
+  };
+
+  return (
+    <View class={props.narrow() ? "flex-1 bg-muted/30" : "w-64 border-r border-border bg-muted/30"}>
+      <View class="flex-row items-center justify-between px-3 py-3">
+        <Text class="text-base font-semibold text-foreground">会话</Text>
+        <Button
+          testID="new-session"
+          onPress={props.onNewSession}
+          class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
+        >
+          <Text class="text-sm text-primary-foreground">新会话</Text>
+        </Button>
+      </View>
+
+      <View class="flex-row items-center gap-2 px-2 pb-1">
+        <View class="flex-1">
+          <Select
+            testID="project-select"
+            items={projectItems()}
+            value={props.activeProjectId() ?? ALL_PROJECTS}
+            onChange={({ value }) =>
+              props.onSelectProject(value === ALL_PROJECTS || value === null ? null : value)
+            }
+            accessibilityLabel="项目"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="project-trigger"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1.5 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                  {activeProjectName()}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+        </View>
+        <Button
+          testID="new-project"
+          onPress={() => projectDialogOpen.set(true)}
+          class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+        >
+          <Text class="text-sm text-foreground">新建项目</Text>
+        </Button>
+      </View>
+
+      <View class="flex-row items-center gap-2 px-2 pb-2">
+        <Input
+          testID="session-search"
+          value={props.searchQuery()}
+          onChange={({ value }) => props.onSearchChange(value)}
+          placeholder="搜索会话"
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="search"
+          style={{ flex: 1, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 6 }}
+        />
+        <Button
+          testID="archived-toggle"
+          onPress={props.onToggleArchived}
+          class={
+            props.showArchived()
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
+              : "rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          }
+        >
+          <Text class="text-xs text-foreground">{props.showArchived() ? "返回" : "归档箱"}</Text>
+        </Button>
+      </View>
+
+      <List
+        testID="session-list"
+        each={props.sessions()}
+        keyExtractor={(session) => session.id}
+        estimatedItemSize={76}
+        style={{ flex: 1 }}
+        empty={
+          <View class="p-3">
+            <Text class="text-sm text-muted-foreground">
+              {props.searchQuery().trim().length > 0 ? "没有匹配的会话" : "暂无会话"}
+            </Text>
+          </View>
+        }
+      >
+        {(session) => (
+          <View
+            testID={`session-row-${session().id}`}
+            class={
+              session().id === props.activeSessionId()
+                ? "gap-1 bg-primary/10 px-2 py-1.5"
+                : "gap-1 px-2 py-1.5"
+            }
+          >
+            <If
+              when={renamingId() === session().id}
+              else={
+                <View
+                  testID={`session-title-${session().id}`}
+                  onPress={() => props.onSelectSession(session().id)}
+                  class="px-1 py-1 active:bg-muted"
+                >
+                  <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                    {session().title || session().id}
+                  </Text>
+                </View>
+              }
+            >
+              <View class="flex-row items-center gap-1">
+                <Input
+                  testID="rename-input"
+                  value={renameDraft()}
+                  onChange={({ value }) => renameDraft.set(value)}
+                  onSubmit={() => {
+                    void commitRename();
+                  }}
+                  returnKeyType="done"
+                  submitBehavior="submit"
+                  style={{
+                    flex: 1,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderWidth: 1,
+                    borderColor: "#d0d7de",
+                    borderRadius: 6,
+                  }}
+                />
+                <Button
+                  testID="rename-save"
+                  onPress={() => {
+                    void commitRename();
+                  }}
+                  class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+                >
+                  <Text class="text-xs text-primary-foreground">保存</Text>
+                </Button>
+                <Button
+                  testID="rename-cancel"
+                  onPress={cancelRename}
+                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">取消</Text>
+                </Button>
+              </View>
+            </If>
+
+            <View class="flex-row flex-wrap items-center gap-1 px-1">
+              <Button
+                testID={`session-rename-${session().id}`}
+                onPress={() => startRename(session())}
+                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+              >
+                <Text class="text-xs text-muted-foreground">重命名</Text>
+              </Button>
+              <Button
+                testID={`session-pin-${session().id}`}
+                onPress={() => {
+                  void props.onTogglePin(session());
+                }}
+                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+              >
+                <Text class="text-xs text-muted-foreground">
+                  {session().pinned ? "取消置顶" : "置顶"}
+                </Text>
+              </Button>
+              <Button
+                testID={`session-archive-${session().id}`}
+                onPress={() => {
+                  void props.onToggleArchive(session());
+                }}
+                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+              >
+                <Text class="text-xs text-muted-foreground">
+                  {session().archived ? "取消归档" : "归档"}
+                </Text>
+              </Button>
+              <Button
+                testID={`session-delete-${session().id}`}
+                onPress={() => {
+                  void props.onDeleteSession(session());
+                }}
+                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+              >
+                <Text class="text-xs text-destructive">删除</Text>
+              </Button>
+            </View>
+          </View>
+        )}
+      </List>
+
+      <If when={projectDialogOpen()}>
+        <Dialog
+          testID="project-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) projectDialogOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="新建项目"
+          class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <Text class="text-base font-semibold text-foreground">新建项目</Text>
+          <Input
+            testID="project-name-input"
+            value={projectName()}
+            onChange={({ value }) => projectName.set(value)}
+            placeholder="项目名称"
+            style={fieldStyle}
+          />
+          <Input
+            testID="project-instructions-input"
+            value={projectInstructions()}
+            onChange={({ value }) => projectInstructions.set(value)}
+            placeholder="Instructions（可选）"
+            style={fieldStyle}
+          />
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="project-cancel"
+              onPress={() => projectDialogOpen.set(false)}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="project-create"
+              onPress={() => {
+                void submitProject();
+              }}
+              disabled={projectName().trim().length === 0}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">创建</Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
+    </View>
+  );
+}

@@ -16,12 +16,15 @@ pub mod sse;
 pub mod state;
 
 pub use error::ApiError;
-pub use state::{AppState, Backend, DEFAULT_MODEL, PgBackend, RunView, SessionView};
+pub use state::{
+    AppState, Backend, CredentialView, DEFAULT_MODEL, NewProjectInput, PgBackend, ProjectPatch,
+    ProjectView, RunView, SessionFilter, SessionPatch, SessionView, UsageView,
+};
 
-use auth::AuthState;
 use axum::Extension;
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
+use lanting_auth::AuthState;
 use tower_http::cors::CorsLayer;
 
 /// Builds the gateway router.
@@ -29,12 +32,24 @@ use tower_http::cors::CorsLayer;
 /// The route table mirrors `apps/client/src/api.ts`:
 ///
 /// ```text
-/// GET  /healthz
-/// GET  /sessions
-/// POST /sessions
-/// POST /sessions/{id}/runs
-/// POST /runs/{id}/cancel
-/// GET  /runs/{id}/events?from_seq=N
+/// GET    /healthz
+/// GET    /projects
+/// POST   /projects
+/// PATCH  /projects/{id}
+/// DELETE /projects/{id}
+/// GET    /sessions?project_id=&archived=
+/// POST   /sessions
+/// GET    /sessions/search?q=&project_id=&archived=
+/// PATCH  /sessions/{id}
+/// DELETE /sessions/{id}
+/// POST   /sessions/{id}/runs
+/// POST   /runs/{id}/cancel
+/// GET    /runs/{id}/events?from_seq=N
+/// GET    /models
+/// GET    /usage?from=&to=
+/// GET    /credentials
+/// POST   /credentials
+/// DELETE /credentials/{id}
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -44,12 +59,32 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(routes::healthz))
         .route(
+            "/projects",
+            get(routes::list_projects).post(routes::create_project),
+        )
+        .route(
+            "/projects/{id}",
+            patch(routes::update_project).delete(routes::delete_project),
+        )
+        .route(
             "/sessions",
             get(routes::list_sessions).post(routes::create_session),
+        )
+        .route("/sessions/search", get(routes::search_sessions))
+        .route(
+            "/sessions/{id}",
+            patch(routes::update_session).delete(routes::delete_session),
         )
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/events", get(routes::run_events))
+        .route("/models", get(routes::list_models))
+        .route("/usage", get(routes::usage_summary))
+        .route(
+            "/credentials",
+            get(routes::list_credentials).post(routes::create_credential),
+        )
+        .route("/credentials/{id}", delete(routes::delete_credential))
         .layer(Extension(auth))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())

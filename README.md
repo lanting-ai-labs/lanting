@@ -67,8 +67,10 @@ flowchart LR
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-容器首次初始化时按 `00-bootstrap_roles.sql` → `0001_init.sql` → `99-grants.sql`
-的顺序建角色、建表（含 RLS 策略）、授权。
+容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
+（按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`）→
+`99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
+新增迁移会自动被带上。
 
 2. 导出连接配置（`crates/config` 的默认值就是前两条，写出来是为了看清连的是谁）：
 
@@ -76,17 +78,27 @@ docker compose -f deploy/docker-compose.yml up -d
 export LANTING_DATABASE_URL='postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting'
 export LANTING_REDIS_URL='redis://localhost:6379'
 export LANTING_DEV_TOKEN='dev-token'
+
+# 可选（M1）：BYOK 主密钥。32 字节，用 openssl 现生成一个，只放在本地环境里
+export LANTING_MASTER_KEY="$(openssl rand -hex 32)"
+# 可选（M1）：每个 space 每 UTC 日的 run 上限；不设或 0 表示不限
+export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
 ```
 
 `LANTING_DATABASE_URL` 必须用应用角色 `lanting_app`：`lanting` 是集群超级用户，超级用户
 会绕过 RLS，租户隔离会静默失效。`LANTING_DEV_TOKEN` 是 M0 的 dev bearer token
-（默认 `dev-token`，OIDC 在 M1 才接入）。
+（默认 `dev-token`，OIDC / JWT 校验仍待办）。
+
+`LANTING_MASTER_KEY` **不要写进仓库、不要复用别人生成的**：用 `openssl rand -hex 32`
+（或 `openssl rand -base64 32`）自己生成 32 字节，只通过环境变量注入。不设它时服务照常
+启动，但 **BYOK 被禁用**——`POST /credentials` 返回 `503 byok_disabled`，而不是把 API key
+明文存表。换了主密钥，已存的凭据就无法解密，需要用户重新录入。
 
 3. 起服务端与 worker（各占一个终端）：
 
 ```bash
-cargo run -p server
-cargo run -p worker
+cargo run -p lanting-server
+cargo run -p lanting-worker
 ```
 
 未配置 `LANTING_OPENAI_API_KEY` 时 worker 用离线 mock provider，run 会返回一条占位
@@ -125,6 +137,38 @@ cargo build --workspace
 `LANTING_DEV_TENANT_ID` / `LANTING_DEV_SPACE_ID` / `LANTING_DEV_USER_ID`（缺省由 token
 确定性派生）、`LANTING_DEV_ROLE`（默认 `owner`）。worker 还读 `LANTING_OPENAI_API_KEY`
 与 `LANTING_OPENAI_BASE_URL`。
+
+M1 新增的变量由各自的 crate 直接读（不在 `crates/config` 里）：
+
+| 变量 | 读取方 | 语义 |
+|---|---|---|
+| `LANTING_MASTER_KEY` | `crates/store`（`crypto`） | BYOK 主密钥，32 字节，写成 64 位 hex 或 base64。用 `openssl rand -hex 32` 生成，只通过环境变量注入。缺失或格式非法时 **BYOK 被禁用** |
+| `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `crates/agent`（`quota`），网关与 worker 都读 | 每个 space 每个 UTC 日允许的 run 数；不设或 `0` 表示不限（默认）。超限时 `POST /sessions/{id}/runs` 返回 `429 quota_exceeded` |
+| `LANTING_DEFAULT_MODEL` | `crates/server` | 新建 run 使用的模型，缺省 `mock-model` |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker` | 不设 key 时 worker 用离线 mock provider |
+
+### BYOK 凭据与 `503 byok_disabled`
+
+`POST /credentials` 把 API key 用 ChaCha20-Poly1305 加密后只存密文（见
+`docs/adr/0007-byok-credential-encryption.md`），密钥来自 `LANTING_MASTER_KEY`。
+**没有配主密钥时 BYOK 是关闭状态**：`POST /credentials` 返回
+`503 byok_disabled`，`GET /credentials` 仍可查询但不会有新凭据写入，绝不退回明文存储。
+要让 BYOK 可用，先在启动服务端前导出主密钥：
+
+```bash
+export LANTING_MASTER_KEY="$(openssl rand -hex 32)"   # 本地开发用；生产走密钥管理
+```
+
+换主密钥等于让已存凭据全部失效（旧密文解不开），需要用户重新录入；本地数据卷里
+的密文不会自动迁移。
+
+### 每日 run 配额
+
+`LANTING_QUOTA_MAX_RUNS_PER_DAY` 的口径是**每个 space 每个 UTC 日**的 run 数，直接数
+`usage_records` 里当天的 `COUNT(DISTINCT run_id)`（`GET /usage` 的求和读的是同一张表）。
+网关在建 run 之前查一次并回 `429 quota_exceeded`，worker 在领取下一个 run 之前再查
+一次。计数只统计已经跑完并落库的 run，所以并发高峰期允许短时间轻微超出，详见
+`docs/adr/0008-run-quota.md`。
 
 ## 许可证
 
