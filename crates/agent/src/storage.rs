@@ -8,21 +8,47 @@
 //! instead of a database.
 
 use async_trait::async_trait;
-use lanting_store::{MessageRow, Store, StoreError, messages, runs};
+use lanting_store::{ApprovalStatus, MessageRow, Store, StoreError, approvals, messages, runs};
 use lanting_types::{
-    EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, TenantId,
+    EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
 };
 use serde_json::Value;
 
 /// The run row fields the executor needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunRecord {
+    /// Space the run belongs to.
+    pub space_id: SpaceId,
     /// Session the run belongs to.
     pub session_id: SessionId,
     /// Model the run executes against.
     pub model: String,
     /// Current lifecycle state.
     pub status: RunStatus,
+}
+
+/// One durable approval request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRecord {
+    /// Approval identifier.
+    pub id: lanting_store::ApprovalId,
+    /// Tool call identifier.
+    pub tool_call_id: String,
+    /// Current status.
+    pub status: ApprovalStatus,
+}
+
+/// Fields required to create an approval.
+#[derive(Clone, Debug)]
+pub struct NewApprovalRecord {
+    /// Space of the run.
+    pub space_id: SpaceId,
+    /// Tool call identifier.
+    pub tool_call_id: String,
+    /// Tool name.
+    pub tool_name: String,
+    /// Tool arguments.
+    pub args: Value,
 }
 
 /// The message fields the executor needs when rebuilding a conversation.
@@ -118,6 +144,22 @@ pub trait RunStorage: Send + Sync {
         tenant_id: TenantId,
         usage: NewUsageRecord,
     ) -> Result<(), StoreError>;
+
+    /// Creates a pending approval for a tool call.
+    async fn create_approval(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+        approval: NewApprovalRecord,
+    ) -> Result<ApprovalRecord, StoreError>;
+
+    /// Reads the current decision for one tool call.
+    async fn approval_status(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+        tool_call_id: &str,
+    ) -> Result<Option<ApprovalStatus>, StoreError>;
 }
 
 /// [`RunStorage`] backed by PostgreSQL.
@@ -141,6 +183,7 @@ impl RunStorage for PgRunStorage {
         tx.commit().await?;
 
         Ok(RunRecord {
+            space_id: row.space_id,
             session_id: row.session_id,
             model: row.model,
             status: row.status,
@@ -231,5 +274,43 @@ impl RunStorage for PgRunStorage {
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn create_approval(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+        approval: NewApprovalRecord,
+    ) -> Result<ApprovalRecord, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = approvals::create_pending(
+            &mut tx,
+            approvals::NewApproval {
+                space_id: approval.space_id,
+                run_id,
+                tool_call_id: approval.tool_call_id,
+                tool_name: approval.tool_name,
+                args: approval.args,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ApprovalRecord {
+            id: row.id,
+            tool_call_id: row.tool_call_id,
+            status: row.status,
+        })
+    }
+
+    async fn approval_status(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+        tool_call_id: &str,
+    ) -> Result<Option<ApprovalStatus>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let status = approvals::status_for_call(&mut tx, run_id, tool_call_id).await?;
+        tx.commit().await?;
+        Ok(status)
     }
 }

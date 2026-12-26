@@ -1,0 +1,357 @@
+//! Built-in tool abstraction, approval policy and remote-computer tools.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
+use lanting_provider::ToolSpec;
+use lanting_store::ComputerId;
+use lanting_types::{RunId, SessionId, SpaceId, TenantId};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+/// Whether a tool may run automatically or needs human approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    /// Execute without prompting.
+    Auto,
+    /// Persist a pending approval and wait for a decision.
+    Ask,
+    /// Refuse execution.
+    Deny,
+}
+
+/// Per-run execution context passed to tools.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolContext {
+    /// Tenant of the run.
+    pub tenant_id: TenantId,
+    /// Space of the run.
+    pub space_id: SpaceId,
+    /// Session of the run.
+    pub session_id: SessionId,
+    /// Current run.
+    pub run_id: RunId,
+    /// Optional cloud computer attached to the run.
+    pub computer_id: Option<ComputerId>,
+}
+
+/// Result returned to the model and persisted as a `tool_result`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// Text returned to the model.
+    pub content: String,
+    /// Whether execution failed.
+    pub is_error: bool,
+}
+
+/// Tool execution failure.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ToolError {
+    /// Unknown tool name.
+    #[error("unknown tool: {0}")]
+    Unknown(String),
+    /// Invalid arguments.
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(String),
+    /// No computer is attached to the run.
+    #[error("no cloud computer is attached to this run")]
+    NoComputer,
+    /// Remote daemon failure.
+    #[error("computer daemon error: {0}")]
+    Daemon(String),
+}
+
+/// One executable tool.
+#[async_trait]
+pub trait Tool: Send + Sync {
+    /// Tool specification advertised to the model.
+    fn spec(&self) -> ToolSpec;
+
+    /// Approval policy.
+    fn approval(&self) -> ApprovalPolicy;
+
+    /// Executes the tool.
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError>;
+}
+
+/// Seam used by the agent runtime.
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    /// Tool specifications for a model request.
+    fn specs(&self) -> Vec<ToolSpec>;
+
+    /// Approval policy for `name`.
+    fn approval(&self, name: &str) -> ApprovalPolicy;
+
+    /// Executes one tool call.
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolOutput, ToolError>;
+}
+
+/// Executor with no tools.
+#[derive(Default)]
+pub struct NoTools;
+
+#[async_trait]
+impl ToolExecutor for NoTools {
+    fn specs(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+
+    fn approval(&self, _name: &str) -> ApprovalPolicy {
+        ApprovalPolicy::Deny
+    }
+
+    async fn execute(
+        &self,
+        _ctx: &ToolContext,
+        name: &str,
+        _args: Value,
+    ) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::Unknown(name.to_owned()))
+    }
+}
+
+/// Registry of named tools.
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: HashMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers one tool.
+    pub fn register(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.tools.insert(tool.spec().name, tool);
+        self
+    }
+
+    /// Registers the HTTP cloud-computer tools.
+    pub fn with_computer_tools(mut self, base_url_template: impl Into<String>) -> Self {
+        let template = base_url_template.into();
+        self = self.register(Arc::new(ComputerExecTool::new(template.clone())));
+        self = self.register(Arc::new(ComputerFsTool::new(template)));
+        self
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for ToolRegistry {
+    fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs: Vec<_> = self.tools.values().map(|tool| tool.spec()).collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    fn approval(&self, name: &str) -> ApprovalPolicy {
+        self.tools
+            .get(name)
+            .map(|tool| tool.approval())
+            .unwrap_or(ApprovalPolicy::Deny)
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or_else(|| ToolError::Unknown(name.to_owned()))?;
+        tool.execute(ctx, args).await
+    }
+}
+
+struct ComputerExecTool {
+    client: reqwest::Client,
+    template: String,
+}
+
+impl ComputerExecTool {
+    fn new(template: String) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            template,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ComputerExecTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer_exec".to_owned(),
+            description: "Run a shell command in the attached cloud computer workspace".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "timeout_ms": {"type": "integer"}
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Ask
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let request: ExecRequest = serde_json::from_value(args)
+            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
+        let base = self
+            .template
+            .replace("{computer_id}", &computer.to_string());
+        let result = self
+            .client
+            .post(format!("{}/exec", base.trim_end_matches('/')))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?
+            .error_for_status()
+            .map_err(|err| ToolError::Daemon(err.to_string()))?
+            .json::<lanting_computerd::ops::ExecResponse>()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: format!(
+                "exit_code={:?}\nstdout:\n{}\nstderr:\n{}",
+                result.exit_code, result.stdout, result.stderr
+            ),
+            is_error: result.exit_code != Some(0),
+        })
+    }
+}
+
+struct ComputerFsTool {
+    client: reqwest::Client,
+    template: String,
+}
+
+impl ComputerFsTool {
+    fn new(template: String) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            template,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ComputerFsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer_fs".to_owned(),
+            description: "List, read, or write files in the attached cloud computer workspace"
+                .to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"enum": ["list", "read", "write"]},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["action", "path"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Ask
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("action is required".to_owned()))?;
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("path is required".to_owned()))?;
+        let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
+        let base = self
+            .template
+            .replace("{computer_id}", &computer.to_string());
+        let base = base.trim_end_matches('/');
+        let content = match action {
+            "list" => self
+                .client
+                .get(format!("{base}/fs"))
+                .query(&[("path", path)])
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|err| ToolError::Daemon(err.to_string()))?
+                .text()
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?,
+            "read" => self
+                .client
+                .get(format!("{base}/fs/read"))
+                .query(&[("path", path)])
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|err| ToolError::Daemon(err.to_string()))?
+                .text()
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?,
+            "write" => {
+                let content = args.get("content").and_then(Value::as_str).ok_or_else(|| {
+                    ToolError::InvalidArguments("content is required for write".to_owned())
+                })?;
+                self.client
+                    .put(format!("{base}/fs/write"))
+                    .json(&FsWriteRequest {
+                        path: path.to_owned(),
+                        content: content.to_owned(),
+                    })
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                format!("wrote {}", path)
+            }
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "unsupported action {other}"
+                )));
+            }
+        };
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_exposes_sorted_specs_and_policies() {
+        let registry = ToolRegistry::new().with_computer_tools("http://127.0.0.1:7777");
+        let names: Vec<_> = registry.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["computer_exec", "computer_fs"]);
+        assert_eq!(registry.approval("computer_exec"), ApprovalPolicy::Ask);
+        assert_eq!(registry.approval("unknown"), ApprovalPolicy::Deny);
+    }
+}

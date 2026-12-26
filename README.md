@@ -49,6 +49,7 @@ flowchart LR
 │   ├── provider/   # 上游模型提供方适配
 │   ├── agent/      # agent 运行时（运行循环、工具调用、审批）
 │   ├── knowledge/  # 知识库摄取、分块、嵌入与混合检索
+│   ├── tools/      # 工具规范、审批策略与远程电脑工具
 │   ├── computer/   # 云电脑生命周期、配额与 Docker 运行时
 │   ├── computerd/  # 云电脑容器内的 PTY 终端 daemon
 │   ├── gateway/    # NSH 网关（HTTP / SSE / WebSocket）
@@ -76,7 +77,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
 （按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
-`0003_knowledge.sql`、`0004_computers.sql`）→
+`0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -219,6 +220,10 @@ docker build -t lanting-computer:dev images/computer
 容器默认施加非 root、只读 rootfs、无网络、cgroup 限额、`cap_drop ALL` 与
 `no-new-privileges`。容器不是强安全边界，正式处理不可信代码前仍需按
 `docs/adr/0010-remote-computer.md` 切换到 microVM 隔离。
+
+Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要审批的调用写入
+`tool_approvals` 后进入 `waiting_approval`，客户端在对话页批准或拒绝后继续执行；
+工具循环与工具调用数量均有硬预算，超限以 `budget_exceeded` 收尾。
 
 ## 许可证
 

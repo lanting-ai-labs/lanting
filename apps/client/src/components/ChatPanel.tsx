@@ -3,7 +3,7 @@ import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
 import { searchKnowledge } from "../api";
-import type { SearchHit } from "../api";
+import type { Approval, SearchHit } from "../api";
 import { describeError, formatScore, truncateText } from "../format";
 import type { ChatMessage } from "../format";
 
@@ -12,11 +12,13 @@ export interface ChatPanelProps {
   messages: Accessor<ChatMessage[]>;
   draft: Accessor<string>;
   running: Accessor<boolean>;
+  approvals: Accessor<Approval[]>;
   narrow: Accessor<boolean>;
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onStop: () => void;
   onToggleTool: (id: string) => void;
+  onDecideApproval: (id: string, decision: "approved" | "denied") => void;
 }
 
 const keyboardDismissMode =
@@ -84,6 +86,45 @@ export function ChatPanel(props: ChatPanelProps) {
       >
         {(message) => <MessageRow message={message} onToggleTool={props.onToggleTool} />}
       </List>
+
+      <If when={props.approvals().some((approval) => approval.status === "pending")}>
+        <View class="gap-2 border-t border-border px-3 py-2">
+          <Each
+            of={props.approvals().filter((approval) => approval.status === "pending")}
+            key={(approval) => approval.id}
+          >
+            {(approval) => (
+              <View
+                testID={`approval-card-${approval().id}`}
+                class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-2"
+              >
+                <Text class="text-xs font-medium text-foreground">
+                  需要审批：{approval().tool_name}
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  {truncateText(JSON.stringify(approval().args ?? {}), 240)}
+                </Text>
+                <View class="flex-row items-center gap-2">
+                  <Button
+                    testID={`approval-approve-${approval().id}`}
+                    onPress={() => props.onDecideApproval(approval().id, "approved")}
+                    class="rounded-(--radius) bg-primary px-3 py-1 active:bg-primary/90"
+                  >
+                    <Text class="text-xs text-primary-foreground">批准</Text>
+                  </Button>
+                  <Button
+                    testID={`approval-deny-${approval().id}`}
+                    onPress={() => props.onDecideApproval(approval().id, "denied")}
+                    class="rounded-(--radius) border border-destructive/40 px-3 py-1 active:bg-destructive/10"
+                  >
+                    <Text class="text-xs text-destructive">拒绝</Text>
+                  </Button>
+                </View>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
 
       <If when={kbError() !== null || kbSearched()}>
         <View class="gap-1 border-t border-border px-3 py-2">

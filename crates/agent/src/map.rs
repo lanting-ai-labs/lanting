@@ -4,7 +4,7 @@
 //! Everything in this module is a plain function so the runtime's decisions can
 //! be unit tested without a database, a network or a clock.
 
-use lanting_provider::{ChatMessage, ChatRequest, StreamEvent};
+use lanting_provider::{ChatMessage, ChatRequest, StreamEvent, ToolSpec};
 use lanting_types::{Part, Role, RunEventKind};
 
 /// Translates one normalized [`StreamEvent`] into the [`RunEventKind`] that is
@@ -100,6 +100,8 @@ pub struct SessionContext {
     pub history: Vec<ChatMessage>,
     /// Content parts of the user message that started this run.
     pub input: Vec<Part>,
+    /// Tools advertised for this request.
+    pub tools: Vec<ToolSpec>,
 }
 
 /// Assembles the [`ChatRequest`] for one turn: system prompt, history, input.
@@ -113,7 +115,7 @@ pub fn build_chat_request(context: SessionContext) -> ChatRequest {
         model: context.model,
         system: context.system,
         messages,
-        tools: Vec::new(),
+        tools: context.tools,
         max_output_tokens: None,
         temperature: None,
     }
@@ -321,6 +323,7 @@ mod tests {
             input: vec![Part::Text {
                 text: "next".to_owned(),
             }],
+            tools: Vec::new(),
         });
 
         assert_eq!(request.model, "mock-model");
@@ -349,6 +352,7 @@ mod tests {
             system: None,
             history: Vec::new(),
             input: Vec::new(),
+            tools: Vec::new(),
         });
 
         assert!(request.messages.is_empty());

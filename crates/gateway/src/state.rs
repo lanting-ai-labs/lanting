@@ -24,9 +24,9 @@ use lanting_computer::{
 use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    ChunkId, CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus, EventRow, Store,
-    StoreError, collections, credentials, documents, events, messages, projects, runs, sessions,
-    usage,
+    ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, ComputerRow, DocumentId,
+    DocumentStatus, EventRow, Store, StoreError, approvals, collections, credentials, documents,
+    events, messages, projects, runs, sessions, usage,
 };
 use lanting_types::{
     Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
@@ -124,6 +124,27 @@ pub struct RunView {
     pub status: RunStatus,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
+}
+
+/// A durable tool approval as the client sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalView {
+    /// Approval identifier.
+    pub id: ApprovalId,
+    /// Run that requested the call.
+    pub run_id: RunId,
+    /// Tool call identifier.
+    pub tool_call_id: String,
+    /// Tool name.
+    pub tool_name: String,
+    /// Tool arguments.
+    pub args: serde_json::Value,
+    /// Decision state.
+    pub status: ApprovalStatus,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Decision timestamp.
+    pub decided_at: Option<DateTime<Utc>>,
 }
 
 /// A remote computer as the client sees it (`GET /computers`).
@@ -509,6 +530,22 @@ pub trait Backend: Send + Sync {
         computer_id: ComputerId,
     ) -> Result<(), ComputerError>;
 
+    /// Lists approvals requested by a run.
+    async fn list_approvals(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<ApprovalView>, StoreError>;
+
+    /// Records a user decision on an approval.
+    async fn decide_approval(
+        &self,
+        tenant_id: TenantId,
+        approval_id: ApprovalId,
+        status: ApprovalStatus,
+        decided_by: UserId,
+    ) -> Result<ApprovalView, StoreError>;
+
     /// Runs the hybrid (dense + lexical, RRF fused) search of one space.
     async fn search_knowledge(
         &self,
@@ -681,6 +718,19 @@ fn computer_view(row: ComputerRow) -> ComputerView {
         memory_mb: row.memory_mb,
         expires_at: row.expires_at,
         created_at: row.created_at,
+    }
+}
+
+fn approval_view(row: lanting_store::ApprovalRow) -> ApprovalView {
+    ApprovalView {
+        id: row.id,
+        run_id: row.run_id,
+        tool_call_id: row.tool_call_id,
+        tool_name: row.tool_name,
+        args: row.args,
+        status: row.status,
+        created_at: row.created_at,
+        decided_at: row.decided_at,
     }
 }
 
@@ -1191,6 +1241,30 @@ impl Backend for PgBackend {
         computer_id: ComputerId,
     ) -> Result<(), ComputerError> {
         self.computers.delete(tenant_id, computer_id).await
+    }
+
+    async fn list_approvals(
+        &self,
+        tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<ApprovalView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = approvals::list_by_run(&mut tx, run_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(approval_view).collect())
+    }
+
+    async fn decide_approval(
+        &self,
+        tenant_id: TenantId,
+        approval_id: ApprovalId,
+        status: ApprovalStatus,
+        decided_by: UserId,
+    ) -> Result<ApprovalView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = approvals::decide(&mut tx, approval_id, status, decided_by).await?;
+        tx.commit().await?;
+        Ok(approval_view(row))
     }
 
     async fn search_knowledge(

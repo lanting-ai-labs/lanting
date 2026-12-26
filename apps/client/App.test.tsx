@@ -7,6 +7,7 @@ import {
   RUN_ID,
   RUN_STARTED_FRAME,
   SESSION_ID,
+  TOOL_CALL_FRAME,
 } from "./src/gateway-frames";
 
 const SESSIONS_URL = "GET https://api.lanting.example/sessions";
@@ -79,4 +80,45 @@ test("tool_result 的 is_error 渲染成失败提示", async () => {
   await app.waitFor("id:send-message");
 
   expect(app.texts()).toContain("tool.result · call_1 · 失败");
+});
+
+test("需要审批的工具调用显示批准与拒绝按钮", async () => {
+  let status = "pending";
+  const approval = () => ({
+    id: "approval-1",
+    run_id: RUN_ID,
+    tool_call_id: "call_1",
+    tool_name: "computer_exec",
+    args: { command: "pwd" },
+    status,
+  });
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: {
+      ...routes({
+        body: RUN_STARTED_FRAME + TOOL_CALL_FRAME,
+        parts: [{ body: RUN_COMPLETED_FRAME, delay: 800 }],
+      }),
+      [`GET https://api.lanting.example/runs/${RUN_ID}/approvals`]: () => ({
+        body: [approval()],
+      }),
+      "POST https://api.lanting.example/approvals/approval-1": (request) => {
+        status = JSON.parse(request.body ?? "{}").decision;
+        return { body: approval() };
+      },
+    },
+  });
+
+  await app.type("id:message-input", "run pwd");
+  await app.press("id:send-message");
+  await app.waitFor("id:approval-card-approval-1");
+  expect(app.shows("id:approval-approve-approval-1")).toBe(true);
+  expect(app.shows("id:approval-deny-approval-1")).toBe(true);
+  await app.press("id:approval-approve-approval-1");
+  await app.waitFor("id:send-message");
+
+  const decision = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url.endsWith("/approvals/approval-1"));
+  expect(JSON.parse(decision?.body ?? "{}")).toEqual({ decision: "approved" });
 });

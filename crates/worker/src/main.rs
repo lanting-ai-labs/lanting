@@ -23,7 +23,9 @@ use lanting_auth::AuthConfig;
 use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, ingest_document};
 use lanting_provider::{MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn};
+use lanting_store::{ComputerId, ComputerState, computers};
 use lanting_store::{DocumentWithContent, RunRow, Store, documents, provisioning, runs, usage};
+use lanting_tools::ToolRegistry;
 use lanting_types::{SpaceId, TenantId};
 use tracing_subscriber::EnvFilter;
 
@@ -37,6 +39,8 @@ const ENV_OPENAI_API_KEY: &str = "LANTING_OPENAI_API_KEY";
 const ENV_OPENAI_BASE_URL: &str = "LANTING_OPENAI_BASE_URL";
 /// Placeholder upstream used when only the API key is configured.
 const DEFAULT_OPENAI_BASE_URL: &str = OpenAiProvider::DEFAULT_BASE_URL;
+const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
+const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -95,7 +99,15 @@ async fn main() -> ExitCode {
     // The ingestion loop embeds through the same provider the run loop chats
     // with, so the handle is cloned before it is moved into the executor.
     let embedder = provider.clone();
-    let executor = RunExecutor::new(provider, publisher, cancel);
+    let computer_id = find_ready_computer(&store, tenant_id, principal.space_id).await;
+    let computerd_url = std::env::var(ENV_COMPUTERD_HTTP_URL)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
+    let tools = Arc::new(ToolRegistry::new().with_computer_tools(computerd_url));
+    let executor = RunExecutor::new(provider, publisher, cancel)
+        .with_tools(tools)
+        .with_computer_id(computer_id);
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
     // refuses to create a run over the limit, the worker refuses to claim one.
     let quota = Quota::from_env();
@@ -277,6 +289,31 @@ async fn quota_allows(store: &Store, tenant_id: TenantId, space_id: SpaceId, quo
             true
         }
     }
+}
+
+async fn find_ready_computer(
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> Option<ComputerId> {
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not inspect computers for the worker");
+            return None;
+        }
+    };
+    let rows = match computers::list(&mut tx, Some(space_id), computers::MAX_LIST_LIMIT).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not list computers for the worker");
+            return None;
+        }
+    };
+    let _ = tx.commit().await;
+    rows.into_iter()
+        .find(|row| matches!(row.state, ComputerState::Ready | ComputerState::Idle))
+        .map(|row| row.id)
 }
 
 /// Claims the oldest queued run of `tenant_id`, if any.

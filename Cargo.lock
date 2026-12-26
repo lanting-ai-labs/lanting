@@ -1351,6 +1351,7 @@ dependencies = [
  "futures-util",
  "lanting-provider",
  "lanting-store",
+ "lanting-tools",
  "lanting-types",
  "redis",
  "serde",
@@ -1527,6 +1528,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanting-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "lanting-computerd",
+ "lanting-provider",
+ "lanting-store",
+ "lanting-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "lanting-types"
 version = "0.1.0"
 dependencies = [
@@ -1546,6 +1562,7 @@ dependencies = [
  "lanting-knowledge",
  "lanting-provider",
  "lanting-store",
+ "lanting-tools",
  "lanting-types",
  "redis",
  "tokio",

@@ -65,6 +65,19 @@ export interface Run {
   created_at?: string;
 }
 
+export type ApprovalStatus = "pending" | "approved" | "denied";
+
+export interface Approval {
+  id: string;
+  run_id: string;
+  tool_call_id: string;
+  tool_name: string;
+  args: unknown;
+  status: ApprovalStatus;
+  created_at?: string;
+  decided_at?: string | null;
+}
+
 export type DocumentStatus = "pending" | "indexing" | "ready" | "failed";
 
 export interface Collection {
@@ -595,6 +608,30 @@ export function cancelRun(runId: string, options: ApiOptions = {}): Promise<Run 
     "POST",
     `/runs/${encodeURIComponent(runId)}/cancel`,
     {},
+    options,
+  );
+}
+
+/** List durable tool approvals requested by a run. */
+export function listRunApprovals(runId: string, options: ApiOptions = {}): Promise<Approval[]> {
+  return request<Approval[]>(
+    "GET",
+    `/runs/${encodeURIComponent(runId)}/approvals`,
+    undefined,
+    options,
+  );
+}
+
+/** Approve or deny a pending tool call. */
+export function decideApproval(
+  approvalId: string,
+  decision: "approved" | "denied",
+  options: ApiOptions = {},
+): Promise<Approval> {
+  return request<Approval>(
+    "POST",
+    `/approvals/${encodeURIComponent(approvalId)}`,
+    { decision },
     options,
   );
 }

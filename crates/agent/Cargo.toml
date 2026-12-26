@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 lanting-provider = { path = "../provider" }
+lanting-tools = { path = "../tools" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 serde.workspace = true
 serde_json.workspace = true

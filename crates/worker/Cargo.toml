@@ -13,6 +13,7 @@ lanting-knowledge = { path = "../knowledge" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 lanting-store = { path = "../store" }
+lanting-tools = { path = "../tools" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

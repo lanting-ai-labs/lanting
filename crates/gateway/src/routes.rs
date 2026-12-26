@@ -19,6 +19,8 @@
 //! | `POST` | `/sessions/{id}/runs` | `{ "input": { "type": "text", "text": string } }` | `Run` |
 //! | `POST` | `/runs/{id}/cancel` | — | `Run` |
 //! | `GET` | `/runs/{id}/events?from_seq=N` | — | `text/event-stream` |
+//! | `GET` | `/runs/{id}/approvals` | — | `Approval[]` |
+//! | `POST` | `/approvals/{id}` | `{ "decision": "approved" \\| "denied" }` | `Approval` |
 //! | `GET` | `/models` | — | `ModelInfo[]` |
 //! | `GET` | `/usage?from=&to=` | — | `{input_tokens, output_tokens, runs}` |
 //! | `POST` | `/credentials` | `{ "provider", "label", "api_key" }` | `Credential` |
@@ -65,7 +67,7 @@ use lanting_computer::{
 };
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_TOP_K, MAX_TOP_K};
-use lanting_store::{CollectionId, ComputerId, DocumentId};
+use lanting_store::{ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId};
 use lanting_types::{ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
@@ -73,9 +75,9 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AppState, CollectionView, ComputerView, CredentialView, DocumentView, KnowledgeSearchRequest,
-    NewDocumentInput, NewProjectInput, ProjectPatch, ProjectView, RunView, SearchHitView,
-    SessionFilter, SessionPatch, SessionView, UsageView,
+    AppState, ApprovalView, CollectionView, ComputerView, CredentialView, DocumentView,
+    KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, ProjectPatch, ProjectView, RunView,
+    SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -413,6 +415,55 @@ pub async fn run_events(
         .header("x-accel-buffering", "no")
         .body(body)
         .map_err(|err| ApiError::internal(format!("could not build the event stream: {err}")))
+}
+
+/// `GET /runs/{id}/approvals` — approvals requested by one run.
+pub async fn list_run_approvals(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(run_id): Path<RunId>,
+) -> Result<Json<Vec<ApprovalView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    state.backend.get_run(principal.tenant_id, run_id).await?;
+    Ok(Json(
+        state
+            .backend
+            .list_approvals(principal.tenant_id, run_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /approvals/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct ApprovalDecisionRequest {
+    /// `approved` or `denied`.
+    pub decision: String,
+}
+
+/// `POST /approvals/{id}` — approve or deny a pending tool call.
+pub async fn decide_approval(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(approval_id): Path<ApprovalId>,
+    Json(body): Json<ApprovalDecisionRequest>,
+) -> Result<Json<ApprovalView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let status = match body.decision.trim() {
+        "approved" => ApprovalStatus::Approved,
+        "denied" => ApprovalStatus::Denied,
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_decision",
+                "decision must be approved or denied",
+            ));
+        }
+    };
+    Ok(Json(
+        state
+            .backend
+            .decide_approval(principal.tenant_id, approval_id, status, principal.user_id)
+            .await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------

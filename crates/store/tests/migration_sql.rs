@@ -15,6 +15,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0003_knowledge.sql"),
     "\n",
     include_str!("../migrations/0004_computers.sql"),
+    "\n",
+    include_str!("../migrations/0005_tool_approvals.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -35,6 +37,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "documents",
     "chunks",
     "computers",
+    "tool_approvals",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared.
@@ -203,7 +206,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 17, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 18, "unexpected extra table in the migration");
 }
 
 #[test]

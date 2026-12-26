@@ -95,6 +95,43 @@ uuid_id!(
     /// Identifies a remote computer (a cloud desktop container).
     ComputerId
 );
+uuid_id!(
+    /// Identifies one durable tool approval request.
+    ApprovalId
+);
+
+/// Decision state of a tool approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    /// Waiting for a user decision.
+    Pending,
+    /// Approved for execution.
+    Approved,
+    /// Refused by the user.
+    Denied,
+}
+
+impl ApprovalStatus {
+    /// Value stored in `tool_approvals.status`.
+    pub const fn as_db(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+
+    /// Parses a stored status.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "denied" => Some(Self::Denied),
+            _ => None,
+        }
+    }
+}
 
 /// Lifecycle state of one document (`documents.status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -219,6 +256,10 @@ impl StepStatus {
 
 fn decode_error(column: &str, value: &str) -> sqlx::Error {
     sqlx::Error::Decode(format!("unexpected value {value:?} in {column}").into())
+}
+
+fn approval_status_from_db(value: &str) -> Result<ApprovalStatus, sqlx::Error> {
+    ApprovalStatus::from_db(value).ok_or_else(|| decode_error("tool_approvals.status", value))
 }
 
 /// Lifecycle state of one remote computer (`computers.state`).
@@ -495,6 +536,47 @@ pg_row!(ComputerRow, |row| {
     expires_at: row.try_get("expires_at")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `tool_approvals`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRow {
+    /// Approval identifier.
+    pub id: ApprovalId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space of the run.
+    pub space_id: SpaceId,
+    /// Run that requested the call.
+    pub run_id: RunId,
+    /// Tool call identifier.
+    pub tool_call_id: String,
+    /// Tool name.
+    pub tool_name: String,
+    /// Tool arguments.
+    pub args: Value,
+    /// Decision state.
+    pub status: ApprovalStatus,
+    /// User that decided.
+    pub decided_by: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Decision timestamp.
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+pg_row!(ApprovalRow, |row| {
+    id: ApprovalId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    run_id: RunId::new(row.try_get("run_id")?),
+    tool_call_id: row.try_get("tool_call_id")?,
+    tool_name: row.try_get("tool_name")?,
+    args: row.try_get("args")?,
+    status: approval_status_from_db(row.try_get("status")?)?,
+    decided_by: row.try_get::<Option<Uuid>, _>("decided_by")?.map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    decided_at: row.try_get("decided_at")?,
 });
 
 /// A row of `messages`.

@@ -37,7 +37,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
 - `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：`App.test.tsx`（2）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 29 个用例。
+- 测试：`App.test.tsx`（3）、`Computer.test.tsx`（5）、`Knowledge.test.tsx`（7）、`Management.test.tsx`（7）、`Mobile.test.tsx`（1）、`src/sse.test.ts`（6）、`src/terminal-frames.test.ts`（1），共 30 个用例。
 
 ## capabilities 白名单
 
@@ -86,6 +86,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /computers/{id}/fs?path=` → `{path, entries}`
   - `GET /computers/{id}/fs/read?path=` → `{path, content, size}`
   - `PUT /computers/{id}/fs/write` `{path, content}` → 204
+  - `GET /runs/{id}/approvals` → `Approval[]`
+  - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
@@ -112,6 +114,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 删除：先弹二次确认，再调用幂等的 `DELETE /computers/{id}`；若删除的是当前终端对应的电脑，会先关闭本地终端连接。
 - 终端：连接 `GET /computers/{id}/terminal` WebSocket，用户输入编码为 `stdin`，PTY 输出以 base64 字节流解码为 `stdout`，尺寸变化发送 `resize`。`exit` 或连接关闭后显示状态与重连按钮。
 - 文件与命令：文件区列出当前目录，点击目录继续进入、点击文件读取内容并可保存；命令框通过 `/exec` 在当前目录运行命令并显示退出码与输出。
+- 审批：`tool.call` 到达后刷新 run 的审批列表；pending 调用在对话页显示批准/拒绝按钮，决策后刷新卡片状态。
 - 安全：WebSocket URL 通过同源 API 基址派生，token 作为查询参数传给网关；网关先完成鉴权和租户校验，再连接内部 `computerd`。测试夹具只使用零 UUID 和占位名称。
 
 ## 移动端适配

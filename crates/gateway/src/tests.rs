@@ -15,7 +15,8 @@ use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_store::{
-    ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus, EventRow, StoreError,
+    ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus,
+    EventRow, StoreError,
 };
 use lanting_types::{
     EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -70,6 +71,10 @@ fn computer_id() -> ComputerId {
     ComputerId::new(Uuid::from_u128(0xc0_0001))
 }
 
+fn approval_id() -> ApprovalId {
+    ApprovalId::new(Uuid::from_u128(0xa991))
+}
+
 fn chunk_id() -> ChunkId {
     ChunkId::new(Uuid::from_u128(0xc4))
 }
@@ -106,6 +111,7 @@ struct MockBackend {
     collections: Mutex<Vec<CollectionView>>,
     documents: Mutex<Vec<DocumentView>>,
     computers: Mutex<Vec<ComputerView>>,
+    approvals: Mutex<Vec<ApprovalView>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -133,6 +139,7 @@ impl Default for MockBackend {
             collections: Mutex::new(Vec::new()),
             documents: Mutex::new(Vec::new()),
             computers: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -258,6 +265,20 @@ impl MockBackend {
             computer_quota_reached: true,
             ..self
         }
+    }
+
+    fn with_approval(self, run_id: RunId) -> Self {
+        self.approvals.lock().unwrap().push(ApprovalView {
+            id: approval_id(),
+            run_id,
+            tool_call_id: "call-1".to_owned(),
+            tool_name: "computer_exec".to_owned(),
+            args: json!({"command": "pwd"}),
+            status: ApprovalStatus::Pending,
+            created_at: timestamp(),
+            decided_at: None,
+        });
+        self
     }
 
     fn with_hit(self, hit: SearchHitView) -> Self {
@@ -745,6 +766,38 @@ impl Backend for MockBackend {
             computer.state = ComputerState::Destroyed;
         }
         Ok(())
+    }
+
+    async fn list_approvals(
+        &self,
+        _tenant_id: TenantId,
+        run_id: RunId,
+    ) -> Result<Vec<ApprovalView>, StoreError> {
+        Ok(self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|approval| approval.run_id == run_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn decide_approval(
+        &self,
+        _tenant_id: TenantId,
+        approval_id: ApprovalId,
+        status: ApprovalStatus,
+        _decided_by: UserId,
+    ) -> Result<ApprovalView, StoreError> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let approval = approvals
+            .iter_mut()
+            .find(|approval| approval.id == approval_id)
+            .ok_or_else(|| StoreError::not_found("approval", approval_id))?;
+        approval.status = status;
+        approval.decided_at = Some(timestamp());
+        Ok(approval.clone())
     }
 
     async fn search_knowledge(
@@ -2481,6 +2534,43 @@ async fn knowledge_routes_require_a_token() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn run_approvals_can_be_listed_and_decided() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default()
+            .with_run(run_id(), session_id())
+            .with_approval(run_id()),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/runs/{}/approvals", run_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = body_json(response).await;
+    assert_eq!(listed[0]["status"], json!("pending"));
+    assert_eq!(listed[0]["tool_name"], json!("computer_exec"));
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/approvals/{}", approval_id()),
+            Some(TOKEN),
+            Some(json!({"decision": "approved"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["status"], json!("approved"));
 }
 
 #[tokio::test]

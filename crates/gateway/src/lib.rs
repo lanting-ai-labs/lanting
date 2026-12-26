@@ -25,9 +25,10 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AppState, Backend, CollectionView, ComputerView, CredentialView, DEFAULT_MODEL, DocumentView,
-    KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend, ProjectPatch,
-    ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView, UsageView,
+    AppState, ApprovalView, Backend, CollectionView, ComputerView, CredentialView, DEFAULT_MODEL,
+    DocumentView, KnowledgeSearchRequest, NewDocumentInput, NewProjectInput, PgBackend,
+    ProjectPatch, ProjectView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
+    UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, ENV_COMPUTERD_URL, TerminalConnector, TerminalError, TerminalStream,
@@ -58,6 +59,8 @@ use tower_http::cors::CorsLayer;
 /// POST   /sessions/{id}/runs
 /// POST   /runs/{id}/cancel
 /// GET    /runs/{id}/events?from_seq=N
+/// GET    /runs/{id}/approvals
+/// POST   /approvals/{id}
 /// GET    /models
 /// GET    /usage?from=&to=
 /// GET    /credentials
@@ -107,6 +110,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/events", get(routes::run_events))
+        .route("/runs/{id}/approvals", get(routes::list_run_approvals))
+        .route("/approvals/{id}", post(routes::decide_approval))
         .route("/models", get(routes::list_models))
         .route("/usage", get(routes::usage_summary))
         .route(

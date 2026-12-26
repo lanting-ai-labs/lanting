@@ -6,8 +6,10 @@ import {
   createProject,
   createRun,
   createSession,
+  decideApproval,
   deleteSession,
   getUsage,
+  listRunApprovals,
   listModels,
   listProjects,
   listSessions,
@@ -15,7 +17,7 @@ import {
   searchSessions,
   updateSession,
 } from "./api";
-import type { ModelInfo, Project, Session, UsageSummary } from "./api";
+import type { Approval, ModelInfo, Project, Session, UsageSummary } from "./api";
 import { MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatMessage } from "./format";
@@ -49,6 +51,7 @@ export function App() {
   const statusText = signal<string | null>(null);
   const running = signal(false);
   const currentRunId = signal<string | null>(null);
+  const approvals = signal<Approval[]>([]);
 
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
@@ -93,6 +96,27 @@ export function App() {
     }
   };
 
+  const refreshApprovals = async (runId: string): Promise<void> => {
+    try {
+      approvals.set(await listRunApprovals(runId));
+    } catch {
+      // Approval refresh is best effort; the SSE run continues.
+    }
+  };
+
+  const decideRunApproval = async (
+    approvalId: string,
+    decision: "approved" | "denied",
+  ): Promise<void> => {
+    try {
+      await decideApproval(approvalId, decision);
+      const runId = currentRunId();
+      if (runId) await refreshApprovals(runId);
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
   const handleEvent = (event: RunEvent): void => {
     statusText.set(null);
     switch (event.type) {
@@ -108,6 +132,7 @@ export function App() {
         activeAssistantId = null;
         running.set(false);
         currentRunId.set(null);
+        approvals.set([]);
         void refreshUsage();
         break;
       case "run.error":
@@ -117,6 +142,7 @@ export function App() {
         activeAssistantId = null;
         running.set(false);
         currentRunId.set(null);
+        approvals.set([]);
         errorText.set(event.message ?? event.code ?? "运行失败");
         break;
       case "tool.call":
@@ -129,6 +155,10 @@ export function App() {
           detail: formatDetail(event.args),
           collapsed: true,
         });
+        {
+          const runId = event.runId ?? currentRunId();
+          if (runId) void refreshApprovals(runId);
+        }
         break;
       case "tool.result":
         appendMessage({
@@ -156,6 +186,7 @@ export function App() {
     activeAssistantId = null;
     running.set(false);
     currentRunId.set(null);
+    approvals.set([]);
     statusText.set(null);
     if (runId) {
       cancelRun(runId).catch((error) => console.warn("cancelRun failed:", describeError(error)));
@@ -197,6 +228,7 @@ export function App() {
     if (!text || running()) return;
     errorText.set(null);
     statusText.set(null);
+    approvals.set([]);
     draft.set("");
     running.set(true);
     try {
@@ -526,6 +558,7 @@ export function App() {
               messages={messages}
               draft={draft}
               running={running}
+              approvals={approvals}
               narrow={narrow}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
@@ -533,6 +566,9 @@ export function App() {
               }}
               onStop={stop}
               onToggleTool={toggleTool}
+              onDecideApproval={(id, decision) => {
+                void decideRunApproval(id, decision);
+              }}
             />
           </View>
         </If>

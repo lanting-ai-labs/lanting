@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use futures_util::StreamExt;
 use lanting_provider::{ChatMessage, ModelProvider};
-use lanting_store::Store;
+use lanting_store::{ApprovalStatus, ComputerId, Store};
+use lanting_tools::{ApprovalPolicy, NoTools, ToolContext, ToolExecutor, ToolOutput};
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEvent, RunEventKind, RunId, RunStatus, TenantId,
 };
@@ -31,7 +32,8 @@ use crate::error::AgentError;
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 use crate::publisher::EventPublisher;
 use crate::storage::{
-    NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage, StoredMessage,
+    NewApprovalRecord, NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage,
+    StoredMessage,
 };
 
 /// How long deltas may be buffered before they are appended.
@@ -43,6 +45,16 @@ pub const DEFAULT_BATCH_BYTES: usize = 1_024;
 pub const CODE_CANCELLED: &str = "cancelled";
 /// Stable error code of an upstream failure.
 pub const CODE_PROVIDER_ERROR: &str = "provider_error";
+/// Stable error code when the tool loop exhausts its step budget.
+pub const CODE_BUDGET_EXCEEDED: &str = "budget_exceeded";
+/// Maximum model/tool iterations in one run.
+pub const MAX_TOOL_STEPS: usize = 8;
+/// Maximum tool calls in one run.
+pub const MAX_TOOL_CALLS: usize = 16;
+/// Poll interval while waiting for an approval.
+pub const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Maximum time a run waits for one approval.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// What executing one run resulted in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +72,8 @@ pub struct RunExecutor {
     provider: Arc<dyn ModelProvider>,
     publisher: Arc<dyn EventPublisher>,
     cancel: Arc<dyn CancelCheck>,
+    tools: Arc<dyn ToolExecutor>,
+    computer_id: Option<ComputerId>,
     batch_delay: Duration,
     batch_bytes: usize,
 }
@@ -75,6 +89,8 @@ impl RunExecutor {
             provider,
             publisher,
             cancel,
+            tools: Arc::new(NoTools),
+            computer_id: None,
             batch_delay: DEFAULT_BATCH_DELAY,
             batch_bytes: DEFAULT_BATCH_BYTES,
         }
@@ -84,6 +100,18 @@ impl RunExecutor {
     pub fn with_batch(mut self, delay: Duration, max_bytes: usize) -> Self {
         self.batch_delay = delay;
         self.batch_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Installs the tool executor used by the run loop.
+    pub fn with_tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Binds the cloud computer used by computer tools.
+    pub fn with_computer_id(mut self, computer_id: Option<ComputerId>) -> Self {
+        self.computer_id = computer_id;
         self
     }
 
@@ -145,18 +173,16 @@ impl RunExecutor {
             .await?
             .len();
 
-        let request = build_chat_request(SessionContext {
-            model: run.model.clone(),
-            system: None,
-            history,
-            input,
-        });
-
         let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
         let mut kinds: Vec<RunEventKind> = Vec::new();
+        let mut messages = history;
+        if !input.is_empty() {
+            messages.push(ChatMessage::new(Role::User, input));
+        }
         // Token accounting reported by the provider; `None` when the stream
         // never emitted a `Usage` event, which is recorded as zero tokens.
         let mut usage: Option<(u32, u32)> = None;
+        let mut tool_calls = 0usize;
 
         // A run may have been cancelled while it was still queued; do not spend
         // an upstream call on it.
@@ -174,56 +200,19 @@ impl RunExecutor {
                 .await;
         }
 
-        let mut stream = match self.provider.stream_chat(request).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                return self
-                    .fail(
-                        storage,
-                        tenant_id,
-                        run_id,
-                        &run,
-                        CODE_PROVIDER_ERROR,
-                        err.to_string(),
-                        appended,
-                        usage,
-                    )
-                    .await;
-            }
-        };
+        for _step in 0..MAX_TOOL_STEPS {
+            let advertised_tools = self.tools.specs();
+            let request = build_chat_request(SessionContext {
+                model: run.model.clone(),
+                system: None,
+                history: messages.clone(),
+                input: Vec::new(),
+                tools: advertised_tools.clone(),
+            });
 
-        loop {
-            // Cancellation is cooperative and checked once per step.
-            if self.cancel.is_cancelled(run_id).await {
-                return self
-                    .cancel_run(
-                        storage,
-                        tenant_id,
-                        run_id,
-                        &run,
-                        &mut batcher,
-                        appended,
-                        usage,
-                    )
-                    .await;
-            }
-
-            // Waiting no longer than the batching window keeps a slow stream
-            // from holding deltas back.
-            let wait = batcher.time_until_flush().max(Duration::from_millis(1));
-            match tokio::time::timeout(wait, stream.next()).await {
-                Err(_elapsed) => {
-                    appended += self
-                        .flush(storage, tenant_id, run_id, &mut batcher)
-                        .await?
-                        .len();
-                }
-                Ok(None) => break,
-                Ok(Some(Err(err))) => {
-                    appended += self
-                        .flush(storage, tenant_id, run_id, &mut batcher)
-                        .await?
-                        .len();
+            let mut stream = match self.provider.stream_chat(request).await {
+                Ok(stream) => stream,
+                Err(err) => {
                     return self
                         .fail(
                             storage,
@@ -237,65 +226,272 @@ impl RunExecutor {
                         )
                         .await;
                 }
-                Ok(Some(Ok(event))) => {
-                    if let Some(kind) = map_stream_event(event) {
-                        if let RunEventKind::Usage {
-                            input_tokens,
-                            output_tokens,
-                        } = &kind
-                        {
-                            usage = Some((*input_tokens, *output_tokens));
-                        }
-                        batcher.push(kind.clone());
-                        kinds.push(kind);
-                        if batcher.should_flush() {
-                            appended += self
-                                .flush(storage, tenant_id, run_id, &mut batcher)
-                                .await?
-                                .len();
+            };
+
+            let mut step_kinds = Vec::new();
+            loop {
+                if self.cancel.is_cancelled(run_id).await {
+                    return self
+                        .cancel_run(
+                            storage,
+                            tenant_id,
+                            run_id,
+                            &run,
+                            &mut batcher,
+                            appended,
+                            usage,
+                        )
+                        .await;
+                }
+                let wait = batcher.time_until_flush().max(Duration::from_millis(1));
+                match tokio::time::timeout(wait, stream.next()).await {
+                    Err(_elapsed) => {
+                        appended += self
+                            .flush(storage, tenant_id, run_id, &mut batcher)
+                            .await?
+                            .len();
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Err(err))) => {
+                        appended += self
+                            .flush(storage, tenant_id, run_id, &mut batcher)
+                            .await?
+                            .len();
+                        return self
+                            .fail(
+                                storage,
+                                tenant_id,
+                                run_id,
+                                &run,
+                                CODE_PROVIDER_ERROR,
+                                err.to_string(),
+                                appended,
+                                usage,
+                            )
+                            .await;
+                    }
+                    Ok(Some(Ok(event))) => {
+                        if let Some(kind) = map_stream_event(event) {
+                            let is_tool_call = matches!(kind, RunEventKind::ToolCall { .. })
+                                && !advertised_tools.is_empty();
+                            if let RunEventKind::Usage {
+                                input_tokens,
+                                output_tokens,
+                            } = &kind
+                            {
+                                let previous = usage.unwrap_or((0, 0));
+                                usage = Some((
+                                    previous.0.saturating_add(*input_tokens),
+                                    previous.1.saturating_add(*output_tokens),
+                                ));
+                            }
+                            if !is_tool_call {
+                                batcher.push(kind.clone());
+                            }
+                            step_kinds.push(kind.clone());
+                            kinds.push(kind);
+                            if !is_tool_call && batcher.should_flush() {
+                                appended += self
+                                    .flush(storage, tenant_id, run_id, &mut batcher)
+                                    .await?
+                                    .len();
+                            }
                         }
                     }
                 }
             }
+            appended += self
+                .flush(storage, tenant_id, run_id, &mut batcher)
+                .await?
+                .len();
+
+            let step_parts = fold_parts(&step_kinds);
+            let calls: Vec<(String, String, serde_json::Value)> = step_parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::ToolCall { id, name, args } => {
+                        Some((id.clone(), name.clone(), args.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            if calls.is_empty() || advertised_tools.is_empty() {
+                let parts = fold_parts(&kinds);
+                let message_id = storage
+                    .insert_message(
+                        tenant_id,
+                        NewAssistantMessage {
+                            session_id: run.session_id,
+                            run_id,
+                            parts,
+                        },
+                    )
+                    .await?;
+                appended += self
+                    .append_and_publish(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        vec![RunEventKind::RunCompleted { message_id }],
+                    )
+                    .await?
+                    .len();
+                storage
+                    .set_status(tenant_id, run_id, RunStatus::Completed, None)
+                    .await?;
+                self.record_usage(storage, tenant_id, run_id, &run, usage)
+                    .await?;
+                return Ok(RunOutcome {
+                    status: RunStatus::Completed,
+                    message_id: Some(message_id),
+                    events: appended,
+                });
+            }
+
+            storage
+                .set_status(tenant_id, run_id, RunStatus::ToolCall, None)
+                .await?;
+            messages.push(ChatMessage::new(Role::Assistant, step_parts));
+            for (call_id, name, args) in calls {
+                tool_calls += 1;
+                if tool_calls > MAX_TOOL_CALLS {
+                    return self
+                        .fail(
+                            storage,
+                            tenant_id,
+                            run_id,
+                            &run,
+                            CODE_BUDGET_EXCEEDED,
+                            format!("tool call budget of {MAX_TOOL_CALLS} exceeded"),
+                            appended,
+                            usage,
+                        )
+                        .await;
+                }
+
+                let policy = self.tools.approval(&name);
+                if policy == ApprovalPolicy::Ask {
+                    storage
+                        .create_approval(
+                            tenant_id,
+                            run_id,
+                            NewApprovalRecord {
+                                space_id: run.space_id,
+                                tool_call_id: call_id.clone(),
+                                tool_name: name.clone(),
+                                args: args.clone(),
+                            },
+                        )
+                        .await?;
+                }
+                appended += self
+                    .append_and_publish(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        vec![RunEventKind::ToolCall {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            args: args.clone(),
+                        }],
+                    )
+                    .await?
+                    .len();
+                let mut denial = match policy {
+                    ApprovalPolicy::Auto => None,
+                    ApprovalPolicy::Deny => Some(format!("tool {name} is denied by policy")),
+                    ApprovalPolicy::Ask => {
+                        storage
+                            .set_status(tenant_id, run_id, RunStatus::WaitingApproval, None)
+                            .await?;
+                        let deadline = Instant::now() + APPROVAL_TIMEOUT;
+                        loop {
+                            if self.cancel.is_cancelled(run_id).await {
+                                return self
+                                    .cancel_run(
+                                        storage,
+                                        tenant_id,
+                                        run_id,
+                                        &run,
+                                        &mut batcher,
+                                        appended,
+                                        usage,
+                                    )
+                                    .await;
+                            }
+                            match storage.approval_status(tenant_id, run_id, &call_id).await? {
+                                Some(ApprovalStatus::Approved) => break None,
+                                Some(ApprovalStatus::Denied) => {
+                                    break Some("tool call denied by user".to_owned());
+                                }
+                                Some(ApprovalStatus::Pending) | None => {
+                                    if Instant::now() >= deadline {
+                                        break Some("tool approval timed out".to_owned());
+                                    }
+                                    tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                storage
+                    .set_status(tenant_id, run_id, RunStatus::ToolCall, None)
+                    .await?;
+                let output = if denial.is_none() {
+                    let context = ToolContext {
+                        tenant_id,
+                        space_id: run.space_id,
+                        session_id: run.session_id,
+                        run_id,
+                        computer_id: self.computer_id,
+                    };
+                    match self.tools.execute(&context, &name, args).await {
+                        Ok(output) => output,
+                        Err(err) => ToolOutput {
+                            content: err.to_string(),
+                            is_error: true,
+                        },
+                    }
+                } else {
+                    ToolOutput {
+                        content: denial.take().unwrap_or_default(),
+                        is_error: true,
+                    }
+                };
+                let result = RunEventKind::ToolResult {
+                    id: call_id.clone(),
+                    content: output.content.clone(),
+                    is_error: output.is_error,
+                };
+                appended += self
+                    .append_and_publish(storage, tenant_id, run_id, vec![result.clone()])
+                    .await?
+                    .len();
+                kinds.push(result);
+                messages.push(ChatMessage::new(
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        id: call_id,
+                        content: output.content,
+                        is_error: output.is_error,
+                    }],
+                ));
+            }
         }
 
-        appended += self
-            .flush(storage, tenant_id, run_id, &mut batcher)
-            .await?
-            .len();
-
-        let parts = fold_parts(&kinds);
-        let message_id = storage
-            .insert_message(
-                tenant_id,
-                NewAssistantMessage {
-                    session_id: run.session_id,
-                    run_id,
-                    parts,
-                },
-            )
-            .await?;
-
-        appended += self
-            .append_and_publish(
-                storage,
-                tenant_id,
-                run_id,
-                vec![RunEventKind::RunCompleted { message_id }],
-            )
-            .await?
-            .len();
-        storage
-            .set_status(tenant_id, run_id, RunStatus::Completed, None)
-            .await?;
-        self.record_usage(storage, tenant_id, run_id, &run, usage)
-            .await?;
-
-        Ok(RunOutcome {
-            status: RunStatus::Completed,
-            message_id: Some(message_id),
-            events: appended,
-        })
+        self.fail(
+            storage,
+            tenant_id,
+            run_id,
+            &run,
+            CODE_BUDGET_EXCEEDED,
+            format!("tool loop budget of {MAX_TOOL_STEPS} steps exceeded"),
+            appended,
+            usage,
+        )
+        .await
     }
 
     /// Writes the token usage of a finished run to `usage_records`.
@@ -548,16 +744,18 @@ pub fn split_turn(messages: Vec<StoredMessage>, run_id: RunId) -> (Vec<ChatMessa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use lanting_provider::{
         ChatRequest, EmbedRequest, EventStream, MockProvider, ModelCapabilities, ProviderError,
-        ScriptedTurn, StreamEvent,
+        ScriptedTurn, StreamEvent, ToolSpec,
     };
     use lanting_store::StoreError;
-    use lanting_types::SessionId;
+    use lanting_tools::{ApprovalPolicy, ToolContext, ToolExecutor, ToolOutput};
+    use lanting_types::{SessionId, SpaceId};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -636,6 +834,8 @@ mod tests {
         append_calls: AtomicUsize,
         inserted: Mutex<Vec<NewAssistantMessage>>,
         usage: Mutex<Vec<NewUsageRecord>>,
+        approvals: Mutex<HashMap<String, ApprovalStatus>>,
+        auto_approval: Mutex<Option<ApprovalStatus>>,
         next_seq: AtomicI64,
         next_message: AtomicUsize,
     }
@@ -644,6 +844,7 @@ mod tests {
         fn new(session_id: SessionId, model: &str) -> Self {
             Self {
                 run: Mutex::new(RunRecord {
+                    space_id: SpaceId::new(Uuid::from_u128(0x03)),
                     session_id,
                     model: model.to_owned(),
                     status: RunStatus::Streaming,
@@ -654,6 +855,8 @@ mod tests {
                 append_calls: AtomicUsize::new(0),
                 inserted: Mutex::new(Vec::new()),
                 usage: Mutex::new(Vec::new()),
+                approvals: Mutex::new(HashMap::new()),
+                auto_approval: Mutex::new(None),
                 next_seq: AtomicI64::new(0),
                 next_message: AtomicUsize::new(0),
             }
@@ -688,6 +891,10 @@ mod tests {
 
         fn usage_records(&self) -> Vec<NewUsageRecord> {
             self.usage.lock().unwrap().clone()
+        }
+
+        fn approve_automatically(&self) {
+            *self.auto_approval.lock().unwrap() = Some(ApprovalStatus::Approved);
         }
     }
 
@@ -754,6 +961,37 @@ mod tests {
         ) -> Result<(), StoreError> {
             self.usage.lock().unwrap().push(usage);
             Ok(())
+        }
+
+        async fn create_approval(
+            &self,
+            _tenant_id: TenantId,
+            _run_id: RunId,
+            approval: NewApprovalRecord,
+        ) -> Result<crate::storage::ApprovalRecord, StoreError> {
+            let status = self
+                .auto_approval
+                .lock()
+                .unwrap()
+                .unwrap_or(ApprovalStatus::Pending);
+            self.approvals
+                .lock()
+                .unwrap()
+                .insert(approval.tool_call_id.clone(), status);
+            Ok(crate::storage::ApprovalRecord {
+                id: lanting_store::ApprovalId::new(Uuid::from_u128(0xa11)),
+                tool_call_id: approval.tool_call_id,
+                status,
+            })
+        }
+
+        async fn approval_status(
+            &self,
+            _tenant_id: TenantId,
+            _run_id: RunId,
+            tool_call_id: &str,
+        ) -> Result<Option<ApprovalStatus>, StoreError> {
+            Ok(self.approvals.lock().unwrap().get(tool_call_id).copied())
         }
     }
 
@@ -1215,5 +1453,67 @@ mod tests {
                 text: "now".to_owned()
             }]
         );
+    }
+
+    struct EchoTool;
+
+    #[async_trait]
+    impl ToolExecutor for EchoTool {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "computer_exec".to_owned(),
+                description: "run a command".to_owned(),
+                schema: json!({"type": "object"}),
+            }]
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Ask
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            Ok(ToolOutput {
+                content: format!("ran {}", args["command"].as_str().unwrap_or("")),
+                is_error: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_calls_wait_for_approval_then_continue_the_model_loop() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "pwd");
+        storage.approve_automatically();
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})),
+            ScriptedTurn::text("all done"),
+        ]));
+        let publisher = Arc::new(MemoryPublisher::new());
+        let executor = RunExecutor::new(provider, publisher, Arc::new(NeverCancel))
+            .with_tools(Arc::new(EchoTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("tool loop executes");
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(storage.statuses().contains(&RunStatus::WaitingApproval));
+        assert!(storage.statuses().contains(&RunStatus::ToolCall));
+        let events = storage.event_kinds();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolCall { name, .. } if name == "computer_exec"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolResult { content, .. } if content == "ran pwd"
+        )));
+        assert_eq!(storage.inserted_messages().len(), 1);
     }
 }

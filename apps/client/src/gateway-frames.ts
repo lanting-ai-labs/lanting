@@ -41,3 +41,9 @@ export const FAILED_TOOL_RESULT_FRAME =
   "id: 2\nevent: tool.result\ndata: " +
   '{"run_id":"00000000-0000-0000-0000-00000000000d","seq":2,"kind":{"type":"tool_result","id":"call_1","content":"boom","is_error":true},"created_at":"2023-11-14T22:13:20Z"}' +
   "\n\n";
+
+/** A `tool_call` that requires approval in the UI. */
+export const TOOL_CALL_FRAME =
+  "id: 2\nevent: tool.call\ndata: " +
+  '{"run_id":"00000000-0000-0000-0000-00000000000d","seq":2,"kind":{"type":"tool_call","id":"call_1","name":"computer_exec","args":{"command":"pwd"}},"created_at":"2023-11-14T22:13:20Z"}' +
+  "\n\n";
