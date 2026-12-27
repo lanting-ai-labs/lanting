@@ -21,6 +21,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 ## 目录说明
 
 - `nsh.json`：应用清单与 `capabilities` 白名单（M1/M2/M3 均未新增 capability）。
+- `icon.svg`：Lanting 应用图标（桌面/移动打包通过 `--icon` 使用）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
@@ -170,6 +171,13 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - iOS / Android 使用 `nsh/mobile` 的 `TabBar`；其他窄屏用同布局按钮条兜底（`nsh/mobile` 在桌面/Web 没有系统 TabBar）。
 - 键盘：`ChatPanel` 根视图用 `paddingBottom: "env(keyboard-inset-height)"`，输入框停在软键盘上方；`keyboardFrame().height > 0` 时隐藏 TabBar；消息列表使用 `keyboardDismissMode`（iOS `interactive`、Android `on-drag`，`platform.select` 选择）。
 - 平台分支：`platform.os` 判断是否使用系统 TabBar，`platform.select` 选择 Tab 图标（iOS SF Symbol / Android SVG）、`keyboardDismissMode` 与 `returnKeyType`。
+
+## 桌面端/手机端构建与发布
+
+- 本地单目标打包：`scripts/build-client-release.sh linux web`、`macos ios`、`windows` 或 `android`；可设置 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖 `nsh.json` 的版本与 build。输出统一为 `lanting-<version>-<os>-<arch>.*`。
+- 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
+- 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/mobile → finalize` 任务链；`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、扩展 feed zip、`SHA256SUMS` 并发布 GitHub Release。
+- 商店提交可在 GitHub Release 完成后用 `nsh publish ios|macos|android|windows` 对同一份签名包执行；商店凭据不进入仓库。
 
 ## SSE 设计要点
 

@@ -69,11 +69,50 @@ scripts/build-client-release.sh windows
 scripts/build-client-release.sh android
 ```
 
-`build-client-release.sh` runs `nsh package`, `nsh publish --extension` and
-`nsh update-manifest`; it writes installers, `ai.lanting.skill-ui.nshpkg`,
-signed `latest.json`, `SHA256SUMS` and optional OpenSSL signatures. Secrets are
-never written into the workspace. `scripts/publish-skill-extension.sh` can
-publish only the extension feed.
+`build-client-release.sh` accepts `LANTING_CLIENT_VERSION` and
+`LANTING_CLIENT_BUILD` overrides, packages with the Lanting icon/name, normalizes
+release assets as `lanting-<version>-<os>-<arch>.*`, and builds signed
+`lanting-<version>-<build>.nshpkg` + `latest.json` when release keys are
+available. In CI each matrix job sets `LANTING_SKIP_MANIFEST=1`; the
+`finalize-client-release.sh` job then runs once with all platform assets,
+creates the cross-platform `latest.json`/`latest.json.sig`, extension feed zip,
+`SHA256SUMS` and optional `SHA256SUMS.sig`. Secrets are never written into the
+workspace. `scripts/publish-skill-extension.sh` can publish only the extension
+feed.
+
+### GitHub Release workflow
+
+`.github/workflows/release-client.yml` runs on a `v*` tag or manually:
+
+```bash
+gh workflow run release-client.yml \
+  -f version=1.0.0 -f build=1 \
+  -f allow_unsigned=true -f publish_release=true
+```
+
+Tag and manual builds use signing material when present. When the NSH release
+key, iOS signing, or Android AAB signing is absent, the workflow builds
+unsigned/ad-hoc artifacts and marks the GitHub Release as a prerelease.
+Required/optional secrets:
+
+- `LANTING_NSH_RELEASE_KEY`, `LANTING_NSH_RELEASE_CERT`,
+  `LANTING_NSH_ROOT_PUBLIC_KEY`, `LANTING_NSH_PUBLIC_KEY` for signed OTA and
+  extension packages.
+- `LANTING_APPLE_P12_BASE64`, `LANTING_APPLE_P12_PASSWORD`,
+  `LANTING_MACOS_SIGN_ID`, `LANTING_MACOS_PROFILE`, `LANTING_IOS_SIGN_ID`,
+  `LANTING_IOS_PROFILE` for macOS/iOS signing.
+- `LANTING_WINDOWS_PFX_BASE64`, `LANTING_WINDOWS_PFX_PASSWORD` for optional
+  Windows MSIX signing.
+- `LANTING_ANDROID_KEYSTORE_BASE64`, `LANTING_ANDROID_KEYSTORE_PASSWORD`,
+  `LANTING_ANDROID_KEY_ALIAS` for Android release APK/AAB signing.
+- `LANTING_RELEASE_SIGNING_KEY_BASE64` for optional OpenSSL
+  `SHA256SUMS.sig`.
+
+The release job uploads `lanting-<version>-web.zip`,
+`lanting-<version>-linux-*`, `lanting-<version>-macos-*`,
+`lanting-<version>-windows-*`, `lanting-<version>-ios-*`,
+`lanting-<version>-android-*`, the extension feed zip, the signed app
+`.nshpkg`, `latest.json(.sig)` and `SHA256SUMS(.sig)`.
 
 ## Desktop streaming
 

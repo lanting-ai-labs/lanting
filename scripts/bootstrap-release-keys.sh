@@ -16,8 +16,14 @@ case "$resolved" in
 esac
 
 run_nsh() {
-  if command -v mise >/dev/null 2>&1; then
+  if [[ -n "${NSH_BIN:-}" ]]; then
+    "$NSH_BIN" "$@"
+  elif [[ -n "${MISE_BIN:-}" ]]; then
+    "$MISE_BIN" x "nsh@${NSH_VERSION}" -- nsh "$@"
+  elif command -v mise >/dev/null 2>&1; then
     mise x "nsh@${NSH_VERSION}" -- nsh "$@"
+  elif [[ -x "$HOME/.local/bin/mise" ]]; then
+    "$HOME/.local/bin/mise" x "nsh@${NSH_VERSION}" -- nsh "$@"
   else
     nsh "$@"
   fi
