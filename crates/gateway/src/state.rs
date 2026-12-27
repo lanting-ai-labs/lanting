@@ -32,7 +32,7 @@ use lanting_store::{
     memberships, memories, messages, projects, runs, sessions, spaces, usage, users,
 };
 use lanting_types::{
-    Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
+    Message, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -664,6 +664,15 @@ pub trait Backend: Send + Sync {
         filter: SessionFilter,
         query: &str,
     ) -> Result<Vec<SessionView>, StoreError>;
+
+    /// Lists the newest messages of a session in chronological order.
+    async fn list_messages(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError>;
 
     /// Creates a queued run and stores its user message.
     ///
@@ -1324,6 +1333,17 @@ fn session_view(row: lanting_store::SessionRow) -> SessionView {
     }
 }
 
+fn message_view(row: lanting_store::MessageRow) -> Message {
+    Message {
+        id: row.id,
+        session_id: row.session_id,
+        role: row.role,
+        parts: row.parts,
+        run_id: row.run_id,
+        created_at: row.created_at,
+    }
+}
+
 fn project_view(row: lanting_store::ProjectRow) -> ProjectView {
     ProjectView {
         id: row.id,
@@ -1670,6 +1690,23 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(rows.into_iter().map(session_view).collect())
+    }
+
+    async fn list_messages(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = messages::list_recent_by_session(&mut tx, session_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(message_view).collect())
     }
 
     async fn create_run(

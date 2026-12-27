@@ -306,8 +306,12 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。
 
-PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌；`/mcp`
-同时接受 OIDC/dev bearer 和未撤销 PAT。
+会话历史：`GET /sessions/{id}/messages?limit=` 返回最近的持久化消息，客户端在刷新、
+切换会话或 run 完成后恢复文本、推理与工具卡片；项目支持编辑指令与删除，删除后会话
+保留并转到“全部项目”。
+
+PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌，客户端
+“设置 → API 密钥”支持创建与撤销；`/mcp` 同时接受 OIDC/dev bearer 和未撤销 PAT。
 
 当前仓库覆盖 M0–M7 的完整可运行骨架：多租户 RLS、OIDC/PAT、四类模型适配器、SSE
 run 事件、知识库与 RRF 检索、云电脑与审批、MCP/Skill 管理面、记忆与滚动摘要、

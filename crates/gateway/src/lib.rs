@@ -155,6 +155,7 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}",
             patch(routes::update_session).delete(routes::delete_session),
         )
+        .route("/sessions/{id}/messages", get(routes::list_messages))
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))

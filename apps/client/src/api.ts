@@ -33,6 +33,25 @@ export interface Session {
   updated_at?: string;
 }
 
+export type MessageRole = "system" | "user" | "assistant" | "tool";
+
+export type MessagePart =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; id: string; name: string; args: unknown }
+  | { type: "tool_result"; id: string; content: string; is_error: boolean }
+  | { type: "image"; url: string }
+  | { type: "file"; name: string; url: string; mime: string };
+
+export interface Message {
+  id: string;
+  session_id: string;
+  role: MessageRole;
+  parts: MessagePart[];
+  run_id?: string | null;
+  created_at?: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -136,6 +155,15 @@ export interface Credential {
   provider: string;
   label?: string;
   created_at?: string;
+}
+
+export interface Pat {
+  id: string;
+  name: string;
+  scopes: string[];
+  created_at?: string;
+  revoked_at?: string | null;
+  token?: string;
 }
 
 export interface Run {
@@ -876,6 +904,20 @@ export function deleteSession(sessionId: string, options: ApiOptions = {}): Prom
   );
 }
 
+/** Restore the recent transcript of a session (`GET /sessions/{id}/messages`). */
+export function listMessages(
+  sessionId: string,
+  limit = 200,
+  options: ApiOptions = {},
+): Promise<Message[]> {
+  return request<Message[]>(
+    "GET",
+    withQuery(`/sessions/${encodeURIComponent(sessionId)}/messages`, [["limit", limit]]),
+    undefined,
+    options,
+  );
+}
+
 /** Search session titles (`GET /sessions/search?q=&project_id=`). */
 export async function searchSessions(
   query: string,
@@ -1000,6 +1042,30 @@ export function deleteCredential(credentialId: string, options: ApiOptions = {})
   return request<void>(
     "DELETE",
     `/credentials/${encodeURIComponent(credentialId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List personal access token metadata (`GET /api-keys`). */
+export function listApiKeys(options: ApiOptions = {}): Promise<Pat[]> {
+  return request<Pat[]>("GET", "/api-keys", undefined, options);
+}
+
+/** Create a personal access token; plaintext is returned once. */
+export function createApiKey(
+  name: string,
+  scopes: string[] = [],
+  options: ApiOptions = {},
+): Promise<Pat> {
+  return request<Pat>("POST", "/api-keys", { name, scopes }, options);
+}
+
+/** Revoke a personal access token (`DELETE /api-keys/{id}`). */
+export function deleteApiKey(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/api-keys/${encodeURIComponent(id)}`,
     undefined,
     options,
   );

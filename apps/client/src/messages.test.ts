@@ -1,0 +1,42 @@
+import { expect, test } from "nsh/test";
+
+import type { Message } from "./api";
+import { storedMessagesToChat } from "./messages";
+
+test("持久化消息按 parts 还原为聊天气泡与工具卡片", () => {
+  const messages: Message[] = [
+    {
+      id: "m1",
+      session_id: "s1",
+      role: "user",
+      parts: [{ type: "text", text: "查一下状态" }],
+    },
+    {
+      id: "m2",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        { type: "reasoning", text: "先检查" },
+        { type: "tool_call", id: "call-1", name: "computer_exec", args: { command: "pwd" } },
+        { type: "tool_result", id: "call-1", content: "/workspace", is_error: false },
+        { type: "text", text: "当前目录是 /workspace" },
+      ],
+    },
+    {
+      id: "m3",
+      session_id: "s1",
+      role: "system",
+      parts: [{ type: "text", text: "hidden" }],
+    },
+  ];
+
+  const rows = storedMessagesToChat(messages);
+  expect(rows.map((row) => row.role)).toEqual(["user", "tool", "tool", "tool", "assistant"]);
+  expect(rows[0].text).toBe("查一下状态");
+  expect(rows[1].title).toBe("reasoning");
+  expect(rows[1].detail).toBe("先检查");
+  expect(rows[2].title).toContain("computer_exec");
+  expect(rows[3].title).toContain("tool.result");
+  expect(rows[3].detail).toBe("/workspace");
+  expect(rows[4].text).toBe("当前目录是 /workspace");
+});

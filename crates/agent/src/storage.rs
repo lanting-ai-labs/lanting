@@ -266,7 +266,8 @@ impl RunStorage for PgRunStorage {
         session_id: SessionId,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows = messages::list_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await?;
+        let rows =
+            messages::list_recent_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await?;
         tx.commit().await?;
 
         Ok(rows.into_iter().map(StoredMessage::from).collect())

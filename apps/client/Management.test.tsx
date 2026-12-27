@@ -33,6 +33,8 @@ function patchUrl(id: string): string {
 function baseRoutes(overrides: Routes = {}): Routes {
   return {
     [SESSIONS_URL]: { body: [SESSION_ALPHA, SESSION_BETA] },
+    [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+    [`GET ${BASE}/sessions/${SESSION_BETA_ID}/messages?limit=200`]: { body: [] },
     [PROJECTS_URL]: { body: [PROJECT_ALPHA] },
     [MODELS_URL]: { body: MODELS },
     [USAGE_URL]: { body: USAGE_SUMMARY },
@@ -178,6 +180,58 @@ test("搜索带上当前项目的 project_id", async () => {
           request.url === `${BASE}/sessions/search?q=alpha&project_id=${PROJECT_ID}`,
       ),
   );
+});
+
+test("项目可以编辑并二次确认删除", async () => {
+  const app = await openDesktop({
+    [`GET ${BASE}/sessions?project_id=${PROJECT_ID}`]: { body: [SESSION_ALPHA] },
+    [`PATCH ${BASE}/projects/${PROJECT_ID}`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name?: string;
+        instructions?: string;
+      };
+      return { body: { ...PROJECT_ALPHA, ...body } };
+    },
+    [`DELETE ${BASE}/projects/${PROJECT_ID}`]: { status: 204 },
+  });
+  await app.waitFor("id:project-trigger");
+  await app.press("id:project-trigger");
+  await app.press("text:研究项目");
+  await app.waitFor("id:edit-project");
+
+  await app.press("id:edit-project");
+  await app.waitFor("id:project-dialog");
+  await app.clear("id:project-name-input");
+  await app.type("id:project-name-input", "改名项目");
+  await app.clear("id:project-instructions-input");
+  await app.type("id:project-instructions-input", "新指令");
+  await app.press("id:project-save");
+  await app.waitFor("text:改名项目");
+
+  const patch = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" && request.url === `${BASE}/projects/${PROJECT_ID}`,
+    );
+  expect(JSON.parse(patch?.body ?? "{}")).toEqual({
+    name: "改名项目",
+    instructions: "新指令",
+  });
+
+  await app.press("id:edit-project");
+  await app.waitFor("id:project-delete");
+  app.onDialog(() => "删除");
+  await app.press("id:project-delete");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" && request.url === `${BASE}/projects/${PROJECT_ID}`,
+      ),
+  );
+  await app.waitFor("text:全部项目");
 });
 
 test("模型选择器按 provider 分组并记住选择", async () => {

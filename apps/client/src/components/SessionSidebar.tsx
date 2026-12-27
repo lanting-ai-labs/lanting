@@ -33,6 +33,8 @@ export interface SessionSidebarProps {
   onToggleArchived: () => void;
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (name: string, instructions: string) => Promise<boolean>;
+  onUpdateProject: (id: string, name: string, instructions: string) => Promise<boolean>;
+  onDeleteProject: (project: Project) => Promise<boolean>;
 }
 
 export function SessionSidebar(props: SessionSidebarProps) {
@@ -40,6 +42,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const renameDraft = signal("");
 
   const projectDialogOpen = signal(false);
+  const editingProjectId = signal<string | null>(null);
   const projectName = signal("");
   const projectInstructions = signal("");
 
@@ -78,11 +81,43 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const submitProject = async (): Promise<void> => {
     const name = projectName().trim();
     if (!name) return;
-    const ok = await props.onCreateProject(name, projectInstructions().trim());
+    const id = editingProjectId();
+    const ok = id
+      ? await props.onUpdateProject(id, name, projectInstructions().trim())
+      : await props.onCreateProject(name, projectInstructions().trim());
     if (!ok) return;
     projectName.set("");
     projectInstructions.set("");
+    editingProjectId.set(null);
     projectDialogOpen.set(false);
+  };
+
+  const openCreateProject = (): void => {
+    editingProjectId.set(null);
+    projectName.set("");
+    projectInstructions.set("");
+    projectDialogOpen.set(true);
+  };
+
+  const openEditProject = (): void => {
+    const project = props.projects().find((item) => item.id === props.activeProjectId());
+    if (!project) return;
+    editingProjectId.set(project.id);
+    projectName.set(project.name);
+    projectInstructions.set(project.instructions ?? "");
+    projectDialogOpen.set(true);
+  };
+
+  const closeProjectDialog = (): void => {
+    projectDialogOpen.set(false);
+    editingProjectId.set(null);
+  };
+
+  const removeProject = async (): Promise<void> => {
+    const project = props.projects().find((item) => item.id === editingProjectId());
+    if (!project) return;
+    const ok = await props.onDeleteProject(project);
+    if (ok) closeProjectDialog();
   };
 
   return (
@@ -126,11 +161,20 @@ export function SessionSidebar(props: SessionSidebarProps) {
         </View>
         <Button
           testID="new-project"
-          onPress={() => projectDialogOpen.set(true)}
+          onPress={openCreateProject}
           class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
         >
-          <Text class="text-sm text-foreground">新建项目</Text>
+          <Text class="text-sm text-foreground">新建</Text>
         </Button>
+        <If when={props.activeProjectId()}>
+          <Button
+            testID="edit-project"
+            onPress={openEditProject}
+            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-sm text-foreground">编辑</Text>
+          </Button>
+        </If>
       </View>
 
       <View class="flex-row items-center gap-2 px-2 pb-2">
@@ -281,14 +325,16 @@ export function SessionSidebar(props: SessionSidebarProps) {
           testID="project-dialog"
           open={true}
           onOpenChange={({ open }) => {
-            if (!open) projectDialogOpen.set(false);
+            if (!open) closeProjectDialog();
           }}
           animation="fade"
           backdropClass="bg-black/30"
-          accessibilityLabel="新建项目"
+          accessibilityLabel={editingProjectId() ? "编辑项目" : "新建项目"}
           class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
         >
-          <Text class="text-base font-semibold text-foreground">新建项目</Text>
+          <Text class="text-base font-semibold text-foreground">
+            {editingProjectId() ? "编辑项目" : "新建项目"}
+          </Text>
           <Input
             testID="project-name-input"
             value={projectName()}
@@ -306,21 +352,46 @@ export function SessionSidebar(props: SessionSidebarProps) {
           <View class="flex-row justify-end gap-2">
             <Button
               testID="project-cancel"
-              onPress={() => projectDialogOpen.set(false)}
+              onPress={closeProjectDialog}
               class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
             >
               <Text class="text-sm text-foreground">取消</Text>
             </Button>
-            <Button
-              testID="project-create"
-              onPress={() => {
-                void submitProject();
-              }}
-              disabled={projectName().trim().length === 0}
-              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            <If
+              when={editingProjectId()}
+              else={
+                <Button
+                  testID="project-create"
+                  onPress={() => {
+                    void submitProject();
+                  }}
+                  disabled={projectName().trim().length === 0}
+                  class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+                >
+                  <Text class="text-sm text-primary-foreground">创建</Text>
+                </Button>
+              }
             >
-              <Text class="text-sm text-primary-foreground">创建</Text>
-            </Button>
+              <Button
+                testID="project-delete"
+                onPress={() => {
+                  void removeProject();
+                }}
+                class="rounded-(--radius) border border-destructive/40 px-3 py-1.5 active:bg-destructive/10"
+              >
+                <Text class="text-sm text-destructive">删除</Text>
+              </Button>
+              <Button
+                testID="project-save"
+                onPress={() => {
+                  void submitProject();
+                }}
+                disabled={projectName().trim().length === 0}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">保存</Text>
+              </Button>
+            </If>
           </View>
         </Dialog>
       </If>

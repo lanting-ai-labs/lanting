@@ -79,7 +79,7 @@ use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
     ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
-use lanting_types::{ProjectId, RunId, SessionId};
+use lanting_types::{Message, ProjectId, RunId, SessionId};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -775,6 +775,36 @@ pub async fn delete_session(
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query parameters of `GET /sessions/{id}/messages`.
+#[derive(Debug, Default, Deserialize)]
+pub struct MessageQuery {
+    /// Maximum number of newest messages to return.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /sessions/{id}/messages` — restores the recent transcript of a
+/// session in chronological order.
+pub async fn list_messages(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Query(query): Query<MessageQuery>,
+) -> Result<Json<Vec<Message>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_messages(
+                principal.tenant_id,
+                principal.space_id,
+                session_id,
+                query.limit.unwrap_or(200),
+            )
+            .await?,
+    ))
 }
 
 /// Query parameters of `GET /sessions/search`.

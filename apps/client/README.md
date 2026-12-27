@@ -113,9 +113,11 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
   - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
   - `GET /me` → `{user_id,email,display_name,tenant_id,memberships}`
+  - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
   - `GET/POST /invitations`、`DELETE /invitations/{id}`、`POST /invitations/{token}/accept`
+  - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
@@ -124,7 +126,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
 
 - 会话列表默认请求 `GET /sessions`（不带 query）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。搜索框输入即调用 `GET /sessions/search?q=&project_id=`（带当前项目，未归档），结果替换列表，清空搜索恢复当前项目/归档视图的列表。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
-- 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表。
+- 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
+- 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 
 ## 团队与空间
@@ -133,6 +136,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `GET /me` 返回成员可访问的 spaces；顶部空间选择器把当前 `space_id` 存入本地并通过 `X-Lanting-Space` 发送。SSE 和 WebSocket 也携带同一空间，服务端每次重新校验 membership。
 - 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
 - 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，member/viewer 不显示入口且 API 返回 403。
+- 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
 - OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。
 
 ## 知识库面板（M2）

@@ -3,8 +3,8 @@
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{Backend, PgBackend, PgPrincipalResolver};
-use lanting_store::{Store, identities, memberships, spaces, tenants, users};
-use lanting_types::{TenantId, UserId};
+use lanting_store::{Store, identities, memberships, messages, sessions, spaces, tenants, users};
+use lanting_types::{Part, TenantId, UserId};
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
@@ -36,6 +36,36 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let other_space = spaces::create(&mut tx, "Other")
         .await
         .expect("create second space");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "History",
+        },
+    )
+    .await
+    .expect("create session");
+    for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
+        let parts = vec![Part::Text {
+            text: text.to_owned(),
+        }];
+        messages::insert(
+            &mut tx,
+            messages::NewMessage {
+                session_id: session.id,
+                role: if index % 2 == 0 {
+                    lanting_types::Role::User
+                } else {
+                    lanting_types::Role::Assistant
+                },
+                parts: &parts,
+                run_id: None,
+            },
+        )
+        .await
+        .expect("insert message");
+    }
     let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
         .await
         .expect("create owner");
@@ -184,4 +214,28 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(foreign_events.len(), 1);
     assert_eq!(foreign_events[0].action, "foreign.event");
     assert_eq!(foreign_events[0].user_id, Some(foreign_user.id));
+
+    let recent = backend
+        .list_messages(tenant, space.id, session.id, 2)
+        .await
+        .expect("list recent messages");
+    assert_eq!(recent.len(), 2);
+    assert_eq!(
+        recent[0].parts,
+        vec![Part::Text {
+            text: "second".to_owned(),
+        }]
+    );
+    assert_eq!(
+        recent[1].parts,
+        vec![Part::Text {
+            text: "third".to_owned(),
+        }]
+    );
+
+    let wrong_space = backend
+        .list_messages(tenant, other_space.id, session.id, 10)
+        .await
+        .expect_err("a session cannot be read through another space");
+    assert!(wrong_space.is_not_found());
 }

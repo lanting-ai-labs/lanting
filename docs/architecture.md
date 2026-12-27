@@ -392,6 +392,7 @@ sequenceDiagram
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=` | `Session[]` | `ReadSession` |
 | `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
+| `GET` | `/sessions/{id}/messages` | `?limit=` | 最近消息 `Message[]`（按时间正序） | `ReadSession` |
 | `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |

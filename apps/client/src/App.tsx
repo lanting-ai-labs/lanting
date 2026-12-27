@@ -7,18 +7,21 @@ import {
   createRun,
   createSession,
   decideApproval,
+  deleteProject,
   deleteSession,
   getAuthConfig,
   getMe,
   getRunTree,
   getUsage,
   listRunApprovals,
+  listMessages,
   listModels,
   listProjects,
   listSessions,
   readActiveSpace,
   readToken,
   searchSessions,
+  updateProject,
   updateSession,
   writeActiveSpace,
 } from "./api";
@@ -40,6 +43,7 @@ import {
 import { MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatMessage } from "./format";
+import { storedMessagesToChat } from "./messages";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
 import { ChatPanel } from "./components/ChatPanel";
@@ -81,9 +85,11 @@ export function App() {
   let activeAssistantId: string | null = null;
   let nextLocalId = 0;
   let listSeq = 0;
+  let messagesSeq = 0;
+  let loadedSessionId: string | null = null;
 
   const narrow = (): boolean => windowSize().width < NARROW_BREAKPOINT;
-  const canReadAudit = (): boolean => {
+  const isAdmin = (): boolean => {
     const role = spaces().find((space) => space.space_id === activeSpace())?.role;
     return role === "owner" || role === "admin";
   };
@@ -139,6 +145,39 @@ export function App() {
     }
   };
 
+  const clearMessages = (): void => {
+    messagesSeq += 1;
+    loadedSessionId = null;
+    messages.set([]);
+    runTree.set([]);
+  };
+
+  const loadSessionMessages = async (
+    sessionId: string | null,
+    force = false,
+  ): Promise<void> => {
+    if (!sessionId) {
+      clearMessages();
+      return;
+    }
+    if (!force && loadedSessionId === sessionId) return;
+    const seq = ++messagesSeq;
+    try {
+      const rows = await listMessages(sessionId, 200);
+      if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
+      if (running() && !force) return;
+      messages.set(storedMessagesToChat(rows));
+      loadedSessionId = sessionId;
+      const lastRun = [...rows]
+        .reverse()
+        .find((message) => message.role === "assistant" && message.run_id)?.run_id;
+      if (lastRun) void refreshRunTree(lastRun);
+    } catch (error) {
+      if (seq === messagesSeq) loadedSessionId = null;
+      console.warn("load messages failed:", describeError(error));
+    }
+  };
+
   const decideRunApproval = async (
     approvalId: string,
     decision: "approved" | "denied",
@@ -170,6 +209,7 @@ export function App() {
         approvals.set([]);
         void refreshUsage();
         if (event.runId) void refreshRunTree(event.runId);
+        void loadSessionMessages(activeSessionId(), true);
         break;
       case "run.error":
         deltaBuffer?.flush();
@@ -319,6 +359,9 @@ export function App() {
         sessions.update((list) => sortSessions([created, ...list]));
         sessionId = created.id;
         activeSessionId.set(created.id);
+        loadedSessionId = created.id;
+      } else if (loadedSessionId !== sessionId) {
+        await loadSessionMessages(sessionId, true);
       }
       appendMessage({ id: localId("user"), role: "user", text, streaming: false });
       const run = await createRun(sessionId, text, { model: selectedModel() });
@@ -341,7 +384,9 @@ export function App() {
     const active = activeSessionId();
     if (active && sorted.some((session) => session.id === active)) return;
     if (opts.keepActive && active) return;
-    activeSessionId.set(sorted.length > 0 ? sorted[0].id : null);
+    const next = sorted.length > 0 ? sorted[0].id : null;
+    activeSessionId.set(next);
+    void loadSessionMessages(next);
   };
 
   const loadSessions = async (): Promise<void> => {
@@ -416,6 +461,7 @@ export function App() {
         projects.set([]);
         models.set([]);
         usage.set(null);
+        clearMessages();
         statusText.set("请先在“设置 → 团队”接受空间邀请");
       }
     } catch (error) {
@@ -436,7 +482,7 @@ export function App() {
     void writeActiveSpace(spaceId).then(() => {
       activeSessionId.set(null);
       activeProjectId.set(null);
-      messages.set([]);
+      clearMessages();
       errorText.set(null);
       statusText.set(null);
       void loadWorkspaceData();
@@ -453,7 +499,7 @@ export function App() {
     projects.set([]);
     models.set([]);
     usage.set(null);
-    messages.set([]);
+    clearMessages();
     activeSessionId.set(null);
     activeProjectId.set(null);
     settingsOpen.set(false);
@@ -482,8 +528,10 @@ export function App() {
       );
       sessions.set(remaining);
       if (activeSessionId() === updated.id) {
-        activeSessionId.set(remaining.length > 0 ? remaining[0].id : null);
-        messages.set([]);
+        const next = remaining.length > 0 ? remaining[0].id : null;
+        activeSessionId.set(next);
+        clearMessages();
+        void loadSessionMessages(next);
       }
       return;
     }
@@ -549,8 +597,10 @@ export function App() {
       );
       sessions.set(remaining);
       if (activeSessionId() === session.id) {
-        activeSessionId.set(remaining.length > 0 ? remaining[0].id : null);
-        messages.set([]);
+        const next = remaining.length > 0 ? remaining[0].id : null;
+        activeSessionId.set(next);
+        clearMessages();
+        void loadSessionMessages(next);
       }
     } catch (error) {
       errorText.set(describeError(error));
@@ -564,8 +614,8 @@ export function App() {
       const created = await createSession(undefined, { projectId: activeProjectId() });
       sessions.update((list) => sortSessions([created, ...list]));
       activeSessionId.set(created.id);
-      messages.set([]);
-      runTree.set([]);
+      clearMessages();
+      loadedSessionId = created.id;
       if (narrow()) section.set("chat");
     } catch (error) {
       errorText.set(describeError(error));
@@ -579,10 +629,10 @@ export function App() {
     }
     if (running()) stop();
     activeSessionId.set(id);
-    messages.set([]);
-    runTree.set([]);
+    clearMessages();
     errorText.set(null);
     statusText.set(null);
+    void loadSessionMessages(id);
     if (narrow()) section.set("chat");
   };
 
@@ -615,6 +665,50 @@ export function App() {
       });
       projects.update((list) => [...list, created]);
       activeProjectId.set(created.id);
+      searchQuery.set("");
+      await loadSessions();
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
+  const updateProjectAction = async (
+    id: string,
+    name: string,
+    instructions: string,
+  ): Promise<boolean> => {
+    errorText.set(null);
+    try {
+      const updated = await updateProject(id, { name, instructions });
+      projects.update((list) =>
+        list.map((project) => (project.id === id ? { ...project, ...updated } : project)),
+      );
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
+  const deleteProjectAction = async (project: Project): Promise<boolean> => {
+    const result = await AlertDialog.show({
+      title: "删除项目？",
+      description: `“${project.name}” 删除后，其中的会话会保留并移到“全部项目”。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return false;
+    errorText.set(null);
+    try {
+      await deleteProject(project.id);
+      projects.update((list) => list.filter((item) => item.id !== project.id));
+      if (activeProjectId() === project.id) {
+        activeProjectId.set(null);
+      }
       searchQuery.set("");
       await loadSessions();
       return true;
@@ -701,6 +795,8 @@ export function App() {
             onToggleArchived={toggleArchived}
             onSelectProject={selectProject}
             onCreateProject={createProjectAction}
+            onUpdateProject={updateProjectAction}
+            onDeleteProject={deleteProjectAction}
           />
         </If>
 
@@ -742,7 +838,8 @@ export function App() {
           <View class="flex-1">
             <SettingsPanel
               experimental={experimental()}
-              canReadAudit={canReadAudit()}
+              canReadAudit={isAdmin()}
+              canManageCredentials={isAdmin()}
               onLogout={() => void logout()}
             />
           </View>
@@ -768,7 +865,8 @@ export function App() {
           <View style={{ height: 420 }}>
             <SettingsPanel
               experimental={experimental()}
-              canReadAudit={canReadAudit()}
+              canReadAudit={isAdmin()}
+              canManageCredentials={isAdmin()}
               onLogout={() => {
                 void logout();
               }}

@@ -1,12 +1,18 @@
 import { expect, open, test } from "nsh/test";
 import type { StubRequest, StubResponse } from "nsh/test";
 
-import { MODELS, PROJECT_ALPHA, SESSION_ALPHA, USAGE_SUMMARY } from "./src/api-fixtures";
-import type { AuditEvent, AuthConfig, Me } from "./src/api";
+import {
+  MODELS,
+  PROJECT_ALPHA,
+  SESSION_ALPHA,
+  USAGE_SUMMARY,
+} from "./src/api-fixtures";
+import type { AuditEvent, AuthConfig, Me, Pat } from "./src/api";
 
 const BASE = "https://api.lanting.example";
 const SPACE_ID = "00000000-0000-0000-0000-0000000000d1";
 const USER_ID = "00000000-0000-0000-0000-0000000000d2";
+const API_KEY_ID = "00000000-0000-0000-0000-0000000000e1";
 
 type Routes = Record<
   string,
@@ -56,9 +62,11 @@ function openApp(role: "owner" | "member", overrides: Routes = {}) {
       [`GET ${BASE}/auth/config`]: { body: AUTH_CONFIG },
       [`GET ${BASE}/me`]: { body: me(role) },
       [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
       [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
       [`GET ${BASE}/models`]: { body: MODELS },
       [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+      [`GET ${BASE}/credentials`]: { body: [] },
       [`GET ${BASE}/members`]: { body: [] },
       [`GET ${BASE}/invitations`]: { body: [] },
       ...overrides,
@@ -87,6 +95,64 @@ test("member 不显示审计入口", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-workspace");
   expect(app.shows("id:settings-tab-audit")).toBe(false);
+  expect(app.shows("id:settings-tab-api-keys")).toBe(false);
+});
+
+test("owner 可以创建并撤销 API 密钥", async () => {
+  let keys: Pat[] = [];
+  const app = await openApp("owner", {
+    [`GET ${BASE}/api-keys`]: () => ({ body: keys }),
+    [`POST ${BASE}/api-keys`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { name: string; scopes: string[] };
+      const created: Pat = {
+        id: API_KEY_ID,
+        name: body.name,
+        scopes: body.scopes,
+        created_at: "2023-11-14T22:13:20Z",
+        token: "lanting_test_token_once",
+      };
+      keys = [created];
+      return { status: 201, body: created };
+    },
+    [`DELETE ${BASE}/api-keys/${API_KEY_ID}`]: () => {
+      keys = keys.map((key) => ({
+        ...key,
+        token: undefined,
+        revoked_at: "2023-11-14T22:14:20Z",
+      }));
+      return { status: 204 };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-api-keys");
+  await app.press("id:settings-tab-api-keys");
+  await app.waitFor("id:api-key-name-input");
+  await app.type("id:api-key-name-input", "ci-bot");
+  await app.type("id:api-key-scopes-input", "mcp:read, sessions:write");
+  await app.press("id:api-key-create");
+  await app.waitFor("id:api-key-created-token");
+  expect(app.texts()).toContain("lanting_test_token_once");
+
+  const post = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/api-keys`);
+  expect(JSON.parse(post?.body ?? "{}")).toEqual({
+    name: "ci-bot",
+    scopes: ["mcp:read", "sessions:write"],
+  });
+
+  app.onDialog(() => "撤销");
+  await app.press(`id:api-key-revoke-${API_KEY_ID}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" && request.url === `${BASE}/api-keys/${API_KEY_ID}`,
+      ),
+  );
+  await app.waitFor("text:/已撤销/");
 });
 
 test("owner 可以重命名并二次确认删除当前空间", async () => {

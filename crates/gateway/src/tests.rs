@@ -19,8 +19,8 @@ use lanting_store::{
     EventRow, McpServerId, SkillId, StoreError,
 };
 use lanting_types::{
-    EventSeq, MessageId, ProjectId, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
-    UserId,
+    EventSeq, Message, MessageId, Part, ProjectId, RunEventKind, RunId, RunStatus, SessionId,
+    SpaceId, TenantId, UserId,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -104,6 +104,7 @@ struct StoredCredential {
 /// In-memory [`Backend`] recording what the handlers asked for.
 struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
+    messages: Mutex<Vec<Message>>,
     runs: Mutex<Vec<RunView>>,
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
@@ -142,6 +143,7 @@ impl Default for MockBackend {
     fn default() -> Self {
         Self {
             sessions: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
             runs: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
@@ -200,6 +202,11 @@ impl MockBackend {
 
     fn with_session_view(self, view: SessionView) -> Self {
         self.sessions.lock().unwrap().push(view);
+        self
+    }
+
+    fn with_messages(self, messages: Vec<Message>) -> Self {
+        self.messages.lock().unwrap().extend(messages);
         self
     }
 
@@ -418,6 +425,24 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("session", session_id));
         }
         Ok(())
+    }
+
+    async fn list_messages(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError> {
+        let messages = self.messages.lock().unwrap();
+        let filtered: Vec<Message> = messages
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .cloned()
+            .collect();
+        let limit = limit.clamp(1, 500) as usize;
+        let skip = filtered.len().saturating_sub(limit);
+        Ok(filtered.into_iter().skip(skip).collect())
     }
 
     async fn search_sessions(
@@ -2408,6 +2433,71 @@ async fn sessions_can_be_searched_and_deleted() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn session_messages_are_restored_in_chronological_order() {
+    let messages = vec![
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x101)),
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "hello".to_owned(),
+            }],
+            run_id: Some(run_id()),
+            created_at: timestamp(),
+        },
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x102)),
+            session_id: session_id(),
+            role: lanting_types::Role::Assistant,
+            parts: vec![Part::Text {
+                text: "hi there".to_owned(),
+            }],
+            run_id: Some(run_id()),
+            created_at: timestamp(),
+        },
+    ];
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/messages?limit=10", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let restored = body_json(response).await;
+    assert_eq!(restored.as_array().unwrap().len(), 2);
+    assert_eq!(restored[0]["role"], json!("user"));
+    assert_eq!(restored[0]["parts"][0]["type"], json!("text"));
+    assert_eq!(restored[0]["parts"][0]["text"], json!("hello"));
+    assert_eq!(restored[1]["role"], json!("assistant"));
+    assert_eq!(restored[1]["parts"][0]["text"], json!("hi there"));
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/messages?limit=1", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let limited = body_json(response).await;
+    assert_eq!(limited.as_array().unwrap().len(), 1);
+    assert_eq!(limited[0]["role"], json!("assistant"));
 }
 
 #[tokio::test]

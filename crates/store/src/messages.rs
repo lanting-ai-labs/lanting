@@ -75,3 +75,33 @@ pub async fn list_by_session(
 
     Ok(rows)
 }
+
+/// Lists the most recent messages of a session in chronological order.
+///
+/// The newest `limit` rows are selected, then sorted oldest-first so callers
+/// can render or replay them directly while long sessions stay bounded.
+pub async fn list_recent_by_session(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    limit: i64,
+) -> Result<Vec<MessageRow>> {
+    let tenant_id = tx.tenant_id();
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+
+    let rows = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM (
+             SELECT * FROM messages
+              WHERE tenant_id = $1 AND session_id = $2
+              ORDER BY created_at DESC, id DESC
+              LIMIT $3
+         ) recent
+         ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(limit)
+    .fetch_all(tx.conn())
+    .await?;
+
+    Ok(rows)
+}
