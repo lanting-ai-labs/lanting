@@ -1654,6 +1654,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "hex",
  "lanting-agent",
  "lanting-auth",
  "lanting-config",
@@ -1667,9 +1668,11 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

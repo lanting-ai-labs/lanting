@@ -327,8 +327,9 @@ SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`；个人
 `custom_instructions`，与项目指令一起注入每轮 system prompt；输入框可直接挂载
 PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；设置页支持创建定时任务，worker 到期
 自动创建 run；助手消息可保存为带版本的持久化画布，客户端可编辑、复制、删除，
-Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI Images 凭据后，Agent 可用
-`generate_image` 生成图片，客户端“生图”入口会引导模型调用并把结果保存为助手图片。
+Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后，Agent 可用
+`generate_image` 生成图片、用 `generate_video` 生成短视频，客户端“生图”“视频”入口会引导
+模型调用，图片保存为助手图片、视频以令牌媒体地址持久化并在消息气泡内播放。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

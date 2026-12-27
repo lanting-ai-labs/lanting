@@ -105,6 +105,8 @@ fn normalize_base_url(base_url: &str) -> String {
 ///   `Role::Assistant` -> `contents[].role = "model"`;
 /// * `Part::Text` -> `{ "text": ... }`;
 /// * `Part::Image` / `Part::File` -> `fileData` (`fileUri` + `mimeType`);
+/// * `Part::Video` -> `{ "text": "[video] ..." }` (generated video links are
+///   not inline media inputs for Gemini chat models);
 /// * `Part::ToolCall` -> `{ "functionCall": { "name", "args" } }`;
 /// * `Part::ToolResult` -> `{ "functionResponse": { "name", "response" } }`,
 ///   where `name` is resolved from the matching `Part::ToolCall` id (Gemini
@@ -209,6 +211,9 @@ fn encode_message(message: &ChatMessage, tool_names: &HashMap<String, String>) -
             Part::Reasoning { .. } => {}
             Part::Image { url } => parts.push(json!({
                 "fileData": { "mimeType": image_mime(url), "fileUri": url },
+            })),
+            Part::Video { url } => parts.push(json!({
+                "text": format!("[video] {url}"),
             })),
             Part::File { url, mime, .. } => parts.push(json!({
                 "fileData": { "mimeType": mime, "fileUri": url },

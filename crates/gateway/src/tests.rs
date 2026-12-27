@@ -16,13 +16,14 @@ use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_store::{
     ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus,
-    EventRow, McpServerId, SkillId, StoreError,
+    EventRow, McpServerId, SkillId, StoreError, media::GeneratedMediaContent,
 };
 use lanting_types::{
     EventSeq, Message, MessageId, Part, ProjectId, RunEventKind, RunId, RunStatus, SessionId,
     SpaceId, TenantId, UserId,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -117,6 +118,7 @@ struct MockBackend {
     approvals: Mutex<Vec<ApprovalView>>,
     feedback: Mutex<Vec<MessageFeedbackView>>,
     shares: Mutex<Vec<(SessionShareView, String)>>,
+    media: Mutex<Vec<(String, GeneratedMediaContent)>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     memories: Mutex<Vec<MemoryView>>,
@@ -162,6 +164,7 @@ impl Default for MockBackend {
             approvals: Mutex::new(Vec::new()),
             feedback: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
+            media: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
@@ -841,6 +844,19 @@ impl Backend for MockBackend {
             created_at: session.created_at,
             messages,
         }))
+    }
+
+    async fn generated_media(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<GeneratedMediaContent>, StoreError> {
+        Ok(self
+            .media
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(hash, _)| hash == token_hash)
+            .map(|(_, media)| media.clone()))
     }
 
     async fn list_tasks(
@@ -5394,6 +5410,64 @@ async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
         .await
         .unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn generated_media_is_served_by_bearer_token_without_auth() {
+    let token = "ab".repeat(32);
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let backend = MockBackend::default();
+    backend.media.lock().unwrap().push((
+        token_hash,
+        GeneratedMediaContent {
+            mime: "video/mp4".to_owned(),
+            bytes: vec![0, 1, 2, 3, 4],
+        },
+    ));
+    let app = router(Role::Owner, backend);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &format!("/media/{token}"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "video/mp4"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), &[0, 1, 2, 3, 4]);
+
+    let missing = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/media/{}", "cd".repeat(32)),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let malformed = app
+        .oneshot(request("GET", "/media/short", None, None))
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

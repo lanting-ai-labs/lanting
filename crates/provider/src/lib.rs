@@ -175,6 +175,35 @@ pub struct ImageResponse {
     pub revised_prompt: Option<String>,
 }
 
+/// A request to generate a video clip from a text prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoRequest {
+    /// Video model identifier.
+    pub model: String,
+    /// Text prompt.
+    pub prompt: String,
+    /// Optional vendor size such as `1280x720`.
+    pub size: Option<String>,
+    /// Optional clip length in seconds.
+    pub seconds: Option<u8>,
+}
+
+/// One video returned by a provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedVideo {
+    /// Encoded video bytes.
+    pub bytes: Vec<u8>,
+    /// MIME type of the encoded bytes.
+    pub mime: String,
+}
+
+/// Provider response for one video-generation request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoResponse {
+    /// Generated videos in request order.
+    pub videos: Vec<GeneratedVideo>,
+}
+
 /// A normalized streaming event.
 ///
 /// Every variant maps directly onto a `lanting_types::RunEventKind` (or onto a run
@@ -289,6 +318,16 @@ pub trait ModelProvider: Send + Sync {
     async fn generate_image(&self, _req: ImageRequest) -> Result<ImageResponse, ProviderError> {
         Err(ProviderError::Unsupported(
             "image generation is not supported by this provider".to_owned(),
+        ))
+    }
+
+    /// Generates a video clip from a text prompt.
+    ///
+    /// Providers that do not implement video generation return
+    /// [`ProviderError::Unsupported`].
+    async fn generate_video(&self, _req: VideoRequest) -> Result<VideoResponse, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "video generation is not supported by this provider".to_owned(),
         ))
     }
 }

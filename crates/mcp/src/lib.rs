@@ -361,6 +361,7 @@ impl ToolExecutor for McpToolset {
             content,
             is_error,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }

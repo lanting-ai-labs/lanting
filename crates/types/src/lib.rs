@@ -34,6 +34,7 @@ export type Part =
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; content: string; is_error: boolean }
   | { type: "image"; url: string }
+  | { type: "video"; url: string }
   | { type: "file"; name: string; url: string; mime: string }
   | { type: "attachment"; name: string; mime: string; text: string };
 
@@ -254,6 +255,11 @@ pub enum Part {
         /// URL of the image.
         url: String,
     },
+    /// A generated video reference.
+    Video {
+        /// URL of the video.
+        url: String,
+    },
     /// A generic file reference.
     File {
         /// File name.
@@ -461,6 +467,9 @@ mod tests {
             },
             Part::Image {
                 url: "https://example.invalid/a.png".to_owned(),
+            },
+            Part::Video {
+                url: "/media/abc".to_owned(),
             },
             Part::File {
                 name: "report.pdf".to_owned(),

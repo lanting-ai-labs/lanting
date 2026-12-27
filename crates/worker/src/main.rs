@@ -28,19 +28,20 @@ use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, ImageRequest, MockProvider, ModelProvider, OpenAiProvider,
-    ScriptedTurn, StreamEvent, ToolSpec,
+    ScriptedTurn, StreamEvent, ToolSpec, VideoRequest,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
     ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
-    documents, integrations, messages, projects, provisioning, runs, sessions, tasks,
+    documents, integrations, media, messages, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
 };
 use lanting_types::{Role, SpaceId, TenantId};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
@@ -546,6 +547,7 @@ impl Tool for ImageGenerateTool {
                 content: "image provider returned no images".to_owned(),
                 is_error: true,
                 image_urls,
+                video_urls: Vec::new(),
             });
         }
         let content = serde_json::json!({
@@ -559,6 +561,185 @@ impl Tool for ImageGenerateTool {
             content,
             is_error: false,
             image_urls,
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+/// Publishes generated video bytes and returns the token-scoped media path.
+#[async_trait::async_trait]
+trait VideoPublisher: Send + Sync {
+    async fn publish(
+        &self,
+        ctx: &ToolContext,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<String, ToolError>;
+}
+
+struct StoreVideoPublisher {
+    store: Store,
+}
+
+#[async_trait::async_trait]
+impl VideoPublisher for StoreVideoPublisher {
+    async fn publish(
+        &self,
+        ctx: &ToolContext,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<String, ToolError> {
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        media::create(
+            &mut tx,
+            media::NewGeneratedMedia {
+                space_id: ctx.space_id,
+                session_id: ctx.session_id,
+                run_id: Some(ctx.run_id),
+                kind: "video",
+                mime,
+                bytes,
+                token_hash: &token_hash,
+            },
+        )
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(format!("/media/{token}"))
+    }
+}
+
+struct VideoGenerateTool {
+    resolver: Arc<dyn ModelProviderResolver>,
+    publisher: Arc<dyn VideoPublisher>,
+}
+
+impl VideoGenerateTool {
+    fn new(resolver: Arc<dyn ModelProviderResolver>, store: Store) -> Self {
+        Self {
+            resolver,
+            publisher: Arc::new(StoreVideoPublisher { store }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_publisher(
+        resolver: Arc<dyn ModelProviderResolver>,
+        publisher: Arc<dyn VideoPublisher>,
+    ) -> Self {
+        Self {
+            resolver,
+            publisher,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for VideoGenerateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "generate_video".to_owned(),
+            description:
+                "Generate a short video clip from a text prompt and attach it to the assistant response"
+                    .to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string"},
+                    "size": {"enum": ["1280x720", "720x1280"]},
+                    "seconds": {"type": "integer", "minimum": 4, "maximum": 12}
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let prompt = args
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("sora-2");
+        let selector = if model.contains(':') {
+            model.to_owned()
+        } else {
+            format!("openai:{model}")
+        };
+        let seconds = args
+            .get("seconds")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(8)
+            .clamp(4, 12) as u8;
+        let provider = self
+            .resolver
+            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .await
+            .map_err(ToolError::Daemon)?;
+        let response = provider
+            .generate_video(VideoRequest {
+                model: lanting_provider::upstream_model_id(&selector).to_owned(),
+                prompt: prompt.to_owned(),
+                size: args
+                    .get("size")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                seconds: Some(seconds),
+            })
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let Some(video) = response.videos.into_iter().next() else {
+            return Ok(ToolOutput {
+                content: "video provider returned no video".to_owned(),
+                is_error: true,
+                image_urls: Vec::new(),
+                video_urls: Vec::new(),
+            });
+        };
+        let url = self
+            .publisher
+            .publish(ctx, &video.mime, &video.bytes)
+            .await?;
+        let content = serde_json::json!({
+            "status": "generated",
+            "model": model,
+            "count": 1,
+            "mime": video.mime,
+            "seconds": seconds,
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: vec![url],
         })
     }
 }
@@ -687,7 +868,11 @@ async fn build_space_tool_executor(
         .with_artifacts(store.clone())
         .with_knowledge_search(store.clone(), Some(embedder))
         .with_web_tools_from_env()
-        .register(Arc::new(ImageGenerateTool::new(provider_resolver)));
+        .register(Arc::new(ImageGenerateTool::new(provider_resolver.clone())))
+        .register(Arc::new(VideoGenerateTool::new(
+            provider_resolver,
+            store.clone(),
+        )));
     let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
         match skills.import_repository(directory.trim()) {
             Ok(count) => {
@@ -1634,5 +1819,117 @@ mod tests {
         assert!(!output.is_error);
         assert_eq!(output.image_urls, vec!["data:image/png;base64,QUJD"]);
         assert!(output.content.contains("a red fox"));
+    }
+
+    struct VideoProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for VideoProvider {
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
+        fn capabilities(&self, _model: &str) -> lanting_provider::ModelCapabilities {
+            lanting_provider::ModelCapabilities::conservative()
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<lanting_provider::EventStream, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn embed(
+            &self,
+            _req: lanting_provider::EmbedRequest,
+        ) -> Result<Vec<Vec<f32>>, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn generate_video(
+            &self,
+            req: VideoRequest,
+        ) -> Result<lanting_provider::VideoResponse, lanting_provider::ProviderError> {
+            assert_eq!(req.model, "sora-2");
+            assert_eq!(req.seconds, Some(8));
+            Ok(lanting_provider::VideoResponse {
+                videos: vec![lanting_provider::GeneratedVideo {
+                    bytes: vec![0, 1, 2, 3],
+                    mime: "video/mp4".to_owned(),
+                }],
+            })
+        }
+    }
+
+    struct VideoResolver;
+
+    #[async_trait::async_trait]
+    impl ModelProviderResolver for VideoResolver {
+        async fn resolve(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            _model: &str,
+        ) -> Result<Arc<dyn ModelProvider>, String> {
+            Ok(Arc::new(VideoProvider))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPublisher {
+        published: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VideoPublisher for RecordingPublisher {
+        async fn publish(
+            &self,
+            _ctx: &ToolContext,
+            mime: &str,
+            bytes: &[u8],
+        ) -> Result<String, ToolError> {
+            self.published
+                .lock()
+                .unwrap()
+                .push((mime.to_owned(), bytes.to_vec()));
+            Ok("/media/video-token".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn video_generate_tool_publishes_generated_clip() {
+        let publisher = Arc::new(RecordingPublisher::default());
+        let tool = VideoGenerateTool::with_publisher(Arc::new(VideoResolver), publisher.clone());
+        let tenant: TenantId = tenant_id(1);
+        let space: SpaceId = "00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let session: lanting_types::SessionId =
+            "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        let run: lanting_types::RunId = "00000000-0000-0000-0000-000000000004".parse().unwrap();
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant,
+                    space_id: space,
+                    session_id: session,
+                    run_id: run,
+                    computer_id: None,
+                },
+                serde_json::json!({"prompt": "a fox running through snow"}),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.video_urls, vec!["/media/video-token"]);
+        assert!(output.image_urls.is_empty());
+        assert!(output.content.contains("\"seconds\":8"));
+        let published = publisher.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, "video/mp4");
+        assert_eq!(published[0].1, vec![0, 1, 2, 3]);
     }
 }

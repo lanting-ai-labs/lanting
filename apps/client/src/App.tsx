@@ -540,7 +540,7 @@ export function App() {
     });
   };
 
-  const send = async (imageMode = false): Promise<void> => {
+  const send = async (mode: "chat" | "image" | "video" = "chat"): Promise<void> => {
     const text = draft().trim();
     const attachments = pendingAttachments();
     if ((!text && attachments.length === 0) || running()) return;
@@ -573,9 +573,12 @@ export function App() {
         streaming: false,
         attachments,
       });
-      const inputText = imageMode
-        ? `Use the generate_image tool to create: ${text}`
-        : text;
+      const inputText =
+        mode === "image"
+          ? `Use the generate_image tool to create: ${text}`
+          : mode === "video"
+            ? `Use the generate_video tool to create: ${text}`
+            : text;
       const run = await createRun(sessionId, inputText, {
         model: selectedModel(),
         attachments: attachments.map(toRunAttachment),
@@ -1520,10 +1523,13 @@ export function App() {
               narrow={narrow}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
-                void send(false);
+                void send("chat");
               }}
               onSendImage={() => {
-                void send(true);
+                void send("image");
+              }}
+              onSendVideo={() => {
+                void send("video");
               }}
               onStop={stop}
               onToggleTool={toggleTool}

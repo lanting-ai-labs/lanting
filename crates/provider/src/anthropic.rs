@@ -112,6 +112,7 @@ fn normalize_base_url(base_url: &str) -> String {
 ///   string (Anthropic keeps the system prompt out of `messages`);
 /// * `Part::Text` -> a `text` content block;
 /// * `Part::Image` -> an `image` block with a `url` source;
+/// * `Part::Video` -> a `text` block carrying the video URL;
 /// * `Part::File` -> a `text` block carrying the name, MIME type and URL;
 /// * `Part::ToolCall` -> a `tool_use` block (`input` is always an object);
 /// * `Part::ToolResult` -> a `tool_result` block inside a `user` message;
@@ -202,6 +203,10 @@ fn encode_message(message: &ChatMessage) -> Vec<Value> {
             Part::Image { url } => blocks.push(json!({
                 "type": "image",
                 "source": { "type": "url", "url": url },
+            })),
+            Part::Video { url } => blocks.push(json!({
+                "type": "text",
+                "text": format!("[video] {url}"),
             })),
             Part::File { name, url, mime } => blocks.push(json!({
                 "type": "text",

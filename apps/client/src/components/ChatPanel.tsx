@@ -1,4 +1,4 @@
-import { Image, List, platform, Scroll, signal, Text, View } from "nsh";
+import { Image, List, platform, Scroll, signal, Text, Video, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
@@ -26,6 +26,7 @@ export interface ChatPanelProps {
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onSendImage?: () => void;
+  onSendVideo?: () => void;
   onStop: () => void;
   onToggleTool: (id: string) => void;
   onDecideApproval: (id: string, decision: "approved" | "denied") => void;
@@ -315,6 +316,16 @@ export function ChatPanel(props: ChatPanelProps) {
             <Text class="text-xs text-foreground">生图</Text>
           </Button>
         </If>
+        <If when={Boolean(props.onSendVideo)}>
+          <Button
+            testID="generate-video"
+            onPress={() => props.onSendVideo?.()}
+            disabled={props.draft().trim().length === 0 || props.running()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">视频</Text>
+          </Button>
+        </If>
         <Input
           testID="message-input"
           value={props.draft()}
@@ -418,6 +429,17 @@ function MessageRow(props: {
                         <Image
                           src={attachment().url}
                           style={{ width: 160, height: 120 }}
+                        />
+                      </If>
+                      <If
+                        when={
+                          attachment().type === "video" && Boolean(attachment().url)
+                        }
+                      >
+                        <Video
+                          src={attachment().url ?? ""}
+                          controls
+                          style={{ width: 280, height: 158 }}
                         />
                       </If>
                       <Text

@@ -84,6 +84,7 @@ pub mod feedback;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
+pub mod media;
 pub mod memberships;
 pub mod memories;
 pub mod messages;
@@ -107,10 +108,10 @@ pub use models::{
     AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow, AuditEventRow,
     ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
     CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
-    InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
-    MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScheduledTaskRow,
-    ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
-    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
+    GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
+    MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow,
+    ScheduledTaskRow, ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId,
+    SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
 };
 pub use tx::TenantTx;
 

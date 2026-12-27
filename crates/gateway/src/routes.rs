@@ -64,7 +64,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
@@ -977,6 +977,9 @@ fn render_session_markdown(data: &SessionExportData) -> String {
                 Part::Image { url } => {
                     out.push_str(&format!("![image]({url})\n\n"));
                 }
+                Part::Video { url } => {
+                    out.push_str(&format!("[video]({url})\n\n"));
+                }
                 Part::File { name, url, mime } => {
                     out.push_str(&format!("[{name}]({url}) ({mime})\n\n"));
                 }
@@ -1184,6 +1187,43 @@ pub async fn public_session_share_json(
 ) -> Result<Response, ApiError> {
     let view = resolve_public_share(&state, &token).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+
+/// `GET /media/{token}` — unauthenticated generated media by bearer token.
+///
+/// Tokens are 256-bit random secrets; only their SHA-256 digests are stored,
+/// mirroring read-only share links.
+pub async fn public_generated_media(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("generated media not found"));
+    }
+    let Some(media) = state
+        .backend
+        .generated_media(&hash_share_token(&token))
+        .await?
+    else {
+        return Err(ApiError::not_found("generated media not found"));
+    };
+    let content_type = HeaderValue::from_str(&media.mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        media.bytes,
+    )
+        .into_response())
 }
 
 async fn resolve_public_share(

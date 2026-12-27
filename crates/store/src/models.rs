@@ -649,6 +649,46 @@ pg_row!(SessionShareRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// Metadata of a row in `generated_media`; the bytes are fetched separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedMediaRow {
+    /// Media identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space that generated the media.
+    pub space_id: SpaceId,
+    /// Session that generated the media, when known.
+    pub session_id: Option<SessionId>,
+    /// Run that generated the media, when known.
+    pub run_id: Option<RunId>,
+    /// `image`, `video` or `audio`.
+    pub kind: String,
+    /// MIME type of the stored bytes.
+    pub mime: String,
+    /// Size of the stored bytes.
+    pub byte_size: i32,
+    /// SHA-256 hash of the public media token.
+    pub token_hash: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(GeneratedMediaRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: row
+        .try_get::<Option<Uuid>, _>("session_id")?
+        .map(SessionId::new),
+    run_id: row.try_get::<Option<Uuid>, _>("run_id")?.map(RunId::new),
+    kind: row.try_get("kind")?,
+    mime: row.try_get("mime")?,
+    byte_size: row.try_get("byte_size")?,
+    token_hash: row.try_get("token_hash")?,
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `message_feedback`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageFeedbackRow {

@@ -63,3 +63,23 @@ test("assistant 图片 part 还原为带附件的气泡", () => {
     url: "data:image/png;base64,QUJD",
   });
 });
+
+test("assistant 视频 part 解析为可播放的媒体地址", () => {
+  const rows = storedMessagesToChat([
+    {
+      id: "m-video",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        { type: "tool_call", id: "call-video", name: "generate_video", args: { prompt: "fox" } },
+        { type: "tool_result", id: "call-video", content: "generated", is_error: false },
+        { type: "video", url: "/media/abc123" },
+      ],
+    },
+  ]);
+  const video = rows.find((row) => row.attachments?.length);
+  expect(video?.role).toBe("assistant");
+  expect(video?.attachments?.[0].type).toBe("video");
+  expect(video?.attachments?.[0].mime).toBe("video/mp4");
+  expect(video?.attachments?.[0].url).toContain("/media/abc123");
+});

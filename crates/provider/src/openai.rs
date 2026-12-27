@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use lanting_types::{Part, Role};
@@ -27,9 +28,19 @@ use serde_json::{Map, Value, json};
 use crate::sse::SseFrame;
 use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
-    ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, ImageRequest,
-    ImageResponse, ModelCapabilities, ModelProvider, ProviderError, StreamEvent, ToolSpec,
+    ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, GeneratedVideo,
+    ImageRequest, ImageResponse, ModelCapabilities, ModelProvider, ProviderError, StreamEvent,
+    ToolSpec, VideoRequest, VideoResponse,
 };
+
+/// Largest generated video accepted from an upstream provider (25 MiB).
+pub const MAX_VIDEO_BYTES: usize = 25 * 1024 * 1024;
+
+/// Delay between `/videos/{id}` status polls.
+const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Upper bound on how long a single video job may run before it is abandoned.
+const VIDEO_POLL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Adapter for OpenAI and any OpenAI compatible gateway.
 pub struct OpenAiProvider {
@@ -123,6 +134,7 @@ pub fn openai_capabilities(model: &str) -> ModelCapabilities {
 ///
 /// * `Part::Text` -> message `content`;
 /// * `Part::Image` -> `content` block of type `image_url`;
+/// * `Part::Video` -> `content` text block carrying the video URL;
 /// * `Part::File` -> `content` text block carrying the name, MIME type and URL;
 /// * `Part::ToolCall` -> assistant `tool_calls[]` entry;
 /// * `Part::ToolResult` -> a separate `role: "tool"` message with `tool_call_id`;
@@ -220,6 +232,13 @@ fn encode_message(message: &ChatMessage) -> Vec<Value> {
             Part::Image { url } => {
                 has_media = true;
                 blocks.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
+            Part::Video { url } => {
+                has_media = true;
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[video] {url}"),
+                }));
             }
             Part::File { name, url, mime } => {
                 has_media = true;
@@ -537,6 +556,70 @@ pub fn parse_image_response(body: &str) -> Result<ImageResponse, ProviderError> 
     })
 }
 
+/// Lifecycle of an upstream video generation job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoJobStatus {
+    /// Accepted but not started.
+    Queued,
+    /// Rendering in progress.
+    InProgress,
+    /// Finished; the content endpoint can be downloaded.
+    Completed,
+    /// Failed or cancelled upstream.
+    Failed,
+}
+
+/// Decoded `/videos` job object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoJob {
+    /// Upstream job identifier.
+    pub id: String,
+    /// Current lifecycle state.
+    pub status: VideoJobStatus,
+    /// Upstream failure detail, when reported.
+    pub error: Option<String>,
+}
+
+/// Decodes an OpenAI `/videos` job object.
+pub fn parse_video_job(body: &str) -> Result<VideoJob, ProviderError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ProviderError::Decode(format!("invalid video job response: {err}")))?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ProviderError::Decode("video job has no `id`".to_owned()))?;
+    let raw_status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProviderError::Decode("video job has no `status`".to_owned()))?;
+    let status = match raw_status {
+        "queued" => VideoJobStatus::Queued,
+        "in_progress" | "processing" => VideoJobStatus::InProgress,
+        "completed" | "succeeded" => VideoJobStatus::Completed,
+        "failed" | "cancelled" | "canceled" => VideoJobStatus::Failed,
+        other => {
+            return Err(ProviderError::Decode(format!(
+                "unknown video job status `{other}`"
+            )));
+        }
+    };
+    let error = value
+        .get("error")
+        .and_then(|error| {
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+        })
+        .map(str::to_owned);
+    Ok(VideoJob {
+        id: id.to_owned(),
+        status,
+        error,
+    })
+}
+
 /// Decodes a `/embeddings` response body into one vector per input, ordered by
 /// the upstream `index` field.
 pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -682,6 +765,134 @@ impl ModelProvider for OpenAiProvider {
             .await
             .map_err(|err| ProviderError::Transport(err.to_string()))?;
         parse_image_response(&text)
+    }
+
+    async fn generate_video(&self, req: VideoRequest) -> Result<VideoResponse, ProviderError> {
+        if req.prompt.trim().is_empty() {
+            return Err(ProviderError::Unsupported(
+                "video prompt is empty".to_owned(),
+            ));
+        }
+        let mut body = json!({ "model": req.model, "prompt": req.prompt });
+        if let Some(size) = req.size.as_deref().filter(|value| !value.trim().is_empty()) {
+            body["size"] = json!(size);
+        }
+        if let Some(seconds) = req.seconds {
+            body["seconds"] = json!(seconds.to_string());
+        }
+        let response = self
+            .client
+            .post(self.endpoint("videos"))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let mut job = parse_video_job(&text)?;
+        let poll_url = self.endpoint(&format!("videos/{}", job.id));
+        let deadline = tokio::time::Instant::now() + VIDEO_POLL_TIMEOUT;
+        loop {
+            match job.status {
+                VideoJobStatus::Completed => break,
+                VideoJobStatus::Failed => {
+                    return Err(ProviderError::Transport(format!(
+                        "video generation failed: {}",
+                        job.error
+                            .unwrap_or_else(|| "upstream reported failure".to_owned())
+                    )));
+                }
+                VideoJobStatus::Queued | VideoJobStatus::InProgress => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProviderError::Transport(
+                    "video generation timed out".to_owned(),
+                ));
+            }
+            tokio::time::sleep(VIDEO_POLL_INTERVAL).await;
+            let response = self
+                .client
+                .get(&poll_url)
+                .bearer_auth(&self.api_key)
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(ProviderError::Http {
+                    status: status.as_u16(),
+                    body: truncate_body(&body),
+                });
+            }
+            let text = response
+                .text()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            job = parse_video_job(&text)?;
+        }
+
+        let response = self
+            .client
+            .get(self.endpoint(&format!("videos/{}/content", job.id)))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_VIDEO_BYTES as u64)
+        {
+            return Err(ProviderError::Decode(format!(
+                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
+            )));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.starts_with("video/"))
+            .unwrap_or("video/mp4")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        if bytes.is_empty() {
+            return Err(ProviderError::Decode(
+                "video response contained no content".to_owned(),
+            ));
+        }
+        if bytes.len() > MAX_VIDEO_BYTES {
+            return Err(ProviderError::Decode(format!(
+                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
+            )));
+        }
+        Ok(VideoResponse {
+            videos: vec![GeneratedVideo {
+                bytes: bytes.to_vec(),
+                mime,
+            }],
+        })
     }
 }
 
@@ -1172,6 +1383,37 @@ mod tests {
         assert_eq!(response.images[1].b64_json.as_deref(), Some("QUJD"));
         assert!(matches!(
             parse_image_response(r#"{"data":[]}"#),
+            Err(ProviderError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn video_job_states_are_decoded() {
+        let queued = parse_video_job(r#"{"id":"video_1","status":"queued"}"#).unwrap();
+        assert_eq!(queued.id, "video_1");
+        assert_eq!(queued.status, VideoJobStatus::Queued);
+        assert_eq!(queued.error, None);
+
+        let running =
+            parse_video_job(r#"{"id":"video_1","status":"in_progress","progress":42}"#).unwrap();
+        assert_eq!(running.status, VideoJobStatus::InProgress);
+
+        let done = parse_video_job(r#"{"id":"video_1","status":"completed"}"#).unwrap();
+        assert_eq!(done.status, VideoJobStatus::Completed);
+
+        let failed = parse_video_job(
+            r#"{"id":"video_1","status":"failed","error":{"message":"content policy"}}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.status, VideoJobStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("content policy"));
+
+        assert!(matches!(
+            parse_video_job(r#"{"id":"video_1","status":"mystery"}"#),
+            Err(ProviderError::Decode(_))
+        ));
+        assert!(matches!(
+            parse_video_job(r#"{"status":"queued"}"#),
             Err(ProviderError::Decode(_))
         ));
     }

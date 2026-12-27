@@ -81,6 +81,7 @@ pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 /// POST   /sessions/{id}/shares
 /// GET    /shares/{token}
 /// GET    /shares/{token}/json
+/// GET    /media/{token}
 /// DELETE /shares/{id}
 /// POST   /runs/{id}/cancel
 /// GET    /runs/{id}/events?from_seq=N
@@ -210,6 +211,7 @@ pub fn build_router(state: AppState) -> Router {
             "/shares/{token}/json",
             get(routes::public_session_share_json),
         )
+        .route("/media/{token}", get(routes::public_generated_media))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))
         .route("/runs/{id}/events", get(routes::run_events))

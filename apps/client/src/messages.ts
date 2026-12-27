@@ -1,6 +1,15 @@
 import type { Message } from "./api";
+import { API_BASE_URL } from "./config";
 import { formatDetail } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
+
+/** Token-scoped generated media lives on the gateway and is stored as a path. */
+function resolveMediaUrl(url: string): string {
+  if (url.startsWith("/media/")) {
+    return `${API_BASE_URL.replace(/\/+$/, "")}${url}`;
+  }
+  return url;
+}
 
 /** Convert persisted message parts into the client's chat transcript rows. */
 export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
@@ -160,6 +169,39 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
               messageId: message.id,
               runId: message.run_id,
               title: "image",
+              detail: part.url,
+              collapsed: true,
+            });
+          }
+          break;
+        case "video":
+          flushText();
+          if (role === "assistant") {
+            out.push({
+              id: `${message.id}:video:${chunk++}`,
+              role: "assistant",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              attachments: [
+                {
+                  type: "video",
+                  name: "Generated video",
+                  mime: "video/mp4",
+                  url: resolveMediaUrl(part.url),
+                },
+              ],
+            });
+          } else {
+            out.push({
+              id: `${message.id}:video:${chunk++}`,
+              role: "tool",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              title: "video",
               detail: part.url,
               collapsed: true,
             });

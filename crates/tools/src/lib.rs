@@ -60,6 +60,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Generated image URLs/data URLs to persist in the assistant message.
     pub image_urls: Vec<String>,
+    /// Generated video URLs to persist in the assistant message.
+    pub video_urls: Vec<String>,
 }
 
 /// Tool execution failure.
@@ -339,6 +341,7 @@ impl Tool for WebSearchTool {
                 .map_err(|err| ToolError::Daemon(err.to_string()))?,
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -456,6 +459,7 @@ impl WebFetchTool {
                 .to_string(),
                 is_error: false,
                 image_urls: Vec::new(),
+                video_urls: Vec::new(),
             });
         }
         Err(ToolError::Daemon("too many redirects".to_owned()))
@@ -667,6 +671,7 @@ impl Tool for KnowledgeSearchTool {
                 .map_err(|err| ToolError::Daemon(err.to_string()))?,
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -810,6 +815,7 @@ impl Tool for ArtifactTool {
             .to_string(),
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -905,6 +911,7 @@ impl Tool for TeamTool {
             content: format!("subrun_id={} agent={agent_name}", run.id),
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -985,6 +992,7 @@ impl Tool for SkillLoadTool {
             ),
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -1080,6 +1088,7 @@ impl Tool for ComputerExecTool {
             ),
             is_error: result.exit_code != Some(0),
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }
@@ -1184,6 +1193,7 @@ impl Tool for ComputerFsTool {
             content,
             is_error: false,
             image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
 }

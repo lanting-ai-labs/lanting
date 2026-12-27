@@ -29,8 +29,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
     artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, memberships, memories, messages, projects, runs, sessions, shares,
-    spaces, tasks, usage, users,
+    integrations, invitations, media, memberships, memories, messages, projects, runs, sessions,
+    shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -998,6 +998,12 @@ pub trait Backend: Send + Sync {
         &self,
         token_hash: &str,
     ) -> Result<Option<PublicSessionShareView>, StoreError>;
+
+    /// Resolves a generated media blob by its token hash.
+    async fn generated_media(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<media::GeneratedMediaContent>, StoreError>;
 
     /// Lists scheduled tasks in one space.
     async fn list_tasks(
@@ -2504,6 +2510,13 @@ impl Backend for PgBackend {
             created_at: session.created_at,
             messages,
         }))
+    }
+
+    async fn generated_media(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<media::GeneratedMediaContent>, StoreError> {
+        self.store.lookup_generated_media(token_hash).await
     }
 
     async fn list_tasks(

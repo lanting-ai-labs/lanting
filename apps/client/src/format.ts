@@ -1,6 +1,6 @@
 /** A message row in the chat transcript. */
 export interface ChatAttachment {
-  type: "text" | "image" | "document";
+  type: "text" | "image" | "document" | "video";
   name: string;
   mime: string;
   text?: string;
