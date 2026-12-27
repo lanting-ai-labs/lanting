@@ -142,7 +142,7 @@ PY
     [[ -f "$archive" ]] || continue
     name="$(basename "$archive")"
     case "$name" in
-      lanting-"$VERSION"-macos-*.tar.gz|lanting-"$VERSION"-windows-*.zip|lanting-"$VERSION"-linux-*.tar.gz)
+      lanting-"$VERSION"-macos-*.tar.gz|lanting-"$VERSION"-macos-*.zip|lanting-"$VERSION"-windows-*.zip|lanting-"$VERSION"-linux-*.tar.gz)
         archives+=("$archive")
         ;;
     esac

@@ -108,6 +108,29 @@ take_file() {
   mv "${matches[0]}" "$OUT_DIR/$dest"
 }
 
+take_preferred() {
+  local dir="$1" preferred="$2" fallback="$3" dest="$4"
+  local matches=()
+  local file
+  shopt -s nullglob
+  for file in "$dir"/$preferred; do
+    [[ -f "$file" ]] && matches+=("$file")
+  done
+  if ((${#matches[@]} == 1)); then
+    mv "${matches[0]}" "$OUT_DIR/$dest"
+    return 0
+  fi
+  for file in "$dir"/$fallback; do
+    [[ -f "$file" ]] && matches+=("$file")
+  done
+  if ((${#matches[@]} == 1)); then
+    mv "${matches[0]}" "$OUT_DIR/$dest"
+    return 0
+  fi
+  echo "expected one $preferred or $fallback in $dir, found ${#matches[@]}" >&2
+  exit 1
+}
+
 first_dir() {
   local dir
   shopt -s nullglob
@@ -208,14 +231,37 @@ for target in "${targets[@]}"; do
         args+=(--format pkg --installer-sign "${LANTING_MACOS_INSTALLER_SIGN:?set LANTING_MACOS_INSTALLER_SIGN}")
       fi
       run_nsh "${args[@]}"
-      take_file "$target_out" '*.tar.gz' "lanting-${VERSION}-macos-universal.tar.gz"
+      shopt -s nullglob
+      macos_archives=("$target_out"/*.tar.gz)
+      shopt -u nullglob
+      if ((${#macos_archives[@]} > 0)); then
+        for archive in "${macos_archives[@]}"; do
+          name="$(basename "$archive")"
+          platform=""
+          case "$name" in
+            *-"$VERSION"-macos-*.tar.gz)
+              platform="${name#*-"$VERSION"-}"
+              platform="${platform%.tar.gz}"
+              ;;
+          esac
+          if [[ -n "$platform" ]]; then
+            mv "$archive" "$OUT_DIR/lanting-${VERSION}-${platform}.tar.gz"
+          else
+            mv "$archive" "$OUT_DIR/lanting-${VERSION}-macos-universal.tar.gz"
+          fi
+        done
+      else
+        app_dir="$(first_dir "$target_out")"
+        zip_bundle "$app_dir" "$OUT_DIR/lanting-${VERSION}-macos-universal.zip"
+      fi
       if [[ -n "${LANTING_MACOS_FORMAT:-}" && "${LANTING_MACOS_FORMAT}" == "pkg" ]]; then
         take_file "$target_out" '*.pkg' "lanting-${VERSION}-macos-universal.pkg"
       fi
       ;;
     windows)
       run_nsh "${common[@]}" --target windows --out "$target_out"
-      take_file "$target_out" '*.zip' "lanting-${VERSION}-windows-x86_64.zip"
+      take_preferred "$target_out" "*-${VERSION}-windows-x86_64.zip" '*.zip' \
+        "lanting-${VERSION}-windows-x86_64.zip"
       if [[ -n "${LANTING_WINDOWS_PFX:-}" ]]; then
         run_nsh "${common[@]}" --target windows --format msix \
           --sign "$LANTING_WINDOWS_PFX" --out "$target_out"
@@ -224,7 +270,8 @@ for target in "${targets[@]}"; do
       ;;
     linux)
       run_nsh "${common[@]}" --target linux --format deb --out "$target_out"
-      take_file "$target_out" '*.tar.gz' "lanting-${VERSION}-linux-x86_64.tar.gz"
+      take_preferred "$target_out" "*-${VERSION}-linux-x86_64.tar.gz" '*.tar.gz' \
+        "lanting-${VERSION}-linux-x86_64.tar.gz"
       take_file "$target_out" '*.deb' "lanting-${VERSION}-linux-amd64.deb"
       ;;
     web)
@@ -303,7 +350,7 @@ if [[ -n "$release_key" && "${LANTING_SKIP_MANIFEST:-0}" != "1" ]]; then
     [[ -f "$archive" ]] || continue
     name="$(basename "$archive")"
     case "$name" in
-      lanting-"$VERSION"-macos-*.tar.gz|lanting-"$VERSION"-windows-*.zip|lanting-"$VERSION"-linux-*.tar.gz)
+      lanting-"$VERSION"-macos-*.tar.gz|lanting-"$VERSION"-macos-*.zip|lanting-"$VERSION"-windows-*.zip|lanting-"$VERSION"-linux-*.tar.gz)
         archives+=("$archive")
         ;;
     esac
