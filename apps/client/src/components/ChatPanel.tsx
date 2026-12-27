@@ -9,6 +9,7 @@ import type {
   FeedbackRating,
   RunTreeNode,
   SearchHit,
+  SessionParticipant,
 } from "../api";
 import { describeError, formatScore, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
@@ -23,6 +24,8 @@ export interface ChatPanelProps {
   pendingAttachments: Accessor<ChatAttachment[]>;
   feedback: Accessor<Record<string, FeedbackRating>>;
   narrow: Accessor<boolean>;
+  groupChat?: Accessor<boolean>;
+  participants?: Accessor<SessionParticipant[]>;
   activeProjectId?: string | null;
   branchCount?: number;
   branchIndex?: number;
@@ -104,6 +107,14 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           {props.title() ?? "新会话"}
         </Text>
+        <If when={props.groupChat?.() ?? false}>
+          <Text
+            testID="group-chat-badge"
+            class="rounded-(--radius) bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
+          >
+            群聊 · {props.participants?.().length ?? 0} 人
+          </Text>
+        </If>
         <View class="flex-row items-center gap-1">
           <If when={Boolean(props.onOpenPrompts)}>
             <Button
@@ -513,6 +524,14 @@ function MessageRow(props: {
                 : "w-full"
             }
           >
+            <If when={Boolean(props.message().authorName)}>
+              <Text
+                testID={`message-author-${props.message().messageId ?? props.message().id}`}
+                class="mb-1 text-[11px] text-muted-foreground"
+              >
+                {props.message().authorName}
+              </Text>
+            </If>
             <If when={(props.message().attachments?.length ?? 0) > 0}>
               <View class="mb-2 flex-row flex-wrap gap-2">
                 <Each

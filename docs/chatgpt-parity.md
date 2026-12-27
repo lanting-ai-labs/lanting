@@ -7,6 +7,7 @@
 |---|---|---|---|
 | 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
 | 会话历史、置顶、归档、项目、分页 | 支持 | `sessions` 全量字段、项目、归档箱、游标分页 | 已有 |
+| 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；侧栏“群聊”对话框选择成员创建，会话头部显示人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
 | 编辑用户消息、重新生成 | 在原会话中切换分支 | 分支会话以 `parent_session_id` 挂在根会话下且不出现在侧栏/搜索中；客户端在同一会话内通过 `‹ 分支 1/N ›` 切换器切换根与各分支，编辑/重新生成后自动进入新分支并立即启动 run；`GET /sessions/{id}/family` 返回根与全部隐藏分支 | 本轮补齐 |
 | 复制消息 | 支持 | 每条用户/助手消息可复制到系统剪贴板 | 本轮补齐 |
@@ -58,6 +59,9 @@
   创建、列出和撤销只读分享。
 - `GET /shares/{token}`、`GET /shares/{token}/json`：公开只读 HTML / JSON。
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
+- `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
+  `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；
+  `GET /sessions/{id}/message-authors` 返回消息作者映射。
 - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now`：
   定时提示词管理与立即执行。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：

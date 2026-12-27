@@ -1,6 +1,6 @@
 //! Repository for `messages`.
 
-use lanting_types::{MessageId, Part, Role, RunId, SessionId};
+use lanting_types::{MessageId, Part, Role, RunId, SessionId, UserId};
 use sqlx::types::Json;
 use uuid::Uuid;
 
@@ -44,12 +44,22 @@ pub struct NewMessage<'a> {
 /// cannot attach a message to a space it does not belong to. A session that
 /// does not exist in this tenant yields [`StoreError::NotFound`].
 pub async fn insert(tx: &mut TenantTx<'_>, new: NewMessage<'_>) -> Result<MessageRow> {
+    insert_with_author(tx, new, None).await
+}
+
+/// Appends a message while recording the user who authored it.
+pub async fn insert_with_author(
+    tx: &mut TenantTx<'_>,
+    new: NewMessage<'_>,
+    created_by_user_id: Option<UserId>,
+) -> Result<MessageRow> {
     let id = MessageId::new(Uuid::new_v4());
     let tenant_id = tx.tenant_id();
 
     let row = sqlx::query_as::<_, MessageRow>(
-        "INSERT INTO messages (id, tenant_id, space_id, session_id, role, parts, run_id)
-         SELECT $1, $2, s.space_id, s.id, $3, $4, $5
+        "INSERT INTO messages
+             (id, tenant_id, space_id, session_id, role, parts, run_id, created_by_user_id)
+         SELECT $1, $2, s.space_id, s.id, $3, $4, $5, $7
            FROM sessions AS s
           WHERE s.tenant_id = $2 AND s.id = $6
          RETURNING *",
@@ -60,10 +70,35 @@ pub async fn insert(tx: &mut TenantTx<'_>, new: NewMessage<'_>) -> Result<Messag
     .bind(Json(new.parts))
     .bind(new.run_id.map(RunId::into_inner))
     .bind(new.session_id.into_inner())
+    .bind(created_by_user_id.map(UserId::into_inner))
     .fetch_optional(tx.conn())
     .await?;
 
     row.ok_or_else(|| StoreError::not_found("session", new.session_id))
+}
+
+/// Lists `(message_id, author_user_id)` pairs for one session.
+pub async fn authors_for_session(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+) -> Result<Vec<(MessageId, UserId)>> {
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, created_by_user_id
+           FROM messages
+          WHERE tenant_id = $1
+            AND session_id = $2
+            AND created_by_user_id IS NOT NULL
+          ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(message_id, user_id)| (MessageId::new(message_id), UserId::new(user_id)))
+        .collect())
 }
 
 /// Lists the messages of a session in chronological order.

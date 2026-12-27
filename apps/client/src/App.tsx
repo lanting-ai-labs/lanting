@@ -35,9 +35,11 @@ import {
   getUsage,
   listAgents,
   listArtifacts,
+  listMessageAuthors,
   listMessageFeedback,
   listRunApprovals,
   listSessionShares,
+  listSessionParticipants,
   listMessages,
   listModels,
   listPrompts,
@@ -60,6 +62,7 @@ import type {
   Artifact,
   FeedbackRating,
   Membership,
+  MessageAuthor,
   ModelInfo,
   Project,
   PromptTemplate,
@@ -68,6 +71,7 @@ import type {
   RunTreeNode,
   Session,
   SessionFamilyMember,
+  SessionParticipant,
   SessionShare,
   UsageSummary,
 } from "./api";
@@ -313,6 +317,7 @@ export function App() {
   const currentRunId = signal<string | null>(null);
   const approvals = signal<Approval[]>([]);
   const runTree = signal<RunTreeNode[]>([]);
+  const sessionParticipants = signal<SessionParticipant[]>([]);
 
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
@@ -323,6 +328,7 @@ export function App() {
   let speechMutedForRun = false;
   let dictationBargeIn = false;
   let sendGeneration = 0;
+  let groupPollTimer: number | null = null;
   let collab: ArtifactCollabConnection | null = null;
   let collabArtifactId: string | null = null;
   let collabConnecting: string | null = null;
@@ -413,6 +419,11 @@ export function App() {
     messages.set([]);
     runTree.set([]);
     feedback.set({});
+    sessionParticipants.set([]);
+    if (groupPollTimer !== null) {
+      clearTimeout(groupPollTimer);
+      groupPollTimer = null;
+    }
   };
 
   const loadMessageFeedback = async (sessionId: string): Promise<void> => {
@@ -424,6 +435,17 @@ export function App() {
     } catch {
       // Feedback is optional UI state; a missing endpoint never blocks chat.
     }
+  };
+
+  const scheduleGroupPoll = (sessionId: string): void => {
+    if (groupPollTimer !== null) clearTimeout(groupPollTimer);
+    groupPollTimer = setTimeout(() => {
+      groupPollTimer = null;
+      if (activeSessionId() !== sessionId) return;
+      void loadSessionMessages(sessionId, true).finally(() => {
+        if (activeSessionId() === sessionId) scheduleGroupPoll(sessionId);
+      });
+    }, 4000);
   };
 
   const loadSessionMessages = async (
@@ -438,11 +460,32 @@ export function App() {
     const seq = ++messagesSeq;
     try {
       const rows = await listMessages(sessionId, 200);
+      const [participants, authors] = await Promise.all([
+        listSessionParticipants(sessionId).catch(() => [] as SessionParticipant[]),
+        listMessageAuthors(sessionId).catch(() => [] as MessageAuthor[]),
+      ]);
       if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
       if (running() && !force) return;
-      messages.set(storedMessagesToChat(rows));
+      const names = new Map(
+        participants.map((participant) => [participant.user_id, participant.display_name]),
+      );
+      const authorByMessage = new Map(
+        authors.map((author) => [author.message_id, author.user_id]),
+      );
+      messages.set(
+        storedMessagesToChat(rows).map((message) => {
+          if (!message.messageId) return message;
+          const userId = authorByMessage.get(message.messageId);
+          const authorName = userId ? names.get(userId) : undefined;
+          return authorName ? { ...message, authorName } : message;
+        }),
+      );
+      sessionParticipants.set(participants);
       loadedSessionId = sessionId;
       void loadMessageFeedback(sessionId);
+      if (sessions().find((session) => session.id === sessionId)?.group_chat) {
+        scheduleGroupPoll(sessionId);
+      }
       const lastRun = [...rows]
         .reverse()
         .find((message) => message.role === "assistant" && message.run_id)?.run_id;
@@ -2193,6 +2236,32 @@ export function App() {
     }
   };
 
+  const createGroupChat = async (
+    title: string,
+    userIds: string[],
+  ): Promise<boolean> => {
+    if (running()) stop();
+    errorText.set(null);
+    try {
+      const created = await createSession(title.trim() || "群聊", {
+        projectId: activeProjectId(),
+        groupChat: true,
+        participantUserIds: userIds,
+      });
+      sessions.update((list) => sortSessions([created, ...list]));
+      activeSessionId.set(created.id);
+      branchRootId.set(created.id);
+      branchFamily.set([]);
+      clearMessages();
+      await loadSessionMessages(created.id, true);
+      if (narrow()) section.set("chat");
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
   const newTemporarySession = async (): Promise<void> => {
     if (running()) stop();
     errorText.set(null);
@@ -2349,6 +2418,10 @@ export function App() {
     speechStream = null;
     speechPlayer?.dispose();
     speechPlayer = null;
+    if (groupPollTimer !== null) {
+      clearTimeout(groupPollTimer);
+      groupPollTimer = null;
+    }
     resetCollab();
   });
 
@@ -2393,6 +2466,7 @@ export function App() {
             onNewTemporarySession={() => {
               void newTemporarySession();
             }}
+            onCreateGroupChat={createGroupChat}
             onRenameSession={renameSession}
             onTogglePin={togglePin}
             onToggleArchive={toggleArchive}
@@ -2439,6 +2513,10 @@ export function App() {
               pendingAttachments={pendingAttachments}
               feedback={feedback}
               narrow={narrow}
+              groupChat={() =>
+                Boolean(sessions().find((session) => session.id === activeSessionId())?.group_chat)
+              }
+              participants={sessionParticipants}
               activeProjectId={activeProjectId()}
               branchCount={branchFamily().length}
               branchIndex={branchPosition()}

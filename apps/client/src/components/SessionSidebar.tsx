@@ -1,9 +1,10 @@
 import { List, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
-import { Button, Dialog, Input, Select } from "nsh/base";
+import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
-import type { Project, Session } from "../api";
+import { listMembers } from "../api";
+import type { Member, Project, Session } from "../api";
 
 const ALL_PROJECTS = "__all__";
 
@@ -26,6 +27,7 @@ export interface SessionSidebarProps {
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onNewTemporarySession: () => void;
+  onCreateGroupChat: (title: string, userIds: string[]) => Promise<boolean>;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePin: (session: Session) => Promise<void>;
   onToggleArchive: (session: Session) => Promise<void>;
@@ -49,6 +51,11 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const editingProjectId = signal<string | null>(null);
   const projectName = signal("");
   const projectInstructions = signal("");
+  const groupDialogOpen = signal(false);
+  const groupTitle = signal("");
+  const groupMembers = signal<Member[]>([]);
+  const selectedMembers = signal<string[]>([]);
+  const groupBusy = signal(false);
 
   const projectItems = (): SelectItem[] => [
     { value: ALL_PROJECTS, title: "全部项目" },
@@ -124,6 +131,35 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (ok) closeProjectDialog();
   };
 
+  const openGroupDialog = async (): Promise<void> => {
+    groupDialogOpen.set(true);
+    groupTitle.set("群聊");
+    selectedMembers.set([]);
+    try {
+      groupMembers.set(await listMembers());
+    } catch {
+      groupMembers.set([]);
+    }
+  };
+
+  const closeGroupDialog = (): void => {
+    groupDialogOpen.set(false);
+  };
+
+  const toggleGroupMember = (userId: string): void => {
+    selectedMembers.update((list) =>
+      list.includes(userId) ? list.filter((id) => id !== userId) : [...list, userId],
+    );
+  };
+
+  const submitGroupChat = async (): Promise<void> => {
+    if (!groupTitle().trim()) return;
+    groupBusy.set(true);
+    const ok = await props.onCreateGroupChat(groupTitle().trim(), selectedMembers());
+    groupBusy.set(false);
+    if (ok) closeGroupDialog();
+  };
+
   return (
     <View class={props.narrow() ? "flex-1 bg-muted/30" : "w-64 border-r border-border bg-muted/30"}>
       <View class="flex-row items-center justify-between px-3 py-3">
@@ -135,6 +171,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
             class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
           >
             <Text class="text-xs text-foreground">临时</Text>
+          </Button>
+          <Button
+            testID="new-group-chat"
+            onPress={() => {
+              void openGroupDialog();
+            }}
+            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">群聊</Text>
           </Button>
           <Button
             testID="new-session"
@@ -421,6 +466,67 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 <Text class="text-sm text-primary-foreground">保存</Text>
               </Button>
             </If>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={groupDialogOpen()}>
+        <Dialog
+          testID="group-chat-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeGroupDialog();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="新建群聊"
+          class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <Text class="text-base font-semibold text-foreground">新建群聊</Text>
+          <Input
+            testID="group-chat-title"
+            value={groupTitle()}
+            onChange={({ value }) => groupTitle.set(value)}
+            placeholder="群聊名称"
+            style={fieldStyle}
+          />
+          <View class="gap-1">
+            <Text class="text-xs text-muted-foreground">选择成员</Text>
+            <Each of={groupMembers()} key={(member) => member.user_id}>
+              {(member) => (
+                <Checkbox
+                  testID={`group-member-${member().user_id}`}
+                  checked={selectedMembers().includes(member().user_id)}
+                  onChange={() => toggleGroupMember(member().user_id)}
+                  class="flex-row items-center gap-2 py-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+                >
+                  <Text class="text-sm text-foreground">
+                    {member().display_name || member().email}
+                  </Text>
+                </Checkbox>
+              )}
+            </Each>
+          </View>
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="group-chat-cancel"
+              onPress={closeGroupDialog}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="group-chat-create"
+              onPress={() => {
+                void submitGroupChat();
+              }}
+              disabled={groupBusy() || groupTitle().trim().length === 0}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">创建群聊</Text>
+            </Button>
           </View>
         </Dialog>
       </If>

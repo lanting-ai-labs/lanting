@@ -48,6 +48,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             project_id: None,
             title: "History",
             temporary: false,
+            group_chat: false,
             created_by_user_id: None,
         },
     )

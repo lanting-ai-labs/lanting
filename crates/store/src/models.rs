@@ -588,6 +588,8 @@ pub struct SessionRow {
     pub archived: bool,
     /// Whether the session is temporary and hidden from history.
     pub temporary: bool,
+    /// Whether this is a shared group conversation.
+    pub group_chat: bool,
     /// User who created the session, used for per-user custom instructions.
     pub created_by_user_id: Option<UserId>,
     /// Root conversation this session branches from, when it is a branch.
@@ -611,6 +613,7 @@ pg_row!(SessionRow, |row| {
     pinned: row.try_get("pinned")?,
     archived: row.try_get("archived")?,
     temporary: row.try_get("temporary")?,
+    group_chat: row.try_get("group_chat")?,
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
@@ -1361,6 +1364,8 @@ pub struct MessageRow {
     pub parts: Vec<Part>,
     /// Run that produced the message, when applicable.
     pub run_id: Option<RunId>,
+    /// User who authored the message, when known.
+    pub created_by_user_id: Option<UserId>,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
 }
@@ -1373,6 +1378,9 @@ pg_row!(MessageRow, |row| {
     role: role_from_db(row.try_get("role")?)?,
     parts: row.try_get::<Json<Vec<Part>>, _>("parts")?.0,
     run_id: row.try_get::<Option<Uuid>, _>("run_id")?.map(RunId::new),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
     created_at: row.try_get("created_at")?,
 });
 

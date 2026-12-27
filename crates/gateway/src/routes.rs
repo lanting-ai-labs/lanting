@@ -95,12 +95,13 @@ use crate::state::{
     ArtifactView, AuditEventView, CitationView, CollectionView, ComputerView,
     CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
-    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, PatView, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
-    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, PatView, ProjectPatch, ProjectView, PromptView,
+    PublicSessionShareView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -774,6 +775,12 @@ pub struct CreateSessionRequest {
     /// Temporary chats are hidden from history and excluded from memory.
     #[serde(default)]
     pub temporary: bool,
+    /// Shared group conversation.
+    #[serde(default)]
+    pub group_chat: bool,
+    /// Space members to add to a group conversation.
+    #[serde(default)]
+    pub participant_user_ids: Vec<lanting_types::UserId>,
 }
 
 /// `POST /sessions` — creates a session in the caller's space.
@@ -790,10 +797,14 @@ pub async fn create_session(
         .create_session(
             principal.tenant_id,
             principal.space_id,
-            title.trim(),
-            body.project_id,
-            body.temporary,
-            principal.user_id,
+            crate::state::CreateSessionInput {
+                title: title.trim(),
+                project_id: body.project_id,
+                temporary: body.temporary,
+                group_chat: body.group_chat,
+                participant_user_ids: &body.participant_user_ids,
+                created_by_user_id: principal.user_id,
+            },
         )
         .await?;
 
@@ -887,6 +898,77 @@ pub async fn list_messages(
                 session_id,
                 query.limit.unwrap_or(200),
             )
+            .await?,
+    ))
+}
+
+/// `GET /sessions/{id}/participants` — participants of a group conversation.
+pub async fn list_session_participants(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<SessionParticipantView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_session_participants(principal.tenant_id, session_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /sessions/{id}/participants`.
+#[derive(Debug, Deserialize)]
+pub struct AddParticipantsRequest {
+    /// Space members to add.
+    pub user_ids: Vec<lanting_types::UserId>,
+}
+
+/// `POST /sessions/{id}/participants` — adds members to a group conversation.
+pub async fn add_session_participants(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<AddParticipantsRequest>,
+) -> Result<Json<Vec<SessionParticipantView>>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .add_session_participants(principal.tenant_id, session_id, &body.user_ids)
+            .await?,
+    ))
+}
+
+/// `DELETE /sessions/{id}/participants/{user_id}` — removes one participant.
+pub async fn remove_session_participant(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((session_id, user_id)): Path<(SessionId, lanting_types::UserId)>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let removed = state
+        .backend
+        .remove_session_participant(principal.tenant_id, session_id, user_id)
+        .await?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("participant not found"))
+    }
+}
+
+/// `GET /sessions/{id}/message-authors` — user attribution per message.
+pub async fn list_message_authors(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<MessageAuthorView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_message_authors(principal.tenant_id, principal.space_id, session_id)
             .await?,
     ))
 }
@@ -2423,6 +2505,7 @@ pub async fn create_run(
                 model: selected_model,
                 agent_id: body.agent_id,
                 budget,
+                actor_user_id: Some(principal.user_id),
             },
         )
         .await?;
@@ -2460,6 +2543,7 @@ pub async fn create_branch(
                 model: selected_model,
                 agent_id: body.agent_id,
                 budget,
+                actor_user_id: Some(principal.user_id),
             },
         )
         .await?;

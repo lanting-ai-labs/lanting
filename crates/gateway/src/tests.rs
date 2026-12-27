@@ -107,6 +107,8 @@ struct StoredCredential {
 pub(crate) struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
     messages: Mutex<Vec<Message>>,
+    participants: Mutex<Vec<(SessionId, SessionParticipantView)>>,
+    message_authors: Mutex<Vec<(SessionId, MessageAuthorView)>>,
     display_name: Mutex<Option<String>>,
     preferences: Mutex<Value>,
     runs: Mutex<Vec<RunView>>,
@@ -157,6 +159,8 @@ impl Default for MockBackend {
         Self {
             sessions: Mutex::new(Vec::new()),
             messages: Mutex::new(Vec::new()),
+            participants: Mutex::new(Vec::new()),
+            message_authors: Mutex::new(Vec::new()),
             display_name: Mutex::new(None),
             preferences: Mutex::new(json!({})),
             runs: Mutex::new(Vec::new()),
@@ -233,6 +237,7 @@ impl MockBackend {
             pinned: false,
             archived: false,
             temporary: false,
+            group_chat: false,
             project_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -415,22 +420,50 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
-        title: &str,
-        project_id: Option<ProjectId>,
-        temporary: bool,
-        _created_by_user_id: UserId,
+        input: CreateSessionInput<'_>,
     ) -> Result<SessionView, StoreError> {
         let view = SessionView {
             id: session_id(),
-            title: title.to_owned(),
+            title: input.title.to_owned(),
             pinned: false,
             archived: false,
-            temporary,
-            project_id,
+            temporary: input.temporary,
+            group_chat: input.group_chat,
+            project_id: input.project_id,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
         self.sessions.lock().unwrap().push(view.clone());
+        if input.group_chat {
+            let members = self.members.lock().unwrap().clone();
+            let mut participants = self.participants.lock().unwrap();
+            let make = |user_id: UserId, role: &str| {
+                let member = members.iter().find(|member| member.user_id == user_id);
+                (
+                    view.id,
+                    SessionParticipantView {
+                        user_id,
+                        display_name: member
+                            .map(|member| member.display_name.clone())
+                            .unwrap_or_else(|| user_id.to_string()),
+                        email: member
+                            .map(|member| member.email.clone())
+                            .unwrap_or_else(|| format!("{user_id}@example.invalid")),
+                        role: role.to_owned(),
+                    },
+                )
+            };
+            participants.push(make(input.created_by_user_id, "owner"));
+            for user_id in input.participant_user_ids {
+                if *user_id != input.created_by_user_id
+                    && !participants
+                        .iter()
+                        .any(|(session, item)| *session == view.id && item.user_id == *user_id)
+                {
+                    participants.push(make(*user_id, "member"));
+                }
+            }
+        }
         Ok(view)
     }
 
@@ -473,6 +506,90 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("session", session_id));
         }
         Ok(())
+    }
+
+    async fn list_session_participants(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionParticipantView>, StoreError> {
+        Ok(self
+            .participants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _)| *session == session_id)
+            .map(|(_, participant)| participant.clone())
+            .collect())
+    }
+
+    async fn add_session_participants(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+        user_ids: &[UserId],
+    ) -> Result<Vec<SessionParticipantView>, StoreError> {
+        let members = self.members.lock().unwrap().clone();
+        let mut participants = self.participants.lock().unwrap();
+        for user_id in user_ids {
+            if participants
+                .iter()
+                .any(|(session, item)| *session == session_id && item.user_id == *user_id)
+            {
+                continue;
+            }
+            let member = members.iter().find(|member| member.user_id == *user_id);
+            participants.push((
+                session_id,
+                SessionParticipantView {
+                    user_id: *user_id,
+                    display_name: member
+                        .map(|member| member.display_name.clone())
+                        .unwrap_or_else(|| user_id.to_string()),
+                    email: member
+                        .map(|member| member.email.clone())
+                        .unwrap_or_else(|| format!("{user_id}@example.invalid")),
+                    role: "member".to_owned(),
+                },
+            ));
+        }
+        Ok(participants
+            .iter()
+            .filter(|(session, _)| *session == session_id)
+            .map(|(_, participant)| participant.clone())
+            .collect())
+    }
+
+    async fn remove_session_participant(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<bool, StoreError> {
+        let mut participants = self.participants.lock().unwrap();
+        let before = participants.len();
+        participants.retain(|(session, participant)| {
+            !(*session == session_id
+                && participant.user_id == user_id
+                && participant.role != "owner")
+        });
+        Ok(participants.len() != before)
+    }
+
+    async fn list_message_authors(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<MessageAuthorView>, StoreError> {
+        Ok(self
+            .message_authors
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _)| *session == session_id)
+            .map(|(_, author)| author.clone())
+            .collect())
     }
 
     async fn list_messages(
@@ -575,6 +692,7 @@ impl Backend for MockBackend {
         parts: &[Part],
         options: RunOptions,
     ) -> Result<RunView, StoreError> {
+        let actor = options.actor_user_id;
         *self.last_run_options.lock().unwrap() = Some(options);
         let view = RunView {
             id: run_id(),
@@ -583,14 +701,24 @@ impl Backend for MockBackend {
             created_at: timestamp(),
         };
         self.runs.lock().unwrap().push(view.clone());
+        let message_id = MessageId::new(Uuid::new_v4());
         self.messages.lock().unwrap().push(Message {
-            id: MessageId::new(Uuid::new_v4()),
+            id: message_id,
             session_id,
             role: lanting_types::Role::User,
             parts: parts.to_vec(),
             run_id: Some(view.id),
             created_at: timestamp(),
         });
+        if let Some(user_id) = actor {
+            self.message_authors.lock().unwrap().push((
+                session_id,
+                MessageAuthorView {
+                    message_id,
+                    user_id,
+                },
+            ));
+        }
         Ok(view)
     }
 
@@ -603,6 +731,7 @@ impl Backend for MockBackend {
         parts: &[Part],
         options: RunOptions,
     ) -> Result<SessionBranchView, StoreError> {
+        let actor = options.actor_user_id;
         *self.last_run_options.lock().unwrap() = Some(options);
         let source = self
             .sessions
@@ -645,11 +774,21 @@ impl Backend for MockBackend {
             pinned: false,
             archived: false,
             temporary: source.temporary,
+            group_chat: source.group_chat,
             project_id: source.project_id,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
         self.sessions.lock().unwrap().push(branch.clone());
+        if source.group_chat {
+            let mut participants = self.participants.lock().unwrap();
+            let copied_participants: Vec<_> = participants
+                .iter()
+                .filter(|(session, _)| *session == session_id)
+                .map(|(_, participant)| (branch.id, participant.clone()))
+                .collect();
+            participants.extend(copied_participants);
+        }
         let run = RunView {
             id: RunId::new(Uuid::new_v4()),
             session_id: branch.id,
@@ -657,6 +796,7 @@ impl Backend for MockBackend {
             created_at: timestamp(),
         };
         self.runs.lock().unwrap().push(run.clone());
+        let replacement_id = MessageId::new(Uuid::new_v4());
         {
             let mut messages = self.messages.lock().unwrap();
             for message in copied {
@@ -670,13 +810,22 @@ impl Backend for MockBackend {
                 });
             }
             messages.push(Message {
-                id: MessageId::new(Uuid::new_v4()),
+                id: replacement_id,
                 session_id: branch.id,
                 role: lanting_types::Role::User,
                 parts: parts.to_vec(),
                 run_id: Some(run.id),
                 created_at: timestamp(),
             });
+        }
+        if let Some(user_id) = actor {
+            self.message_authors.lock().unwrap().push((
+                branch.id,
+                MessageAuthorView {
+                    message_id: replacement_id,
+                    user_id,
+                },
+            ));
         }
         Ok(SessionBranchView {
             session: branch,
@@ -2868,6 +3017,102 @@ async fn a_session_without_a_title_gets_an_empty_one() {
 }
 
 #[tokio::test]
+async fn group_chat_participants_and_message_authors_roundtrip() {
+    let backend = Arc::new(MockBackend::default());
+    let member_id = UserId::new(Uuid::from_u128(0xbeef));
+    backend.members.lock().unwrap().push(MemberView {
+        user_id: member_id,
+        email: "bea@example.invalid".to_owned(),
+        display_name: "Bea".to_owned(),
+        role: Role::Member,
+        created_at: timestamp(),
+    });
+    let state = AppState::new(
+        backend.clone(),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    );
+    let app = build_router(state);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions",
+            Some(TOKEN),
+            Some(json!({
+                "title": "Team",
+                "group_chat": true,
+                "participant_user_ids": [member_id],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let session = body_json(response).await;
+    assert_eq!(session["group_chat"], true);
+    let id = session["id"].as_str().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{id}/participants"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let participants = body_json(response).await;
+    assert_eq!(participants.as_array().unwrap().len(), 2);
+    assert!(
+        participants
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["user_id"] == json!(member_id.to_string())
+                && item["display_name"] == json!("Bea"))
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{id}/participants/{member_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/runs"),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello team"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{id}/message-authors"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let authors = body_json(response).await;
+    assert_eq!(authors.as_array().unwrap().len(), 1);
+    assert!(authors[0]["message_id"].is_string());
+    assert!(authors[0]["user_id"].is_string());
+}
+
+#[tokio::test]
 async fn an_unusable_run_input_is_400() {
     let app = router(Role::Owner, MockBackend::default());
     let session = session_id();
@@ -3342,6 +3587,7 @@ async fn the_session_list_honours_the_project_and_archived_filters() {
         pinned: false,
         archived: false,
         temporary: false,
+        group_chat: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -3352,6 +3598,7 @@ async fn the_session_list_honours_the_project_and_archived_filters() {
         pinned: false,
         archived: true,
         temporary: false,
+        group_chat: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -3505,6 +3752,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         pinned: false,
         archived: false,
         temporary: false,
+        group_chat: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -3515,6 +3763,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         pinned: false,
         archived: false,
         temporary: false,
+        group_chat: false,
         project_id: None,
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -3525,6 +3774,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         pinned: false,
         archived: true,
         temporary: false,
+        group_chat: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -4156,6 +4406,7 @@ async fn session_pages_honour_limit_and_offset() {
             pinned: false,
             archived: false,
             temporary: false,
+            group_chat: false,
             project_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),

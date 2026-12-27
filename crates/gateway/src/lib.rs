@@ -33,14 +33,15 @@ pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
     ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,
-    CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
-    DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
-    PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
-    PublicShareMessage, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionPatch,
+    CollectionView, ComputerView, CreateSessionInput, CreatedInvitationView,
+    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
+    ProjectView, PromptView, PublicSessionShareView, PublicShareMessage, RunOptions,
+    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
     SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
@@ -183,6 +184,18 @@ pub fn build_router(state: AppState) -> Router {
             patch(routes::update_session).delete(routes::delete_session),
         )
         .route("/sessions/{id}/messages", get(routes::list_messages))
+        .route(
+            "/sessions/{id}/participants",
+            get(routes::list_session_participants).post(routes::add_session_participants),
+        )
+        .route(
+            "/sessions/{id}/participants/{user_id}",
+            delete(routes::remove_session_participant),
+        )
+        .route(
+            "/sessions/{id}/message-authors",
+            get(routes::list_message_authors),
+        )
         .route("/sessions/{id}/export", get(routes::export_session))
         .route("/sessions/{id}/family", get(routes::session_family))
         .route("/sessions/{id}/runs", post(routes::create_run))

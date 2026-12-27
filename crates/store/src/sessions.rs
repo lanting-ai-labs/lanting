@@ -26,6 +26,8 @@ pub struct NewSession<'a> {
     pub title: &'a str,
     /// Temporary sessions are hidden from history and excluded from memory.
     pub temporary: bool,
+    /// Whether this is a shared group conversation.
+    pub group_chat: bool,
     /// User who created the session.
     pub created_by_user_id: Option<UserId>,
 }
@@ -58,6 +60,8 @@ pub struct NewBranchSession<'a> {
     pub title: &'a str,
     /// Temporary sessions are hidden from history and excluded from memory.
     pub temporary: bool,
+    /// Whether this is a shared group conversation.
+    pub group_chat: bool,
     /// User who created the session.
     pub created_by_user_id: Option<UserId>,
     /// Root conversation this branch belongs to.
@@ -99,8 +103,8 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<Sessio
 
     let row = sqlx::query_as::<_, SessionRow>(
         "INSERT INTO sessions
-             (id, tenant_id, space_id, project_id, title, temporary, created_by_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (id, tenant_id, space_id, project_id, title, temporary, group_chat, created_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -109,6 +113,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<Sessio
     .bind(new.project_id.map(ProjectId::into_inner))
     .bind(new.title)
     .bind(new.temporary)
+    .bind(new.group_chat)
     .bind(new.created_by_user_id.map(UserId::into_inner))
     .fetch_one(tx.conn())
     .await?;
@@ -125,9 +130,9 @@ pub async fn create_branch(tx: &mut TenantTx<'_>, new: NewBranchSession<'_>) -> 
     }
     let row = sqlx::query_as::<_, SessionRow>(
         "INSERT INTO sessions
-             (id, tenant_id, space_id, project_id, title, temporary, created_by_user_id,
+             (id, tenant_id, space_id, project_id, title, temporary, group_chat, created_by_user_id,
               parent_session_id, branch_point_message_id, branch_point_index)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -136,6 +141,7 @@ pub async fn create_branch(tx: &mut TenantTx<'_>, new: NewBranchSession<'_>) -> 
     .bind(new.project_id.map(ProjectId::into_inner))
     .bind(new.title)
     .bind(new.temporary)
+    .bind(new.group_chat)
     .bind(new.created_by_user_id.map(UserId::into_inner))
     .bind(new.parent_session_id.into_inner())
     .bind(new.branch_point_message_id.map(MessageId::into_inner))
@@ -440,6 +446,146 @@ fn like_pattern(query: &str) -> String {
     pattern.push('%');
 
     pattern
+}
+
+/// One participant of a group conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionParticipant {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Display name.
+    pub display_name: String,
+    /// Email address.
+    pub email: String,
+    /// `owner` or `member`.
+    pub role: String,
+}
+
+/// Adds the creator as owner plus any space members to a group session.
+///
+/// Non-members of the session's space are silently ignored.
+pub async fn add_participants(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    space_id: SpaceId,
+    owner_id: UserId,
+    member_ids: &[UserId],
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let mut ordered = Vec::with_capacity(member_ids.len() + 1);
+    ordered.push((owner_id, "owner"));
+    for user_id in member_ids {
+        if *user_id != owner_id && !ordered.iter().any(|(existing, _)| *existing == *user_id) {
+            ordered.push((*user_id, "member"));
+        }
+    }
+    for (user_id, role) in ordered {
+        sqlx::query(
+            "INSERT INTO session_participants
+                 (id, tenant_id, space_id, session_id, user_id, role)
+             SELECT $1, s.tenant_id, s.space_id, s.id, m.user_id, $6
+               FROM sessions AS s
+               JOIN memberships AS m
+                 ON m.tenant_id = s.tenant_id
+                AND m.space_id = s.space_id
+                AND m.user_id = $5
+              WHERE s.tenant_id = $2 AND s.id = $3 AND s.space_id = $4
+             ON CONFLICT (tenant_id, session_id, user_id) DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_id.into_inner())
+        .bind(session_id.into_inner())
+        .bind(space_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(role)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(())
+}
+
+/// Lists participants of a session, owner first.
+pub async fn list_participants(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+) -> Result<Vec<SessionParticipant>> {
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT p.user_id, u.display_name, u.email, p.role
+           FROM session_participants AS p
+           JOIN users AS u ON u.id = p.user_id
+          WHERE p.tenant_id = $1 AND p.session_id = $2
+          ORDER BY (p.role = 'owner') DESC, p.created_at, p.user_id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(user_id, display_name, email, role)| SessionParticipant {
+            user_id: UserId::new(user_id),
+            display_name,
+            email,
+            role,
+        })
+        .collect())
+}
+
+/// Removes one non-owner participant from a group session.
+pub async fn remove_participant(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    user_id: UserId,
+) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    let deleted = sqlx::query(
+        "DELETE FROM session_participants
+          WHERE tenant_id = $1 AND session_id = $2 AND user_id = $3 AND role <> 'owner'",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(user_id.into_inner())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(deleted > 0)
+}
+
+/// Copies participants from a source session into a branch.
+pub async fn copy_participants(
+    tx: &mut TenantTx<'_>,
+    source_session_id: SessionId,
+    target_session_id: SessionId,
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, role
+           FROM session_participants
+          WHERE tenant_id = $1 AND session_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(source_session_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    for (user_id, role) in rows {
+        sqlx::query(
+            "INSERT INTO session_participants
+                 (id, tenant_id, space_id, session_id, user_id, role)
+             SELECT $1, s.tenant_id, s.space_id, s.id, $4, $5
+               FROM sessions AS s
+              WHERE s.tenant_id = $2 AND s.id = $3
+             ON CONFLICT (tenant_id, session_id, user_id) DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(tenant_id.into_inner())
+        .bind(target_session_id.into_inner())
+        .bind(user_id)
+        .bind(role)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

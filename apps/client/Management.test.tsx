@@ -78,6 +78,87 @@ test("重命名会话后列表更新", async () => {
   expect(JSON.parse(patch?.body ?? "{}")).toEqual({ title: "重命名后的会话" });
 });
 
+test("可以创建群聊并选择参与者", async () => {
+  const group = {
+    id: "group-1",
+    title: "学习小组",
+    group_chat: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  const app = await openDesktop({
+    [`GET ${BASE}/members`]: {
+      body: [
+        {
+          user_id: "user-1",
+          email: "owner@example.invalid",
+          display_name: "Owner",
+          role: "owner",
+        },
+        {
+          user_id: "user-2",
+          email: "member@example.invalid",
+          display_name: "Member",
+          role: "member",
+        },
+      ],
+    },
+    [`POST ${BASE}/sessions`]: { status: 201, body: group },
+    [`GET ${BASE}/sessions/group-1/messages?limit=200`]: {
+      body: [
+        {
+          id: "m1",
+          session_id: "group-1",
+          role: "user",
+          parts: [{ type: "text", text: "大家好" }],
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    },
+    [`GET ${BASE}/sessions/group-1/participants`]: {
+      body: [
+        {
+          user_id: "user-1",
+          email: "owner@example.invalid",
+          display_name: "Owner",
+          role: "owner",
+        },
+        {
+          user_id: "user-2",
+          email: "member@example.invalid",
+          display_name: "Member",
+          role: "member",
+        },
+      ],
+    },
+    [`GET ${BASE}/sessions/group-1/message-authors`]: {
+      body: [{ message_id: "m1", user_id: "user-2" }],
+    },
+  });
+
+  await app.press("id:new-group-chat");
+  await app.waitFor("id:group-chat-dialog");
+  await app.clear("id:group-chat-title");
+  await app.type("id:group-chat-title", "学习小组");
+  await app.press("id:group-member-user-2");
+  await app.press("id:group-chat-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.method === "POST" && request.url === `${BASE}/sessions`),
+  );
+  const created = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/sessions`);
+  const body = JSON.parse(created?.body ?? "{}");
+  expect(body.title).toBe("学习小组");
+  expect(body.group_chat).toBe(true);
+  expect(body.participant_user_ids).toEqual(["user-2"]);
+  await app.waitFor("id:group-chat-badge");
+  await app.waitFor("id:message-author-m1");
+  expect(app.texts()).toContain("Member");
+});
+
 test("置顶后会话排到列表最前", async () => {
   const app = await openDesktop({
     [patchUrl(SESSION_BETA_ID)]: { body: { ...SESSION_BETA, pinned: true } },

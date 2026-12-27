@@ -80,12 +80,31 @@ pub struct SessionView {
     pub archived: bool,
     /// Whether this is a temporary chat hidden from history.
     pub temporary: bool,
+    /// Whether this is a shared group conversation.
+    pub group_chat: bool,
     /// Project the session belongs to, when it belongs to one.
     pub project_id: Option<ProjectId>,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
     pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create a session.
+#[derive(Clone, Debug)]
+pub struct CreateSessionInput<'a> {
+    /// Title shown in the sidebar.
+    pub title: &'a str,
+    /// Optional project the session belongs to.
+    pub project_id: Option<ProjectId>,
+    /// Temporary chats are hidden from history and excluded from memory.
+    pub temporary: bool,
+    /// Whether this is a shared group conversation.
+    pub group_chat: bool,
+    /// Space members to add to a group conversation.
+    pub participant_user_ids: &'a [UserId],
+    /// User creating the session.
+    pub created_by_user_id: UserId,
 }
 
 /// One session of a branch family (the root or a hidden branch).
@@ -105,6 +124,28 @@ pub struct SessionFamilyView {
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
     pub updated_at: DateTime<Utc>,
+}
+
+/// One participant of a group conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionParticipantView {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Display name.
+    pub display_name: String,
+    /// Email address.
+    pub email: String,
+    /// `owner` or `member`.
+    pub role: String,
+}
+
+/// Author attribution of one persisted message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAuthorView {
+    /// Message identifier.
+    pub message_id: MessageId,
+    /// User who authored the message.
+    pub user_id: UserId,
 }
 
 /// One session and its full transcript, used by the export endpoint.
@@ -354,6 +395,8 @@ pub struct RunOptions {
     pub agent_id: Option<AgentId>,
     /// Extra budget/options merged into the run budget (e.g. reasoning effort).
     pub budget: Option<serde_json::Value>,
+    /// User starting the run, recorded as the author of the user message.
+    pub actor_user_id: Option<UserId>,
 }
 
 /// One generated media item in the space library.
@@ -1000,10 +1043,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        title: &str,
-        project_id: Option<ProjectId>,
-        temporary: bool,
-        created_by_user_id: UserId,
+        input: CreateSessionInput<'_>,
     ) -> Result<SessionView, StoreError>;
 
     /// Applies a partial update to a session.
@@ -1020,6 +1060,37 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), StoreError>;
+
+    /// Lists participants of a group conversation.
+    async fn list_session_participants(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionParticipantView>, StoreError>;
+
+    /// Adds space members to a group conversation.
+    async fn add_session_participants(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_ids: &[UserId],
+    ) -> Result<Vec<SessionParticipantView>, StoreError>;
+
+    /// Removes one non-owner participant from a group conversation.
+    async fn remove_session_participant(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<bool, StoreError>;
+
+    /// Lists message author attribution for one session.
+    async fn list_message_authors(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<MessageAuthorView>, StoreError>;
 
     /// Searches the sessions of one space by title.
     ///
@@ -2091,9 +2162,19 @@ fn session_view(row: lanting_store::SessionRow) -> SessionView {
         pinned: row.pinned,
         archived: row.archived,
         temporary: row.temporary,
+        group_chat: row.group_chat,
         project_id: row.project_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn participant_view(row: sessions::SessionParticipant) -> SessionParticipantView {
+    SessionParticipantView {
+        user_id: row.user_id,
+        display_name: row.display_name,
+        email: row.email,
+        role: row.role,
     }
 }
 
@@ -2571,23 +2652,31 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        title: &str,
-        project_id: Option<ProjectId>,
-        temporary: bool,
-        created_by_user_id: UserId,
+        input: CreateSessionInput<'_>,
     ) -> Result<SessionView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = sessions::create(
             &mut tx,
             sessions::NewSession {
                 space_id,
-                project_id,
-                title,
-                temporary,
-                created_by_user_id: Some(created_by_user_id),
+                project_id: input.project_id,
+                title: input.title,
+                temporary: input.temporary,
+                group_chat: input.group_chat,
+                created_by_user_id: Some(input.created_by_user_id),
             },
         )
         .await?;
+        if input.group_chat {
+            sessions::add_participants(
+                &mut tx,
+                row.id,
+                space_id,
+                input.created_by_user_id,
+                input.participant_user_ids,
+            )
+            .await?;
+        }
         tx.commit().await?;
 
         Ok(session_view(row))
@@ -2626,6 +2715,71 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn list_session_participants(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionParticipantView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = sessions::list_participants(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(participant_view).collect())
+    }
+
+    async fn add_session_participants(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_ids: &[UserId],
+    ) -> Result<Vec<SessionParticipantView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if let Some(owner_id) = session
+            .created_by_user_id
+            .or_else(|| user_ids.first().copied())
+        {
+            sessions::add_participants(&mut tx, session_id, session.space_id, owner_id, user_ids)
+                .await?;
+        }
+        let rows = sessions::list_participants(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(participant_view).collect())
+    }
+
+    async fn remove_session_participant(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let removed = sessions::remove_participant(&mut tx, session_id, user_id).await?;
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    async fn list_message_authors(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<MessageAuthorView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = messages::authors_for_session(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(message_id, user_id)| MessageAuthorView {
+                message_id,
+                user_id,
+            })
+            .collect())
     }
 
     async fn search_sessions(
@@ -2703,6 +2857,7 @@ impl Backend for PgBackend {
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
         }
+        let actor_user_id = options.actor_user_id;
         let (agent_id, selected_model, budget) = self
             .resolve_run_config(&mut tx, space_id, session.project_id, options)
             .await?;
@@ -2721,7 +2876,7 @@ impl Backend for PgBackend {
 
         // The user message is stamped with the run id so the worker can tell
         // this turn's input from the history (`lanting_agent::split_turn`).
-        messages::insert(
+        messages::insert_with_author(
             &mut tx,
             messages::NewMessage {
                 session_id,
@@ -2729,6 +2884,7 @@ impl Backend for PgBackend {
                 parts,
                 run_id: Some(run.id),
             },
+            actor_user_id,
         )
         .await?;
 
@@ -2751,6 +2907,7 @@ impl Backend for PgBackend {
         if source.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
         }
+        let actor_user_id = options.actor_user_id;
         let (agent_id, selected_model, budget) = self
             .resolve_run_config(&mut tx, space_id, source.project_id, options)
             .await?;
@@ -2765,6 +2922,7 @@ impl Backend for PgBackend {
                 project_id: source.project_id,
                 title: &source.title,
                 temporary: source.temporary,
+                group_chat: source.group_chat,
                 created_by_user_id: source.created_by_user_id,
                 parent_session_id: root_id,
                 branch_point_message_id: before_message_id,
@@ -2772,8 +2930,11 @@ impl Backend for PgBackend {
             },
         )
         .await?;
+        if source.group_chat {
+            sessions::copy_participants(&mut tx, session_id, branch.id).await?;
+        }
         for message in copied {
-            messages::insert(
+            messages::insert_with_author(
                 &mut tx,
                 messages::NewMessage {
                     session_id: branch.id,
@@ -2781,6 +2942,7 @@ impl Backend for PgBackend {
                     parts: &message.parts,
                     run_id: None,
                 },
+                message.created_by_user_id,
             )
             .await?;
         }
@@ -2795,7 +2957,7 @@ impl Backend for PgBackend {
             },
         )
         .await?;
-        messages::insert(
+        messages::insert_with_author(
             &mut tx,
             messages::NewMessage {
                 session_id: branch.id,
@@ -2803,6 +2965,7 @@ impl Backend for PgBackend {
                 parts,
                 run_id: Some(run.id),
             },
+            actor_user_id,
         )
         .await?;
         tx.commit().await?;

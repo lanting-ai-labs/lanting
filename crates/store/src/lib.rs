@@ -41,6 +41,7 @@
 //!         project_id: None,
 //!         title: "hello",
 //!         temporary: false,
+//!         group_chat: false,
 //!         created_by_user_id: None,
 //!     },
 //! )

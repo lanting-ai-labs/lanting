@@ -15,6 +15,8 @@ export interface ChatMessage {
   streaming: boolean;
   messageId?: string;
   runId?: string | null;
+  /** Display name of the user who authored a group-chat message. */
+  authorName?: string;
   attachments?: ChatAttachment[];
   /** Web sources extracted from `web_search` / `deep_research` tool results. */
   sources?: ChatSource[];

@@ -32,6 +32,7 @@ export interface Session {
   pinned?: boolean;
   archived?: boolean;
   temporary?: boolean;
+  group_chat?: boolean;
   project_id?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -45,6 +46,18 @@ export interface SessionFamilyMember {
   branch_point_index?: number | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface SessionParticipant {
+  user_id: string;
+  display_name: string;
+  email: string;
+  role: "owner" | "member";
+}
+
+export interface MessageAuthor {
+  message_id: string;
+  user_id: string;
 }
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
@@ -555,6 +568,8 @@ export interface ListSessionsOptions extends ApiOptions {
 export interface CreateSessionOptions extends ApiOptions {
   projectId?: string | null;
   temporary?: boolean;
+  groupChat?: boolean;
+  participantUserIds?: string[];
 }
 
 export interface SearchSessionsOptions extends ApiOptions {
@@ -1086,8 +1101,66 @@ export function createSession(
     title: title && title.length > 0 ? title : undefined,
     project_id: options.projectId ?? undefined,
     temporary: options.temporary ? true : undefined,
+    group_chat: options.groupChat ? true : undefined,
+    participant_user_ids: options.participantUserIds?.length
+      ? options.participantUserIds
+      : undefined,
   });
   return request<Session>("POST", "/sessions", body, options);
+}
+
+/** Participants of a group conversation. */
+export function listSessionParticipants(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<SessionParticipant[]> {
+  return request<SessionParticipant[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/participants`,
+    undefined,
+    options,
+  );
+}
+
+/** Adds space members to a group conversation. */
+export function addSessionParticipants(
+  sessionId: string,
+  userIds: string[],
+  options: ApiOptions = {},
+): Promise<SessionParticipant[]> {
+  return request<SessionParticipant[]>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/participants`,
+    { user_ids: userIds },
+    options,
+  );
+}
+
+/** Removes one participant from a group conversation. */
+export function removeSessionParticipant(
+  sessionId: string,
+  userId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(userId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Message author attribution for one session. */
+export function listMessageAuthors(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<MessageAuthor[]> {
+  return request<MessageAuthor[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/message-authors`,
+    undefined,
+    options,
+  );
 }
 
 /** Patch a session (`PATCH /sessions/{id}`). */

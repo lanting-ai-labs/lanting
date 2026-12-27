@@ -390,6 +390,7 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                                     project_id: task.project_id,
                                     title: &task.name,
                                     temporary: false,
+                                    group_chat: false,
                                     created_by_user_id: task.user_id,
                                 },
                             )
@@ -405,6 +406,7 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                                 project_id: task.project_id,
                                 title: &task.name,
                                 temporary: false,
+                                group_chat: false,
                                 created_by_user_id: task.user_id,
                             },
                         )
