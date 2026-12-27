@@ -10,7 +10,7 @@
 //! security. The metadata queries never select `content` (it can be large and
 //! no API response carries it); only [`claim_next_pending`] reads it.
 
-use lanting_types::SpaceId;
+use lanting_types::{ProjectId, SpaceId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -106,6 +106,7 @@ pub async fn list(
     tx: &mut TenantTx<'_>,
     space_id: Option<SpaceId>,
     collection_id: Option<CollectionId>,
+    project_id: Option<ProjectId>,
     limit: i64,
 ) -> Result<Vec<DocumentRow>> {
     let tenant_id = tx.tenant_id();
@@ -114,16 +115,21 @@ pub async fn list(
     let rows = sqlx::query_as::<_, DocumentRow>(&format!(
         "SELECT {DOCUMENT_COLUMNS}
            FROM documents
-          WHERE tenant_id = $1
-            AND ($2::uuid IS NULL OR space_id = $2)
-            AND ($3::uuid IS NULL OR collection_id = $3)
-          ORDER BY created_at DESC, id
+           LEFT JOIN collections AS col
+             ON col.id = documents.collection_id
+            AND col.tenant_id = documents.tenant_id
+          WHERE documents.tenant_id = $1
+            AND ($2::uuid IS NULL OR documents.space_id = $2)
+            AND ($3::uuid IS NULL OR documents.collection_id = $3)
+            AND ($5::uuid IS NULL OR col.project_id = $5)
+          ORDER BY documents.created_at DESC, documents.id
           LIMIT $4"
     ))
     .bind(tenant_id.into_inner())
     .bind(space_id.map(SpaceId::into_inner))
     .bind(collection_id.map(CollectionId::into_inner))
     .bind(limit)
+    .bind(project_id.map(ProjectId::into_inner))
     .fetch_all(tx.conn())
     .await?;
 

@@ -150,6 +150,21 @@ pub async fn update(
 pub async fn delete(tx: &mut TenantTx<'_>, id: ProjectId) -> Result<()> {
     let tenant_id = tx.tenant_id();
 
+    // Project files belong to the project: remove their documents before the
+    // project's collections cascade away, so they never resurface space-wide.
+    sqlx::query(
+        "DELETE FROM documents
+          WHERE tenant_id = $1
+            AND collection_id IN (
+                SELECT id FROM collections
+                 WHERE tenant_id = $1 AND project_id = $2
+            )",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .execute(tx.conn())
+    .await?;
+
     let deleted = sqlx::query("DELETE FROM projects WHERE tenant_id = $1 AND id = $2")
         .bind(tenant_id.into_inner())
         .bind(id.into_inner())

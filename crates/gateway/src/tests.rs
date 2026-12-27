@@ -304,6 +304,7 @@ impl MockBackend {
     fn with_collection(self, id: CollectionId, name: &str) -> Self {
         self.collections.lock().unwrap().push(CollectionView {
             id,
+            project_id: None,
             name: name.to_owned(),
             created_at: timestamp(),
         });
@@ -1431,18 +1432,28 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<CollectionView>, StoreError> {
-        Ok(self.collections.lock().unwrap().clone())
+        Ok(self
+            .collections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|collection| project_id.is_none_or(|id| collection.project_id == Some(id)))
+            .cloned()
+            .collect())
     }
 
     async fn create_collection(
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        project_id: Option<ProjectId>,
         name: &str,
     ) -> Result<CollectionView, StoreError> {
         let view = CollectionView {
             id: collection_id(),
+            project_id,
             name: name.to_owned(),
             created_at: timestamp(),
         };
@@ -1486,12 +1497,27 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         collection_id: Option<CollectionId>,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<DocumentView>, StoreError> {
         let documents = self.documents.lock().unwrap();
+        let project_collections: Vec<CollectionId> = self
+            .collections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|collection| {
+                project_id.is_none_or(|wanted| collection.project_id == Some(wanted))
+            })
+            .map(|collection| collection.id)
+            .collect();
         Ok(documents
             .iter()
             .filter(|document| {
                 collection_id.is_none_or(|wanted| document.collection_id == Some(wanted))
+                    && (project_id.is_none()
+                        || document
+                            .collection_id
+                            .is_some_and(|id| project_collections.contains(&id)))
             })
             .cloned()
             .collect())
@@ -5681,6 +5707,59 @@ async fn media_library_lists_space_items_and_requires_auth() {
     assert_eq!(items.as_array().unwrap().len(), 1);
     assert_eq!(items[0]["kind"], json!("image"));
     assert_eq!(items[0]["url"], json!("/media/library-token"));
+}
+
+#[tokio::test]
+async fn project_collections_are_created_and_filtered() {
+    let app = router(Role::Owner, MockBackend::default());
+    let project_id = Uuid::from_u128(0xc1);
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/collections",
+            Some(TOKEN),
+            Some(json!({"name": "Project Docs", "project_id": project_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let collection = body_json(created).await;
+    assert_eq!(collection["project_id"], json!(project_id));
+    assert_eq!(collection["name"], json!("Project Docs"));
+
+    let filtered = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/collections?project_id={project_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let rows = body_json(filtered).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["project_id"], json!(project_id));
+
+    let other = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/collections?project_id={}", Uuid::from_u128(0xc2)),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(other).await.as_array().unwrap().len(), 0);
+
+    let all = app
+        .oneshot(request("GET", "/collections", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(all).await.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

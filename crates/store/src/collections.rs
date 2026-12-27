@@ -6,7 +6,7 @@
 //! filters on `tenant_id` in addition to relying on row level security, like
 //! the other repositories.
 
-use lanting_types::SpaceId;
+use lanting_types::{ProjectId, SpaceId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -21,6 +21,8 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 pub struct NewCollection<'a> {
     /// Space the collection lives in.
     pub space_id: SpaceId,
+    /// Project the collection belongs to, when it holds project files.
+    pub project_id: Option<ProjectId>,
     /// Human readable name, unique inside the space.
     pub name: &'a str,
 }
@@ -31,16 +33,26 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewCollection<'_>) -> Result<Col
     let tenant_id = tx.tenant_id();
 
     let row = sqlx::query_as::<_, CollectionRow>(
-        "INSERT INTO collections (id, tenant_id, space_id, name)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO collections (id, tenant_id, space_id, project_id, name)
+         SELECT $1, $2, $3, $5, $4
+          WHERE $5::uuid IS NULL
+             OR EXISTS (
+                 SELECT 1 FROM projects AS p
+                  WHERE p.tenant_id = $2 AND p.space_id = $3 AND p.id = $5
+             )
          RETURNING *",
     )
     .bind(id.into_inner())
     .bind(tenant_id.into_inner())
     .bind(new.space_id.into_inner())
     .bind(new.name)
-    .fetch_one(tx.conn())
-    .await?;
+    .bind(new.project_id.map(ProjectId::into_inner))
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| match new.project_id {
+        Some(project_id) => StoreError::not_found("project", project_id),
+        None => StoreError::not_found("space", new.space_id),
+    })?;
 
     Ok(row)
 }
@@ -52,6 +64,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewCollection<'_>) -> Result<Col
 pub async fn list(
     tx: &mut TenantTx<'_>,
     space_id: Option<SpaceId>,
+    project_id: Option<ProjectId>,
     limit: i64,
 ) -> Result<Vec<CollectionRow>> {
     let tenant_id = tx.tenant_id();
@@ -62,12 +75,14 @@ pub async fn list(
            FROM collections
           WHERE tenant_id = $1
             AND ($2::uuid IS NULL OR space_id = $2)
+            AND ($4::uuid IS NULL OR project_id = $4)
           ORDER BY created_at DESC, id
           LIMIT $3",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.map(SpaceId::into_inner))
     .bind(limit)
+    .bind(project_id.map(ProjectId::into_inner))
     .fetch_all(tx.conn())
     .await?;
 

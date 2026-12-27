@@ -1445,6 +1445,8 @@ pub struct CollectionRow {
     pub tenant_id: TenantId,
     /// Space the collection lives in.
     pub space_id: SpaceId,
+    /// Project the collection belongs to, when it holds project files.
+    pub project_id: Option<ProjectId>,
     /// Human readable name, unique inside the space.
     pub name: String,
     /// Creation timestamp (UTC).
@@ -1455,6 +1457,9 @@ pg_row!(CollectionRow, |row| {
     id: CollectionId::new(row.try_get("id")?),
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
+    project_id: row
+        .try_get::<Option<Uuid>, _>("project_id")?
+        .map(ProjectId::new),
     name: row.try_get("name")?,
     created_at: row.try_get("created_at")?,
 });

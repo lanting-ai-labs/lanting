@@ -19,6 +19,7 @@
 | Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符；`web_search`/`deep_research` 工具结果解析为可点击来源卡片（标题 + 摘要，点击用系统浏览器打开） | 本轮补齐 |
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
+| 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
 | 长期记忆 | 自动记忆与可见管理 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶 | 已有 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手，沿用其指令/模型/工具白名单/预算；内置 Deep Research、Writing Editor、Data Analyst、Research team 模板；Agent 编辑、工具/Skill/预算、父子 run 树 | 本轮补齐 |
@@ -45,10 +46,9 @@
 以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
 
 1. 会话内分支切换：编辑/重新生成在同一会话内以 `1/2` 分支切换，而不是 fork 新会话。
-2. 项目级文件与知识库：`collections`/`documents` 绑定 `project_id`，项目内检索默认限定该项目。
-3. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
-4. 视频 remix / extend 与故事板编辑。
-5. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关、提示词库等外围能力。
+2. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
+3. 视频 remix / extend 与故事板编辑。
+4. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关、提示词库等外围能力。
 
 ## 本轮新增接口
 
@@ -62,6 +62,8 @@
   定时提示词管理与立即执行。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：
   持久化画布与版本递增。
+- `GET /collections?project_id=`、`POST /collections {name, project_id?}`、
+  `GET /documents?project_id=`、`GET /knowledge/search?project_id=`：项目级文件与检索过滤。
 - `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 新增 `agent_id` 与
   `reasoning_effort`；`GET /agent-templates` 新增 `deep-research`、`writing-editor`、
   `data-analyst` 模板，模板可自带 Agent 预算。

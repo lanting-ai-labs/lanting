@@ -11,7 +11,7 @@ use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
-use lanting_store::{Store, agents, artifacts, messages, runs};
+use lanting_store::{Store, agents, artifacts, messages, runs, sessions};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -798,6 +798,10 @@ impl Tool for KnowledgeSearchTool {
                 "properties": {
                     "query": {"type": "string"},
                     "collection_id": {"type": "string"},
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional project id; omit to use the conversation's project, pass an empty string to search the whole space"
+                    },
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 50}
                 },
                 "required": ["query"]
@@ -820,6 +824,23 @@ impl Tool for KnowledgeSearchTool {
             .get("collection_id")
             .and_then(Value::as_str)
             .and_then(|value| value.parse().ok());
+        let project_id = match args.get("project_id") {
+            Some(Value::String(raw)) if raw.trim().is_empty() => None,
+            Some(Value::String(raw)) => raw.parse().ok(),
+            _ => {
+                let mut lookup = self
+                    .store
+                    .begin_tenant(ctx.tenant_id)
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                let project = sessions::get(&mut lookup, ctx.session_id)
+                    .await
+                    .ok()
+                    .and_then(|session| session.project_id);
+                let _ = lookup.commit().await;
+                project
+            }
+        };
         let top_k = args
             .get("top_k")
             .and_then(Value::as_i64)
@@ -850,6 +871,7 @@ impl Tool for KnowledgeSearchTool {
             query,
             embedding.as_deref(),
             collection_id,
+            project_id,
             top_k,
         )
         .await

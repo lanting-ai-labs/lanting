@@ -105,6 +105,7 @@ flowchart LR
 | `0018_generated_media.sql` | 全局 `generated_media`：生成视频/音频字节、MIME、大小与 token hash；消息只保存 `/media/{token}` |
 | `0019_artifact_collab.sql` | `artifact_versions`：画布每次修订的标题/语言/内容/编辑者，带 RLS；回填现有画布的当前版本，供并发编辑三方合并 |
 | `0020_media_library.sql` | `generated_media_tokens`：媒体库逐次签发的访问令牌 hash → media_id，保留 `generated_media.token_hash` 原消息 URL 有效 |
+| `0021_project_knowledge.sql` | `collections.project_id` 绑定项目；空间级/项目级集合名称分别唯一；删除项目级联集合并清理其文档 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -303,7 +304,7 @@ sequenceDiagram
     end
     Note over W,P: 空队列退避 500 ms；Ctrl-C 等当前文档收尾<br/>嵌入不可用时 documents 仍入库，只是停在 failed
 
-    C->>G: GET /knowledge/search?q=&collection_id=&top_k=
+    C->>G: GET /knowledge/search?q=&collection_id=&project_id=&top_k=
     G->>G: auth → authz::can(role, Action::ReadKnowledge)
     G->>M: embed([q])（未配 LANTING_OPENAI_API_KEY 或失败时跳过，退化为纯全文）
     G->>P: 一条 SQL：semantic CTE（embedding <=> $q，ROW_NUMBER）∪ fulltext CTE<br/>（tsv @@ websearch_to_tsquery('english', q)，ts_rank_cd）<br/>→ RRF：SUM(1.0 / (60 + rank))，按 score 倒序取 top_k
@@ -432,15 +433,15 @@ sequenceDiagram
 | `GET` | `/credentials` | — | `Credential[]`（脱敏，永不含密钥） | `ReadCredential` |
 | `POST` | `/credentials` | `{provider, label?, api_key}` | `Credential`（201）／`503 byok_disabled` | `WriteCredential` |
 | `DELETE` | `/credentials/{id}` | — | 204（吊销，行保留） | `WriteCredential` |
-| `GET` | `/collections` | — | `Collection[]` = `{id, name, created_at}` | `ReadKnowledge` |
-| `POST` | `/collections` | `{name}` | `Collection`（201） | `WriteKnowledge` |
+| `GET` | `/collections` | `?project_id=` | `Collection[]` = `{id, project_id?, name, created_at}` | `ReadKnowledge` |
+| `POST` | `/collections` | `{name, project_id?}` | `Collection`（201） | `WriteKnowledge` |
 | `PATCH` | `/collections/{id}` | `{name}` | `Collection` | `WriteKnowledge` |
 | `DELETE` | `/collections/{id}` | — | 204（文档保留，只解除归档） | `WriteKnowledge` |
-| `GET` | `/documents` | `?collection_id=` | `Document[]` = `{id, collection_id, name, mime, byte_size, status, error, created_at}` | `ReadKnowledge` |
+| `GET` | `/documents` | `?collection_id=&project_id=` | `Document[]` = `{id, collection_id, name, mime, byte_size, status, error, created_at}` | `ReadKnowledge` |
 | `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
 | `POST` | `/documents/uploads` | `{name, mime, byte_size?}` | `{object_key, upload_url, expires_in}` | `WriteKnowledge` |
 | `DELETE` | `/documents/{id}` | — | 204（连带删 `chunks`） | `WriteKnowledge` |
-| `GET` | `/knowledge/search` | `?q=&collection_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
+| `GET` | `/knowledge/search` | `?q=&collection_id=&project_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
 | `GET` | `/chunks/{id}` | — | `Citation` = `{chunk_id, document_id, document_name, content, page, char_offset}` | `ReadKnowledge` |
 | `POST` | `/mcp` | JSON-RPC (`initialize` / `tools/list` / `tools/call`) | JSON-RPC response | 视调用工具而定 |
 | `GET` | `/memories` | — | `Memory[]` | `ReadMemory` |

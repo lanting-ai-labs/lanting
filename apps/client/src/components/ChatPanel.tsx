@@ -23,6 +23,7 @@ export interface ChatPanelProps {
   pendingAttachments: Accessor<ChatAttachment[]>;
   feedback: Accessor<Record<string, FeedbackRating>>;
   narrow: Accessor<boolean>;
+  activeProjectId?: string | null;
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onSendImage?: () => void;
@@ -72,7 +73,12 @@ export function ChatPanel(props: ChatPanelProps) {
     kbError.set(null);
     kbSearching.set(true);
     try {
-      hits.set(await searchKnowledge(query, { topK: 10 }));
+      hits.set(
+        await searchKnowledge(query, {
+          topK: 10,
+          projectId: props.activeProjectId ?? undefined,
+        }),
+      );
       kbSearched.set(true);
     } catch (error) {
       kbError.set(describeError(error));

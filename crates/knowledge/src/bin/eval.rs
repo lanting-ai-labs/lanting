@@ -109,6 +109,7 @@ async fn run() -> Result<lanting_knowledge::EvalReport, String> {
             &case.query,
             embedding.as_deref(),
             collection_id,
+            None,
             top_k,
         )
         .await

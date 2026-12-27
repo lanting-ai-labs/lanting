@@ -41,6 +41,7 @@ export interface SettingsPanelProps {
   experimental?: boolean;
   canReadAudit?: boolean;
   canManageCredentials?: boolean;
+  activeProjectId?: string | null;
   onProfileUpdated?: () => void;
   onLogout?: () => void;
   onClose?: () => void;
@@ -329,7 +330,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <ProfilePanel onUpdated={props.onProfileUpdated} />
       </If>
       <If when={tab() === "knowledge"}>
-        <KnowledgePanel />
+        <KnowledgePanel activeProjectId={props.activeProjectId} />
       </If>
       <If when={tab() === "media"}>
         <MediaPanel />

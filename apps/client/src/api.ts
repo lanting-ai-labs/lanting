@@ -209,6 +209,7 @@ export type DocumentStatus = "pending" | "indexing" | "ready" | "failed";
 
 export interface Collection {
   id: string;
+  project_id?: string | null;
   name: string;
   created_at?: string;
 }
@@ -571,11 +572,19 @@ export interface UsageOptions extends ApiOptions {
 
 export interface CreateCollectionInput {
   name: string;
+  project_id?: string | null;
+}
+
+export interface ListCollectionsOptions extends ApiOptions {
+  /** Narrows the listing to collections of one project. */
+  projectId?: string | null;
 }
 
 export interface ListDocumentsOptions extends ApiOptions {
   /** Narrows the listing to one collection. */
   collectionId?: string | null;
+  /** Narrows the listing to documents of one project's collections. */
+  projectId?: string | null;
 }
 
 export interface CreateDocumentInput {
@@ -599,6 +608,8 @@ export interface DocumentUpload {
 export interface SearchKnowledgeOptions extends ApiOptions {
   /** Narrows the search to one collection. */
   collectionId?: string | null;
+  /** Narrows the search to one project's files. */
+  projectId?: string | null;
   /** How many hits to return (server default 10, capped server-side). */
   topK?: number;
 }
@@ -1721,10 +1732,12 @@ export async function openComputerTerminal(
 }
 
 /** List the user's collections (`GET /collections`). */
-export async function listCollections(options: ApiOptions = {}): Promise<Collection[]> {
+export async function listCollections(
+  options: ListCollectionsOptions = {},
+): Promise<Collection[]> {
   const data = await request<Collection[] | { collections?: Collection[] }>(
     "GET",
-    "/collections",
+    withQuery("/collections", [["project_id", options.projectId ?? undefined]]),
     undefined,
     options,
   );
@@ -1737,7 +1750,12 @@ export function createCollection(
   input: CreateCollectionInput,
   options: ApiOptions = {},
 ): Promise<Collection> {
-  return request<Collection>("POST", "/collections", { name: input.name }, options);
+  return request<Collection>(
+    "POST",
+    "/collections",
+    definedFields({ name: input.name, project_id: input.project_id ?? undefined }),
+    options,
+  );
 }
 
 /** Rename a collection. */
@@ -1768,7 +1786,10 @@ export function deleteCollection(collectionId: string, options: ApiOptions = {})
 export async function listDocuments(
   options: ListDocumentsOptions = {},
 ): Promise<Document[]> {
-  const path = withQuery("/documents", [["collection_id", options.collectionId ?? undefined]]);
+  const path = withQuery("/documents", [
+    ["collection_id", options.collectionId ?? undefined],
+    ["project_id", options.projectId ?? undefined],
+  ]);
   const data = await request<Document[] | { documents?: Document[] }>(
     "GET",
     path,
@@ -1830,6 +1851,7 @@ export async function searchKnowledge(
   const path = withQuery("/knowledge/search", [
     ["q", query],
     ["collection_id", options.collectionId ?? undefined],
+    ["project_id", options.projectId ?? undefined],
     ["top_k", options.topK],
   ]);
   const data = await request<SearchHit[] | { hits?: SearchHit[] }>(

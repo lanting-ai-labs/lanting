@@ -219,6 +219,78 @@ test("unsupported_mime 的 400 在 UI 上显示为错误条", async () => {
   expect(app.shows(`id:document-row-${DOCUMENT_ID_READY}`)).toBe(true);
 });
 
+test("选择项目后按项目过滤集合、创建项目集合并在检索时带上 project_id", async () => {
+  const projectId = PROJECT_ALPHA.id;
+  const projectCollection: Collection = {
+    ...COLLECTION_RUNBOOKS,
+    project_id: projectId,
+  };
+  const app = await openKnowledge({
+    [`GET ${BASE}/collections?project_id=${projectId}`]: {
+      body: [projectCollection],
+    },
+    [`GET ${BASE}/documents?project_id=${projectId}`]: { body: [] },
+    [`POST ${BASE}/collections`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name?: string;
+        project_id?: string;
+      };
+      return {
+        status: 201,
+        body: {
+          id: "00000000-0000-0000-0000-0000000000d9",
+          name: body.name ?? "",
+          project_id: body.project_id ?? null,
+          created_at: "2023-11-14T22:13:20Z",
+        },
+      };
+    },
+    [`GET ${BASE}/knowledge/search?q=async&project_id=${projectId}&top_k=10`]: {
+      body: [],
+    },
+  });
+  await app.waitFor("id:knowledge-project-trigger");
+  await app.press("id:knowledge-project-trigger");
+  await app.waitFor("text:研究项目");
+  await app.press("text:研究项目");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/collections?project_id=${projectId}`,
+      ),
+  );
+  await app.waitFor(`id:collection-row-${COLLECTION_ID_SECOND}`);
+
+  await app.type("id:collection-name-input", "项目文件");
+  await app.press("id:collection-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/collections` &&
+          JSON.parse(request.body ?? "{}").project_id === projectId,
+      ),
+  );
+
+  await app.type("id:kb-search-input", "async");
+  await app.press("id:kb-search-button");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url ===
+            `${BASE}/knowledge/search?q=async&project_id=${projectId}&top_k=10`,
+      ),
+  );
+});
+
 test("对话页知识库检索用当前输入作为 query 并展示可折叠命中卡片", async () => {
   const app = await open("./App.tsx", {
     width: 1280,

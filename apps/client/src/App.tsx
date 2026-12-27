@@ -2145,6 +2145,7 @@ export function App() {
               pendingAttachments={pendingAttachments}
               feedback={feedback}
               narrow={narrow}
+              activeProjectId={activeProjectId()}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
                 void send("chat");
@@ -2203,6 +2204,7 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
               onLogout={() => void logout()}
             />
@@ -2231,6 +2233,7 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
               onLogout={() => {
                 void logout();

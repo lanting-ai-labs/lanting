@@ -9,13 +9,15 @@ import {
   deleteDocument,
   listCollections,
   listDocuments,
+  listProjects,
   renameCollection,
   searchKnowledge,
 } from "../api";
-import type { Collection, Document, DocumentStatus, SearchHit } from "../api";
+import type { Collection, Document, DocumentStatus, Project, SearchHit } from "../api";
 import { describeError, formatBytes, formatScore, truncateText } from "../format";
 
 const ALL_COLLECTIONS = "__all__";
+const ALL_PROJECTS = "__all_projects__";
 
 const MIME_OPTIONS = ["text/markdown", "text/plain", "text/html"];
 
@@ -46,8 +48,14 @@ function errorSummary(error?: string | null): string {
   return truncateText(error, 80);
 }
 
-export function KnowledgePanel() {
+export interface KnowledgePanelProps {
+  activeProjectId?: string | null;
+}
+
+export function KnowledgePanel(props: KnowledgePanelProps = {}) {
   const collections = signal<Collection[]>([]);
+  const projects = signal<Project[]>([]);
+  const projectFilter = signal<string>(props.activeProjectId ?? ALL_PROJECTS);
   const selectedCollectionId = signal<string | null>(null);
   const documents = signal<Document[]>([]);
   const newCollectionName = signal("");
@@ -67,7 +75,13 @@ export function KnowledgePanel() {
 
   const loadDocuments = async (collectionId: string | null): Promise<void> => {
     try {
-      documents.set(await listDocuments({ collectionId }));
+      const filter = projectFilter();
+      documents.set(
+        await listDocuments({
+          collectionId,
+          projectId: filter === ALL_PROJECTS ? undefined : filter,
+        }),
+      );
     } catch (error) {
       message.set(describeError(error));
     }
@@ -75,7 +89,10 @@ export function KnowledgePanel() {
 
   const loadCollections = async (): Promise<void> => {
     try {
-      const list = await listCollections();
+      const filter = projectFilter();
+      const list = await listCollections({
+        projectId: filter === ALL_PROJECTS ? undefined : filter,
+      });
       collections.set(list);
       const active = selectedCollectionId();
       if (active && !list.some((collection) => collection.id === active)) {
@@ -85,6 +102,29 @@ export function KnowledgePanel() {
     } catch (error) {
       message.set(describeError(error));
     }
+  };
+
+  const loadProjects = async (): Promise<void> => {
+    try {
+      const rows = await listProjects();
+      projects.set(rows);
+      const filter = projectFilter();
+      if (filter !== ALL_PROJECTS && !rows.some((project) => project.id === filter)) {
+        projectFilter.set(ALL_PROJECTS);
+      }
+    } catch {
+      // Project filtering is optional; the panel still lists space collections.
+    }
+  };
+
+  const selectProjectFilter = (value: string): void => {
+    projectFilter.set(value);
+    selectedCollectionId.set(null);
+    searchCollectionId.set(null);
+    hits.set([]);
+    searched.set(false);
+    void loadDocuments(null);
+    void loadCollections();
   };
 
   const selectCollection = (collectionId: string | null): void => {
@@ -102,7 +142,11 @@ export function KnowledgePanel() {
     message.set(null);
     busy.set(true);
     try {
-      await createCollection({ name });
+      const filter = projectFilter();
+      await createCollection({
+        name,
+        project_id: filter === ALL_PROJECTS ? undefined : filter,
+      });
       newCollectionName.set("");
       await loadCollections();
     } catch (error) {
@@ -226,6 +270,7 @@ export function KnowledgePanel() {
     try {
       const result = await searchKnowledge(query, {
         collectionId: searchCollectionId(),
+        projectId: projectFilter() === ALL_PROJECTS ? undefined : projectFilter(),
         topK,
       });
       hits.set(result);
@@ -245,6 +290,17 @@ export function KnowledgePanel() {
   const mimeItems = (): SelectItem[] =>
     MIME_OPTIONS.map((mime) => ({ value: mime, title: mime }));
 
+  const projectItems = (): SelectItem[] => [
+    { value: ALL_PROJECTS, title: "全部项目" },
+    ...projects().map((project) => ({ value: project.id, title: project.name })),
+  ];
+
+  const projectFilterTitle = (): string => {
+    const filter = projectFilter();
+    if (filter === ALL_PROJECTS) return "全部项目";
+    return projects().find((project) => project.id === filter)?.name ?? filter;
+  };
+
   const activeCollectionName = (): string => {
     const id = selectedCollectionId();
     if (!id) return "全部集合";
@@ -252,6 +308,7 @@ export function KnowledgePanel() {
     return found ? found.name : id;
   };
 
+  void loadProjects();
   void loadCollections();
   void loadDocuments(null);
 
@@ -273,6 +330,34 @@ export function KnowledgePanel() {
           <View class="flex-row items-center justify-between">
             <Text class="text-sm font-medium text-foreground">集合</Text>
             <Text class="text-xs text-muted-foreground">当前：{activeCollectionName()}</Text>
+          </View>
+          <View class="flex-row items-center gap-2">
+            <Text class="text-xs text-muted-foreground">项目范围</Text>
+            <View class="flex-1">
+              <Select
+                testID="knowledge-project-filter"
+                items={projectItems()}
+                value={projectFilter()}
+                onChange={({ value }) => {
+                  if (typeof value === "string" && value) selectProjectFilter(value);
+                }}
+                accessibilityLabel="项目范围"
+                popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                backdropClass="bg-black/30"
+                itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                trigger={
+                  <View
+                    testID="knowledge-project-trigger"
+                    class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1.5 active:bg-accent"
+                  >
+                    <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                      {projectFilterTitle()}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">▾</Text>
+                  </View>
+                }
+              />
+            </View>
           </View>
           <View class="flex-row items-center gap-2">
             <Input

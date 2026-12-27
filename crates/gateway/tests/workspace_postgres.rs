@@ -57,6 +57,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         &mut tx,
         collections::NewCollection {
             space_id: space.id,
+            project_id: None,
             name: "Old Collection",
         },
     )

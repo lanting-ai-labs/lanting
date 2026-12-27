@@ -735,6 +735,8 @@ pub struct ProjectPatch {
 pub struct CollectionView {
     /// Collection identifier.
     pub id: CollectionId,
+    /// Project the collection belongs to, when it holds project files.
+    pub project_id: Option<ProjectId>,
     /// Human readable name, unique inside the space.
     pub name: String,
     /// Creation timestamp (UTC).
@@ -827,6 +829,8 @@ pub struct KnowledgeSearchRequest {
     pub query: String,
     /// Narrows the search to one collection.
     pub collection_id: Option<CollectionId>,
+    /// Narrows the search to one project's files.
+    pub project_id: Option<ProjectId>,
     /// How many hits to return.
     pub top_k: i64,
 }
@@ -1318,6 +1322,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<CollectionView>, StoreError>;
 
     /// Creates a collection in one space.
@@ -1325,6 +1330,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        project_id: Option<ProjectId>,
         name: &str,
     ) -> Result<CollectionView, StoreError>;
 
@@ -1351,6 +1357,7 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         collection_id: Option<CollectionId>,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<DocumentView>, StoreError>;
 
     /// Stores an uploaded document in `pending` state.
@@ -2110,6 +2117,7 @@ fn approval_view(row: lanting_store::ApprovalRow) -> ApprovalView {
 fn collection_view(row: lanting_store::CollectionRow) -> CollectionView {
     CollectionView {
         id: row.id,
+        project_id: row.project_id,
         name: row.name,
         created_at: row.created_at,
     }
@@ -3309,9 +3317,16 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<CollectionView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows = collections::list(&mut tx, Some(space_id), collections::MAX_LIST_LIMIT).await?;
+        let rows = collections::list(
+            &mut tx,
+            Some(space_id),
+            project_id,
+            collections::MAX_LIST_LIMIT,
+        )
+        .await?;
         tx.commit().await?;
 
         Ok(rows.into_iter().map(collection_view).collect())
@@ -3321,11 +3336,19 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        project_id: Option<ProjectId>,
         name: &str,
     ) -> Result<CollectionView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let row =
-            collections::create(&mut tx, collections::NewCollection { space_id, name }).await?;
+        let row = collections::create(
+            &mut tx,
+            collections::NewCollection {
+                space_id,
+                project_id,
+                name,
+            },
+        )
+        .await?;
         tx.commit().await?;
 
         Ok(collection_view(row))
@@ -3362,12 +3385,14 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         collection_id: Option<CollectionId>,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<DocumentView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let rows = documents::list(
             &mut tx,
             Some(space_id),
             collection_id,
+            project_id,
             documents::MAX_LIST_LIMIT,
         )
         .await?;
@@ -3513,6 +3538,7 @@ impl Backend for PgBackend {
             &request.query,
             embedding.as_deref(),
             request.collection_id,
+            request.project_id,
             request.top_k,
         )
         .await?;

@@ -29,7 +29,7 @@
 
 use lanting_store::chunks::vector_literal;
 use lanting_store::{ChunkId, CollectionId, DocumentId, StoreError, TenantTx};
-use lanting_types::SpaceId;
+use lanting_types::{ProjectId, SpaceId};
 use serde::{Deserialize, Serialize};
 
 /// The RRF constant `k`: the fused score of a candidate is
@@ -47,7 +47,8 @@ pub const MAX_TOP_K: i64 = 50;
 /// `$1` tenant, `$2` space, `$3` query embedding (text literal cast to
 /// `vector`, `NULL` to search lexically only), `$4` collection filter
 /// (`NULL` searches every collection), `$5` candidate/top-k limit, `$6` query
-/// text.
+/// text, `$7` project filter (`NULL` searches every project and space-level
+/// files).
 pub const HYBRID_SEARCH_SQL: &str = "WITH semantic AS (
     SELECT c.id AS chunk_id,
            ROW_NUMBER() OVER (ORDER BY c.embedding <=> $3::vector) AS rank
@@ -55,11 +56,15 @@ pub const HYBRID_SEARCH_SQL: &str = "WITH semantic AS (
       JOIN documents AS d
         ON d.id = c.document_id
        AND d.tenant_id = c.tenant_id
+      LEFT JOIN collections AS col
+        ON col.id = d.collection_id
+       AND col.tenant_id = d.tenant_id
      WHERE c.tenant_id = $1
        AND c.space_id = $2
        AND $3::vector IS NOT NULL
        AND c.embedding IS NOT NULL
        AND ($4::uuid IS NULL OR d.collection_id = $4)
+       AND ($7::uuid IS NULL OR col.project_id = $7)
      ORDER BY c.embedding <=> $3::vector
      LIMIT $5
 ),
@@ -72,9 +77,13 @@ fulltext AS (
       JOIN documents AS d
         ON d.id = c.document_id
        AND d.tenant_id = c.tenant_id
+      LEFT JOIN collections AS col
+        ON col.id = d.collection_id
+       AND col.tenant_id = d.tenant_id
      WHERE c.tenant_id = $1
        AND c.space_id = $2
        AND ($4::uuid IS NULL OR d.collection_id = $4)
+       AND ($7::uuid IS NULL OR col.project_id = $7)
        AND c.tsv @@ websearch_to_tsquery('english', $6)
      ORDER BY ts_rank_cd(c.tsv, websearch_to_tsquery('english', $6)) DESC
      LIMIT $5
@@ -148,6 +157,7 @@ pub async fn hybrid_search(
     query: &str,
     embedding: Option<&[f32]>,
     collection_id: Option<CollectionId>,
+    project_id: Option<ProjectId>,
     limit: i64,
 ) -> Result<Vec<SearchHit>, StoreError> {
     let tenant_id = tx.tenant_id();
@@ -161,6 +171,7 @@ pub async fn hybrid_search(
         .bind(collection_id.map(CollectionId::into_inner))
         .bind(limit)
         .bind(query)
+        .bind(project_id.map(ProjectId::into_inner))
         .fetch_all(tx.connection())
         .await?;
 
@@ -218,6 +229,10 @@ mod tests {
             assert!(
                 body.contains("($4::uuid IS NULL OR d.collection_id = $4)"),
                 "{cte} must honour the collection filter: {body}"
+            );
+            assert!(
+                body.contains("($7::uuid IS NULL OR col.project_id = $7)"),
+                "{cte} must honour the project filter: {body}"
             );
         }
     }

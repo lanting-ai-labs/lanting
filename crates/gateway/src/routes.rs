@@ -578,6 +578,7 @@ pub async fn mcp_rpc(
                             "properties": {
                                 "query": {"type": "string"},
                                 "collection_id": {"type": "string"},
+                                "project_id": {"type": "string"},
                                 "top_k": {"type": "integer"}
                             },
                             "required": ["query"]
@@ -627,6 +628,10 @@ pub async fn mcp_rpc(
                         .get("collection_id")
                         .and_then(serde_json::Value::as_str)
                         .and_then(|value| value.parse().ok());
+                    let project_id = arguments
+                        .get("project_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|value| value.parse().ok());
                     let top_k = arguments
                         .get("top_k")
                         .and_then(serde_json::Value::as_i64)
@@ -640,6 +645,7 @@ pub async fn mcp_rpc(
                             KnowledgeSearchRequest {
                                 query,
                                 collection_id,
+                                project_id,
                                 top_k,
                             },
                         )
@@ -2850,15 +2856,22 @@ pub async fn delete_credential(
 // ---------------------------------------------------------------------------
 
 /// `GET /collections` — the collections of the caller's space, newest first.
+#[derive(Debug, Deserialize)]
+pub struct CollectionQuery {
+    /// Restrict the list to collections of one project.
+    pub project_id: Option<ProjectId>,
+}
+
 pub async fn list_collections(
     State(state): State<AppState>,
     Auth(principal): Auth,
+    Query(query): Query<CollectionQuery>,
 ) -> Result<Json<Vec<CollectionView>>, ApiError> {
     authorize(&state, principal, Action::ReadKnowledge)?;
 
     let collections = state
         .backend
-        .list_collections(principal.tenant_id, principal.space_id)
+        .list_collections(principal.tenant_id, principal.space_id, query.project_id)
         .await?;
 
     Ok(Json(collections))
@@ -2869,6 +2882,9 @@ pub async fn list_collections(
 pub struct CreateCollectionRequest {
     /// Name of the new collection, unique inside the space.
     pub name: String,
+    /// Project the collection belongs to, when it holds project files.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
 }
 
 /// `POST /collections` — creates a collection.
@@ -2889,7 +2905,12 @@ pub async fn create_collection(
 
     let collection = state
         .backend
-        .create_collection(principal.tenant_id, principal.space_id, name)
+        .create_collection(
+            principal.tenant_id,
+            principal.space_id,
+            body.project_id,
+            name,
+        )
         .await?;
 
     Ok((StatusCode::CREATED, Json(collection)))
@@ -2940,6 +2961,9 @@ pub struct DocumentQuery {
     /// Narrows the listing to one collection.
     #[serde(default)]
     pub collection_id: Option<CollectionId>,
+    /// Narrows the listing to documents of one project's collections.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
 }
 
 /// `GET /documents` — the documents of the caller's space, newest first.
@@ -2952,7 +2976,12 @@ pub async fn list_documents(
 
     let documents = state
         .backend
-        .list_documents(principal.tenant_id, principal.space_id, query.collection_id)
+        .list_documents(
+            principal.tenant_id,
+            principal.space_id,
+            query.collection_id,
+            query.project_id,
+        )
         .await?;
 
     Ok(Json(documents))
@@ -3186,6 +3215,9 @@ pub struct KnowledgeSearchQuery {
     /// Narrows the search to one collection.
     #[serde(default)]
     pub collection_id: Option<CollectionId>,
+    /// Narrows the search to one project's files.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     /// How many hits to return; defaults to [`DEFAULT_TOP_K`], capped at
     /// [`MAX_TOP_K`].
     #[serde(default)]
@@ -3228,6 +3260,7 @@ pub async fn search_knowledge(
             KnowledgeSearchRequest {
                 query: q.to_owned(),
                 collection_id: query.collection_id,
+                project_id: query.project_id,
                 top_k,
             },
         )
