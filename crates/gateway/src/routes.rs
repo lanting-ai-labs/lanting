@@ -2695,10 +2695,13 @@ fn parse_run_budget(
     }
     if let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) {
         let mode = raw.to_ascii_lowercase();
-        if !matches!(mode.as_str(), "chat" | "search" | "study" | "code") {
+        if !matches!(
+            mode.as_str(),
+            "chat" | "search" | "study" | "code" | "shopping"
+        ) {
             return Err(ApiError::bad_request(
                 "invalid_run_mode",
-                "mode must be chat, search, study or code",
+                "mode must be chat, search, study, code or shopping",
             ));
         }
         if mode != "chat" {
@@ -4650,6 +4653,31 @@ fn agent_templates() -> Vec<AgentTemplateView> {
                     "max_tool_calls": 40,
                     "max_tokens": 120000,
                     "max_wall_time_secs": 1200,
+                })),
+            }],
+        },
+        AgentTemplateView {
+            id: "shopping-researcher",
+            name: "Shopping Researcher",
+            description: "Clarifies needs and budget, compares products and prices across sources, and reports trade-offs with citations.",
+            agents: vec![TemplateAgentView {
+                name: "Shopping Researcher",
+                role: "expert",
+                model: "gpt-4.1",
+                system_prompt: "You are a careful shopping researcher. Clarify the user's requirements, budget and region before recommending products. Compare candidates on price, specifications, shipping, returns and seller trust using web_search, web_fetch and the browser tool. Prefer primary merchant pages, include currency and retrieval time, cite every factual claim, flag uncertain or stale prices, and never complete a purchase or enter payment details without explicit confirmation.",
+                tools: vec![
+                    "web_search",
+                    "web_fetch",
+                    "browser",
+                    "artifact",
+                    "search_knowledge",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 20,
+                    "max_tool_calls": 30,
+                    "max_tokens": 80000,
+                    "max_wall_time_secs": 900,
                 })),
             }],
         },

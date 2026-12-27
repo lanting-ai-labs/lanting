@@ -6846,7 +6846,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
             Some(TOKEN),
             Some(json!({
                 "input": {"type": "text", "text": "hello"},
-                "mode": "shopping",
+                "mode": "unknown",
             })),
         ))
         .await
@@ -6875,6 +6875,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(options.budget, Some(json!({"mode": "study"})));
 
     let code = app
+        .clone()
         .oneshot(request(
             "POST",
             &format!("/sessions/{}/runs", session_id()),
@@ -6889,6 +6890,22 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(code.status(), StatusCode::CREATED);
     let options = backend.last_run_options.lock().unwrap().clone().unwrap();
     assert_eq!(options.budget, Some(json!({"mode": "code"})));
+
+    let shopping = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "find a quiet laptop under $1200"},
+                "mode": "shopping",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(shopping.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, Some(json!({"mode": "shopping"})));
 }
 
 #[tokio::test]
@@ -6964,6 +6981,20 @@ async fn agent_templates_include_deep_research_with_its_own_budget() {
             .unwrap()
             .iter()
             .any(|tool| tool == "computer_exec")
+    );
+    let shopping = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == json!("shopping-researcher"))
+        .expect("shopping-researcher template");
+    assert_eq!(shopping["agents"][0]["name"], json!("Shopping Researcher"));
+    assert!(
+        shopping["agents"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "browser")
     );
 }
 

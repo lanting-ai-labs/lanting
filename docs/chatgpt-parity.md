@@ -21,6 +21,7 @@
 | 搜索模式 | ChatGPT Search | 输入框“搜索”按钮以 `mode: "search"` 创建 run；网关写入 `runs.budget.mode`，Agent 注入搜索模式系统提示，要求先调用 `web_search`、必要时用 `web_fetch` 深读、综合多来源并以 `[n]` 引用结果顺序；工具结果在消息中渲染为可点击来源卡片 | 本轮补齐 |
 | 学习模式 | Study mode | 输入框“学习”按钮以 `mode: "study"` 创建 run；Agent 注入苏格拉底式辅导提示，先诊断理解、分步讲解、一次只问一个聚焦问题、使用主动回忆与间隔练习，不提前给出最终答案，并可生成小测验/闪卡与保存学习计划画布；内置 Study Coach 模板 | 本轮补齐 |
 | 编码 Agent | Codex / Coding agent | 输入框“代码”按钮以 `mode: "code"` 创建 run；Agent 注入编码模式提示，要求先检查工作区与既有约定、做最小完整修改、运行聚焦测试并禁止编造命令输出，最后汇总变更文件与验证结果；内置 Coding Agent 模板，配备云电脑、浏览器、画布、知识库与子 Agent 工具 | 本轮补齐 |
+| 购物研究 | Shopping research | 输入框“购物”按钮以 `mode: "shopping"` 创建 run；Agent 注入购物研究提示，要求先明确需求/预算/地区，使用 `web_search`、`web_fetch` 与浏览器比较价格、规格、运费、退货与卖家可信度，标注币种/抓取时间与不确定价格，引用来源，未经确认不得下单或填写支付信息；内置 Shopping Researcher 模板 | 本轮补齐 |
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
@@ -81,9 +82,9 @@
   非临时会话，按关键词匹配最近 5 条文本消息。
 - `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 新增 `agent_id` 与
   `reasoning_effort`；`POST /sessions/{id}/runs` 与 `/branches` 还接受
-  `mode: "chat" | "search" | "study" | "code"`，非 `chat` 模式写入 run 预算并启用对应系统提示；
+  `mode: "chat" | "search" | "study" | "code" | "shopping"`，非 `chat` 模式写入 run 预算并启用对应系统提示；
   `GET /agent-templates` 新增 `deep-research`、`writing-editor`、`data-analyst`、
-  `browser-agent`、`study-coach`、`coding-agent` 模板，模板可自带 Agent 预算。
+  `browser-agent`、`study-coach`、`coding-agent`、`shopping-researcher` 模板，模板可自带 Agent 预算。
 - `GET /artifacts/{id}/versions`：按版本号倒序列出 `artifact_versions` 中的历史修订。
 - `GET /artifacts/{id}/collab`（WebSocket，`?token=` 或 Bearer）：协作房间，支持
   `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /

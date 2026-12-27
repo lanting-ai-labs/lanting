@@ -1058,6 +1058,12 @@ fn build_system_prompt(
                 .to_owned(),
         );
     }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("shopping") {
+        sections.push(
+            "Shopping mode: clarify requirements, budget and region before recommending products. Compare candidates on price, specifications, shipping, returns and seller trust using web_search, web_fetch and the browser tool. Prefer primary merchant pages, include currency and retrieval time, cite every factual claim, flag uncertain or stale prices, and never complete a purchase or enter payment details without explicit confirmation."
+                .to_owned(),
+        );
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -2570,6 +2576,30 @@ mod tests {
         assert!(system.contains("inspect the workspace"));
         assert!(system.contains("run focused tests"));
         assert!(system.contains("never fabricate command output"));
+    }
+
+    #[tokio::test]
+    async fn shopping_mode_requires_comparison_citations_and_purchase_guard() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "find a quiet laptop under $1200")
+            .with_budget(json!({"mode": "shopping"}));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Shopping mode"));
+        assert!(system.contains("Compare candidates on price"));
+        assert!(system.contains("cite every factual claim"));
+        assert!(system.contains("never complete a purchase"));
     }
 
     #[tokio::test]
