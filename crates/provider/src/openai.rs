@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 use crate::sse::SseFrame;
 use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
-    ChatMessage, ChatRequest, EmbedRequest, EventStream, ModelCapabilities, ModelProvider,
-    ProviderError, StreamEvent, ToolSpec,
+    ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, ImageRequest,
+    ImageResponse, ModelCapabilities, ModelProvider, ProviderError, StreamEvent, ToolSpec,
 };
 
 /// Adapter for OpenAI and any OpenAI compatible gateway.
@@ -493,6 +493,50 @@ pub(crate) fn parse_tool_args(raw: &str) -> Value {
     serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
+/// Decodes an `/images/generations` response into normalized image records.
+pub fn parse_image_response(body: &str) -> Result<ImageResponse, ProviderError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ProviderError::Decode(format!("invalid image response: {err}")))?;
+    let data = value
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::Decode("image response has no `data` array".to_owned()))?;
+    let mut images = Vec::with_capacity(data.len());
+    let mut revised_prompt = None;
+    for item in data {
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let b64_json = item
+            .get("b64_json")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if url.is_none() && b64_json.is_none() {
+            continue;
+        }
+        if revised_prompt.is_none() {
+            revised_prompt = item
+                .get("revised_prompt")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+        }
+        images.push(GeneratedImage { url, b64_json });
+    }
+    if images.is_empty() {
+        return Err(ProviderError::Decode(
+            "image response contained no usable images".to_owned(),
+        ));
+    }
+    Ok(ImageResponse {
+        images,
+        revised_prompt,
+    })
+}
+
 /// Decodes a `/embeddings` response body into one vector per input, ordered by
 /// the upstream `index` field.
 pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -590,6 +634,54 @@ impl ModelProvider for OpenAiProvider {
             .await
             .map_err(|err| ProviderError::Transport(err.to_string()))?;
         parse_embeddings(&text)
+    }
+
+    async fn generate_image(&self, req: ImageRequest) -> Result<ImageResponse, ProviderError> {
+        if req.prompt.trim().is_empty() {
+            return Err(ProviderError::Unsupported(
+                "image prompt is empty".to_owned(),
+            ));
+        }
+        let url = self.endpoint("images/generations");
+        let mut body = json!({
+            "model": req.model,
+            "prompt": req.prompt,
+            "n": req.count.clamp(1, 4),
+        });
+        if let Some(size) = req.size.as_deref().filter(|value| !value.trim().is_empty()) {
+            body["size"] = json!(size);
+        }
+        if let Some(quality) = req
+            .quality
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            body["quality"] = json!(quality);
+        }
+        if req.model.starts_with("dall-e") {
+            body["response_format"] = json!("b64_json");
+        }
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        parse_image_response(&text)
     }
 }
 
@@ -1063,5 +1155,24 @@ mod tests {
             body["messages"][0]["content"],
             json!("[attachment: notes.md (text/markdown)]\nattached body")
         );
+    }
+
+    #[test]
+    fn image_generation_response_accepts_url_and_base64() {
+        let response = parse_image_response(
+            r#"{"data":[{"url":"https://images.example/a.png","revised_prompt":"a red fox"},{"b64_json":"QUJD"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(response.revised_prompt.as_deref(), Some("a red fox"));
+        assert_eq!(response.images.len(), 2);
+        assert_eq!(
+            response.images[0].url.as_deref(),
+            Some("https://images.example/a.png")
+        );
+        assert_eq!(response.images[1].b64_json.as_deref(), Some("QUJD"));
+        assert!(matches!(
+            parse_image_response(r#"{"data":[]}"#),
+            Err(ProviderError::Decode(_))
+        ));
     }
 }

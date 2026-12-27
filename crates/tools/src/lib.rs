@@ -58,6 +58,8 @@ pub struct ToolOutput {
     pub content: String,
     /// Whether execution failed.
     pub is_error: bool,
+    /// Generated image URLs/data URLs to persist in the assistant message.
+    pub image_urls: Vec<String>,
 }
 
 /// Tool execution failure.
@@ -336,6 +338,7 @@ impl Tool for WebSearchTool {
             content: serde_json::to_string(&results)
                 .map_err(|err| ToolError::Daemon(err.to_string()))?,
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }
@@ -452,6 +455,7 @@ impl WebFetchTool {
                 })
                 .to_string(),
                 is_error: false,
+                image_urls: Vec::new(),
             });
         }
         Err(ToolError::Daemon("too many redirects".to_owned()))
@@ -662,6 +666,7 @@ impl Tool for KnowledgeSearchTool {
             content: serde_json::to_string(&citations)
                 .map_err(|err| ToolError::Daemon(err.to_string()))?,
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }
@@ -804,6 +809,7 @@ impl Tool for ArtifactTool {
             })
             .to_string(),
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }
@@ -898,6 +904,7 @@ impl Tool for TeamTool {
         Ok(ToolOutput {
             content: format!("subrun_id={} agent={agent_name}", run.id),
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }
@@ -977,6 +984,7 @@ impl Tool for SkillLoadTool {
                 skill.metadata.ui_package
             ),
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }
@@ -1071,6 +1079,7 @@ impl Tool for ComputerExecTool {
                 result.exit_code, result.stdout, result.stderr
             ),
             is_error: result.exit_code != Some(0),
+            image_urls: Vec::new(),
         })
     }
 }
@@ -1174,6 +1183,7 @@ impl Tool for ComputerFsTool {
         Ok(ToolOutput {
             content,
             is_error: false,
+            image_urls: Vec::new(),
         })
     }
 }

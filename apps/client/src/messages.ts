@@ -134,17 +134,36 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           break;
         case "image":
           flushText();
-          out.push({
-            id: `${message.id}:image:${chunk++}`,
-            role: "tool",
-            text: "",
-            streaming: false,
-            messageId: message.id,
-            runId: message.run_id,
-            title: "image",
-            detail: part.url,
-            collapsed: true,
-          });
+          if (role === "assistant") {
+            out.push({
+              id: `${message.id}:image:${chunk++}`,
+              role: "assistant",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              attachments: [
+                {
+                  type: "image",
+                  name: "Generated image",
+                  mime: "image/png",
+                  url: part.url,
+                },
+              ],
+            });
+          } else {
+            out.push({
+              id: `${message.id}:image:${chunk++}`,
+              role: "tool",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              title: "image",
+              detail: part.url,
+              collapsed: true,
+            });
+          }
           break;
         case "file":
           flushText();

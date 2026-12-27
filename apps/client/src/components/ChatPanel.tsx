@@ -25,6 +25,7 @@ export interface ChatPanelProps {
   narrow: Accessor<boolean>;
   onDraftChange: (value: string) => void;
   onSend: () => void;
+  onSendImage?: () => void;
   onStop: () => void;
   onToggleTool: (id: string) => void;
   onDecideApproval: (id: string, decision: "approved" | "denied") => void;
@@ -304,6 +305,16 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           <Text class="text-xs text-foreground">图片</Text>
         </Button>
+        <If when={Boolean(props.onSendImage)}>
+          <Button
+            testID="generate-image"
+            onPress={() => props.onSendImage?.()}
+            disabled={props.draft().trim().length === 0 || props.running()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">生图</Text>
+          </Button>
+        </If>
         <Input
           testID="message-input"
           value={props.draft()}

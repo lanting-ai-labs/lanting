@@ -357,7 +357,11 @@ impl ToolExecutor for McpToolset {
             })
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| result.to_string());
-        Ok(ToolOutput { content, is_error })
+        Ok(ToolOutput {
+            content,
+            is_error,
+            image_urls: Vec::new(),
+        })
     }
 }
 

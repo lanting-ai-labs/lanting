@@ -27,8 +27,8 @@ use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
-    ChatMessage, ChatRequest, MockProvider, ModelProvider, OpenAiProvider, ScriptedTurn,
-    StreamEvent, ToolSpec,
+    ChatMessage, ChatRequest, ImageRequest, MockProvider, ModelProvider, OpenAiProvider,
+    ScriptedTurn, StreamEvent, ToolSpec,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
@@ -37,7 +37,7 @@ use lanting_store::{
     documents, integrations, messages, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
-    ApprovalPolicy, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
+    ApprovalPolicy, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
 };
 use lanting_types::{Role, SpaceId, TenantId};
 use serde::Deserialize;
@@ -164,12 +164,13 @@ async fn main() -> ExitCode {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
+    let provider_resolver = Arc::new(WorkerProviderResolver::new(store.clone()));
     let tools = Arc::new(SpaceScopedTools::new(
         store.clone(),
         embedder.clone(),
         computerd_url,
+        provider_resolver.clone(),
     ));
-    let provider_resolver = Arc::new(WorkerProviderResolver::new(store.clone()));
     let executor = Arc::new(
         RunExecutor::new(provider, publisher, cancel)
             .with_tools(tools)
@@ -449,6 +450,119 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
     }
 }
 
+struct ImageGenerateTool {
+    resolver: Arc<dyn ModelProviderResolver>,
+}
+
+impl ImageGenerateTool {
+    fn new(resolver: Arc<dyn ModelProviderResolver>) -> Self {
+        Self { resolver }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ImageGenerateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "generate_image".to_owned(),
+            description:
+                "Generate an image from a text prompt and attach it to the assistant response"
+                    .to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string"},
+                    "size": {"enum": ["1024x1024", "1536x1024", "1024x1536"]},
+                    "quality": {"enum": ["auto", "low", "medium", "high"]},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 4}
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let prompt = args
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("gpt-image-1");
+        let selector = if model.contains(':') {
+            model.to_owned()
+        } else {
+            format!("openai:{model}")
+        };
+        let provider = self
+            .resolver
+            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .await
+            .map_err(ToolError::Daemon)?;
+        let response = provider
+            .generate_image(ImageRequest {
+                model: lanting_provider::upstream_model_id(&selector).to_owned(),
+                prompt: prompt.to_owned(),
+                count: args
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 4) as u8,
+                size: args
+                    .get("size")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                quality: args
+                    .get("quality")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            })
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let mut image_urls = Vec::new();
+        for image in response.images {
+            if let Some(data) = image.b64_json {
+                image_urls.push(format!("data:image/png;base64,{data}"));
+            } else if let Some(url) = image.url {
+                image_urls.push(url);
+            }
+        }
+        if image_urls.is_empty() {
+            return Ok(ToolOutput {
+                content: "image provider returned no images".to_owned(),
+                is_error: true,
+                image_urls,
+            });
+        }
+        let content = serde_json::json!({
+            "status": "generated",
+            "model": model,
+            "count": image_urls.len(),
+            "revised_prompt": response.revised_prompt
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls,
+        })
+    }
+}
+
 struct CachedTools {
     loaded_at: Instant,
     executor: Arc<dyn ToolExecutor>,
@@ -463,15 +577,22 @@ struct SpaceScopedTools {
     store: Store,
     embedder: Arc<dyn ModelProvider>,
     computerd_url: String,
+    provider_resolver: Arc<dyn ModelProviderResolver>,
     cache: RwLock<HashMap<(TenantId, SpaceId), CachedTools>>,
 }
 
 impl SpaceScopedTools {
-    fn new(store: Store, embedder: Arc<dyn ModelProvider>, computerd_url: String) -> Self {
+    fn new(
+        store: Store,
+        embedder: Arc<dyn ModelProvider>,
+        computerd_url: String,
+        provider_resolver: Arc<dyn ModelProviderResolver>,
+    ) -> Self {
         Self {
             store,
             embedder,
             computerd_url,
+            provider_resolver,
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -493,6 +614,7 @@ impl SpaceScopedTools {
             &self.store,
             self.embedder.clone(),
             &self.computerd_url,
+            self.provider_resolver.clone(),
             tenant_id,
             space_id,
         )
@@ -554,6 +676,7 @@ async fn build_space_tool_executor(
     store: &Store,
     embedder: Arc<dyn ModelProvider>,
     computerd_url: &str,
+    provider_resolver: Arc<dyn ModelProviderResolver>,
     tenant_id: TenantId,
     space_id: SpaceId,
 ) -> Arc<dyn ToolExecutor> {
@@ -563,7 +686,8 @@ async fn build_space_tool_executor(
         .with_team_tools(store.clone())
         .with_artifacts(store.clone())
         .with_knowledge_search(store.clone(), Some(embedder))
-        .with_web_tools_from_env();
+        .with_web_tools_from_env()
+        .register(Arc::new(ImageGenerateTool::new(provider_resolver)));
     let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
         match skills.import_repository(directory.trim()) {
             Ok(count) => {
@@ -1426,5 +1550,89 @@ mod tests {
         assert!(provider_aliases("anthropic").contains(&"claude"));
         assert!(provider_aliases("gemini").contains(&"google"));
         assert!(provider_aliases("openai-compat").contains(&"openai_compat"));
+    }
+
+    struct ImageProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ImageProvider {
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
+        fn capabilities(&self, _model: &str) -> lanting_provider::ModelCapabilities {
+            lanting_provider::ModelCapabilities::conservative()
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<lanting_provider::EventStream, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn embed(
+            &self,
+            _req: lanting_provider::EmbedRequest,
+        ) -> Result<Vec<Vec<f32>>, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn generate_image(
+            &self,
+            _req: ImageRequest,
+        ) -> Result<lanting_provider::ImageResponse, lanting_provider::ProviderError> {
+            Ok(lanting_provider::ImageResponse {
+                images: vec![lanting_provider::GeneratedImage {
+                    url: None,
+                    b64_json: Some("QUJD".to_owned()),
+                }],
+                revised_prompt: Some("a red fox".to_owned()),
+            })
+        }
+    }
+
+    struct ImageResolver;
+
+    #[async_trait::async_trait]
+    impl ModelProviderResolver for ImageResolver {
+        async fn resolve(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            _model: &str,
+        ) -> Result<Arc<dyn ModelProvider>, String> {
+            Ok(Arc::new(ImageProvider))
+        }
+    }
+
+    #[tokio::test]
+    async fn image_generate_tool_returns_inline_image_data() {
+        let tool = ImageGenerateTool::new(Arc::new(ImageResolver));
+        let tenant: TenantId = tenant_id(1);
+        let space: SpaceId = "00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let session: lanting_types::SessionId =
+            "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        let run: lanting_types::RunId = "00000000-0000-0000-0000-000000000004".parse().unwrap();
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant,
+                    space_id: space,
+                    session_id: session,
+                    run_id: run,
+                    computer_id: None,
+                },
+                serde_json::json!({"prompt": "a fox"}),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.image_urls, vec!["data:image/png;base64,QUJD"]);
+        assert!(output.content.contains("a red fox"));
     }
 }

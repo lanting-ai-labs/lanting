@@ -40,3 +40,26 @@ test("持久化消息按 parts 还原为聊天气泡与工具卡片", () => {
   expect(rows[3].detail).toBe("/workspace");
   expect(rows[4].text).toBe("当前目录是 /workspace");
 });
+
+test("assistant 图片 part 还原为带附件的气泡", () => {
+  const rows = storedMessagesToChat([
+    {
+      id: "m-image",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        { type: "tool_call", id: "call-image", name: "generate_image", args: { prompt: "fox" } },
+        { type: "tool_result", id: "call-image", content: "generated", is_error: false },
+        { type: "image", url: "data:image/png;base64,QUJD" },
+      ],
+    },
+  ]);
+  const image = rows.find((row) => row.attachments?.length);
+  expect(image?.role).toBe("assistant");
+  expect(image?.attachments?.[0]).toEqual({
+    type: "image",
+    name: "Generated image",
+    mime: "image/png",
+    url: "data:image/png;base64,QUJD",
+  });
+});

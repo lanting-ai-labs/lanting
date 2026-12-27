@@ -254,6 +254,7 @@ impl RunExecutor {
 
         let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
         let mut kinds: Vec<RunEventKind> = Vec::new();
+        let mut generated_images: Vec<Part> = Vec::new();
         let mut messages = history;
         if !input.is_empty() {
             messages.push(ChatMessage::new(Role::User, input));
@@ -455,7 +456,8 @@ impl RunExecutor {
                 .collect();
 
             if calls.is_empty() || advertised_tools.is_empty() {
-                let parts = fold_parts(&kinds);
+                let mut parts = fold_parts(&kinds);
+                parts.extend(generated_images);
                 let message_id = storage
                     .insert_message(
                         tenant_id,
@@ -606,12 +608,14 @@ impl RunExecutor {
                         Err(err) => ToolOutput {
                             content: err.to_string(),
                             is_error: true,
+                            image_urls: Vec::new(),
                         },
                     }
                 } else {
                     ToolOutput {
                         content: denial.take().unwrap_or_default(),
                         is_error: true,
+                        image_urls: Vec::new(),
                     }
                 };
                 if !output.is_error
@@ -656,6 +660,7 @@ impl RunExecutor {
                             output = ToolOutput {
                                 content: format!("subrun_id={child_id} timed out"),
                                 is_error: true,
+                                image_urls: Vec::new(),
                             };
                             break;
                         }
@@ -671,6 +676,7 @@ impl RunExecutor {
                                         "subrun_id={child_id} status unavailable: {err}"
                                     ),
                                     is_error: true,
+                                    image_urls: Vec::new(),
                                 };
                                 break;
                             }
@@ -691,8 +697,12 @@ impl RunExecutor {
                                     .unwrap_or_default()
                             ),
                             is_error: matches!(status, RunStatus::Failed | RunStatus::Cancelled),
+                            image_urls: Vec::new(),
                         };
                     }
+                }
+                for url in output.image_urls.drain(..) {
+                    generated_images.push(Part::Image { url });
                 }
                 let result = RunEventKind::ToolResult {
                     id: call_id.clone(),
@@ -1996,6 +2006,37 @@ mod tests {
             Ok(ToolOutput {
                 content: format!("ran {}", args["command"].as_str().unwrap_or("")),
                 is_error: false,
+                image_urls: Vec::new(),
+            })
+        }
+    }
+
+    struct ImageTool;
+
+    #[async_trait]
+    impl ToolExecutor for ImageTool {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "generate_image".to_owned(),
+                description: "generate an image".to_owned(),
+                schema: json!({"type": "object"}),
+            }]
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Auto
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            _args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            Ok(ToolOutput {
+                content: r#"{"status":"generated"}"#.to_owned(),
+                is_error: false,
+                image_urls: vec!["data:image/png;base64,QUJD".to_owned()],
             })
         }
     }
@@ -2072,6 +2113,7 @@ mod tests {
             Ok(ToolOutput {
                 content: format!("computer={}", ctx.computer_id.unwrap_or(self.computer_id)),
                 is_error: false,
+                image_urls: Vec::new(),
             })
         }
     }
@@ -2300,6 +2342,32 @@ mod tests {
         let run = storage.run.lock().unwrap().clone();
         assert!(run_tool_allowed(&run, "computer_exec"));
         assert!(!run_tool_allowed(&run, "search_knowledge"));
+    }
+
+    #[tokio::test]
+    async fn generated_images_are_persisted_in_the_assistant_message() {
+        let run_id = run_id();
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "draw a fox");
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("generate_image", json!({"prompt": "a fox"})),
+            ScriptedTurn::text("Done"),
+        ]));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(ImageTool));
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let inserted = storage.inserted_messages();
+        assert!(inserted[0].parts.iter().any(|part| {
+            matches!(part, Part::Image { url } if url == "data:image/png;base64,QUJD")
+        }));
     }
 
     #[tokio::test]

@@ -142,6 +142,39 @@ pub struct EmbedRequest {
     pub input: Vec<String>,
 }
 
+/// A request to generate one or more images from a text prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRequest {
+    /// Image model identifier.
+    pub model: String,
+    /// Text prompt.
+    pub prompt: String,
+    /// Number of images to generate.
+    pub count: u8,
+    /// Optional vendor size such as `1024x1024`.
+    pub size: Option<String>,
+    /// Optional quality hint.
+    pub quality: Option<String>,
+}
+
+/// One image returned by a provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedImage {
+    /// Public or signed image URL, when the provider returns one.
+    pub url: Option<String>,
+    /// Base64 image bytes, when the provider returns inline data.
+    pub b64_json: Option<String>,
+}
+
+/// Provider response for one image-generation request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageResponse {
+    /// Generated images in request order.
+    pub images: Vec<GeneratedImage>,
+    /// Provider-rewritten prompt, when supplied.
+    pub revised_prompt: Option<String>,
+}
+
 /// A normalized streaming event.
 ///
 /// Every variant maps directly onto a `lanting_types::RunEventKind` (or onto a run
@@ -248,6 +281,16 @@ pub trait ModelProvider: Send + Sync {
 
     /// Embeds `req.input`, returning one vector per input in order.
     async fn embed(&self, req: EmbedRequest) -> Result<Vec<Vec<f32>>, ProviderError>;
+
+    /// Generates images from a text prompt.
+    ///
+    /// Providers that do not implement image generation return
+    /// [`ProviderError::Unsupported`].
+    async fn generate_image(&self, _req: ImageRequest) -> Result<ImageResponse, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "image generation is not supported by this provider".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

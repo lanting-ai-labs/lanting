@@ -363,3 +363,42 @@ test("PDF 附件以 base64 文档发送", async () => {
     },
   ]);
 });
+
+test("生图按钮会明确请求 generate_image 工具", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
+        status: 201,
+        body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
+      },
+    }),
+  });
+
+  await app.type("id:message-input", "a red fox");
+  await app.press("id:generate-image");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`,
+      ),
+  );
+  const run = app.requests().find((request) => request.url.endsWith("/runs"));
+  expect(JSON.parse(run?.body ?? "{}").input.text).toContain("generate_image");
+});

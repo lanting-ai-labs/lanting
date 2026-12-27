@@ -143,6 +143,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。
 - 设置 → 定时任务支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
 - 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、复制和删除，Agent 可通过 `artifact` 工具直接创建或更新。
+- 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 

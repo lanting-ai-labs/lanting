@@ -26,7 +26,8 @@
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
 | 实时语音模式 | 语音输入/输出 | 需要独立 ASR/TTS provider 与录音权限，当前未接入 | 未实现 |
-| 图像/视频生成 | DALL·E / 视频模型 | 当前只支持图片输入，不包含媒体生成 provider | 未实现 |
+| 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
+| 视频生成 | Sora / 视频模型 | 尚无视频生成 provider、任务队列与播放器 | 未实现 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布与版本 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | 当前是持久化单用户编辑与版本历史，尚无 CRDT/WebSocket 协同编辑 | 未实现 |
 | 定时任务 | Tasks | `scheduled_tasks` 表、CRUD/立即运行 API、worker 原子领取到期任务并创建普通 run，设置页支持创建/编辑/暂停/删除 | 本轮补齐 |
@@ -43,6 +44,7 @@
   定时提示词管理与立即执行。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：
   持久化画布与版本递增。
+- Agent 工具 `generate_image`：通过 OpenAI Images 或兼容 BYOK 生成图片，客户端“生图”按钮会明确指示模型调用该工具。
 
 ## 配置
 

@@ -540,7 +540,7 @@ export function App() {
     });
   };
 
-  const send = async (): Promise<void> => {
+  const send = async (imageMode = false): Promise<void> => {
     const text = draft().trim();
     const attachments = pendingAttachments();
     if ((!text && attachments.length === 0) || running()) return;
@@ -573,7 +573,10 @@ export function App() {
         streaming: false,
         attachments,
       });
-      const run = await createRun(sessionId, text, {
+      const inputText = imageMode
+        ? `Use the generate_image tool to create: ${text}`
+        : text;
+      const run = await createRun(sessionId, inputText, {
         model: selectedModel(),
         attachments: attachments.map(toRunAttachment),
       });
@@ -1517,7 +1520,10 @@ export function App() {
               narrow={narrow}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
-                void send();
+                void send(false);
+              }}
+              onSendImage={() => {
+                void send(true);
               }}
               onStop={stop}
               onToggleTool={toggleTool}
