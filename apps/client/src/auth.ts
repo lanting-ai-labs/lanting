@@ -321,6 +321,44 @@ export function watchOidcCallbacks(
   });
 }
 
+/**
+ * Completes a same-origin Web OIDC redirect (`/auth/callback?code=...`).
+ * Native and desktop flows are handled by the scheme/loopback listeners.
+ */
+export async function completeWebOidcCallback(
+  fetchImpl: AuthFetch = fetch,
+): Promise<TokenResponse | null> {
+  const runtime = globalThis as typeof globalThis & {
+    location?: { href?: string; pathname?: string; search?: string };
+    history?: { replaceState: (data: unknown, unused: string, url?: string) => void };
+  };
+  const location = runtime.location;
+  if (
+    !location?.href ||
+    !isWebOidcCallbackPath(location.pathname, location.search)
+  ) {
+    return null;
+  }
+  try {
+    const token = await completeOidcLogin(location.href, fetchImpl);
+    runtime.history?.replaceState({}, "", "/");
+    return token;
+  } catch (error) {
+    runtime.history?.replaceState({}, "", "/");
+    throw error;
+  }
+}
+
+/** Whether a Web location carries an OIDC authorization response. */
+export function isWebOidcCallbackPath(
+  pathname: string | undefined,
+  search: string | undefined,
+): boolean {
+  if (!pathname?.endsWith("/auth/callback")) return false;
+  const params = new URLSearchParams(search ?? "");
+  return params.has("code") || params.has("error");
+}
+
 /** Clears the local OIDC session material. */
 export async function clearOidcSession(): Promise<void> {
   await Promise.all([clearToken(), removeRefreshToken()]);

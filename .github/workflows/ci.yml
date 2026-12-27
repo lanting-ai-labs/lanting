@@ -93,6 +93,40 @@ jobs:
           LANTING_TEST_APP_DATABASE_URL: postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting_test
         run: cargo test --workspace
 
+      - name: Server smoke test
+        env:
+          LANTING_DATABASE_URL: postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting_test
+          LANTING_REDIS_URL: redis://127.0.0.1:6379
+          LANTING_BIND_ADDR: 127.0.0.1:18080
+          LANTING_DEV_TOKEN: smoke-token
+          LANTING_DEV_TENANT_ID: 00000000-0000-0000-0000-000000000101
+          LANTING_DEV_SPACE_ID: 00000000-0000-0000-0000-000000000202
+          LANTING_DEV_USER_ID: 00000000-0000-0000-0000-000000000303
+        run: |
+          set -euo pipefail
+          cargo build -p lanting-server --bins
+          target/debug/lanting-server >/tmp/lanting-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/readyz >/tmp/ready.json; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(cat /tmp/ready.json)" = '{"status":"ready"}'
+          curl -fsS http://127.0.0.1:18080/healthz
+          curl -fsS http://127.0.0.1:18080/auth/config
+          curl -fsS -H 'Authorization: Bearer smoke-token' \
+            http://127.0.0.1:18080/me | grep -q '00000000-0000-0000-0000-000000000202'
+          curl -fsS -H 'Authorization: Bearer smoke-token' \
+            http://127.0.0.1:18080/spaces | grep -q '00000000-0000-0000-0000-000000000202'
+
+          LANTING_BOOTSTRAP_TENANT_ID=00000000-0000-0000-0000-000000000404 \
+          LANTING_BOOTSTRAP_OWNER_EMAIL=owner@example.invalid \
+          LANTING_BOOTSTRAP_SPACE_NAME=General \
+            target/debug/lanting-bootstrap | grep -q 'owner_invite_token='
+
       # The NSH client is checked and tested in the same job: a type error or a
       # failing client case has to fail CI, not just the Rust workspace. `nsh`
       # is pinned to 0.10.0 (the version documented in apps/client/README.md)

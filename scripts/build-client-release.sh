@@ -19,10 +19,10 @@ APP_ID="com.lanting.client"
 export CARGO_TARGET_DIR="${LANTING_RELEASE_CARGO_TARGET_DIR:-$ROOT_DIR/target/nsh-release}"
 
 run_nsh() {
-  if command -v mise >/dev/null 2>&1; then
-    mise x "nsh@${NSH_VERSION}" -- nsh "$@"
-  elif command -v nsh >/dev/null 2>&1; then
+  if command -v nsh >/dev/null 2>&1; then
     nsh "$@"
+  elif command -v mise >/dev/null 2>&1; then
+    mise x "nsh@${NSH_VERSION}" -- nsh "$@"
   else
     echo "nsh ${NSH_VERSION} is required" >&2
     exit 1

@@ -31,7 +31,12 @@ import type {
   Session,
   UsageSummary,
 } from "./api";
-import { clearOidcSession, subscribeAuthToken, watchOidcCallbacks } from "./auth";
+import {
+  clearOidcSession,
+  completeWebOidcCallback,
+  subscribeAuthToken,
+  watchOidcCallbacks,
+} from "./auth";
 import { MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatMessage } from "./format";
@@ -631,6 +636,9 @@ export function App() {
     void refreshWorkspace();
   });
   const stopAuthCallbacks = watchOidcCallbacks((error) =>
+    errorText.set(describeError(error)),
+  );
+  void completeWebOidcCallback().catch((error) =>
     errorText.set(describeError(error)),
   );
 

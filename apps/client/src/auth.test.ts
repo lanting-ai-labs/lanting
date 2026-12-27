@@ -1,6 +1,11 @@
 import { expect, test } from "nsh/test";
 
-import { buildAuthorizationUrl, createPkcePair, pkceChallenge } from "./auth";
+import {
+  buildAuthorizationUrl,
+  createPkcePair,
+  isWebOidcCallbackPath,
+  pkceChallenge,
+} from "./auth";
 
 test("PKCE S256 匹配 RFC 7636 测试向量", async () => {
   const pair = await pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
@@ -38,4 +43,11 @@ test("授权地址包含 state、nonce 与 PKCE 参数", async () => {
   expect(url).toContain("state=state-1");
   expect(url).toContain("nonce=nonce-1");
   expect(url).toContain("redirect_uri=lanting%3A%2F%2Fauth%2Fcallback");
+});
+
+test("Web OIDC 回调路径只消费 code/error 响应", () => {
+  expect(isWebOidcCallbackPath("/auth/callback", "?code=abc&state=1")).toBe(true);
+  expect(isWebOidcCallbackPath("/auth/callback", "?error=access_denied")).toBe(true);
+  expect(isWebOidcCallbackPath("/auth/callback", "")).toBe(false);
+  expect(isWebOidcCallbackPath("/", "?code=abc")).toBe(false);
 });
