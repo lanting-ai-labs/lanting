@@ -23,6 +23,20 @@ export interface ChatMessage {
   title?: string;
   detail?: string;
   collapsed?: boolean;
+  /** Structured MCP app data attached to a tool result. */
+  app?: ChatAppData;
+}
+
+export interface McpResourceLink {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface ChatAppData {
+  structured?: unknown;
+  resources?: McpResourceLink[];
 }
 
 /** One web source cited by a search or deep-research tool result. */

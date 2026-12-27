@@ -33,6 +33,7 @@
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
 | MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256、加密 access/refresh token 与到期前自动刷新，设置页可连接/断开/刷新状态 | 本轮补齐 |
+| MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；结构化数据与资源链接以 JSON 信封写入工具结果，图片块转为助手图片；客户端工具卡片展开后显示结构化字段与可打开资源链接 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
@@ -115,6 +116,8 @@
   与 authorization-server 元数据，必要时动态注册客户端）；`GET /mcp-servers/oauth/callback`
   为公开回调，按一次性 state hash 与 PKCE verifier 换票并加密保存；`DELETE /mcp-servers/{id}/oauth`
   断开连接。worker 读取 OAuth access token，到期前用 refresh token 自动续期并写回。
+- MCP 工具结果：`McpToolset` 保留 `structuredContent`、资源链接与图片块；结构化结果以
+  `{text, structuredContent, resources}` JSON 返回，客户端工具卡片渲染结构化字段与资源按钮。
 - 浏览器操作：云电脑 `POST /browser` 接受 `{action, url?, ref?, selector?, text?, key?, amount?, full_page?}`，
   懒启动无头 Chromium 并通过 CDP 执行动作；Agent 工具 `browser` 返回当前 URL、标题、正文、
   带 `ref` 的可交互元素列表，截图作为 assistant 图片持久化；内置 `browser-agent`

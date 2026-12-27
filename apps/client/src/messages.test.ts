@@ -143,3 +143,38 @@ test("web_search 与 deep_research 工具结果提取来源并生成来源行", 
   expect(sourceRow?.title).toContain("deep_research");
   expect(sourceRow?.sources?.[0].title).toBe("Async guide");
 });
+
+test("MCP 结构化结果解析为工具卡片数据与资源链接", () => {
+  const rows = storedMessagesToChat([
+    {
+      id: "m-app",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        { type: "tool_call", id: "call-app", name: "mcp:weather:forecast", args: {} },
+        {
+          type: "tool_result",
+          id: "call-app",
+          content: JSON.stringify({
+            text: "Weather card",
+            structuredContent: { temperature: 21, unit: "C" },
+            resources: [
+              {
+                uri: "ui://weather/card",
+                name: "Weather card",
+                description: "Interactive forecast",
+                mimeType: "text/html",
+              },
+            ],
+          }),
+          is_error: false,
+        },
+      ],
+    },
+  ]);
+  const result = rows.find((row) => row.title?.includes("tool.result"));
+  expect(result?.detail).toBe("Weather card");
+  expect(result?.app?.structured).toEqual({ temperature: 21, unit: "C" });
+  expect(result?.app?.resources?.[0].uri).toBe("ui://weather/card");
+  expect(result?.app?.resources?.[0].name).toBe("Weather card");
+});

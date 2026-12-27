@@ -11,7 +11,7 @@ import type {
   SearchHit,
   SessionParticipant,
 } from "../api";
-import { describeError, formatScore, truncateText } from "../format";
+import { describeError, formatDetail, formatScore, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
 
 export interface ChatPanelProps {
@@ -797,8 +797,40 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
         </Text>
       </View>
       <If when={!props.message().collapsed}>
-        <View class="border-t border-border px-3 py-2">
-          <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
+        <View class="gap-2 border-t border-border px-3 py-2">
+          <If when={Boolean(props.message().detail)}>
+            <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
+          </If>
+          <If when={props.message().app?.structured !== undefined}>
+            <View
+              testID={`tool-app-${props.message().id}`}
+              class="gap-1 rounded-(--radius) bg-background p-2"
+            >
+              <Text class="text-[11px] font-medium text-muted-foreground">结构化结果</Text>
+              <Text class="text-xs text-foreground">
+                {formatDetail(props.message().app?.structured)}
+              </Text>
+            </View>
+          </If>
+          <Each
+            of={props.message().app?.resources ?? []}
+            key={(resource, index) => `${resource.uri}-${index}`}
+          >
+            {(resource, index) => (
+              <Button
+                testID={`tool-resource-${props.message().id}-${index()}`}
+                onPress={() => {
+                  void openUrl(resource().uri).catch(() => {});
+                }}
+                class="rounded-(--radius) border border-border px-2 py-1 text-left active:bg-muted"
+              >
+                <Text class="text-xs text-primary">{resource().name || resource().uri}</Text>
+                <Text class="text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
+                  {resource().description || resource().uri}
+                </Text>
+              </Button>
+            )}
+          </Each>
         </View>
       </If>
     </View>

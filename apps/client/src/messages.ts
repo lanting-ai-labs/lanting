@@ -1,7 +1,43 @@
 import type { Message } from "./api";
 import { API_BASE_URL } from "./config";
 import { formatDetail } from "./format";
-import type { ChatAttachment, ChatMessage, ChatSource } from "./format";
+import type { ChatAppData, ChatAttachment, ChatMessage, ChatSource } from "./format";
+
+function parseToolApp(content: string): { detail: string; app?: ChatAppData } {
+  try {
+    const value = JSON.parse(content) as Record<string, unknown>;
+    if (
+      value &&
+      typeof value === "object" &&
+      (value.structuredContent !== undefined || Array.isArray(value.resources))
+    ) {
+      const resources = Array.isArray(value.resources)
+        ? value.resources
+            .filter(
+              (item): item is Record<string, unknown> =>
+                Boolean(item) && typeof item === "object" && typeof (item as { uri?: unknown }).uri === "string",
+            )
+            .map((item) => ({
+              uri: String(item.uri),
+              name: typeof item.name === "string" ? item.name : String(item.uri),
+              description:
+                typeof item.description === "string" ? item.description : undefined,
+              mimeType: typeof item.mimeType === "string" ? item.mimeType : undefined,
+            }))
+        : [];
+      return {
+        detail: typeof value.text === "string" ? value.text : content,
+        app: {
+          structured: value.structuredContent,
+          resources,
+        },
+      };
+    }
+  } catch {
+    // Plain text tool results stay as-is.
+  }
+  return { detail: content };
+}
 
 /** Token-scoped generated media lives on the gateway and is stored as a path. */
 function resolveMediaUrl(url: string): string {
@@ -149,6 +185,7 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
               break;
             }
           }
+          const parsed = parseToolApp(part.content);
           out.push({
             id: `${message.id}:result:${part.id}:${chunk++}`,
             role: "tool",
@@ -157,7 +194,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             messageId: message.id,
             runId: message.run_id,
             title: `tool.result · ${part.id}${part.is_error ? " · 失败" : ""}`,
-            detail: part.content,
+            detail: parsed.detail,
+            app: parsed.app,
             collapsed: true,
           });
           break;

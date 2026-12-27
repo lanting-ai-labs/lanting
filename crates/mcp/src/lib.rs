@@ -49,6 +49,117 @@ pub struct McpTool {
     pub input_schema: Value,
 }
 
+/// A resource link returned by an MCP tool result.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpResourceLink {
+    /// Resource URI.
+    pub uri: String,
+    /// Display name.
+    #[serde(default)]
+    pub name: String,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// MIME type, when known.
+    #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+struct ParsedToolResult {
+    texts: Vec<String>,
+    images: Vec<String>,
+    resources: Vec<McpResourceLink>,
+    structured: Option<Value>,
+}
+
+fn parse_tool_result(result: &Value) -> ParsedToolResult {
+    let mut parsed = ParsedToolResult {
+        texts: Vec::new(),
+        images: Vec::new(),
+        resources: Vec::new(),
+        structured: result
+            .get("structuredContent")
+            .or_else(|| result.get("structured_content"))
+            .cloned(),
+    };
+    if let Some(items) = result.get("content").and_then(Value::as_array) {
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        parsed.texts.push(text.to_owned());
+                    }
+                }
+                Some("image") => {
+                    if let (Some(data), Some(mime)) = (
+                        item.get("data").and_then(Value::as_str),
+                        item.get("mimeType").and_then(Value::as_str),
+                    ) {
+                        parsed.images.push(format!("data:{mime};base64,{data}"));
+                    }
+                }
+                Some("resource_link") => {
+                    if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                        parsed.resources.push(McpResourceLink {
+                            uri: uri.to_owned(),
+                            name: item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(uri)
+                                .to_owned(),
+                            description: item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            mime_type: item
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        });
+                    }
+                }
+                Some("resource") => {
+                    let Some(resource) = item.get("resource") else {
+                        continue;
+                    };
+                    let uri = resource
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let mime = resource.get("mimeType").and_then(Value::as_str);
+                    if let Some(text) = resource.get("text").and_then(Value::as_str) {
+                        parsed.texts.push(text.to_owned());
+                    } else if let Some(blob) = resource.get("blob").and_then(Value::as_str)
+                        && mime.is_some_and(|value| value.starts_with("image/"))
+                    {
+                        parsed.images.push(format!(
+                            "data:{};base64,{blob}",
+                            mime.unwrap_or("image/png")
+                        ));
+                    }
+                    if !uri.is_empty() {
+                        parsed.resources.push(McpResourceLink {
+                            uri: uri.to_owned(),
+                            name: resource
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(uri)
+                                .to_owned(),
+                            description: resource
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            mime_type: mime.map(str::to_owned),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    parsed
+}
+
 /// JSON-RPC MCP client.
 #[async_trait]
 pub trait McpClient: Send + Sync {
@@ -347,22 +458,25 @@ impl ToolExecutor for McpToolset {
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let content = result
-            .get("content")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+        let parsed = parse_tool_result(&result);
+        let text = parsed.texts.join("\n");
+        let has_app_data = parsed.structured.is_some() || !parsed.resources.is_empty();
+        let content = if has_app_data {
+            json!({
+                "text": text,
+                "structuredContent": parsed.structured,
+                "resources": parsed.resources,
             })
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| result.to_string());
+            .to_string()
+        } else if text.is_empty() {
+            result.to_string()
+        } else {
+            text
+        };
         Ok(ToolOutput {
             content,
             is_error,
-            image_urls: Vec::new(),
+            image_urls: parsed.images,
             video_urls: Vec::new(),
         })
     }
@@ -558,5 +672,53 @@ mod tests {
         assert_eq!(set.approval("mcp:docs:delete"), ApprovalPolicy::Deny);
         assert!(set.handle_notification("notifications/tools/list_changed"));
         assert!(!set.handle_notification("notifications/resources/list_changed"));
+    }
+
+    struct StructuredMcpClient;
+
+    #[async_trait]
+    impl McpClient for StructuredMcpClient {
+        async fn request(&self, _method: &str, _params: Value) -> Result<Value, McpError> {
+            Ok(json!({
+                "content": [
+                    {"type": "text", "text": "Weather card"},
+                    {"type": "image", "data": "QUJD", "mimeType": "image/png"},
+                    {
+                        "type": "resource_link",
+                        "uri": "ui://weather/card",
+                        "name": "Weather card",
+                        "description": "Interactive forecast",
+                        "mimeType": "text/html"
+                    }
+                ],
+                "structuredContent": {"temperature": 21, "unit": "C"},
+                "isError": false
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_content_resources_and_images_are_preserved() {
+        let set = McpToolset::new("weather", Arc::new(StructuredMcpClient));
+        let output = set
+            .execute(
+                &ToolContext {
+                    tenant_id: lanting_types::TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: lanting_types::SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
+                    computer_id: None,
+                },
+                "mcp:weather:forecast",
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.image_urls, vec!["data:image/png;base64,QUJD"]);
+        let payload: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(payload["text"], json!("Weather card"));
+        assert_eq!(payload["structuredContent"]["temperature"], json!(21));
+        assert_eq!(payload["resources"][0]["uri"], json!("ui://weather/card"));
+        assert_eq!(payload["resources"][0]["name"], json!("Weather card"));
     }
 }
