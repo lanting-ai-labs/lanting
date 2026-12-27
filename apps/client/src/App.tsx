@@ -30,6 +30,7 @@ import {
   getMe,
   getRunTree,
   getUsage,
+  listAgents,
   listArtifacts,
   listMessageFeedback,
   listRunApprovals,
@@ -50,12 +51,14 @@ import {
   writeActiveSpace,
 } from "./api";
 import type {
+  Agent,
   Approval,
   Artifact,
   FeedbackRating,
   Membership,
   ModelInfo,
   Project,
+  ReasoningEffort,
   RunAttachment,
   RunTreeNode,
   Session,
@@ -68,7 +71,12 @@ import {
   subscribeAuthToken,
   watchOidcCallbacks,
 } from "./auth";
-import { API_BASE_URL, MODEL_STORAGE_KEY } from "./config";
+import {
+  AGENT_STORAGE_KEY,
+  API_BASE_URL,
+  MODEL_STORAGE_KEY,
+  REASONING_STORAGE_KEY,
+} from "./config";
 import { openArtifactCollab } from "./collab";
 import type { ArtifactCollabConnection } from "./collab";
 import {
@@ -205,6 +213,9 @@ export function App() {
   const activeSpace = signal<string | null>(null);
   const experimental = signal(true);
   const selectedModel = signal<string | null>(null);
+  const agents = signal<Agent[]>([]);
+  const selectedAgentId = signal<string | null>(null);
+  const reasoningEffort = signal<ReasoningEffort | null>(null);
   const usage = signal<UsageSummary | null>(null);
   const section = signal<MobileSection>("chat");
   const settingsOpen = signal(false);
@@ -762,6 +773,8 @@ export function App() {
       const run = await createRun(sessionId, inputText, {
         model: selectedModel(),
         attachments: attachments.map(toRunAttachment),
+        agentId: selectedAgentId(),
+        reasoningEffort: selectedReasoningEffort(),
       });
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
@@ -795,6 +808,8 @@ export function App() {
       const branch = await createBranch(sessionId, beforeMessageId, trimmed, {
         model: selectedModel(),
         attachments: attachments.map(toRunAttachment),
+        agentId: selectedAgentId(),
+        reasoningEffort: selectedReasoningEffort(),
       });
       sessions.update((list) =>
         sortSessions([branch.session, ...list.filter((item) => item.id !== branch.session.id)]),
@@ -1516,8 +1531,48 @@ export function App() {
     }
   };
 
+  const loadAgents = async (): Promise<void> => {
+    try {
+      const rows = await listAgents();
+      agents.set(rows);
+      const selected = selectedAgentId();
+      if (selected && !rows.some((agent) => agent.id === selected)) {
+        selectedAgentId.set(null);
+        void Storage.removeItem(AGENT_STORAGE_KEY).catch(() => {});
+      }
+    } catch {
+      // The assistant picker falls back to the general assistant.
+    }
+  };
+
+  const loadStoredRunOptions = async (): Promise<void> => {
+    try {
+      const [storedAgent, storedReasoning] = await Promise.all([
+        Storage.getItem(AGENT_STORAGE_KEY),
+        Storage.getItem(REASONING_STORAGE_KEY),
+      ]);
+      if (storedAgent) selectedAgentId.set(storedAgent);
+      if (
+        storedReasoning === "minimal" ||
+        storedReasoning === "low" ||
+        storedReasoning === "medium" ||
+        storedReasoning === "high"
+      ) {
+        reasoningEffort.set(storedReasoning);
+      }
+    } catch (error) {
+      console.warn("read run options failed:", describeError(error));
+    }
+  };
+
   const loadWorkspaceData = async (): Promise<void> => {
-    await Promise.all([loadSessions(), loadProjects(), loadModels(), refreshUsage()]);
+    await Promise.all([
+      loadSessions(),
+      loadProjects(),
+      loadModels(),
+      loadAgents(),
+      refreshUsage(),
+    ]);
   };
 
   const refreshWorkspace = async (): Promise<void> => {
@@ -1588,6 +1643,7 @@ export function App() {
     sessions.set([]);
     projects.set([]);
     models.set([]);
+    agents.set([]);
     usage.set(null);
     clearMessages();
     activeSessionId.set(null);
@@ -1627,6 +1683,49 @@ export function App() {
         console.warn("clear model failed:", describeError(error)),
       );
     }
+  };
+
+  const selectAgent = (value: string | null): void => {
+    selectedAgentId.set(value);
+    if (value) {
+      void Storage.setItem(AGENT_STORAGE_KEY, value).catch((error) =>
+        console.warn("save agent failed:", describeError(error)),
+      );
+      const agent = agents().find((item) => item.id === value);
+      if (agent?.model) {
+        const found = models().find(
+          (model) => model.id === agent.model || `${model.provider}:${model.id}` === agent.model,
+        );
+        selectModel(found ? `${found.provider}:${found.id}` : null);
+      }
+    } else {
+      void Storage.removeItem(AGENT_STORAGE_KEY).catch((error) =>
+        console.warn("clear agent failed:", describeError(error)),
+      );
+    }
+  };
+
+  const selectReasoning = (value: ReasoningEffort | null): void => {
+    reasoningEffort.set(value);
+    if (value) {
+      void Storage.setItem(REASONING_STORAGE_KEY, value).catch((error) =>
+        console.warn("save reasoning effort failed:", describeError(error)),
+      );
+    } else {
+      void Storage.removeItem(REASONING_STORAGE_KEY).catch((error) =>
+        console.warn("clear reasoning effort failed:", describeError(error)),
+      );
+    }
+  };
+
+  const selectedReasoningEffort = (): ReasoningEffort | null => {
+    const effort = reasoningEffort();
+    if (!effort) return null;
+    const key = selectedModel();
+    const model = models().find(
+      (item) => `${item.provider}:${item.id}` === key || item.id === key,
+    );
+    return model?.capabilities.reasoning ? effort : null;
   };
 
   const applySessionUpdate = (updated: Session): void => {
@@ -1863,6 +1962,7 @@ export function App() {
 
   void refreshWorkspace();
   void loadStoredModel();
+  void loadStoredRunOptions();
   const stopTokenListener = subscribeAuthToken(() => {
     statusText.set("登录成功");
     errorText.set(null);
@@ -1952,12 +2052,17 @@ export function App() {
           <View class="flex-1">
             <TopBar
               models={models}
+              agents={agents}
               spaces={spaces}
               activeSpace={activeSpace}
               selectedModel={selectedModel}
+              selectedAgent={selectedAgentId}
+              reasoningEffort={reasoningEffort}
               usage={usage}
               narrow={narrow}
               onSelectModel={selectModel}
+              onSelectAgent={selectAgent}
+              onSelectReasoning={selectReasoning}
               onSelectSpace={selectSpace}
               onOpenSettings={() => settingsOpen.set(true)}
             />

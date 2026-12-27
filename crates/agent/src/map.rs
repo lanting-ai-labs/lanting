@@ -102,6 +102,8 @@ pub struct SessionContext {
     pub input: Vec<Part>,
     /// Tools advertised for this request.
     pub tools: Vec<ToolSpec>,
+    /// How much reasoning effort the model should spend, when set.
+    pub reasoning_effort: Option<lanting_provider::ReasoningEffort>,
 }
 
 /// Assembles the [`ChatRequest`] for one turn: system prompt, history, input.
@@ -118,6 +120,7 @@ pub fn build_chat_request(context: SessionContext) -> ChatRequest {
         tools: context.tools,
         max_output_tokens: None,
         temperature: None,
+        reasoning_effort: context.reasoning_effort,
     }
 }
 
@@ -324,6 +327,7 @@ mod tests {
                 text: "next".to_owned(),
             }],
             tools: Vec::new(),
+            reasoning_effort: None,
         });
 
         assert_eq!(request.model, "mock-model");
@@ -353,9 +357,26 @@ mod tests {
             history: Vec::new(),
             input: Vec::new(),
             tools: Vec::new(),
+            reasoning_effort: None,
         });
 
         assert!(request.messages.is_empty());
         assert_eq!(request.system, None);
+    }
+
+    #[test]
+    fn build_chat_request_passes_reasoning_effort() {
+        let request = build_chat_request(SessionContext {
+            model: "o3".to_owned(),
+            system: None,
+            history: Vec::new(),
+            input: Vec::new(),
+            tools: Vec::new(),
+            reasoning_effort: Some(lanting_provider::ReasoningEffort::High),
+        });
+        assert_eq!(
+            request.reasoning_effort,
+            Some(lanting_provider::ReasoningEffort::High)
+        );
     }
 }

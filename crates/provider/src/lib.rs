@@ -131,6 +131,45 @@ pub struct ChatRequest {
     pub max_output_tokens: Option<u32>,
     /// Sampling temperature, when the caller wants one.
     pub temperature: Option<f32>,
+    /// How much reasoning effort a reasoning model should spend, when set.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// How much reasoning effort a reasoning model should spend on a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// Shortest reasoning, for simple turns.
+    Minimal,
+    /// Light reasoning.
+    Low,
+    /// Balanced reasoning.
+    Medium,
+    /// Deepest reasoning.
+    High,
+}
+
+impl ReasoningEffort {
+    /// Wire name used by providers (`minimal`, `low`, `medium`, `high`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parses a wire name; unknown values return `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
 }
 
 /// An embedding request.
@@ -401,6 +440,7 @@ mod tests {
             }],
             max_output_tokens: Some(64),
             temperature: Some(0.2),
+            reasoning_effort: None,
         };
 
         let encoded = serde_json::to_string(&req).unwrap();

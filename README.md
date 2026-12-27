@@ -333,6 +333,8 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 客户端通过 NSH `speech` 模块把说话实时转成文字并发送，回复由网关 `POST /audio/speech`
 合成语音后自动朗读，每条助手消息也可单独“朗读”。画布支持多人实时协作：同一 artifact
 的 WebSocket 房间同步在线成员、光标与编辑，并发修改通过版本历史做字符级三方合并。
+对话顶部可选择自定义助手（Agent/GPT）与推理强度；内置 Deep Research 助手通过
+`deep_research` 工具多角度检索、抓取并输出来源可引用的研究报告。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

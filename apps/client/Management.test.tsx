@@ -12,6 +12,7 @@ import {
   SESSION_BETA_ID,
   USAGE_SUMMARY,
 } from "./src/api-fixtures";
+import { RUN_COMPLETED_FRAME, RUN_ID, RUN_STARTED_FRAME } from "./src/gateway-frames";
 
 const BASE = "https://api.lanting.example";
 const SESSIONS_URL = `GET ${BASE}/sessions`;
@@ -275,6 +276,56 @@ test("创建 run 时发送选中的模型", async () => {
     input: { type: "text", text: "hello" },
     model: "anthropic:claude-sonnet-4-5",
   });
+});
+
+test("选择自定义助手和推理强度并随 run 发送", async () => {
+  const AGENT_ID = "00000000-0000-0000-0000-0000000009a1";
+  const app = await openDesktop({
+    [`GET ${BASE}/agents`]: {
+      body: [
+        {
+          id: AGENT_ID,
+          name: "Deep Researcher",
+          system_prompt: "Research with citations",
+          model: "claude-sonnet-4-5",
+          tools: ["deep_research", "web_search"],
+          skills: [],
+          budget: { max_steps: 24 },
+          enabled: true,
+        },
+      ],
+    },
+    [CREATE_RUN_URL]: { status: 201, body: { id: RUN_ID, status: "queued" } },
+    [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+      headers: { "content-type": "text/event-stream" },
+      body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
+    },
+  });
+
+  await app.waitFor("id:agent-trigger");
+  await app.press("id:agent-trigger");
+  await app.waitFor("text:Deep Researcher");
+  await app.press("text:Deep Researcher");
+  await app.waitUntil(() => app.storage()["ui.agent"] === AGENT_ID);
+  expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
+
+  await app.waitFor("id:reasoning-trigger");
+  await app.press("id:reasoning-trigger");
+  await app.press("text:高");
+  await app.waitUntil(() => app.storage()["ui.reasoning_effort"] === "high");
+
+  await app.type("id:message-input", "compare async runtimes");
+  await app.press("id:send-message");
+  await app.waitUntil(() =>
+    app.requests().some((item) => `${item.method} ${item.url}` === CREATE_RUN_URL),
+  );
+  const request = app
+    .requests()
+    .find((item) => `${item.method} ${item.url}` === CREATE_RUN_URL);
+  const body = JSON.parse(request?.body ?? "{}");
+  expect(body.agent_id).toBe(AGENT_ID);
+  expect(body.reasoning_effort).toBe("high");
+  expect(body.model).toBe("anthropic:claude-sonnet-4-5");
 });
 
 test("429 quota_exceeded 在 UI 上显示为错误条", async () => {

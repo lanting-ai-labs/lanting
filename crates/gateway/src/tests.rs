@@ -16,8 +16,8 @@ use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_store::{
-    ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId, DocumentStatus,
-    EventRow, McpServerId, SkillId, StoreError, media::GeneratedMediaContent,
+    AgentId, ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId,
+    DocumentStatus, EventRow, McpServerId, SkillId, StoreError, media::GeneratedMediaContent,
 };
 use lanting_types::{
     EventSeq, Message, MessageId, Part, ProjectId, RunEventKind, RunId, RunStatus, SessionId,
@@ -110,6 +110,7 @@ struct MockBackend {
     display_name: Mutex<Option<String>>,
     preferences: Mutex<Value>,
     runs: Mutex<Vec<RunView>>,
+    last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
     credentials: Mutex<Vec<StoredCredential>>,
@@ -157,6 +158,7 @@ impl Default for MockBackend {
             display_name: Mutex::new(None),
             preferences: Mutex::new(json!({})),
             runs: Mutex::new(Vec::new()),
+            last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
             credentials: Mutex::new(Vec::new()),
@@ -566,8 +568,9 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         session_id: SessionId,
         parts: &[Part],
-        _model: Option<&str>,
+        options: RunOptions,
     ) -> Result<RunView, StoreError> {
+        *self.last_run_options.lock().unwrap() = Some(options);
         let view = RunView {
             id: run_id(),
             session_id,
@@ -593,8 +596,9 @@ impl Backend for MockBackend {
         session_id: SessionId,
         before_message_id: Option<MessageId>,
         parts: &[Part],
-        _model: Option<&str>,
+        options: RunOptions,
     ) -> Result<SessionBranchView, StoreError> {
+        *self.last_run_options.lock().unwrap() = Some(options);
         let source = self
             .sessions
             .lock()
@@ -5922,6 +5926,91 @@ async fn artifact_collab_websocket_syncs_edits_and_presence() {
 
     socket.close(None).await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn run_accepts_agent_and_reasoning_effort_options() {
+    let backend = Arc::new(MockBackend::default().with_session(session_id()));
+    let state = AppState::new(
+        backend.clone(),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    );
+    let app = build_router(state);
+    let agent_id = Uuid::from_u128(0xa1);
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "agent_id": agent_id,
+                "reasoning_effort": "high",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.agent_id, Some(AgentId::new(agent_id)));
+    assert_eq!(options.budget, Some(json!({"reasoning_effort": "high"})));
+
+    let invalid = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "reasoning_effort": "extreme",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_reasoning_effort")
+    );
+}
+
+#[tokio::test]
+async fn agent_templates_include_deep_research_with_its_own_budget() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .oneshot(request("GET", "/agent-templates", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let templates = body_json(response).await;
+    let deep = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == json!("deep-research"))
+        .expect("deep-research template");
+    let agent = &deep["agents"][0];
+    assert_eq!(agent["name"], json!("Deep Researcher"));
+    assert_eq!(agent["model"], json!("gpt-5"));
+    assert!(
+        agent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "deep_research")
+    );
+    assert_eq!(agent["budget"]["max_steps"], json!(24));
+    assert!(
+        templates
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|template| template["id"] == json!("writing-editor"))
+    );
 }
 
 #[tokio::test]

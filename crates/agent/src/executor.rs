@@ -309,6 +309,11 @@ impl RunExecutor {
                 history: messages.clone(),
                 input: Vec::new(),
                 tools: advertised_tools.clone(),
+                reasoning_effort: run
+                    .budget
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(lanting_provider::ReasoningEffort::parse),
             });
 
             let mut stream = match provider.stream_chat(request).await {

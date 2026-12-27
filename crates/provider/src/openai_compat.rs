@@ -351,6 +351,7 @@ mod tests {
             }],
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         }
     }
 

@@ -78,7 +78,7 @@ use lanting_computer::{
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
-    ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
+    AgentId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId,
@@ -97,10 +97,10 @@ use crate::state::{
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
     MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
     NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFilter,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageView,
+    NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunOptions,
+    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFilter, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1869,6 +1869,12 @@ pub struct CreateRunRequest {
     /// Optional text/image attachments.
     #[serde(default)]
     pub attachments: Vec<RunAttachmentInput>,
+    /// Optional custom agent (GPT) to run as.
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Request body of `POST /sessions/{id}/branches`.
@@ -1885,6 +1891,12 @@ pub struct CreateBranchRequest {
     /// Optional attachments on the replacement turn.
     #[serde(default)]
     pub attachments: Vec<RunAttachmentInput>,
+    /// Optional custom agent (GPT) to run as.
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -2114,6 +2126,7 @@ pub async fn create_run(
 
     enforce_quota(&state, principal).await?;
 
+    let budget = parse_reasoning_budget(body.reasoning_effort.as_deref())?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
         .backend
@@ -2122,7 +2135,11 @@ pub async fn create_run(
             principal.space_id,
             session_id,
             &parts,
-            selected_model.as_deref(),
+            RunOptions {
+                model: selected_model,
+                agent_id: body.agent_id,
+                budget,
+            },
         )
         .await?;
 
@@ -2145,6 +2162,7 @@ pub async fn create_branch(
     }
     let parts = build_run_parts(&body.input.text, body.attachments).await?;
     enforce_quota(&state, principal).await?;
+    let budget = parse_reasoning_budget(body.reasoning_effort.as_deref())?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let branch = state
         .backend
@@ -2154,10 +2172,29 @@ pub async fn create_branch(
             session_id,
             body.before_message_id,
             &parts,
-            selected_model.as_deref(),
+            RunOptions {
+                model: selected_model,
+                agent_id: body.agent_id,
+                budget,
+            },
         )
         .await?;
     Ok((StatusCode::CREATED, Json(branch)))
+}
+
+fn parse_reasoning_budget(raw: Option<&str>) -> Result<Option<serde_json::Value>, ApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let effort = lanting_provider::ReasoningEffort::parse(raw).ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_reasoning_effort",
+            "reasoning_effort must be one of minimal, low, medium, high",
+        )
+    })?;
+    Ok(Some(serde_json::json!({
+        "reasoning_effort": effort.as_str(),
+    })))
 }
 
 async fn resolve_run_model(
@@ -3784,44 +3821,115 @@ pub struct TemplateAgentView {
     pub model: &'static str,
     pub system_prompt: &'static str,
     pub tools: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<serde_json::Value>,
 }
 
 fn agent_templates() -> Vec<AgentTemplateView> {
-    vec![AgentTemplateView {
-        id: "research-team",
-        name: "Research team",
-        description: "A lead delegates research, implementation and review to three specialists.",
-        agents: vec![
-            TemplateAgentView {
-                name: "team-lead",
+    vec![
+        AgentTemplateView {
+            id: "deep-research",
+            name: "Deep Research",
+            description: "Plans multiple search angles, reads allowlisted sources and writes a cited research report.",
+            agents: vec![TemplateAgentView {
+                name: "Deep Researcher",
                 role: "lead",
-                model: "mock-model",
-                system_prompt: "Plan the task, spawn the researcher, engineer and reviewer in order, then synthesize their results with citations.",
-                tools: vec!["spawn_agent", "handoff", "skill_load", "search_knowledge"],
-            },
-            TemplateAgentView {
-                name: "researcher",
+                model: "gpt-5",
+                system_prompt: "You are a rigorous research analyst. Break the question into sub-questions, call deep_research to gather multiple perspectives, cross-check dates and disagreements, then write a structured report. Cite every factual claim with [id] matching the deep_research sources and list the cited URLs at the end. State uncertainty and open questions explicitly.",
+                tools: vec![
+                    "deep_research",
+                    "web_search",
+                    "web_fetch",
+                    "search_knowledge",
+                    "spawn_agent",
+                    "handoff",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 24,
+                    "max_tool_calls": 40,
+                    "max_tokens": 120000,
+                    "max_wall_time_secs": 1200,
+                })),
+            }],
+        },
+        AgentTemplateView {
+            id: "writing-editor",
+            name: "Writing Editor",
+            description: "Edits drafts for clarity, structure and tone while preserving the author's voice.",
+            agents: vec![TemplateAgentView {
+                name: "Writing Editor",
                 role: "expert",
-                model: "mock-model",
-                system_prompt: "Gather evidence from the knowledge base and return concise findings with citations.",
-                tools: vec!["search_knowledge", "skill_load"],
-            },
-            TemplateAgentView {
-                name: "engineer",
+                model: "gpt-4.1",
+                system_prompt: "You are a careful editor. Preserve the author's meaning and voice, improve structure and clarity, explain the most important edits briefly, and save substantial rewrites as a canvas artifact.",
+                tools: vec!["search_knowledge", "artifact", "skill_load"],
+                budget: None,
+            }],
+        },
+        AgentTemplateView {
+            id: "data-analyst",
+            name: "Data Analyst",
+            description: "Explores datasets in the cloud computer, runs Python analysis and reports findings.",
+            agents: vec![TemplateAgentView {
+                name: "Data Analyst",
                 role: "expert",
-                model: "mock-model",
-                system_prompt: "Implement the requested change in the attached cloud computer and report verification.",
-                tools: vec!["computer_exec", "computer_fs", "skill_load"],
-            },
-            TemplateAgentView {
-                name: "reviewer",
-                role: "expert",
-                model: "mock-model",
-                system_prompt: "Review the result for correctness, security and missing tests, then report concrete findings.",
-                tools: vec!["search_knowledge", "skill_load"],
-            },
-        ],
-    }]
+                model: "gpt-4.1",
+                system_prompt: "You are a data analyst. Inspect the attached files first, state assumptions, use Python in the cloud computer for calculations, validate surprising results, and save charts or reports as canvas artifacts when useful.",
+                tools: vec![
+                    "computer_exec",
+                    "computer_fs",
+                    "artifact",
+                    "search_knowledge",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 16,
+                    "max_tool_calls": 40,
+                    "max_tokens": 64000,
+                    "max_wall_time_secs": 600,
+                })),
+            }],
+        },
+        AgentTemplateView {
+            id: "research-team",
+            name: "Research team",
+            description: "A lead delegates research, implementation and review to three specialists.",
+            agents: vec![
+                TemplateAgentView {
+                    name: "team-lead",
+                    role: "lead",
+                    model: "mock-model",
+                    system_prompt: "Plan the task, spawn the researcher, engineer and reviewer in order, then synthesize their results with citations.",
+                    tools: vec!["spawn_agent", "handoff", "skill_load", "search_knowledge"],
+                    budget: None,
+                },
+                TemplateAgentView {
+                    name: "researcher",
+                    role: "expert",
+                    model: "mock-model",
+                    system_prompt: "Gather evidence from the knowledge base and return concise findings with citations.",
+                    tools: vec!["search_knowledge", "skill_load"],
+                    budget: None,
+                },
+                TemplateAgentView {
+                    name: "engineer",
+                    role: "expert",
+                    model: "mock-model",
+                    system_prompt: "Implement the requested change in the attached cloud computer and report verification.",
+                    tools: vec!["computer_exec", "computer_fs", "skill_load"],
+                    budget: None,
+                },
+                TemplateAgentView {
+                    name: "reviewer",
+                    role: "expert",
+                    model: "mock-model",
+                    system_prompt: "Review the result for correctness, security and missing tests, then report concrete findings.",
+                    tools: vec!["search_knowledge", "skill_load"],
+                    budget: None,
+                },
+            ],
+        },
+    ]
 }
 
 /// `GET /agent-templates` — built-in lead + expert teams.
@@ -3844,7 +3952,7 @@ pub async fn install_agent_template(
         .into_iter()
         .find(|template| template.id == template_id)
         .ok_or_else(|| ApiError::not_found(format!("agent template {template_id}")))?;
-    let budget = serde_json::json!({
+    let default_budget = serde_json::json!({
         "max_steps": 8,
         "max_tool_calls": 16,
         "max_tokens": 32000,
@@ -3852,6 +3960,10 @@ pub async fn install_agent_template(
     });
     let mut installed = Vec::with_capacity(template.agents.len());
     for agent in template.agents {
+        let budget = agent
+            .budget
+            .clone()
+            .unwrap_or_else(|| default_budget.clone());
         let created = state
             .backend
             .create_agent(
@@ -3863,7 +3975,7 @@ pub async fn install_agent_template(
                     model: agent.model.to_owned(),
                     tools: agent.tools.into_iter().map(str::to_owned).collect(),
                     skills: Vec::new(),
-                    budget: Some(budget.clone()),
+                    budget: Some(budget),
                 },
             )
             .await?;

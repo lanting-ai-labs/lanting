@@ -20,7 +20,10 @@
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 长期记忆 | 自动记忆与可见管理 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶 | 已有 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
-| GPTs / Agents | 自定义 Agent | Agent 编辑、工具/Skill/预算、团队模板、父子 run 树 | 已有 |
+| GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手，沿用其指令/模型/工具白名单/预算；内置 Deep Research、Writing Editor、Data Analyst、Research team 模板；Agent 编辑、工具/Skill/预算、父子 run 树 | 本轮补齐 |
+| Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
+| 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
+| 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
 | MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP、内置工具、SKILL.md 渐进披露、签名扩展包 | 已有 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
@@ -34,6 +37,20 @@
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
 
+## 深度对齐清单（持续补齐）
+
+以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
+
+1. 音频附件上传与转写：客户端选择音频文件，网关调用 OpenAI `/audio/transcriptions` 转为 `Part::Attachment`。
+2. 图片编辑与变体：`edit_image` 工具调用 `/images/edits`，支持提示词改图与可选遮罩。
+3. 媒体库：集中列出生成的图片/视频/音频并提供预览、下载与复用（`generated_media` 需支持多令牌或确定性访问）。
+4. 会话内分支切换：编辑/重新生成在同一会话内以 `1/2` 分支切换，而不是 fork 新会话。
+5. 项目级文件与知识库：`collections`/`documents` 绑定 `project_id`，项目内检索默认限定该项目。
+6. 引用来源 UI：`web_search` 与 `deep_research` 结果渲染来源卡片，并在正文中高亮 `[id]` 引用。
+7. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
+8. 视频 remix / extend 与故事板编辑。
+9. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关、提示词库等外围能力。
+
 ## 本轮新增接口
 
 - `POST /sessions/{id}/branches`：在指定消息前 fork 会话并创建 run。
@@ -46,6 +63,9 @@
   定时提示词管理与立即执行。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：
   持久化画布与版本递增。
+- `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 新增 `agent_id` 与
+  `reasoning_effort`；`GET /agent-templates` 新增 `deep-research`、`writing-editor`、
+  `data-analyst` 模板，模板可自带 Agent 预算。
 - `GET /artifacts/{id}/versions`：按版本号倒序列出 `artifact_versions` 中的历史修订。
 - `GET /artifacts/{id}/collab`（WebSocket，`?token=` 或 Bearer）：协作房间，支持
   `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /
@@ -63,6 +83,7 @@
 
 - `LANTING_SEARXNG_URL`：启用 `web_search` 的 SearXNG 实例地址。
 - `LANTING_WEB_FETCH_HOSTS`：逗号分隔的 `web_fetch` 主机白名单，支持子域。
+- 配置 SearXNG 后同时注册 `deep_research`；抓取页面沿用 `LANTING_WEB_FETCH_HOSTS` 白名单。
 - `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 的部署级回退凭据；优先使用
   space 的 OpenAI BYOK 凭据。
 

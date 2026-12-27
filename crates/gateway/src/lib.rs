@@ -37,7 +37,7 @@ pub use state::{
     MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
     NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
     PgPrincipalResolver, ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage,
-    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
     SessionExportData, SessionFilter, SessionPatch, SessionShareView, SessionView, SkillView,
     SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };

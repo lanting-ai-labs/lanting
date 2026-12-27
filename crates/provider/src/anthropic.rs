@@ -160,14 +160,25 @@ pub fn build_messages_body(req: &ChatRequest) -> Value {
 
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(req.model));
-    body.insert(
-        "max_tokens".to_owned(),
-        json!(
-            req.max_output_tokens
-                .filter(|tokens| *tokens > 0)
-                .unwrap_or(DEFAULT_MAX_TOKENS)
-        ),
-    );
+    let thinking_budget = req.reasoning_effort.and_then(|effort| {
+        capabilities_for("anthropic", &req.model)
+            .reasoning
+            .then_some(match effort {
+                crate::ReasoningEffort::Minimal => 1024,
+                crate::ReasoningEffort::Low => 2048,
+                crate::ReasoningEffort::Medium => 4096,
+                crate::ReasoningEffort::High => 8192,
+            })
+    });
+    let max_tokens = req
+        .max_output_tokens
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    let max_tokens = match thinking_budget {
+        Some(budget) => max_tokens.max(budget + 4096),
+        None => max_tokens,
+    };
+    body.insert("max_tokens".to_owned(), json!(max_tokens));
     body.insert("stream".to_owned(), json!(true));
     body.insert("messages".to_owned(), Value::Array(messages));
     if !system_parts.is_empty() {
@@ -177,7 +188,12 @@ pub fn build_messages_body(req: &ChatRequest) -> Value {
         let tools: Vec<Value> = req.tools.iter().map(encode_tool).collect();
         body.insert("tools".to_owned(), Value::Array(tools));
     }
-    if let Some(temperature) = req.temperature {
+    if let Some(budget) = thinking_budget {
+        body.insert(
+            "thinking".to_owned(),
+            json!({ "type": "enabled", "budget_tokens": budget }),
+        );
+    } else if let Some(temperature) = req.temperature {
         body.insert("temperature".to_owned(), json!(temperature));
     }
     Value::Object(body)
@@ -709,6 +725,29 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_enables_extended_thinking_with_a_budget() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4-5".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Text {
+                    text: "think".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: Some(0.2),
+            reasoning_effort: Some(crate::ReasoningEffort::High),
+        };
+        let body = build_messages_body(&req);
+        assert_eq!(body["thinking"]["type"], json!("enabled"));
+        assert_eq!(body["thinking"]["budget_tokens"], json!(8192));
+        assert!(body["max_tokens"].as_u64().unwrap() > 8192);
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
     fn tool_use_stream_accumulates_and_completes_per_block() {
         let events = decode_fixture(TOOL_USE_SSE, "claude-sonnet-4-5");
         assert_eq!(
@@ -966,6 +1005,7 @@ mod tests {
             }],
             max_output_tokens: Some(256),
             temperature: Some(0.5),
+            reasoning_effort: None,
         };
 
         let body = build_messages_body(&req);
@@ -1039,6 +1079,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
 
         let body = build_messages_body(&req);
@@ -1097,6 +1138,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: Some(0),
             temperature: None,
+            reasoning_effort: None,
         };
 
         let body = build_messages_body(&req);
@@ -1168,6 +1210,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
         let body = build_messages_body(&req);
         assert_eq!(

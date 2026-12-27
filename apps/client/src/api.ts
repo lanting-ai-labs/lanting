@@ -336,14 +336,21 @@ export interface AgentTemplate {
     model: string;
     system_prompt: string;
     tools: string[];
+    budget?: unknown;
   }>;
 }
+
+export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
 
 export interface CreateRunOptions extends ApiOptions {
   /** `provider:id` or plain model id; omitted uses the project/server default. */
   model?: string | null;
   /** Text files and images attached to this turn. */
   attachments?: RunAttachment[];
+  /** Custom agent (GPT) to run as; omitted uses the general assistant. */
+  agentId?: string | null;
+  /** How much reasoning effort a reasoning model should spend. */
+  reasoningEffort?: ReasoningEffort | null;
 }
 
 export type RunAttachment =
@@ -1247,6 +1254,8 @@ export function createRun(
     input: { type: "text", text },
     model: options.model ?? undefined,
     attachments: options.attachments?.length ? options.attachments : undefined,
+    agent_id: options.agentId ?? undefined,
+    reasoning_effort: options.reasoningEffort ?? undefined,
   });
   return request<Run>(
     "POST",
@@ -1268,6 +1277,8 @@ export function createBranch(
     input: { type: "text", text },
     model: options.model ?? undefined,
     attachments: options.attachments?.length ? options.attachments : undefined,
+    agent_id: options.agentId ?? undefined,
+    reasoning_effort: options.reasoningEffort ?? undefined,
   });
   return request<SessionBranch>(
     "POST",

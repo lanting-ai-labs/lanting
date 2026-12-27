@@ -167,6 +167,11 @@ pub fn build_chat_body(req: &ChatRequest) -> Value {
     if let Some(temperature) = req.temperature {
         body.insert("temperature".to_owned(), json!(temperature));
     }
+    if let Some(effort) = req.reasoning_effort
+        && openai_capabilities(&req.model).reasoning
+    {
+        body.insert("reasoning_effort".to_owned(), json!(effort.as_str()));
+    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req.tools.iter().map(encode_tool).collect();
         body.insert("tools".to_owned(), Value::Array(tools));
@@ -1262,6 +1267,7 @@ mod tests {
             }],
             max_output_tokens: Some(256),
             temperature: Some(0.5),
+            reasoning_effort: None,
         };
 
         let body = build_chat_body(&req);
@@ -1331,6 +1337,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
 
         let body = build_chat_body(&req);
@@ -1436,6 +1443,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
         let body = build_chat_body(&req);
         assert_eq!(
@@ -1515,5 +1523,29 @@ mod tests {
         assert_eq!(speech_mime("WAV"), "audio/wav");
         assert_eq!(speech_mime("opus"), "audio/ogg");
         assert_eq!(speech_mime("unknown"), "audio/mpeg");
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_for_reasoning_models_only() {
+        let req = ChatRequest {
+            model: "o3".to_owned(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: Some(crate::ReasoningEffort::High),
+        };
+        assert_eq!(build_chat_body(&req)["reasoning_effort"], json!("high"));
+
+        let non_reasoning = ChatRequest {
+            model: "gpt-4o".to_owned(),
+            ..req.clone()
+        };
+        assert!(
+            build_chat_body(&non_reasoning)
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 }

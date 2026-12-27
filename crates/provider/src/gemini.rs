@@ -185,6 +185,20 @@ pub fn build_generate_body(req: &ChatRequest) -> Value {
     if let Some(temperature) = req.temperature {
         generation.insert("temperature".to_owned(), json!(temperature));
     }
+    if let Some(effort) = req.reasoning_effort
+        && capabilities_for("gemini", &req.model).reasoning
+    {
+        let budget = match effort {
+            crate::ReasoningEffort::Minimal => 512,
+            crate::ReasoningEffort::Low => 1024,
+            crate::ReasoningEffort::Medium => 4096,
+            crate::ReasoningEffort::High => 16384,
+        };
+        generation.insert(
+            "thinkingConfig".to_owned(),
+            json!({ "includeThoughts": true, "thinkingBudget": budget }),
+        );
+    }
     if !generation.is_empty() {
         body.insert("generationConfig".to_owned(), Value::Object(generation));
     }
@@ -879,6 +893,7 @@ mod tests {
             }],
             max_output_tokens: Some(256),
             temperature: Some(0.5),
+            reasoning_effort: None,
         };
 
         let body = build_generate_body(&req);
@@ -932,6 +947,39 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_sets_thinking_config_for_reasoning_models() {
+        let req = ChatRequest {
+            model: "gemini-2.5-pro".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Text {
+                    text: "think".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+            reasoning_effort: Some(crate::ReasoningEffort::Medium),
+        };
+        let body = build_generate_body(&req);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingBudget": 4096 })
+        );
+
+        let non_reasoning = ChatRequest {
+            model: "gemini-2.0-flash".to_owned(),
+            ..req
+        };
+        assert!(
+            build_generate_body(&non_reasoning)
+                .pointer("/generationConfig/thinkingConfig")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn request_body_encodes_media_and_omits_empty_generation_config() {
         let req = ChatRequest {
             model: "gemini-2.5-flash".to_owned(),
@@ -955,6 +1003,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
 
         let body = build_generate_body(&req);
@@ -1007,6 +1056,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: Some(0),
             temperature: None,
+            reasoning_effort: None,
         };
 
         let body = build_generate_body(&req);
@@ -1079,6 +1129,7 @@ mod tests {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
         };
         let body = build_generate_body(&req);
         assert_eq!(

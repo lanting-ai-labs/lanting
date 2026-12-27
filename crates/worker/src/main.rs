@@ -1160,6 +1160,7 @@ async fn refresh_summary(
         tools: Vec::new(),
         max_output_tokens: Some(1024),
         temperature: None,
+        reasoning_effort: None,
     };
     let mut stream = match provider.stream_chat(request).await {
         Ok(stream) => stream,

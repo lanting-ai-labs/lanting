@@ -29,8 +29,8 @@ use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
-    artifacts, audit, collections, credentials, documents, events, feedback, identities,
+    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
+    approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
     integrations, invitations, media, memberships, memories, messages, projects, runs, sessions,
     shares, spaces, tasks, usage, users,
 };
@@ -316,6 +316,17 @@ pub struct ArtifactCollabResult {
     pub artifact: ArtifactView,
     /// Existing edits replaced because the incoming edit overlapped them.
     pub overlapping: usize,
+}
+
+/// Options for starting a top-level run.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    /// Explicit model override.
+    pub model: Option<String>,
+    /// Custom agent (GPT) to run as.
+    pub agent_id: Option<AgentId>,
+    /// Extra budget/options merged into the run budget (e.g. reasoning effort).
+    pub budget: Option<serde_json::Value>,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -976,7 +987,7 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         session_id: SessionId,
         parts: &[Part],
-        model: Option<&str>,
+        options: RunOptions,
     ) -> Result<RunView, StoreError>;
 
     /// Forks a session before `before_message_id` and starts a new run with
@@ -988,7 +999,7 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
         before_message_id: Option<MessageId>,
         parts: &[Part],
-        model: Option<&str>,
+        options: RunOptions,
     ) -> Result<SessionBranchView, StoreError>;
 
     /// Lists the caller's message feedback for one session.
@@ -1750,6 +1761,51 @@ impl PgBackend {
         self
     }
 
+    async fn resolve_run_config(
+        &self,
+        tx: &mut TenantTx<'_>,
+        space_id: SpaceId,
+        project_id: Option<ProjectId>,
+        options: RunOptions,
+    ) -> Result<(Option<AgentId>, String, Option<serde_json::Value>), StoreError> {
+        let agent = match options.agent_id {
+            Some(agent_id) => {
+                let agent = agents::get(tx, agent_id).await?;
+                if agent.space_id != space_id {
+                    return Err(StoreError::not_found("agent", agent_id));
+                }
+                if !agent.enabled {
+                    return Err(StoreError::Conflict(format!(
+                        "agent {} is disabled",
+                        agent.name
+                    )));
+                }
+                Some(agent)
+            }
+            None => None,
+        };
+        let project_model = match project_id {
+            Some(project_id) => projects::get(tx, project_id).await?.default_model,
+            None => None,
+        };
+        let selected_model = options
+            .model
+            .or_else(|| agent.as_ref().map(|agent| agent.model.clone()))
+            .or(project_model)
+            .unwrap_or_else(|| self.model.clone());
+        let settings = integrations::get_space_settings(tx, space_id).await?;
+        if !model_is_allowed(&settings.allowed_models, &selected_model) {
+            return Err(StoreError::Conflict(format!(
+                "model {selected_model} is not allowed in this space"
+            )));
+        }
+        let budget = merge_run_budget(
+            agent.as_ref().map(|agent| agent.budget.clone()),
+            options.budget,
+        );
+        Ok((agent.map(|agent| agent.id), selected_model, budget))
+    }
+
     async fn speech_api_key(
         &self,
         tenant_id: TenantId,
@@ -2182,6 +2238,21 @@ fn model_is_allowed(allowed: &[String], model: &str) -> bool {
             .any(|entry| entry == model || lanting_provider::upstream_model_id(entry) == model)
 }
 
+fn merge_run_budget(
+    base: Option<serde_json::Value>,
+    extra: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut merged = base
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(extra) = extra.and_then(|value| value.as_object().cloned()) {
+        for (key, value) in extra {
+            merged.insert(key, value);
+        }
+    }
+    (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
+}
+
 async fn embed_text(
     embedder: &Option<Arc<dyn ModelProvider>>,
     model: &str,
@@ -2352,7 +2423,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
         parts: &[Part],
-        requested_model: Option<&str>,
+        options: RunOptions,
     ) -> Result<RunView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
 
@@ -2362,29 +2433,18 @@ impl Backend for PgBackend {
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
         }
-        let project_model = match session.project_id {
-            Some(project_id) => projects::get(&mut tx, project_id).await?.default_model,
-            None => None,
-        };
-        let selected_model = requested_model
-            .map(str::to_owned)
-            .or(project_model)
-            .unwrap_or_else(|| self.model.clone());
-        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
-        if !model_is_allowed(&settings.allowed_models, &selected_model) {
-            return Err(StoreError::Conflict(format!(
-                "model {selected_model} is not allowed in this space"
-            )));
-        }
+        let (agent_id, selected_model, budget) = self
+            .resolve_run_config(&mut tx, space_id, session.project_id, options)
+            .await?;
 
         let run = runs::create(
             &mut tx,
             runs::NewRun {
                 session_id,
                 parent_run_id: None,
-                agent_id: None,
+                agent_id,
                 model: &selected_model,
-                budget: None,
+                budget,
             },
         )
         .await?;
@@ -2414,27 +2474,16 @@ impl Backend for PgBackend {
         session_id: SessionId,
         before_message_id: Option<MessageId>,
         parts: &[Part],
-        requested_model: Option<&str>,
+        options: RunOptions,
     ) -> Result<SessionBranchView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let source = sessions::get(&mut tx, session_id).await?;
         if source.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
         }
-        let project_model = match source.project_id {
-            Some(project_id) => projects::get(&mut tx, project_id).await?.default_model,
-            None => None,
-        };
-        let selected_model = requested_model
-            .map(str::to_owned)
-            .or(project_model)
-            .unwrap_or_else(|| self.model.clone());
-        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
-        if !model_is_allowed(&settings.allowed_models, &selected_model) {
-            return Err(StoreError::Conflict(format!(
-                "model {selected_model} is not allowed in this space"
-            )));
-        }
+        let (agent_id, selected_model, budget) = self
+            .resolve_run_config(&mut tx, space_id, source.project_id, options)
+            .await?;
 
         let copied = messages::list_before_message(&mut tx, session_id, before_message_id).await?;
         let branch = sessions::create(
@@ -2465,9 +2514,9 @@ impl Backend for PgBackend {
             runs::NewRun {
                 session_id: branch.id,
                 parent_run_id: None,
-                agent_id: None,
+                agent_id,
                 model: &selected_model,
-                budget: None,
+                budget,
             },
         )
         .await?;

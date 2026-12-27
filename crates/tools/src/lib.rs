@@ -217,13 +217,17 @@ impl ToolRegistry {
     /// configured. `web_search` needs a SearXNG JSON endpoint; `web_fetch`
     /// needs an explicit host allowlist.
     pub fn with_web_tools(mut self, searxng_url: Option<String>, fetch_hosts: Vec<String>) -> Self {
+        let fetch_hosts = normalize_hosts(fetch_hosts);
         if let Some(base_url) = searxng_url
             .map(|value| value.trim().trim_end_matches('/').to_owned())
             .filter(|value| !value.is_empty())
         {
-            self = self.register(Arc::new(WebSearchTool::new(base_url)));
+            self = self.register(Arc::new(WebSearchTool::new(base_url.clone())));
+            self = self.register(Arc::new(DeepResearchTool::new(
+                base_url,
+                fetch_hosts.clone(),
+            )));
         }
-        let fetch_hosts = normalize_hosts(fetch_hosts);
         if !fetch_hosts.is_empty() {
             self = self.register(Arc::new(WebFetchTool::new(fetch_hosts)));
         }
@@ -311,22 +315,9 @@ impl Tool for WebSearchTool {
             .and_then(Value::as_u64)
             .unwrap_or(5)
             .clamp(1, 10) as usize;
-        let response = self
-            .client
-            .get(format!("{}/search", self.base_url))
-            .query(&[("q", query), ("format", "json")])
-            .send()
-            .await
-            .map_err(|err| ToolError::Daemon(err.to_string()))?
-            .error_for_status()
-            .map_err(|err| ToolError::Daemon(err.to_string()))?
-            .json::<SearxResponse>()
-            .await
-            .map_err(|err| ToolError::Daemon(err.to_string()))?;
-        let results: Vec<Value> = response
-            .results
+        let results = searx_search(&self.client, &self.base_url, query, limit).await?;
+        let results: Vec<Value> = results
             .into_iter()
-            .take(limit)
             .map(|item| {
                 json!({
                     "title": item.title,
@@ -346,9 +337,37 @@ impl Tool for WebSearchTool {
     }
 }
 
+async fn searx_search(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearxResult>, ToolError> {
+    let response = client
+        .get(format!("{}/search", base_url.trim_end_matches('/')))
+        .query(&[("q", query), ("format", "json")])
+        .send()
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?
+        .error_for_status()
+        .map_err(|err| ToolError::Daemon(err.to_string()))?
+        .json::<SearxResponse>()
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+    Ok(response.results.into_iter().take(limit).collect())
+}
+
 struct WebFetchTool {
     client: reqwest::Client,
     hosts: Vec<String>,
+}
+
+#[derive(Debug)]
+struct FetchedPage {
+    url: String,
+    content_type: String,
+    text: String,
+    truncated: bool,
 }
 
 impl WebFetchTool {
@@ -363,107 +382,120 @@ impl WebFetchTool {
         }
     }
 
-    fn host_allowed(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.hosts.iter().any(|allowed| {
-            host == *allowed
-                || host
-                    .strip_suffix(allowed)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
+    async fn fetch(&self, raw_url: &str) -> Result<ToolOutput, ToolError> {
+        let page = fetch_page(&self.client, &self.hosts, raw_url).await?;
+        Ok(ToolOutput {
+            content: json!({
+                "url": page.url,
+                "content_type": page.content_type,
+                "text": page.text,
+                "truncated": page.truncated,
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
         })
     }
+}
 
-    async fn fetch(&self, raw_url: &str) -> Result<ToolOutput, ToolError> {
-        let mut url =
-            Url::parse(raw_url).map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-        for redirect in 0..=MAX_REDIRECTS {
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(ToolError::InvalidArguments(
-                    "only http and https URLs are allowed".to_owned(),
-                ));
-            }
-            let host = url
-                .host_str()
-                .ok_or_else(|| ToolError::InvalidArguments("URL has no host".to_owned()))?;
-            if !self.host_allowed(host) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "host {host} is not in LANTING_WEB_FETCH_HOSTS"
-                )));
-            }
-            let response = self
-                .client
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(|err| ToolError::Daemon(err.to_string()))?;
-            if response.status().is_redirection() {
-                if redirect == MAX_REDIRECTS {
-                    return Err(ToolError::Daemon("too many redirects".to_owned()));
-                }
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or_else(|| ToolError::Daemon("redirect has no Location".to_owned()))?;
-                url = url
-                    .join(location)
-                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
-                continue;
-            }
-            if !response.status().is_success() {
-                return Err(ToolError::Daemon(format!(
-                    "upstream returned HTTP {}",
-                    response.status()
-                )));
-            }
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("text/plain")
-                .to_ascii_lowercase();
-            let mut bytes = Vec::new();
-            let mut truncated = false;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|err| ToolError::Daemon(err.to_string()))?;
-                let remaining = MAX_FETCH_BYTES.saturating_sub(bytes.len());
-                if chunk.len() > remaining {
-                    bytes.extend_from_slice(&chunk[..remaining]);
-                    truncated = true;
-                    break;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let raw = String::from_utf8_lossy(&bytes);
-            let text = if content_type.contains("html") {
-                html_to_text(&raw)
-            } else if content_type.starts_with("text/")
-                || content_type.contains("json")
-                || content_type.contains("xml")
-            {
-                raw.trim().to_owned()
-            } else {
-                return Err(ToolError::Daemon(format!(
-                    "unsupported content type {content_type}"
-                )));
-            };
-            let (text, char_truncated) = truncate_chars(&text, MAX_FETCH_CHARS);
-            return Ok(ToolOutput {
-                content: json!({
-                    "url": url.as_str(),
-                    "content_type": content_type,
-                    "text": text,
-                    "truncated": truncated || char_truncated,
-                })
-                .to_string(),
-                is_error: false,
-                image_urls: Vec::new(),
-                video_urls: Vec::new(),
-            });
+fn host_allowed(hosts: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    hosts.iter().any(|allowed| {
+        host == *allowed
+            || host
+                .strip_suffix(allowed)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+async fn fetch_page(
+    client: &reqwest::Client,
+    hosts: &[String],
+    raw_url: &str,
+) -> Result<FetchedPage, ToolError> {
+    let mut url =
+        Url::parse(raw_url).map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+    for redirect in 0..=MAX_REDIRECTS {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(ToolError::InvalidArguments(
+                "only http and https URLs are allowed".to_owned(),
+            ));
         }
-        Err(ToolError::Daemon("too many redirects".to_owned()))
+        let host = url
+            .host_str()
+            .ok_or_else(|| ToolError::InvalidArguments("URL has no host".to_owned()))?;
+        if !host_allowed(hosts, host) {
+            return Err(ToolError::InvalidArguments(format!(
+                "host {host} is not in LANTING_WEB_FETCH_HOSTS"
+            )));
+        }
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if response.status().is_redirection() {
+            if redirect == MAX_REDIRECTS {
+                return Err(ToolError::Daemon("too many redirects".to_owned()));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| ToolError::Daemon("redirect has no Location".to_owned()))?;
+            url = url
+                .join(location)
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(ToolError::Daemon(format!(
+                "upstream returned HTTP {}",
+                response.status()
+            )));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("text/plain")
+            .to_ascii_lowercase();
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| ToolError::Daemon(err.to_string()))?;
+            let remaining = MAX_FETCH_BYTES.saturating_sub(bytes.len());
+            if chunk.len() > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let text = if content_type.contains("html") {
+            html_to_text(&raw)
+        } else if content_type.starts_with("text/")
+            || content_type.contains("json")
+            || content_type.contains("xml")
+        {
+            raw.trim().to_owned()
+        } else {
+            return Err(ToolError::Daemon(format!(
+                "unsupported content type {content_type}"
+            )));
+        };
+        let (text, char_truncated) = truncate_chars(&text, MAX_FETCH_CHARS);
+        return Ok(FetchedPage {
+            url: url.to_string(),
+            content_type,
+            text,
+            truncated: truncated || char_truncated,
+        });
     }
+    Err(ToolError::Daemon("too many redirects".to_owned()))
 }
 
 #[async_trait]
@@ -493,6 +525,180 @@ impl Tool for WebFetchTool {
             .ok_or_else(|| ToolError::InvalidArguments("url is required".to_owned()))?;
         self.fetch(url).await
     }
+}
+
+const DEEP_RESEARCH_MAX_SOURCES: usize = 8;
+const DEEP_RESEARCH_EXCERPT_CHARS: usize = 1_200;
+
+struct DeepResearchTool {
+    base_url: String,
+    fetch_hosts: Vec<String>,
+    search_client: reqwest::Client,
+    fetch_client: reqwest::Client,
+}
+
+impl DeepResearchTool {
+    fn new(base_url: String, fetch_hosts: Vec<String>) -> Self {
+        Self {
+            base_url,
+            fetch_hosts,
+            search_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            fetch_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DeepResearchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "deep_research".to_owned(),
+            description: "Run a multi-query web research pass: search several angles, fetch allowlisted pages, deduplicate sources and return a cited evidence digest".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "max_sources": {"type": "integer", "minimum": 3, "maximum": 8}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?;
+        let depth = args
+            .get("depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 3) as u8;
+        let max_sources = args
+            .get("max_sources")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(3, DEEP_RESEARCH_MAX_SOURCES as u64) as usize;
+        let queries = research_queries(query, depth);
+        let mut seen = std::collections::HashSet::new();
+        let mut sources: Vec<SearxResult> = Vec::new();
+        let mut failures = Vec::new();
+        for search_query in &queries {
+            match searx_search(
+                &self.search_client,
+                &self.base_url,
+                search_query,
+                max_sources,
+            )
+            .await
+            {
+                Ok(results) => {
+                    for item in results {
+                        let key = item.url.trim_end_matches('/').to_owned();
+                        if key.is_empty() || !seen.insert(key) {
+                            continue;
+                        }
+                        sources.push(item);
+                        if sources.len() >= max_sources {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => failures.push(format!("{search_query}: {err}")),
+            }
+            if sources.len() >= max_sources {
+                break;
+            }
+        }
+        if sources.is_empty() {
+            return Err(ToolError::Daemon(format!(
+                "deep research search failed: {}",
+                failures.join("; ")
+            )));
+        }
+        let fetches = sources.iter().map(|source| {
+            let client = self.fetch_client.clone();
+            let hosts = self.fetch_hosts.clone();
+            let url = source.url.clone();
+            async move {
+                if hosts.is_empty() {
+                    return None;
+                }
+                let host = Url::parse(&url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_owned))?;
+                if !host_allowed(&hosts, &host) {
+                    return None;
+                }
+                fetch_page(&client, &hosts, &url).await.ok()
+            }
+        });
+        let fetched = futures_util::future::join_all(fetches).await;
+        let mut out_sources = Vec::with_capacity(sources.len());
+        let mut fetched_count = 0usize;
+        for (index, (source, page)) in sources.into_iter().zip(fetched).enumerate() {
+            let did_fetch = page.is_some();
+            if did_fetch {
+                fetched_count += 1;
+            }
+            let excerpt = page
+                .as_ref()
+                .map(|page| truncate_chars(&page.text, DEEP_RESEARCH_EXCERPT_CHARS).0)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| truncate_chars(&source.content, DEEP_RESEARCH_EXCERPT_CHARS).0);
+            out_sources.push(json!({
+                "id": index + 1,
+                "title": source.title,
+                "url": source.url,
+                "engine": source.engine,
+                "snippet": source.content,
+                "excerpt": excerpt,
+                "fetched": did_fetch,
+            }));
+        }
+        let content = json!({
+            "query": query,
+            "queries": queries,
+            "source_count": out_sources.len(),
+            "fetched_count": fetched_count,
+            "sources": out_sources,
+            "guidance": "Synthesize a structured answer from these sources. Cite each claim with its [id] (for example [1]) and list the cited URLs at the end.",
+        });
+        Ok(ToolOutput {
+            content: content.to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+fn research_queries(query: &str, depth: u8) -> Vec<String> {
+    let base = query.trim();
+    let mut queries = vec![base.to_owned()];
+    if depth >= 2 {
+        queries.push(format!("{base} analysis"));
+    }
+    if depth >= 3 {
+        queries.push(format!("{base} latest research"));
+        queries.push(format!("{base} limitations and criticism"));
+    }
+    queries
 }
 
 fn normalize_hosts(hosts: Vec<String>) -> Vec<String> {
@@ -1253,9 +1459,10 @@ mod tests {
             vec!["docs.example".to_owned()],
         );
         let names: Vec<_> = enabled.specs().into_iter().map(|spec| spec.name).collect();
-        assert_eq!(names, vec!["web_fetch", "web_search"]);
+        assert_eq!(names, vec!["deep_research", "web_fetch", "web_search"]);
         assert_eq!(enabled.approval("web_search"), ApprovalPolicy::Auto);
         assert_eq!(enabled.approval("web_fetch"), ApprovalPolicy::Auto);
+        assert_eq!(enabled.approval("deep_research"), ApprovalPolicy::Auto);
     }
 
     #[test]
@@ -1264,12 +1471,107 @@ mod tests {
             "Docs.Example.".to_owned(),
             ".example.org".to_owned(),
         ]));
-        assert!(tool.host_allowed("docs.example"));
-        assert!(tool.host_allowed("api.docs.example"));
-        assert!(tool.host_allowed("example.org"));
-        assert!(tool.host_allowed("sub.example.org"));
-        assert!(!tool.host_allowed("evil-example.org"));
-        assert!(!tool.host_allowed("example.com"));
+        assert!(host_allowed(&tool.hosts, "docs.example"));
+        assert!(host_allowed(&tool.hosts, "api.docs.example"));
+        assert!(host_allowed(&tool.hosts, "example.org"));
+        assert!(host_allowed(&tool.hosts, "sub.example.org"));
+        assert!(!host_allowed(&tool.hosts, "evil-example.org"));
+        assert!(!host_allowed(&tool.hosts, "example.com"));
+    }
+
+    #[test]
+    fn deep_research_queries_expand_with_depth() {
+        assert_eq!(research_queries("rust async", 1), vec!["rust async"]);
+        assert_eq!(
+            research_queries("rust async", 2),
+            vec!["rust async", "rust async analysis"]
+        );
+        let deep = research_queries("rust async", 3);
+        assert_eq!(deep.len(), 4);
+        assert!(deep[2].contains("latest research"));
+        assert!(deep[3].contains("limitations"));
+    }
+
+    #[tokio::test]
+    async fn deep_research_fans_out_searches_and_fetches_allowlisted_pages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let page_url = format!("{base}/page");
+        let page_for_server = page_url.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let (content_type, body) = if request.starts_with("GET /search") {
+                    (
+                        "application/json",
+                        json!({
+                            "results": [
+                                {
+                                    "title": "Rust guide",
+                                    "url": page_for_server,
+                                    "content": "Guide snippet",
+                                    "engine": "test"
+                                },
+                                {
+                                    "title": "Duplicate",
+                                    "url": format!("{page_for_server}/"),
+                                    "content": "duplicate",
+                                    "engine": "test"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "text/html",
+                        "<html><body><script>x</script><p>Useful evidence about Rust async runtimes.</p></body></html>".to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let tool = DeepResearchTool::new(base, normalize_hosts(vec!["127.0.0.1".to_owned()]));
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    computer_id: None,
+                },
+                json!({"query": "rust async", "depth": 2, "max_sources": 3}),
+            )
+            .await
+            .unwrap();
+        server.abort();
+
+        let value: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(value["query"], json!("rust async"));
+        assert_eq!(value["queries"].as_array().unwrap().len(), 2);
+        assert_eq!(value["source_count"], json!(1));
+        assert_eq!(value["fetched_count"], json!(1));
+        assert_eq!(value["sources"][0]["fetched"], json!(true));
+        assert!(
+            value["sources"][0]["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("Useful evidence")
+        );
     }
 
     #[test]

@@ -17,6 +17,12 @@ export const TOKEN_STORAGE_KEY = "auth.token";
 /** Storage key holding the model the user picked locally (`provider:id`). */
 export const MODEL_STORAGE_KEY = "ui.model";
 
+/** Storage key holding the custom agent (GPT) the user chats with. */
+export const AGENT_STORAGE_KEY = "ui.agent";
+
+/** Storage key holding the reasoning effort (`minimal`..`high`). */
+export const REASONING_STORAGE_KEY = "ui.reasoning_effort";
+
 /** OIDC defaults. They share the API host so the network capability stays narrow. */
 export const OIDC_ISSUER_STORAGE_KEY = "auth.oidc.issuer";
 export const OIDC_CLIENT_ID_STORAGE_KEY = "auth.oidc.client_id";
