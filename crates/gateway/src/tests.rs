@@ -2553,6 +2553,37 @@ impl Backend for MockBackend {
         self.me(identity).await
     }
 
+    async fn export_my_data(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Value, StoreError> {
+        Ok(json!({
+            "exported_at": timestamp(),
+            "user": {
+                "user_id": user_id,
+                "email": "member@example.invalid",
+                "display_name": self.display_name.lock().unwrap().clone().unwrap_or_else(|| "Member".to_owned()),
+                "preferences": self.preferences.lock().unwrap().clone(),
+            },
+            "space_id": space_id,
+            "sessions": self.sessions.lock().unwrap().iter().map(|session| json!({
+                "session": session,
+                "messages": self.messages.lock().unwrap().iter().filter(|message| message.session_id == session.id).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "memories": self.memories.lock().unwrap().clone(),
+        }))
+    }
+
+    async fn delete_my_account(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn list_spaces(
         &self,
         _tenant_id: TenantId,
@@ -4673,6 +4704,32 @@ async fn profile_display_name_and_preferences_can_be_updated() {
         body_json(response).await["code"],
         json!("invalid_display_name")
     );
+}
+
+#[tokio::test]
+async fn account_data_can_be_exported_and_account_deleted() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me/export", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported = body_json(response).await;
+    assert!(exported["user"]["email"].is_string());
+    assert!(exported["sessions"].is_array());
+    assert!(exported["memories"].is_array());
+    assert!(exported.get("credentials").is_none());
+    assert!(exported.get("pat_tokens").is_none());
+
+    let response = app
+        .oneshot(request("DELETE", "/me", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

@@ -213,6 +213,31 @@ pub async fn update_me(
     ))
 }
 
+/// `GET /me/export` — exports the caller's personal data without secrets.
+pub async fn export_me(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        state
+            .backend
+            .export_my_data(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /me` — deletes the caller's account unless they are the last owner.
+pub async fn delete_me(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<StatusCode, ApiError> {
+    state
+        .backend
+        .delete_my_account(principal.tenant_id, principal.user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Request body of `POST /spaces` and `PATCH /spaces/{id}`.
 #[derive(Debug, Deserialize)]
 pub struct SpaceRequest {

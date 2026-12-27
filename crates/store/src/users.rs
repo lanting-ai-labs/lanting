@@ -87,3 +87,16 @@ pub async fn update_profile(
     .await?;
     row.ok_or_else(|| StoreError::not_found("user", user_id))
 }
+
+/// Deletes a global user account; tenant-scoped rows cascade.
+pub async fn delete(tx: &mut TenantTx<'_>, user_id: UserId) -> Result<()> {
+    let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id.into_inner())
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if deleted == 0 {
+        return Err(StoreError::not_found("user", user_id));
+    }
+    Ok(())
+}

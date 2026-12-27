@@ -1,7 +1,7 @@
-import { Scroll, signal, Text, View } from "nsh";
-import { Button, Checkbox, Editor, Input } from "nsh/base";
+import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { AlertDialog, Button, Checkbox, Editor, Input } from "nsh/base";
 
-import { getMe, updateMe } from "../api";
+import { deleteMyAccount, exportMyData, getMe, updateMe } from "../api";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -14,6 +14,7 @@ const fieldStyle = {
 
 export interface ProfilePanelProps {
   onUpdated?: () => void;
+  onAccountDeleted?: () => void;
 }
 
 export function ProfilePanel(props: ProfilePanelProps = {}) {
@@ -28,6 +29,10 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const message = signal<string | null>(null);
   const saved = signal(false);
   const busy = signal(false);
+  const exporting = signal(false);
+  const deleting = signal(false);
+  const exportData = signal<string | null>(null);
+  const exportMessage = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
     try {
@@ -90,6 +95,52 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       message.set(describeError(error));
     } finally {
       busy.set(false);
+    }
+  };
+
+  const exportDataAction = async (): Promise<void> => {
+    exportMessage.set(null);
+    exporting.set(true);
+    try {
+      const data = await exportMyData();
+      exportData.set(JSON.stringify(data, null, 2));
+      exportMessage.set("数据已导出，可复制保存");
+    } catch (error) {
+      exportMessage.set(describeError(error));
+    } finally {
+      exporting.set(false);
+    }
+  };
+
+  const copyExport = async (): Promise<void> => {
+    const data = exportData();
+    if (!data) return;
+    try {
+      const result = await Clipboard.writeText(data);
+      exportMessage.set(result === "failed" ? "复制失败" : "导出数据已复制");
+    } catch (error) {
+      exportMessage.set(describeError(error));
+    }
+  };
+
+  const deleteAccount = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除账号？",
+      description: "账号删除后无法恢复，个人会话、记忆、提示词与通知将被清理。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    deleting.set(true);
+    message.set(null);
+    try {
+      await deleteMyAccount();
+      props.onAccountDeleted?.();
+    } catch (error) {
+      message.set(describeError(error));
+      deleting.set(false);
     }
   };
 
@@ -194,6 +245,65 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           <Text testID="profile-saved" class="text-xs text-primary">
             已保存
           </Text>
+        </If>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">数据控制</Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            testID="profile-export-data"
+            disabled={exporting()}
+            onPress={() => {
+              void exportDataAction();
+            }}
+            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-sm text-foreground">
+              {exporting() ? "导出中…" : "导出我的数据"}
+            </Text>
+          </Button>
+          <If when={Boolean(exportData())}>
+            <Button
+              testID="profile-copy-export"
+              onPress={() => {
+                void copyExport();
+              }}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">复制导出</Text>
+            </Button>
+          </If>
+          <Button
+            testID="profile-delete-account"
+            disabled={deleting()}
+            onPress={() => {
+              void deleteAccount();
+            }}
+            class="rounded-(--radius) border border-destructive/40 px-3 py-1.5 active:bg-destructive/10 disabled:opacity-50"
+          >
+            <Text class="text-sm text-destructive">
+              {deleting() ? "删除中…" : "删除账号"}
+            </Text>
+          </Button>
+        </View>
+        <If when={exportMessage()}>
+          {(text) => (
+            <Text testID="profile-export-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
+        </If>
+        <If when={Boolean(exportData())}>
+          <Scroll
+            class="rounded-(--radius) border border-border bg-muted/30"
+            style={{ maxHeight: 180 }}
+            contentStyle={{ padding: 8 }}
+          >
+            <Text testID="profile-export-preview" class="text-xs text-foreground">
+              {exportData()}
+            </Text>
+          </Scroll>
         </If>
       </View>
     </Scroll>

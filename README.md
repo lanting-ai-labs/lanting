@@ -336,7 +336,8 @@ SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`，输入
 `mode: "study"` 启用苏格拉底式辅导、主动回忆与小测验；“代码”入口以 `mode: "code"`
 启用工作区检查、最小修改、测试与验证提示；“购物”入口以 `mode: "shopping"` 启用
 多来源商品比较、价格/规格/运费/退货与引用提示；个人设置支持全局
-`custom_instructions`，与项目指令一起注入每轮 system prompt；输入框可直接挂载
+`custom_instructions`、账号数据导出（不含密钥/令牌）与二次确认删除账号；
+输入框可直接挂载
 PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；设置页支持创建定时任务，worker 到期
 自动创建 run；助手消息可保存为带版本的持久化画布，客户端可编辑、复制、删除，
 Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后，Agent 可用

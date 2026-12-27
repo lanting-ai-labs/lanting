@@ -73,6 +73,21 @@ pub async fn list_for_session(
     Ok(rows)
 }
 
+/// Lists every artifact of one space for account export.
+pub async fn list_for_space(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<ArtifactRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, ArtifactRow>(
+        "SELECT * FROM artifacts
+          WHERE tenant_id = $1 AND space_id = $2
+          ORDER BY updated_at DESC, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
 /// Loads one artifact in the current tenant.
 pub async fn get(tx: &mut TenantTx<'_>, id: Uuid) -> Result<ArtifactRow> {
     let tenant_id = tx.tenant_id();

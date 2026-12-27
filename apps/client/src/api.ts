@@ -968,6 +968,16 @@ export function updateMe(input: UpdateMeInput, options: ApiOptions = {}): Promis
   return request<Me>("PATCH", "/me", definedFields(input), options);
 }
 
+/** Export the current user's personal data without secrets. */
+export function exportMyData(options: ApiOptions = {}): Promise<Record<string, unknown>> {
+  return request<Record<string, unknown>>("GET", "/me/export", undefined, options);
+}
+
+/** Delete the current user's account. */
+export function deleteMyAccount(options: ApiOptions = {}): Promise<void> {
+  return request<void>("DELETE", "/me", undefined, options);
+}
+
 /** List spaces available to the current user. */
 export function listSpaces(options: ApiOptions = {}): Promise<Membership[]> {
   return request<Membership[]>("GET", "/spaces", undefined, options);

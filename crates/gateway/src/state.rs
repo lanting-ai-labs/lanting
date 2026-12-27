@@ -1908,6 +1908,21 @@ pub trait Backend: Send + Sync {
         preferences: Option<serde_json::Value>,
     ) -> Result<MeView, StoreError>;
 
+    /// Exports the caller's personal data in one space without secrets.
+    async fn export_my_data(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<serde_json::Value, StoreError>;
+
+    /// Deletes the caller's account unless they are the last owner of a space.
+    async fn delete_my_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), StoreError>;
+
     /// Lists the caller's spaces.
     async fn list_spaces(
         &self,
@@ -4977,6 +4992,98 @@ impl Backend for PgBackend {
             memberships: memberships.into_iter().map(membership_view).collect(),
             preferences: updated.preferences,
         })
+    }
+
+    async fn export_my_data(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<serde_json::Value, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let user = users::get(&mut tx, user_id).await?;
+        let memberships = memberships::list_for_user(&mut tx, user_id).await?;
+        let session_rows = sessions::list_for_export(&mut tx, space_id).await?;
+        let mut exported_sessions = Vec::with_capacity(session_rows.len());
+        for session in &session_rows {
+            let rows = messages::list_all_by_session(&mut tx, session.id).await?;
+            exported_sessions.push(serde_json::json!({
+                "session": session_view(session.clone()),
+                "messages": rows.into_iter().map(message_view).collect::<Vec<_>>(),
+            }));
+        }
+        let memories = memories::list(&mut tx, space_id)
+            .await?
+            .into_iter()
+            .map(memory_view)
+            .collect::<Vec<_>>();
+        let prompts = prompts::list(&mut tx, space_id, user_id)
+            .await?
+            .into_iter()
+            .map(prompt_view)
+            .collect::<Vec<_>>();
+        let tasks = tasks::list(&mut tx, space_id)
+            .await?
+            .into_iter()
+            .filter(|task| task.user_id == Some(user_id))
+            .map(task_view)
+            .collect::<Vec<_>>();
+        let artifacts = artifacts::list_for_space(&mut tx, space_id)
+            .await?
+            .into_iter()
+            .map(artifact_view)
+            .collect::<Vec<_>>();
+        let pulse_digests = pulse::list_for_user(&mut tx, space_id, user_id, 100)
+            .await?
+            .into_iter()
+            .map(pulse_view)
+            .collect::<Vec<_>>();
+        let notifications = notifications::list_for_user(&mut tx, space_id, user_id, 200)
+            .await?
+            .into_iter()
+            .map(notification_view)
+            .collect::<Vec<_>>();
+        tx.commit().await?;
+        Ok(serde_json::json!({
+            "exported_at": Utc::now(),
+            "user": {
+                "user_id": user.id,
+                "email": user.email,
+                "display_name": user.display_name,
+                "preferences": user.preferences,
+            },
+            "tenant_id": tenant_id,
+            "space_id": space_id,
+            "memberships": memberships.into_iter().map(membership_view).collect::<Vec<_>>(),
+            "sessions": exported_sessions,
+            "memories": memories,
+            "prompts": prompts,
+            "tasks": tasks,
+            "artifacts": artifacts,
+            "pulse": pulse_digests,
+            "notifications": notifications,
+        }))
+    }
+
+    async fn delete_my_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let memberships = memberships::list_for_user(&mut tx, user_id).await?;
+        for membership in &memberships {
+            if membership.role == lanting_authz::Role::Owner
+                && memberships::owner_count(&mut tx, membership.space_id).await? <= 1
+            {
+                return Err(StoreError::Conflict(
+                    "transfer ownership of your spaces before deleting the account".to_owned(),
+                ));
+            }
+        }
+        users::delete(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn list_spaces(

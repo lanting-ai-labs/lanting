@@ -327,7 +327,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </View>
 
       <If when={tab() === "profile"}>
-        <ProfilePanel onUpdated={props.onProfileUpdated} />
+        <ProfilePanel
+          onUpdated={props.onProfileUpdated}
+          onAccountDeleted={props.onLogout}
+        />
       </If>
       <If when={tab() === "knowledge"}>
         <KnowledgePanel activeProjectId={props.activeProjectId} />

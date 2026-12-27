@@ -218,6 +218,21 @@ pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<Se
     Ok(rows)
 }
 
+/// Lists every non-temporary session of one space for account export.
+pub async fn list_for_export(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<SessionRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, SessionRow>(
+        "SELECT * FROM sessions
+          WHERE tenant_id = $1 AND space_id = $2 AND NOT temporary
+          ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
 /// The statement behind [`search`].
 ///
 /// The `project_id` and `archived` predicates mirror [`list`], so a search can

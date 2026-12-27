@@ -142,7 +142,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(routes::healthz))
         .route("/readyz", get(routes::readyz))
         .route("/auth/config", get(routes::auth_config))
-        .route("/me", get(routes::me).patch(routes::update_me))
+        .route(
+            "/me",
+            get(routes::me)
+                .patch(routes::update_me)
+                .delete(routes::delete_me),
+        )
+        .route("/me/export", get(routes::export_me))
         .route(
             "/spaces",
             get(routes::list_spaces).post(routes::create_space),

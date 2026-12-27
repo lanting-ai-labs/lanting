@@ -115,3 +115,33 @@ test("偏好 show_archived 会在启动时加载归档会话", async () => {
       .some((request) => request.url === `${BASE}/sessions?archived=true`),
   );
 });
+
+test("可以导出个人数据并二次确认删除账号", async () => {
+  const current = { value: baseMe() };
+  const app = await openProfile(current, {
+    [`GET ${BASE}/me/export`]: {
+      body: {
+        user: { email: "member@example.invalid" },
+        sessions: [],
+      },
+    },
+    [`DELETE ${BASE}/me`]: { status: 204 },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:profile-export-data");
+  await app.press("id:profile-export-data");
+  await app.waitFor("id:profile-export-preview");
+  expect(app.texts()).toContain("数据已导出，可复制保存");
+  await app.press("id:profile-copy-export");
+
+  app.onDialog(() => "删除");
+  await app.press("id:profile-delete-account");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.method === "DELETE" && request.url === `${BASE}/me`),
+  );
+});
