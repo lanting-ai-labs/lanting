@@ -382,6 +382,8 @@ export interface CreateRunOptions extends ApiOptions {
   agentId?: string | null;
   /** How much reasoning effort a reasoning model should spend. */
   reasoningEffort?: ReasoningEffort | null;
+  /** `search` forces the web-search + citation system prompt. */
+  mode?: "chat" | "search" | null;
 }
 
 export type RunAttachment =
@@ -1311,6 +1313,7 @@ export function createRun(
     attachments: options.attachments?.length ? options.attachments : undefined,
     agent_id: options.agentId ?? undefined,
     reasoning_effort: options.reasoningEffort ?? undefined,
+    mode: options.mode ?? undefined,
   });
   return request<Run>(
     "POST",
@@ -1334,6 +1337,7 @@ export function createBranch(
     attachments: options.attachments?.length ? options.attachments : undefined,
     agent_id: options.agentId ?? undefined,
     reasoning_effort: options.reasoningEffort ?? undefined,
+    mode: options.mode ?? undefined,
   });
   return request<SessionBranch>(
     "POST",

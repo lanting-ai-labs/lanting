@@ -6018,6 +6018,7 @@ async fn prompt_library_crud_roundtrip() {
     assert_eq!(body_json(empty).await.as_array().unwrap().len(), 0);
 
     let invalid = app
+        .clone()
         .oneshot(request(
             "POST",
             "/prompts",
@@ -6443,6 +6444,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
                 "input": {"type": "text", "text": "hello"},
                 "agent_id": agent_id,
                 "reasoning_effort": "high",
+                "mode": "search",
             })),
         ))
         .await
@@ -6450,9 +6452,13 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(created.status(), StatusCode::CREATED);
     let options = backend.last_run_options.lock().unwrap().clone().unwrap();
     assert_eq!(options.agent_id, Some(AgentId::new(agent_id)));
-    assert_eq!(options.budget, Some(json!({"reasoning_effort": "high"})));
+    assert_eq!(
+        options.budget,
+        Some(json!({"reasoning_effort": "high", "mode": "search"}))
+    );
 
     let invalid = app
+        .clone()
         .oneshot(request(
             "POST",
             &format!("/sessions/{}/runs", session_id()),
@@ -6468,6 +6474,24 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(
         body_json(invalid).await["code"],
         json!("invalid_reasoning_effort")
+    );
+
+    let invalid_mode = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "mode": "shopping",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_mode.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_mode).await["code"],
+        json!("invalid_run_mode")
     );
 }
 

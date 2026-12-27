@@ -1040,6 +1040,12 @@ fn build_system_prompt(
             run.custom_instructions.trim()
         ));
     }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("search") {
+        sections.push(
+            "Search mode: use the web_search tool before answering, follow up with web_fetch on the most relevant URLs, synthesize multiple results, and cite sources inline as [n] matching the returned result order. If web_search is unavailable or the results are insufficient, say so explicitly instead of inventing facts."
+                .to_owned(),
+        );
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -2481,6 +2487,29 @@ mod tests {
                 .as_deref()
                 .is_some_and(|system| system.contains("Always answer in bullet points"))
         );
+    }
+
+    #[tokio::test]
+    async fn search_mode_requires_web_search_and_citations() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "latest Rust release")
+            .with_budget(json!({"mode": "search"}));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Search mode"));
+        assert!(system.contains("web_search"));
+        assert!(system.contains("cite sources inline as [n]"));
     }
 
     #[tokio::test]

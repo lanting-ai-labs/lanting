@@ -1019,7 +1019,7 @@ export function App() {
   };
 
   const send = async (
-    mode: "chat" | "image" | "video" | "edit" = "chat",
+    mode: "chat" | "image" | "video" | "edit" | "search" = "chat",
   ): Promise<void> => {
     const text = draft().trim();
     const attachments = pendingAttachments();
@@ -1070,6 +1070,7 @@ export function App() {
         attachments: attachments.map(toRunAttachment),
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
+        mode: mode === "search" ? "search" : undefined,
       });
       if (generation !== sendGeneration || !running()) {
         cancelRun(run.id).catch((error) =>
@@ -2446,6 +2447,9 @@ export function App() {
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
                 void send("chat");
+              }}
+              onSendSearch={() => {
+                void send("search");
               }}
               onSendImage={() => {
                 void send("image");

@@ -153,6 +153,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
+- 输入框“搜索”按钮以 `mode: "search"` 创建 run，保留原始问题并让 Agent 先调用 `web_search`、必要时 `web_fetch`，再综合多个来源以 `[n]` 引用；来源以可点击卡片展示。
 - 输入框“改图”按钮要求模型调用 `edit_image` 编辑会话中的最新图片；设置 → 媒体库通过 `GET /media` 列出当前空间生成的图片/视频/音频，支持预览、播放、打开与复制链接。
 - 设置 → 知识库顶部“项目范围”选择器可按项目过滤集合/文档并在该项目下新建集合；对话页知识库检索自动带上当前项目的 `project_id`。
 - 编辑/重新生成后进入同一会话的隐藏分支；消息区上方显示 `分支 i/N` 切换器（`branch-prev` / `branch-next`），侧栏只显示根会话，`GET /sessions/{id}/family` 提供分支列表。

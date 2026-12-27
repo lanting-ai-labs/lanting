@@ -2066,6 +2066,9 @@ pub struct CreateRunRequest {
     /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional run mode (`chat` or `search`).
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Request body of `POST /sessions/{id}/branches`.
@@ -2088,6 +2091,9 @@ pub struct CreateBranchRequest {
     /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional run mode (`chat` or `search`).
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -2404,7 +2410,7 @@ pub async fn create_run(
 
     enforce_quota(&state, principal).await?;
 
-    let budget = parse_reasoning_budget(body.reasoning_effort.as_deref())?;
+    let budget = parse_run_budget(body.reasoning_effort.as_deref(), body.mode.as_deref())?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
         .backend
@@ -2440,7 +2446,7 @@ pub async fn create_branch(
     }
     let parts = build_run_parts(&state, principal, &body.input.text, body.attachments).await?;
     enforce_quota(&state, principal).await?;
-    let budget = parse_reasoning_budget(body.reasoning_effort.as_deref())?;
+    let budget = parse_run_budget(body.reasoning_effort.as_deref(), body.mode.as_deref())?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let branch = state
         .backend
@@ -2460,19 +2466,39 @@ pub async fn create_branch(
     Ok((StatusCode::CREATED, Json(branch)))
 }
 
-fn parse_reasoning_budget(raw: Option<&str>) -> Result<Option<serde_json::Value>, ApiError> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let effort = lanting_provider::ReasoningEffort::parse(raw).ok_or_else(|| {
-        ApiError::bad_request(
-            "invalid_reasoning_effort",
-            "reasoning_effort must be one of minimal, low, medium, high",
-        )
-    })?;
-    Ok(Some(serde_json::json!({
-        "reasoning_effort": effort.as_str(),
-    })))
+fn parse_run_budget(
+    reasoning_effort: Option<&str>,
+    mode: Option<&str>,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    let mut budget = serde_json::Map::new();
+    if let Some(raw) = reasoning_effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let effort = lanting_provider::ReasoningEffort::parse(raw).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_reasoning_effort",
+                "reasoning_effort must be one of minimal, low, medium, high",
+            )
+        })?;
+        budget.insert(
+            "reasoning_effort".to_owned(),
+            serde_json::json!(effort.as_str()),
+        );
+    }
+    if let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) {
+        let mode = raw.to_ascii_lowercase();
+        if !matches!(mode.as_str(), "chat" | "search") {
+            return Err(ApiError::bad_request(
+                "invalid_run_mode",
+                "mode must be chat or search",
+            ));
+        }
+        if mode == "search" {
+            budget.insert("mode".to_owned(), serde_json::json!("search"));
+        }
+    }
+    Ok((!budget.is_empty()).then_some(serde_json::Value::Object(budget)))
 }
 
 async fn resolve_run_model(
