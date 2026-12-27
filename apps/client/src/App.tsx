@@ -138,6 +138,14 @@ function toRunAttachment(attachment: ChatAttachment): RunAttachment {
       data_base64: attachment.dataBase64 ?? "",
     };
   }
+  if (attachment.type === "audio") {
+    return {
+      type: "audio",
+      name: attachment.name,
+      mime: attachment.mime,
+      data_base64: attachment.dataBase64 ?? "",
+    };
+  }
   return {
     type: "text",
     name: attachment.name,
@@ -179,6 +187,30 @@ function documentMime(mime: string, name: string): string {
       return "text/html";
     default:
       return normalized || "text/plain";
+  }
+}
+
+function audioMime(mime: string, name: string): string {
+  const normalized = mime.toLowerCase();
+  if (normalized.startsWith("audio/")) return normalized;
+  const extension = name.toLowerCase().split(".").pop() ?? "";
+  switch (extension) {
+    case "mp3":
+      return "audio/mpeg";
+    case "wav":
+      return "audio/wav";
+    case "m4a":
+      return "audio/mp4";
+    case "ogg":
+      return "audio/ogg";
+    case "webm":
+      return "audio/webm";
+    case "flac":
+      return "audio/flac";
+    case "aac":
+      return "audio/aac";
+    default:
+      return normalized || "audio/mpeg";
   }
 }
 
@@ -951,6 +983,39 @@ export function App() {
           name: item.file.name || "图片",
           mime,
           url: await fileToDataUrl(item.file, mime),
+        });
+      }
+      pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const pickAudio = async (): Promise<void> => {
+    errorText.set(null);
+    try {
+      const picked = await Picker.pickFiles({
+        multiple: true,
+        limit: 4,
+        maxSize: 25 * 1024 * 1024,
+        filters: [
+          {
+            name: "Audio",
+            extensions: ["mp3", "wav", "m4a", "ogg", "webm", "flac", "aac"],
+          },
+        ],
+      });
+      const additions: ChatAttachment[] = [];
+      for (const item of picked) {
+        if (!item.file || item.status === "tooLarge") {
+          errorText.set(`音频 ${item.name} 超过 25 MB，未添加`);
+          continue;
+        }
+        additions.push({
+          type: "audio",
+          name: item.name,
+          mime: audioMime(item.type || "", item.name),
+          dataBase64: await fileToBase64(item.file),
         });
       }
       pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
@@ -2099,6 +2164,9 @@ export function App() {
               }}
               onPickImages={() => {
                 void pickImages();
+              }}
+              onPickAudio={() => {
+                void pickAudio();
               }}
               onRemoveAttachment={removePendingAttachment}
               onCopyMessage={(message) => {

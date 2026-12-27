@@ -1,4 +1,4 @@
-import { Image, List, platform, Scroll, signal, Text, Video, View } from "nsh";
+import { Image, List, openUrl, platform, Scroll, signal, Text, Video, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
@@ -11,7 +11,7 @@ import type {
   SearchHit,
 } from "../api";
 import { describeError, formatScore, truncateText } from "../format";
-import type { ChatAttachment, ChatMessage } from "../format";
+import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
 
 export interface ChatPanelProps {
   title: Accessor<string | null>;
@@ -35,6 +35,7 @@ export interface ChatPanelProps {
   onOpenCanvas?: () => void;
   onPickFiles: () => void;
   onPickImages: () => void;
+  onPickAudio?: () => void;
   onRemoveAttachment: (index: number) => void;
   onCopyMessage?: (message: ChatMessage) => void;
   onEditMessage?: (message: ChatMessage) => void;
@@ -287,7 +288,9 @@ export function ChatPanel(props: ChatPanelProps) {
                       ? "图片"
                       : attachment().type === "document"
                         ? "PDF / Office"
-                        : "文本文件"}
+                        : attachment().type === "audio"
+                          ? "音频"
+                          : "文本文件"}
                   </Text>
                 </View>
                 <Button
@@ -318,6 +321,15 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           <Text class="text-xs text-foreground">图片</Text>
         </Button>
+        <If when={Boolean(props.onPickAudio)}>
+          <Button
+            testID="attach-audio"
+            onPress={() => props.onPickAudio?.()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">音频</Text>
+          </Button>
+        </If>
         <If when={Boolean(props.onSendImage)}>
           <Button
             testID="generate-image"
@@ -571,7 +583,12 @@ function MessageRow(props: {
         </View>
       }
     >
-      <ToolRow message={props.message} onToggle={props.onToggleTool} />
+      <If
+        when={(props.message().sources?.length ?? 0) > 0}
+        else={<ToolRow message={props.message} onToggle={props.onToggleTool} />}
+      >
+        <SourcesRow message={props.message} />
+      </If>
     </If>
   );
 }
@@ -668,6 +685,43 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
           <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
         </View>
       </If>
+    </View>
+  );
+}
+
+function SourcesRow(props: { message: () => ChatMessage }) {
+  const sources = (): ChatSource[] => props.message().sources ?? [];
+  return (
+    <View
+      testID={`sources-${props.message().id}`}
+      class="rounded-(--radius) border border-border bg-muted/30 p-2"
+    >
+      <Text class="mb-1 text-xs font-medium text-foreground">
+        来源（{sources().length}）
+      </Text>
+      <View class="gap-1">
+        <Each of={sources()} key={(source, index) => `${source.url}-${index}`}>
+          {(source, index) => (
+            <Button
+              testID={`source-link-${props.message().id}-${index()}`}
+              onPress={() => {
+                void openUrl(source().url).catch(() => {});
+              }}
+              class="rounded-(--radius) px-1.5 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-primary" style={{ numberOfLines: 1 }}>
+                [{source().id ?? index() + 1}] {source().title}
+              </Text>
+              <Text
+                class="text-[11px] text-muted-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                {source().snippet || source().url}
+              </Text>
+            </Button>
+          )}
+        </Each>
+      </View>
     </View>
   );
 }

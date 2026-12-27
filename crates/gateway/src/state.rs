@@ -24,6 +24,7 @@ use lanting_computer::{
 use lanting_knowledge::S3Store;
 use lanting_provider::{
     EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
+    TranscriptionRequest as ProviderTranscriptionRequest,
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
@@ -45,7 +46,9 @@ use uuid::Uuid;
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::rate_limit::RateLimiter;
-use crate::speech::{SpeechClip, SpeechError, SpeechInput};
+use crate::speech::{
+    AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
+};
 use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
 
 /// The model runs are created against when the caller does not choose one.
@@ -1171,6 +1174,14 @@ pub trait Backend: Send + Sync {
         session_id: Option<SessionId>,
         input: SpeechInput,
     ) -> Result<SpeechClip, SpeechError>;
+
+    /// Transcribes uploaded audio into text.
+    async fn transcribe_audio(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: AudioTranscriptionInput,
+    ) -> Result<String, SpeechError>;
 
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
@@ -2993,6 +3004,29 @@ impl Backend for PgBackend {
             model: input.model,
             voice: input.voice,
         })
+    }
+
+    async fn transcribe_audio(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: AudioTranscriptionInput,
+    ) -> Result<String, SpeechError> {
+        let api_key = self.speech_api_key(tenant_id, space_id).await?;
+        let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
+        let provider = OpenAiProvider::new(api_key, base_url);
+        provider
+            .transcribe_audio(ProviderTranscriptionRequest {
+                model: DEFAULT_TRANSCRIPTION_MODEL.to_owned(),
+                filename: input.filename,
+                mime: input.mime,
+                bytes: input.bytes,
+            })
+            .await
+            .map_err(|err| SpeechError::Provider(err.to_string()))
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {

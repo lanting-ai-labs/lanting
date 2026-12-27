@@ -405,7 +405,7 @@ sequenceDiagram
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/messages` | `?limit=` | 最近消息 `Message[]`（按时间正序） | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
-| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}`；attachments 支持 `text` / `image` / `document` / `audio` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?}` | `{session, run}`（201） | `CreateRun` |
 | `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |
 | `PUT` | `/messages/{id}/feedback` | `{rating:"up"\|"down"\|null, reason?}` | feedback / null | `WriteSession` |

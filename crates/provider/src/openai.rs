@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -30,7 +31,7 @@ use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
     ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, GeneratedVideo,
     ImageRequest, ImageResponse, ModelCapabilities, ModelProvider, ProviderError, SpeechRequest,
-    SpeechResponse, StreamEvent, ToolSpec, VideoRequest, VideoResponse,
+    SpeechResponse, StreamEvent, ToolSpec, TranscriptionRequest, VideoRequest, VideoResponse,
 };
 
 /// Largest generated video accepted from an upstream provider (25 MiB).
@@ -38,6 +39,11 @@ pub const MAX_VIDEO_BYTES: usize = 25 * 1024 * 1024;
 
 /// Largest synthesized speech clip accepted from an upstream provider (10 MiB).
 pub const MAX_SPEECH_BYTES: usize = 10 * 1024 * 1024;
+
+/// Largest audio upload accepted for transcription (25 MiB).
+pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+
+static AUDIO_BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 /// Delay between `/videos/{id}` status polls.
 const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -650,6 +656,40 @@ pub fn build_speech_body(req: &SpeechRequest) -> Value {
     })
 }
 
+/// Builds a multipart `/audio/transcriptions` request body.
+pub fn build_transcription_body(boundary: &str, req: &TranscriptionRequest) -> Vec<u8> {
+    let filename = req.filename.replace(['"', '\r', '\n'], "_");
+    let mime = req.mime.replace(['\r', '\n'], "");
+    let mut body = Vec::with_capacity(req.bytes.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+            req.model
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&req.bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Decodes an `/audio/transcriptions` response into its transcript.
+pub fn parse_transcription_response(body: &str) -> Result<String, ProviderError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ProviderError::Decode(format!("invalid transcription response: {err}")))?;
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ProviderError::Decode("transcription response has no `text`".to_owned()))
+}
+
 /// Decodes a `/embeddings` response body into one vector per input, ordered by
 /// the upstream `index` field.
 pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -974,6 +1014,55 @@ impl ModelProvider for OpenAiProvider {
             bytes: bytes.to_vec(),
             mime: speech_mime(&req.format).to_owned(),
         })
+    }
+
+    async fn transcribe_audio(&self, req: TranscriptionRequest) -> Result<String, ProviderError> {
+        if req.bytes.is_empty() {
+            return Err(ProviderError::Unsupported("audio file is empty".to_owned()));
+        }
+        if req.bytes.len() > MAX_AUDIO_BYTES {
+            return Err(ProviderError::Decode(format!(
+                "audio file exceeds the {MAX_AUDIO_BYTES} byte limit"
+            )));
+        }
+        let mut boundary = format!(
+            "----lanting-audio-{}-{}",
+            std::process::id(),
+            AUDIO_BOUNDARY.fetch_add(1, Ordering::Relaxed)
+        );
+        while req
+            .bytes
+            .windows(boundary.len())
+            .any(|window| window == boundary.as_bytes())
+        {
+            boundary.push('x');
+        }
+        let body = build_transcription_body(&boundary, &req);
+        let response = self
+            .client
+            .post(self.endpoint("audio/transcriptions"))
+            .bearer_auth(&self.api_key)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        parse_transcription_response(&text)
     }
 }
 
@@ -1547,5 +1636,31 @@ mod tests {
                 .get("reasoning_effort")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn transcription_multipart_and_response_are_encoded() {
+        let req = TranscriptionRequest {
+            model: "gpt-4o-mini-transcribe".to_owned(),
+            filename: "note \"one\".mp3".to_owned(),
+            mime: "audio/mpeg".to_owned(),
+            bytes: vec![1, 2, 3, 4],
+        };
+        let body = build_transcription_body("BOUNDARY", &req);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"));
+        assert!(text.contains("filename=\"note _one_.mp3\""));
+        assert!(text.contains("Content-Type: audio/mpeg"));
+        assert!(body.windows(4).any(|window| window == [1, 2, 3, 4]));
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+
+        assert_eq!(
+            parse_transcription_response(r#"{"text":"hello world"}"#).unwrap(),
+            "hello world"
+        );
+        assert!(matches!(
+            parse_transcription_response(r#"{"error":"bad"}"#),
+            Err(ProviderError::Decode(_))
+        ));
     }
 }

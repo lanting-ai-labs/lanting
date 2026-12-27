@@ -27,7 +27,7 @@ pub use computer_ops::{
 };
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
-pub use speech::{SpeechClip, SpeechError, SpeechInput};
+pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
     ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,

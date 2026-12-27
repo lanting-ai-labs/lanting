@@ -1,7 +1,7 @@
 import { expect, test } from "nsh/test";
 
 import type { Message } from "./api";
-import { storedMessagesToChat } from "./messages";
+import { extractSources, storedMessagesToChat } from "./messages";
 
 test("持久化消息按 parts 还原为聊天气泡与工具卡片", () => {
   const messages: Message[] = [
@@ -82,4 +82,64 @@ test("assistant 视频 part 解析为可播放的媒体地址", () => {
   expect(video?.attachments?.[0].type).toBe("video");
   expect(video?.attachments?.[0].mime).toBe("video/mp4");
   expect(video?.attachments?.[0].url).toContain("/media/abc123");
+});
+
+test("web_search 与 deep_research 工具结果提取来源并生成来源行", () => {
+  const web = extractSources(
+    "web_search",
+    JSON.stringify([
+      { title: "Rust", url: "https://www.rust-lang.org", snippet: "systems language" },
+    ]),
+  );
+  expect(web[0].title).toBe("Rust");
+  expect(web[0].url).toBe("https://www.rust-lang.org");
+
+  const deep = extractSources(
+    "deep_research",
+    JSON.stringify({
+      sources: [
+        {
+          id: 1,
+          title: "Async guide",
+          url: "https://example.invalid/async",
+          excerpt: "evidence",
+          fetched: true,
+        },
+      ],
+    }),
+  );
+  expect(deep[0].id).toBe(1);
+  expect(deep[0].snippet).toBe("evidence");
+  expect(deep[0].fetched).toBe(true);
+  expect(extractSources("web_search", "not json")).toEqual([]);
+  expect(extractSources("other", "[]")).toEqual([]);
+
+  const rows = storedMessagesToChat([
+    {
+      id: "m-search",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool_call",
+          id: "call-search",
+          name: "deep_research",
+          args: { query: "rust async" },
+        },
+        {
+          type: "tool_result",
+          id: "call-search",
+          content: JSON.stringify({
+            sources: [
+              { id: 1, title: "Async guide", url: "https://example.invalid/async" },
+            ],
+          }),
+          is_error: false,
+        },
+      ],
+    },
+  ]);
+  const sourceRow = rows.find((row) => (row.sources?.length ?? 0) > 0);
+  expect(sourceRow?.title).toContain("deep_research");
+  expect(sourceRow?.sources?.[0].title).toBe("Async guide");
 });

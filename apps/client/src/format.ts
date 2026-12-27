@@ -1,6 +1,6 @@
 /** A message row in the chat transcript. */
 export interface ChatAttachment {
-  type: "text" | "image" | "document" | "video";
+  type: "text" | "image" | "document" | "video" | "audio";
   name: string;
   mime: string;
   text?: string;
@@ -16,9 +16,20 @@ export interface ChatMessage {
   messageId?: string;
   runId?: string | null;
   attachments?: ChatAttachment[];
+  /** Web sources extracted from `web_search` / `deep_research` tool results. */
+  sources?: ChatSource[];
   title?: string;
   detail?: string;
   collapsed?: boolean;
+}
+
+/** One web source cited by a search or deep-research tool result. */
+export interface ChatSource {
+  id?: number;
+  title: string;
+  url: string;
+  snippet?: string;
+  fetched?: boolean;
 }
 
 /** Turn any thrown value into the message the error bar shows. */

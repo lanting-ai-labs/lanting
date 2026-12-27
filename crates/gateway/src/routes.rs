@@ -88,7 +88,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::speech::{SpeechClip, normalize_speech_input};
+use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactVersionView,
@@ -1856,6 +1856,12 @@ pub enum RunAttachmentInput {
         mime: String,
         data_base64: String,
     },
+    /// A base64 encoded audio file transcribed before the run.
+    Audio {
+        name: String,
+        mime: String,
+        data_base64: String,
+    },
 }
 
 /// Request body of `POST /sessions/{id}/runs`.
@@ -1904,8 +1910,11 @@ const MAX_TEXT_ATTACHMENT_CHARS: usize = 200_000;
 const MAX_TEXT_ATTACHMENTS_TOTAL_CHARS: usize = 500_000;
 const MAX_DATA_IMAGE_URL_CHARS: usize = 4_000_000;
 const MAX_DOCUMENT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AUDIO_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 async fn build_run_parts(
+    state: &AppState,
+    principal: Principal,
     text: &str,
     attachments: Vec<RunAttachmentInput>,
 ) -> Result<Vec<Part>, ApiError> {
@@ -2043,6 +2052,73 @@ async fn build_run_parts(
                     text,
                 });
             }
+            RunAttachmentInput::Audio {
+                name,
+                mime,
+                data_base64,
+            } => {
+                let name = name.trim();
+                let mime = mime.trim().to_ascii_lowercase();
+                if name.is_empty() || name.chars().count() > 200 {
+                    return Err(ApiError::bad_request(
+                        "invalid_attachment_name",
+                        "audio name must be 1..=200 characters",
+                    ));
+                }
+                if !is_audio_mime(&mime) {
+                    return Err(ApiError::bad_request(
+                        "unsupported_attachment_type",
+                        format!("unsupported audio attachment MIME type {mime:?}"),
+                    ));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64.trim())
+                    .map_err(|err| {
+                        ApiError::bad_request(
+                            "invalid_attachment_data",
+                            format!("audio is not valid base64: {err}"),
+                        )
+                    })?;
+                if bytes.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "empty_attachment",
+                        "audio attachment is empty",
+                    ));
+                }
+                if bytes.len() > MAX_AUDIO_ATTACHMENT_BYTES {
+                    return Err(ApiError::bad_request(
+                        "attachment_too_large",
+                        format!("audio attachment exceeds {MAX_AUDIO_ATTACHMENT_BYTES} bytes"),
+                    ));
+                }
+                let transcript = state
+                    .backend
+                    .transcribe_audio(
+                        principal.tenant_id,
+                        principal.space_id,
+                        AudioTranscriptionInput {
+                            filename: name.to_owned(),
+                            mime: mime.clone(),
+                            bytes,
+                        },
+                    )
+                    .await?;
+                let text = bounded_attachment_text(transcript);
+                total_text += text.chars().count();
+                if total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+                    return Err(ApiError::bad_request(
+                        "attachments_too_large",
+                        format!(
+                            "combined attachment text exceeds {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+                        ),
+                    ));
+                }
+                parts.push(Part::Attachment {
+                    name: name.to_owned(),
+                    mime,
+                    text,
+                });
+            }
         }
     }
     if parts.is_empty() {
@@ -2072,6 +2148,23 @@ fn is_extractable_document_mime(mime: &str) -> bool {
             | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             | "text/html"
+    )
+}
+
+fn is_audio_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "audio/mpeg"
+            | "audio/mp3"
+            | "audio/wav"
+            | "audio/x-wav"
+            | "audio/mp4"
+            | "audio/m4a"
+            | "audio/x-m4a"
+            | "audio/ogg"
+            | "audio/webm"
+            | "audio/flac"
+            | "audio/aac"
     )
 }
 
@@ -2122,7 +2215,7 @@ pub async fn create_run(
             format!("unsupported input type {:?}", body.input.kind),
         ));
     }
-    let parts = build_run_parts(&body.input.text, body.attachments).await?;
+    let parts = build_run_parts(&state, principal, &body.input.text, body.attachments).await?;
 
     enforce_quota(&state, principal).await?;
 
@@ -2160,7 +2253,7 @@ pub async fn create_branch(
             format!("unsupported input type {:?}", body.input.kind),
         ));
     }
-    let parts = build_run_parts(&body.input.text, body.attachments).await?;
+    let parts = build_run_parts(&state, principal, &body.input.text, body.attachments).await?;
     enforce_quota(&state, principal).await?;
     let budget = parse_reasoning_budget(body.reasoning_effort.as_deref())?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
@@ -4637,11 +4730,31 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+    use lanting_types::UserId;
+
+    fn test_state_and_principal() -> (AppState, Principal) {
+        let state = AppState::new(
+            std::sync::Arc::new(crate::tests::MockBackend::default()),
+            crate::tests::auth_state(Role::Owner),
+            None,
+            std::sync::Arc::new(lanting_agent::CancelRegistry::memory()),
+        );
+        let principal = Principal {
+            tenant_id: lanting_types::TenantId::new(Uuid::from_u128(0x0a)),
+            space_id: SpaceId::new(Uuid::from_u128(0x0b)),
+            user_id: UserId::new(Uuid::from_u128(0x0e)),
+            role: Role::Owner,
+        };
+        (state, principal)
+    }
 
     #[tokio::test]
     async fn document_attachments_are_extracted_into_model_context() {
+        let (state, principal) = test_state_and_principal();
         let data = base64::engine::general_purpose::STANDARD.encode("<h1>Hello PDF</h1>");
         let parts = build_run_parts(
+            &state,
+            principal,
             "summarize",
             vec![RunAttachmentInput::Document {
                 name: "report.html".to_owned(),
@@ -4660,7 +4773,10 @@ mod attachment_tests {
 
     #[tokio::test]
     async fn invalid_document_base64_is_rejected() {
+        let (state, principal) = test_state_and_principal();
         let error = build_run_parts(
+            &state,
+            principal,
             "summarize",
             vec![RunAttachmentInput::Document {
                 name: "report.pdf".to_owned(),
@@ -4671,5 +4787,48 @@ mod attachment_tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "invalid_attachment_data");
+    }
+
+    #[tokio::test]
+    async fn audio_attachments_are_transcribed_into_model_context() {
+        let (state, principal) = test_state_and_principal();
+        let data = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4]);
+        let parts = build_run_parts(
+            &state,
+            principal,
+            "summarize this voice note",
+            vec![RunAttachmentInput::Audio {
+                name: "note.mp3".to_owned(),
+                mime: "audio/mpeg".to_owned(),
+                data_base64: data,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &parts[1],
+            Part::Attachment { name, mime, text }
+                if name == "note.mp3"
+                    && mime == "audio/mpeg"
+                    && text == "transcript of note.mp3"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_audio_mime_is_rejected() {
+        let (state, principal) = test_state_and_principal();
+        let error = build_run_parts(
+            &state,
+            principal,
+            "listen",
+            vec![RunAttachmentInput::Audio {
+                name: "note.bin".to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                data_base64: "AQID".to_owned(),
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "unsupported_attachment_type");
     }
 }

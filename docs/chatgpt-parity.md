@@ -16,7 +16,8 @@
 | 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
 | 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
 | PDF/Office 附件 | 原生解析 | 输入框直接选择 PDF/DOCX/PPTX/XLSX（≤8 MB），服务端用 `lanting-knowledge::extract_text` 同步提取并作为附件上下文；知识库仍提供持久化索引与引用 | 本轮补齐 |
-| Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符 | 本轮补齐 |
+| Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符；`web_search`/`deep_research` 工具结果解析为可点击来源卡片（标题 + 摘要，点击用系统浏览器打开） | 本轮补齐 |
+| 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 长期记忆 | 自动记忆与可见管理 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶 | 已有 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
@@ -41,15 +42,13 @@
 
 以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
 
-1. 音频附件上传与转写：客户端选择音频文件，网关调用 OpenAI `/audio/transcriptions` 转为 `Part::Attachment`。
-2. 图片编辑与变体：`edit_image` 工具调用 `/images/edits`，支持提示词改图与可选遮罩。
-3. 媒体库：集中列出生成的图片/视频/音频并提供预览、下载与复用（`generated_media` 需支持多令牌或确定性访问）。
-4. 会话内分支切换：编辑/重新生成在同一会话内以 `1/2` 分支切换，而不是 fork 新会话。
-5. 项目级文件与知识库：`collections`/`documents` 绑定 `project_id`，项目内检索默认限定该项目。
-6. 引用来源 UI：`web_search` 与 `deep_research` 结果渲染来源卡片，并在正文中高亮 `[id]` 引用。
-7. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
-8. 视频 remix / extend 与故事板编辑。
-9. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关、提示词库等外围能力。
+1. 图片编辑与变体：`edit_image` 工具调用 `/images/edits`，支持提示词改图与可选遮罩。
+2. 媒体库：集中列出生成的图片/视频/音频并提供预览、下载与复用（`generated_media` 需支持多令牌或确定性访问）。
+3. 会话内分支切换：编辑/重新生成在同一会话内以 `1/2` 分支切换，而不是 fork 新会话。
+4. 项目级文件与知识库：`collections`/`documents` 绑定 `project_id`，项目内检索默认限定该项目。
+5. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
+6. 视频 remix / extend 与故事板编辑。
+7. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关、提示词库等外围能力。
 
 ## 本轮新增接口
 
@@ -84,7 +83,7 @@
 - `LANTING_SEARXNG_URL`：启用 `web_search` 的 SearXNG 实例地址。
 - `LANTING_WEB_FETCH_HOSTS`：逗号分隔的 `web_fetch` 主机白名单，支持子域。
 - 配置 SearXNG 后同时注册 `deep_research`；抓取页面沿用 `LANTING_WEB_FETCH_HOSTS` 白名单。
-- `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 的部署级回退凭据；优先使用
-  space 的 OpenAI BYOK 凭据。
+- `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 与音频转写的部署级回退凭据；
+  优先使用 space 的 OpenAI BYOK 凭据。
 
 以上 Web 工具默认关闭；未配置时不会向模型暴露对应工具。

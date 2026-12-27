@@ -1,7 +1,7 @@
 import type { Message } from "./api";
 import { API_BASE_URL } from "./config";
 import { formatDetail } from "./format";
-import type { ChatAttachment, ChatMessage } from "./format";
+import type { ChatAttachment, ChatMessage, ChatSource } from "./format";
 
 /** Token-scoped generated media lives on the gateway and is stored as a path. */
 function resolveMediaUrl(url: string): string {
@@ -66,6 +66,7 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
     }
     let text = "";
     let chunk = 0;
+    const callNames = new Map<string, string>();
 
     const flushText = (): void => {
       if (!text) return;
@@ -114,6 +115,7 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           });
           break;
         case "tool_call":
+          callNames.set(part.id, part.name);
           flushText();
           out.push({
             id: `${message.id}:call:${part.id}:${chunk++}`,
@@ -129,6 +131,24 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           break;
         case "tool_result":
           flushText();
+          {
+            const sources = extractSources(callNames.get(part.id), part.content);
+            if (sources.length > 0) {
+              out.push({
+                id: `${message.id}:sources:${part.id}:${chunk++}`,
+                role: "tool",
+                text: "",
+                streaming: false,
+                messageId: message.id,
+                runId: message.run_id,
+                title: `sources · ${callNames.get(part.id) ?? "web"}`,
+                detail: part.content,
+                collapsed: true,
+                sources,
+              });
+              break;
+            }
+          }
           out.push({
             id: `${message.id}:result:${part.id}:${chunk++}`,
             role: "tool",
@@ -240,5 +260,53 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
     flushText();
   }
 
+  return out;
+}
+
+/** Extracts clickable web sources from `web_search` and `deep_research` JSON. */
+export function extractSources(
+  toolName: string | undefined,
+  content: string,
+): ChatSource[] {
+  if (toolName !== "web_search" && toolName !== "deep_research") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return [];
+  }
+  const raw =
+    toolName === "web_search"
+      ? Array.isArray(parsed)
+        ? parsed
+        : []
+      : parsed && typeof parsed === "object"
+        ? ((parsed as { sources?: unknown }).sources as unknown[])
+        : [];
+  if (!Array.isArray(raw)) return [];
+  const out: ChatSource[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const url = typeof record.url === "string" ? record.url.trim() : "";
+    if (!url) continue;
+    const title =
+      typeof record.title === "string" && record.title.trim()
+        ? record.title.trim()
+        : url;
+    const snippet =
+      typeof record.snippet === "string"
+        ? record.snippet
+        : typeof record.excerpt === "string"
+          ? record.excerpt
+          : undefined;
+    out.push({
+      id: typeof record.id === "number" ? record.id : undefined,
+      title,
+      url,
+      snippet,
+      fetched: typeof record.fetched === "boolean" ? record.fetched : undefined,
+    });
+  }
   return out;
 }

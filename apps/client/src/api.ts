@@ -356,7 +356,8 @@ export interface CreateRunOptions extends ApiOptions {
 export type RunAttachment =
   | { type: "text"; name: string; mime: string; text: string }
   | { type: "image"; name: string; mime: string; url: string }
-  | { type: "document"; name: string; mime: string; data_base64: string };
+  | { type: "document"; name: string; mime: string; data_base64: string }
+  | { type: "audio"; name: string; mime: string; data_base64: string };
 
 export type FeedbackRating = "up" | "down";
 

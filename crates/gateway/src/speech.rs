@@ -13,6 +13,8 @@ pub const DEFAULT_SPEECH_MODEL: &str = "gpt-4o-mini-tts";
 pub const DEFAULT_SPEECH_VOICE: &str = "alloy";
 /// Default container/codec.
 pub const DEFAULT_SPEECH_FORMAT: &str = "mp3";
+/// Default speech-to-text model.
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
 /// Longest text accepted for one clip.
 pub const MAX_SPEECH_CHARS: usize = 4096;
 /// Audio formats accepted by the endpoint.
@@ -42,6 +44,17 @@ pub struct SpeechClip {
     pub model: String,
     /// Voice that produced it.
     pub voice: String,
+}
+
+/// Audio uploaded for speech-to-text transcription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTranscriptionInput {
+    /// Original file name.
+    pub filename: String,
+    /// MIME type of the audio.
+    pub mime: String,
+    /// Encoded audio bytes.
+    pub bytes: Vec<u8>,
 }
 
 /// Why synthesis failed.

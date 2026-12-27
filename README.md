@@ -334,7 +334,8 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 合成语音后自动朗读，每条助手消息也可单独“朗读”。画布支持多人实时协作：同一 artifact
 的 WebSocket 房间同步在线成员、光标与编辑，并发修改通过版本历史做字符级三方合并。
 对话顶部可选择自定义助手（Agent/GPT）与推理强度；内置 Deep Research 助手通过
-`deep_research` 工具多角度检索、抓取并输出来源可引用的研究报告。
+`deep_research` 工具多角度检索、抓取并输出来源可引用的研究报告；搜索/研究来源以可点击
+卡片展示。输入框“音频”支持上传语音笔记或音频文件，网关调用 OpenAI 转写后注入上下文。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

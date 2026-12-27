@@ -265,6 +265,19 @@ pub struct SpeechResponse {
     pub mime: String,
 }
 
+/// A request to transcribe speech from an audio file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptionRequest {
+    /// Transcription model identifier.
+    pub model: String,
+    /// File name sent in the multipart form.
+    pub filename: String,
+    /// MIME type of the audio bytes.
+    pub mime: String,
+    /// Encoded audio bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// A normalized streaming event.
 ///
 /// Every variant maps directly onto a `lanting_types::RunEventKind` (or onto a run
@@ -402,6 +415,16 @@ pub trait ModelProvider: Send + Sync {
     ) -> Result<SpeechResponse, ProviderError> {
         Err(ProviderError::Unsupported(
             "speech synthesis is not supported by this provider".to_owned(),
+        ))
+    }
+
+    /// Transcribes speech audio into text.
+    ///
+    /// Providers that do not implement speech-to-text return
+    /// [`ProviderError::Unsupported`].
+    async fn transcribe_audio(&self, _req: TranscriptionRequest) -> Result<String, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "audio transcription is not supported by this provider".to_owned(),
         ))
     }
 }

@@ -81,7 +81,7 @@ fn chunk_id() -> ChunkId {
     ChunkId::new(Uuid::from_u128(0xc4))
 }
 
-fn auth_state(role: Role) -> AuthState {
+pub(crate) fn auth_state(role: Role) -> AuthState {
     AuthState::new(AuthConfig {
         token: TOKEN.to_owned(),
         tenant_id: tenant_id(),
@@ -104,7 +104,7 @@ struct StoredCredential {
 }
 
 /// In-memory [`Backend`] recording what the handlers asked for.
-struct MockBackend {
+pub(crate) struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
     messages: Mutex<Vec<Message>>,
     display_name: Mutex<Option<String>>,
@@ -1193,6 +1193,15 @@ impl Backend for MockBackend {
             model: input.model,
             voice: input.voice,
         })
+    }
+
+    async fn transcribe_audio(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        input: AudioTranscriptionInput,
+    ) -> Result<String, SpeechError> {
+        Ok(format!("transcript of {}", input.filename))
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
