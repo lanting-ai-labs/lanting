@@ -1046,6 +1046,12 @@ fn build_system_prompt(
                 .to_owned(),
         );
     }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("study") {
+        sections.push(
+            "Study mode: act as an interactive tutor. Diagnose the learner's current understanding, explain in small steps, ask one focused question at a time, and use active recall and spaced practice. Do not give the final answer before the learner attempts it unless they explicitly ask. Offer short quizzes or flashcards and save longer study plans or review sheets as canvas artifacts."
+                .to_owned(),
+        );
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -2510,6 +2516,30 @@ mod tests {
         assert!(system.contains("Search mode"));
         assert!(system.contains("web_search"));
         assert!(system.contains("cite sources inline as [n]"));
+    }
+
+    #[tokio::test]
+    async fn study_mode_guides_with_socratic_questions() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "teach me recursion")
+            .with_budget(json!({"mode": "study"}));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Study mode"));
+        assert!(system.contains("one focused question at a time"));
+        assert!(system.contains("active recall"));
+        assert!(system.contains("canvas artifacts"));
     }
 
     #[tokio::test]

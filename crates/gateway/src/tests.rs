@@ -6477,6 +6477,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     );
 
     let invalid_mode = app
+        .clone()
         .oneshot(request(
             "POST",
             &format!("/sessions/{}/runs", session_id()),
@@ -6493,6 +6494,22 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
         body_json(invalid_mode).await["code"],
         json!("invalid_run_mode")
     );
+
+    let study = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "teach me recursion"},
+                "mode": "study",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(study.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, Some(json!({"mode": "study"})));
 }
 
 #[tokio::test]
@@ -6540,6 +6557,20 @@ async fn agent_templates_include_deep_research_with_its_own_budget() {
             .unwrap()
             .iter()
             .any(|tool| tool == "browser")
+    );
+    let study = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == json!("study-coach"))
+        .expect("study-coach template");
+    assert_eq!(study["agents"][0]["name"], json!("Study Coach"));
+    assert!(
+        study["agents"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "artifact")
     );
 }
 

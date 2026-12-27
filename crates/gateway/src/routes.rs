@@ -2488,14 +2488,14 @@ fn parse_run_budget(
     }
     if let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) {
         let mode = raw.to_ascii_lowercase();
-        if !matches!(mode.as_str(), "chat" | "search") {
+        if !matches!(mode.as_str(), "chat" | "search" | "study") {
             return Err(ApiError::bad_request(
                 "invalid_run_mode",
-                "mode must be chat or search",
+                "mode must be chat, search or study",
             ));
         }
-        if mode == "search" {
-            budget.insert("mode".to_owned(), serde_json::json!("search"));
+        if mode != "chat" {
+            budget.insert("mode".to_owned(), serde_json::json!(mode));
         }
     }
     Ok((!budget.is_empty()).then_some(serde_json::Value::Object(budget)))
@@ -4393,6 +4393,30 @@ fn agent_templates() -> Vec<AgentTemplateView> {
                     "max_tool_calls": 30,
                     "max_tokens": 80000,
                     "max_wall_time_secs": 900,
+                })),
+            }],
+        },
+        AgentTemplateView {
+            id: "study-coach",
+            name: "Study Coach",
+            description: "Guides learning with Socratic questions, active recall, short quizzes and personalized study plans.",
+            agents: vec![TemplateAgentView {
+                name: "Study Coach",
+                role: "expert",
+                model: "gpt-4.1",
+                system_prompt: "You are an interactive study coach. Diagnose what the learner already knows, break concepts into small steps, ask one focused question at a time, and use active recall and spaced practice. Do not dump the final answer before the learner attempts it unless they explicitly ask. Offer short quizzes or flashcards and save longer study plans or review sheets as canvas artifacts.",
+                tools: vec![
+                    "search_knowledge",
+                    "web_search",
+                    "web_fetch",
+                    "artifact",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 16,
+                    "max_tool_calls": 20,
+                    "max_tokens": 64000,
+                    "max_wall_time_secs": 600,
                 })),
             }],
         },
