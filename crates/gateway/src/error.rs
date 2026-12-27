@@ -12,6 +12,8 @@ use lanting_computer::ComputerError;
 use lanting_store::StoreError;
 use serde_json::json;
 
+use crate::speech::SpeechError;
+
 /// An error that maps onto an HTTP status and a stable code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {
@@ -95,6 +97,29 @@ impl From<ComputerError> for ApiError {
                 };
                 Self::new(status, code, other.to_string())
             }
+        }
+    }
+}
+
+impl From<SpeechError> for ApiError {
+    fn from(err: SpeechError) -> Self {
+        match err {
+            SpeechError::Store(store_err) => Self::from(store_err),
+            SpeechError::NotConfigured => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "speech_not_configured",
+                err.to_string(),
+            ),
+            SpeechError::Credential(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "speech_unavailable",
+                err.to_string(),
+            ),
+            SpeechError::Provider(_) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "speech_provider_error",
+                err.to_string(),
+            ),
         }
     }
 }

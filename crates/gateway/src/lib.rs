@@ -14,6 +14,7 @@ pub mod computer_ops;
 pub mod error;
 pub mod rate_limit;
 pub mod routes;
+pub mod speech;
 pub mod sse;
 pub mod state;
 pub mod terminal;
@@ -24,6 +25,7 @@ pub use computer_ops::{
 };
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
+pub use speech::{SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
     Backend, CitationView, CollectionView, ComputerView, CreatedInvitationView,
@@ -82,6 +84,7 @@ pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 /// GET    /shares/{token}
 /// GET    /shares/{token}/json
 /// GET    /media/{token}
+/// POST   /audio/speech
 /// DELETE /shares/{id}
 /// POST   /runs/{id}/cancel
 /// GET    /runs/{id}/events?from_seq=N
@@ -212,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::public_session_share_json),
         )
         .route("/media/{token}", get(routes::public_generated_media))
+        .route("/audio/speech", post(routes::synthesize_speech))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))
         .route("/runs/{id}/events", get(routes::run_events))

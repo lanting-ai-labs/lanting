@@ -3,23 +3,40 @@
   "id": "com.lanting.client",
   "version": "1.0.0",
   "build": 1,
-  "schemes": ["lanting"],
+  "schemes": [
+    "lanting"
+  ],
   "dependencies": {
     "client-native": {
       "path": "ext/client-native"
+    },
+    "nsh-extra": {
+      "version": "0.10.0",
+      "features": [
+        "speech"
+      ]
     }
   },
   "capabilities": {
     "clipboard": true,
     "picker": true,
+    "speech": true,
+    "audio": true,
     "network": {
-      "hosts": ["api.lanting.example"]
+      "hosts": [
+        "api.lanting.example"
+      ]
     },
     "openUrl": {
-      "schemes": ["https", "lanting"]
+      "schemes": [
+        "https",
+        "lanting"
+      ]
     },
     "webview": {
-      "hosts": ["api.lanting.example"]
+      "hosts": [
+        "api.lanting.example"
+      ]
     }
   }
 }

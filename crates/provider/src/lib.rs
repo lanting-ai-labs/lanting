@@ -204,6 +204,28 @@ pub struct VideoResponse {
     pub videos: Vec<GeneratedVideo>,
 }
 
+/// A request to synthesize speech from text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechRequest {
+    /// Speech model identifier.
+    pub model: String,
+    /// Text to speak.
+    pub input: String,
+    /// Voice identifier.
+    pub voice: String,
+    /// Audio container/codec such as `mp3` or `wav`.
+    pub format: String,
+}
+
+/// Encoded speech audio returned by a provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechResponse {
+    /// Encoded audio bytes.
+    pub bytes: Vec<u8>,
+    /// MIME type of the encoded audio.
+    pub mime: String,
+}
+
 /// A normalized streaming event.
 ///
 /// Every variant maps directly onto a `lanting_types::RunEventKind` (or onto a run
@@ -328,6 +350,19 @@ pub trait ModelProvider: Send + Sync {
     async fn generate_video(&self, _req: VideoRequest) -> Result<VideoResponse, ProviderError> {
         Err(ProviderError::Unsupported(
             "video generation is not supported by this provider".to_owned(),
+        ))
+    }
+
+    /// Synthesizes speech audio from text.
+    ///
+    /// Providers that do not implement text-to-speech return
+    /// [`ProviderError::Unsupported`].
+    async fn synthesize_speech(
+        &self,
+        _req: SpeechRequest,
+    ) -> Result<SpeechResponse, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "speech synthesis is not supported by this provider".to_owned(),
         ))
     }
 }

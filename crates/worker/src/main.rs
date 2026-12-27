@@ -604,7 +604,7 @@ impl VideoPublisher for StoreVideoPublisher {
             &mut tx,
             media::NewGeneratedMedia {
                 space_id: ctx.space_id,
-                session_id: ctx.session_id,
+                session_id: Some(ctx.session_id),
                 run_id: Some(ctx.run_id),
                 kind: "video",
                 mime,

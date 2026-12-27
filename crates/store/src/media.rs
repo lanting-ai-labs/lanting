@@ -17,8 +17,8 @@ use crate::tx::TenantTx;
 pub struct NewGeneratedMedia<'a> {
     /// Space that generated the media.
     pub space_id: SpaceId,
-    /// Session that generated the media.
-    pub session_id: SessionId,
+    /// Session that generated the media, when tied to a conversation.
+    pub session_id: Option<SessionId>,
     /// Run that generated the media, when known.
     pub run_id: Option<RunId>,
     /// `image`, `video` or `audio`.
@@ -54,17 +54,25 @@ pub async fn create(
         "INSERT INTO generated_media
              (id, tenant_id, space_id, session_id, run_id, kind, mime, byte_size,
               bytes, token_hash)
-         SELECT $1, $2, s.space_id, s.id, $5, $6, $7, $8, $9, $10
-           FROM sessions AS s
-          WHERE s.tenant_id = $2
-            AND s.space_id = $3
-            AND s.id = $4
+         SELECT $1, $2, sp.id, $4, $5, $6, $7, $8, $9, $10
+           FROM spaces AS sp
+          WHERE sp.tenant_id = $2
+            AND sp.id = $3
+            AND (
+                $4::uuid IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM sessions AS s
+                     WHERE s.tenant_id = $2
+                       AND s.space_id = $3
+                       AND s.id = $4
+                )
+            )
          RETURNING *",
     )
     .bind(id)
     .bind(tenant_id.into_inner())
     .bind(new.space_id.into_inner())
-    .bind(new.session_id.into_inner())
+    .bind(new.session_id.map(SessionId::into_inner))
     .bind(new.run_id.map(RunId::into_inner))
     .bind(new.kind)
     .bind(new.mime)
@@ -73,7 +81,10 @@ pub async fn create(
     .bind(new.token_hash)
     .fetch_optional(tx.conn())
     .await?;
-    row.ok_or_else(|| StoreError::not_found("session", new.session_id))
+    row.ok_or_else(|| match new.session_id {
+        Some(session_id) => StoreError::not_found("session", session_id),
+        None => StoreError::not_found("space", new.space_id),
+    })
 }
 
 impl Store {

@@ -41,6 +41,8 @@ export interface ChatPanelProps {
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
   onSaveArtifact?: (message: ChatMessage) => void;
+  onSpeakMessage?: (message: ChatMessage) => void;
+  onToggleVoice?: () => void;
 }
 
 const keyboardDismissMode =
@@ -88,6 +90,15 @@ export function ChatPanel(props: ChatPanelProps) {
           {props.title() ?? "新会话"}
         </Text>
         <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onToggleVoice)}>
+            <Button
+              testID="voice-mode"
+              onPress={() => props.onToggleVoice?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">语音</Text>
+            </Button>
+          </If>
           <If when={Boolean(props.onOpenCanvas && props.title())}>
             <Button
               testID="open-canvas"
@@ -143,6 +154,7 @@ export function ChatPanel(props: ChatPanelProps) {
             onRegenerate={props.onRegenerate}
             onFeedback={props.onFeedback}
             onSaveArtifact={props.onSaveArtifact}
+            onSpeakMessage={props.onSpeakMessage}
           />
         )}
       </List>
@@ -395,6 +407,7 @@ function MessageRow(props: {
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
   onSaveArtifact?: (message: ChatMessage) => void;
+  onSpeakMessage?: (message: ChatMessage) => void;
 }) {
   const currentRating = (): FeedbackRating | undefined => {
     const messageId = props.message().messageId;
@@ -491,6 +504,21 @@ function MessageRow(props: {
                     class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
                   >
                     <Text class="text-[11px] text-muted-foreground">重新生成</Text>
+                  </Button>
+                </If>
+                <If
+                  when={
+                    props.message().role === "assistant" &&
+                    Boolean(props.message().text) &&
+                    Boolean(props.onSpeakMessage)
+                  }
+                >
+                  <Button
+                    testID={`speak-message-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onSpeakMessage?.(props.message())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-[11px] text-muted-foreground">朗读</Text>
                   </Button>
                 </If>
                 <If

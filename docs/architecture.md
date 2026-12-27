@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 |
 
@@ -412,6 +412,7 @@ sequenceDiagram
 | `GET` / `DELETE` | `/shares/{id}` | — | 公开只读 HTML / 撤销结果 | public / `WriteSession` |
 | `GET` | `/shares/{token}/json` | — | 隐私过滤后的公开 JSON | public |
 | `GET` | `/media/{token}` | — | 令牌保护的生成媒体字节（`Content-Type` 来自入库 MIME，`nosniff`） | public |
+| `POST` | `/audio/speech` | `{input, voice?, model?, format?, session_id?}` | 合成语音并返回 `{url, mime, model, voice}` | `ReadSession` |
 | `GET` / `POST` | `/tasks` | `{name, prompt, interval_minutes, model?, project_id?, session_id?}` | 定时任务列表 / 新任务 | `ReadSession` / `WriteSession` |
 | `PATCH` / `DELETE` | `/tasks/{id}` | 任意任务字段 | 更新后的任务 / 204 | `WriteSession` |
 | `POST` | `/tasks/{id}/run-now` | — | 标记为立即到期 | `WriteSession` |

@@ -1,4 +1,5 @@
 import {
+  AudioPlayer,
   cleanup,
   Clipboard,
   keyboardFrame,
@@ -71,6 +72,13 @@ import { API_BASE_URL, MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
 import { storedMessagesToChat } from "./messages";
+import {
+  speakableText,
+  speechAvailable,
+  SpeechPlayer,
+  startDictation,
+} from "./voice";
+import type { Dictation } from "./voice";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
 import { ChatPanel } from "./components/ChatPanel";
@@ -215,6 +223,14 @@ export function App() {
   const artifactContent = signal("");
   const artifactMessage = signal<string | null>(null);
   const artifactBusy = signal(false);
+  const voiceOpen = signal(false);
+  const voiceAvailable = signal(false);
+  const voiceListening = signal(false);
+  const voiceTranscript = signal("");
+  const voiceStatus = signal<string | null>(null);
+  const voiceError = signal<string | null>(null);
+  const voiceAutoSpeak = signal(true);
+  const speaking = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -230,6 +246,8 @@ export function App() {
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
   let activeAssistantId: string | null = null;
+  let dictation: Dictation | null = null;
+  let speechPlayer: SpeechPlayer | null = null;
   let nextLocalId = 0;
   let listSeq = 0;
   let sharesSeq = 0;
@@ -391,6 +409,127 @@ export function App() {
     }
   };
 
+  const stopSpeaking = (): void => {
+    speechPlayer?.stop();
+    speaking.set(false);
+  };
+
+  const speakText = async (text: string): Promise<void> => {
+    const spoken = speakableText(text);
+    if (!spoken) return;
+    const canPlay = await AudioPlayer.available().catch(() => false);
+    if (!canPlay) {
+      voiceStatus.set("当前平台无法播放语音");
+      return;
+    }
+    stopSpeaking();
+    speaking.set(true);
+    voiceStatus.set("正在朗读…");
+    try {
+      if (!speechPlayer) speechPlayer = new SpeechPlayer();
+      await speechPlayer.speak(spoken, {
+        sessionId: activeSessionId(),
+        onEnd: () => {
+          if (!speaking()) return;
+          speaking.set(false);
+          if (voiceOpen()) voiceStatus.set("朗读完成");
+        },
+        onError: (message) => {
+          speaking.set(false);
+          voiceStatus.set(message);
+        },
+      });
+    } catch (error) {
+      speaking.set(false);
+      voiceStatus.set(describeError(error));
+    }
+  };
+
+  const speakMessage = (message: ChatMessage): void => {
+    if (!message.text.trim()) return;
+    void speakText(message.text);
+  };
+
+  const closeVoice = (): void => {
+    dictation?.dispose();
+    dictation = null;
+    voiceListening.set(false);
+    stopSpeaking();
+    voiceOpen.set(false);
+    voiceStatus.set(null);
+    voiceError.set(null);
+  };
+
+  const openVoice = async (): Promise<void> => {
+    voiceOpen.set(true);
+    voiceError.set(null);
+    voiceStatus.set(null);
+    const available = await speechAvailable();
+    voiceAvailable.set(available);
+    if (!available) voiceStatus.set("当前平台不支持语音识别，仍可朗读回复");
+  };
+
+  const toggleVoice = (): void => {
+    if (voiceOpen()) closeVoice();
+    else void openVoice();
+  };
+
+  const startVoiceListening = (): void => {
+    if (voiceListening()) return;
+    stopSpeaking();
+    voiceError.set(null);
+    voiceTranscript.set("");
+    voiceStatus.set("正在聆听…");
+    dictation?.dispose();
+    dictation = startDictation({
+      onStart: () => {
+        voiceListening.set(true);
+        voiceStatus.set("正在聆听…");
+      },
+      onTranscript: (text) => {
+        voiceTranscript.set(text);
+      },
+      onEnd: (text, error) => {
+        voiceListening.set(false);
+        dictation = null;
+        const finalText = (text || voiceTranscript()).trim();
+        if (error) {
+          voiceError.set(error);
+          voiceStatus.set(null);
+          return;
+        }
+        if (!finalText) {
+          voiceStatus.set("没有听到说话内容");
+          return;
+        }
+        voiceTranscript.set(finalText);
+        draft.set(finalText);
+        if (running()) {
+          voiceStatus.set("回复生成中，可稍后发送");
+          return;
+        }
+        voiceStatus.set("已识别，正在发送…");
+        void send("chat").then(() => {
+          if (running()) voiceStatus.set("正在生成回复…");
+        });
+      },
+    });
+  };
+
+  const stopVoiceListening = (): void => {
+    dictation?.stop();
+  };
+
+  const sendVoiceTranscript = (): void => {
+    const text = voiceTranscript().trim();
+    if (!text || running()) return;
+    draft.set(text);
+    voiceStatus.set("正在发送…");
+    void send("chat").then(() => {
+      if (running()) voiceStatus.set("正在生成回复…");
+    });
+  };
+
   const handleEvent = (event: RunEvent): void => {
     statusText.set(null);
     switch (event.type) {
@@ -399,9 +538,13 @@ export function App() {
           deltaBuffer?.push(event.text);
         }
         break;
-      case "run.completed":
+      case "run.completed": {
         deltaBuffer?.flush();
         deltaBuffer = null;
+        const finishedId = activeAssistantId;
+        const reply = finishedId
+          ? (messages().find((message) => message.id === finishedId)?.text ?? "")
+          : "";
         finishStreaming();
         activeAssistantId = null;
         running.set(false);
@@ -410,7 +553,12 @@ export function App() {
         void refreshUsage();
         if (event.runId) void refreshRunTree(event.runId);
         void loadSessionMessages(activeSessionId(), true);
+        if (voiceOpen() && voiceAutoSpeak() && reply.trim()) {
+          voiceStatus.set("正在朗读回复…");
+          void speakText(reply);
+        }
         break;
+      }
       case "run.error":
         deltaBuffer?.flush();
         deltaBuffer = null;
@@ -420,6 +568,9 @@ export function App() {
         currentRunId.set(null);
         approvals.set([]);
         errorText.set(event.message ?? event.code ?? "运行失败");
+        if (voiceOpen()) {
+          voiceStatus.set("回复生成失败");
+        }
         break;
       case "tool.call":
         appendMessage({
@@ -1437,6 +1588,10 @@ export function App() {
     deltaBuffer = null;
     subscription?.close();
     subscription = null;
+    dictation?.dispose();
+    dictation = null;
+    speechPlayer?.dispose();
+    speechPlayer = null;
   });
 
   return (
@@ -1561,6 +1716,8 @@ export function App() {
               onSaveArtifact={(message) => {
                 void saveMessageAsArtifact(message);
               }}
+              onSpeakMessage={speakMessage}
+              onToggleVoice={toggleVoice}
             />
           </View>
         </If>
@@ -1979,6 +2136,101 @@ export function App() {
                   ? `版本 ${artifacts().find((item) => item.id === activeArtifactId())?.version ?? 1}`
                   : "新画布")}
             </Text>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={voiceOpen()}>
+        <Dialog
+          testID="voice-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeVoice();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="语音模式"
+          class="m-auto w-[460px] gap-3 rounded-(--radius) bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">语音模式</Text>
+            <Button
+              testID="voice-close"
+              onPress={closeVoice}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <View class="items-center gap-3 py-2">
+            <Text testID="voice-status" class="text-sm text-muted-foreground">
+              {voiceStatus() ??
+                (voiceAvailable() ? "点击开始说话" : "当前平台不支持语音识别")}
+            </Text>
+            <View
+              class="w-full rounded-(--radius) border border-border bg-muted/30 p-3"
+              style={{ minHeight: 72 }}
+            >
+              <Text testID="voice-transcript" class="text-base text-foreground">
+                {voiceTranscript() || "（尚未识别到内容）"}
+              </Text>
+            </View>
+            <View class="flex-row flex-wrap items-center justify-center gap-2">
+              <Button
+                testID="voice-start"
+                disabled={!voiceAvailable() || voiceListening()}
+                onPress={startVoiceListening}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">
+                  {voiceListening() ? "聆听中…" : "开始说话"}
+                </Text>
+              </Button>
+              <Button
+                testID="voice-stop"
+                disabled={!voiceListening()}
+                onPress={stopVoiceListening}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-sm text-foreground">停止</Text>
+              </Button>
+              <Button
+                testID="voice-send"
+                disabled={!voiceTranscript().trim() || running()}
+                onPress={sendVoiceTranscript}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-sm text-foreground">发送</Text>
+              </Button>
+            </View>
+            <View class="flex-row flex-wrap items-center justify-center gap-2">
+              <Button
+                testID="voice-autospeak"
+                onPress={() => voiceAutoSpeak.update((value) => !value)}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">
+                  {voiceAutoSpeak() ? "自动朗读：开" : "自动朗读：关"}
+                </Text>
+              </Button>
+              <If when={speaking()}>
+                <Button
+                  testID="voice-stop-speaking"
+                  onPress={stopSpeaking}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-destructive/10"
+                >
+                  <Text class="text-xs text-destructive">停止朗读</Text>
+                </Button>
+              </If>
+            </View>
+            <If when={voiceError()}>
+              {(message) => (
+                <Text testID="voice-error" class="text-xs text-destructive">
+                  {message()}
+                </Text>
+              )}
+            </If>
           </View>
         </Dialog>
       </If>

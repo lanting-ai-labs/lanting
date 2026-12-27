@@ -2024,3 +2024,33 @@ export function installAgentTemplate(
     options,
   );
 }
+
+export interface SpeechClip {
+  url: string;
+  mime: string;
+  model: string;
+  voice: string;
+}
+
+/** Synthesize speech and return a playable media URL. */
+export async function synthesizeSpeech(
+  input: { text: string; voice?: string; format?: string; sessionId?: string | null },
+  options: ApiOptions = {},
+): Promise<SpeechClip> {
+  const clip = await request<SpeechClip>(
+    "POST",
+    "/audio/speech",
+    definedFields({
+      input: input.text,
+      voice: input.voice,
+      format: input.format,
+      session_id: input.sessionId ?? undefined,
+    }),
+    options,
+  );
+  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  return {
+    ...clip,
+    url: clip.url.startsWith("/media/") ? `${base}${clip.url}` : clip.url,
+  };
+}

@@ -1052,6 +1052,21 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn synthesize_speech(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _session_id: Option<SessionId>,
+        input: SpeechInput,
+    ) -> Result<SpeechClip, SpeechError> {
+        Ok(SpeechClip {
+            url: "/media/audio-token".to_owned(),
+            mime: "audio/mpeg".to_owned(),
+            model: input.model,
+            voice: input.voice,
+        })
+    }
+
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
         {
             let mut reads_left = self.reads_left.lock().unwrap();
@@ -5468,6 +5483,69 @@ async fn generated_media_is_served_by_bearer_token_without_auth() {
         .await
         .unwrap();
     assert_eq!(malformed.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn speech_synthesis_returns_token_scoped_audio_and_validates_input() {
+    let app = router(Role::Member, MockBackend::default());
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/audio/speech",
+            Some(TOKEN),
+            Some(json!({"input": "  hello from lanting  "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let clip = body_json(created).await;
+    assert_eq!(clip["url"], json!("/media/audio-token"));
+    assert_eq!(clip["mime"], json!("audio/mpeg"));
+    assert_eq!(clip["model"], json!("gpt-4o-mini-tts"));
+    assert_eq!(clip["voice"], json!("alloy"));
+
+    let custom = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/audio/speech",
+            Some(TOKEN),
+            Some(json!({"input": "hi", "model": "tts-1", "voice": "nova", "format": "wav"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(custom.status(), StatusCode::OK);
+    let clip = body_json(custom).await;
+    assert_eq!(clip["model"], json!("tts-1"));
+    assert_eq!(clip["voice"], json!("nova"));
+
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/audio/speech",
+            Some(TOKEN),
+            Some(json!({"input": "   "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_speech_request")
+    );
+
+    let unauthenticated = app
+        .oneshot(request(
+            "POST",
+            "/audio/speech",
+            None,
+            Some(json!({"input": "hello"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

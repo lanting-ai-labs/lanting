@@ -86,6 +86,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::speech::{SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
@@ -1224,6 +1225,51 @@ pub async fn public_generated_media(
         media.bytes,
     )
         .into_response())
+}
+
+/// Request body of `POST /audio/speech`.
+#[derive(Debug, Deserialize)]
+pub struct SynthesizeSpeechRequest {
+    /// Text to speak.
+    pub input: String,
+    /// Optional speech model override.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional voice override.
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// Optional audio format (`mp3`, `wav`, `opus`, `aac`, `flac`, `pcm`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Conversation the clip belongs to, when known.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+}
+
+/// `POST /audio/speech` — synthesize speech and store it as token-scoped media.
+pub async fn synthesize_speech(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<SynthesizeSpeechRequest>,
+) -> Result<Json<SpeechClip>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let input = normalize_speech_input(
+        &body.input,
+        body.model.as_deref(),
+        body.voice.as_deref(),
+        body.format.as_deref(),
+    )
+    .map_err(|message| ApiError::bad_request("invalid_speech_request", message))?;
+    let clip = state
+        .backend
+        .synthesize_speech(
+            principal.tenant_id,
+            principal.space_id,
+            body.session_id,
+            input,
+        )
+        .await?;
+    Ok(Json(clip))
 }
 
 async fn resolve_public_share(

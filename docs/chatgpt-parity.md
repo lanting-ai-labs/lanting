@@ -25,7 +25,7 @@
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
-| 实时语音模式 | 语音输入/输出 | 需要独立 ASR/TTS provider 与录音权限，当前未接入 | 未实现 |
+| 实时语音模式 | 语音输入/输出 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 自动朗读；支持自动发送、自动朗读开关、逐条消息“朗读” | 本轮补齐 |
 | 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media`，消息只保存 `/media/{token}` 引用 | 本轮补齐 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布与版本 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新 | 本轮补齐 |
@@ -49,10 +49,15 @@
   `Content-Type` 来自入库 MIME，响应带 `nosniff` 与私有缓存头。
 - Agent 工具 `generate_video`：通过 OpenAI Videos（默认 `sora-2`）或兼容 BYOK 生成 4–12 秒视频，
   客户端“视频”按钮会明确指示模型调用；结果作为 assistant `Part::Video` 持久化并在消息中播放。
+- `POST /audio/speech`：`{input, voice?, model?, format?, session_id?}`，调用 OpenAI
+  `/audio/speech`（默认 `gpt-4o-mini-tts` / `alloy`），音频字节写入 `generated_media` 并返回
+  `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。
 
 ## 配置
 
 - `LANTING_SEARXNG_URL`：启用 `web_search` 的 SearXNG 实例地址。
 - `LANTING_WEB_FETCH_HOSTS`：逗号分隔的 `web_fetch` 主机白名单，支持子域。
+- `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 的部署级回退凭据；优先使用
+  space 的 OpenAI BYOK 凭据。
 
 以上 Web 工具默认关闭；未配置时不会向模型暴露对应工具。

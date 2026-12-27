@@ -29,12 +29,15 @@ use crate::sse::SseFrame;
 use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
     ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, GeneratedVideo,
-    ImageRequest, ImageResponse, ModelCapabilities, ModelProvider, ProviderError, StreamEvent,
-    ToolSpec, VideoRequest, VideoResponse,
+    ImageRequest, ImageResponse, ModelCapabilities, ModelProvider, ProviderError, SpeechRequest,
+    SpeechResponse, StreamEvent, ToolSpec, VideoRequest, VideoResponse,
 };
 
 /// Largest generated video accepted from an upstream provider (25 MiB).
 pub const MAX_VIDEO_BYTES: usize = 25 * 1024 * 1024;
+
+/// Largest synthesized speech clip accepted from an upstream provider (10 MiB).
+pub const MAX_SPEECH_BYTES: usize = 10 * 1024 * 1024;
 
 /// Delay between `/videos/{id}` status polls.
 const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -620,6 +623,28 @@ pub fn parse_video_job(body: &str) -> Result<VideoJob, ProviderError> {
     })
 }
 
+/// Maps an OpenAI `response_format` to the MIME type sent to clients.
+pub fn speech_mime(format: &str) -> &'static str {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "wav" => "audio/wav",
+        "opus" => "audio/ogg",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "pcm" => "audio/pcm",
+        _ => "audio/mpeg",
+    }
+}
+
+/// Encodes a [`SpeechRequest`] into an OpenAI `/audio/speech` request body.
+pub fn build_speech_body(req: &SpeechRequest) -> Value {
+    json!({
+        "model": req.model,
+        "input": req.input,
+        "voice": req.voice,
+        "response_format": req.format.trim().to_ascii_lowercase(),
+    })
+}
+
 /// Decodes a `/embeddings` response body into one vector per input, ordered by
 /// the upstream `index` field.
 pub fn parse_embeddings(body: &str) -> Result<Vec<Vec<f32>>, ProviderError> {
@@ -892,6 +917,57 @@ impl ModelProvider for OpenAiProvider {
                 bytes: bytes.to_vec(),
                 mime,
             }],
+        })
+    }
+
+    async fn synthesize_speech(&self, req: SpeechRequest) -> Result<SpeechResponse, ProviderError> {
+        if req.input.trim().is_empty() {
+            return Err(ProviderError::Unsupported(
+                "speech input is empty".to_owned(),
+            ));
+        }
+        let body = build_speech_body(&req);
+        let response = self
+            .client
+            .post(self.endpoint("audio/speech"))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_SPEECH_BYTES as u64)
+        {
+            return Err(ProviderError::Decode(format!(
+                "synthesized speech exceeds the {MAX_SPEECH_BYTES} byte limit"
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        if bytes.is_empty() {
+            return Err(ProviderError::Decode(
+                "speech response contained no audio".to_owned(),
+            ));
+        }
+        if bytes.len() > MAX_SPEECH_BYTES {
+            return Err(ProviderError::Decode(format!(
+                "synthesized speech exceeds the {MAX_SPEECH_BYTES} byte limit"
+            )));
+        }
+        Ok(SpeechResponse {
+            bytes: bytes.to_vec(),
+            mime: speech_mime(&req.format).to_owned(),
         })
     }
 }
@@ -1416,5 +1492,28 @@ mod tests {
             parse_video_job(r#"{"status":"queued"}"#),
             Err(ProviderError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn speech_body_and_mime_follow_the_requested_format() {
+        let body = build_speech_body(&SpeechRequest {
+            model: "gpt-4o-mini-tts".to_owned(),
+            input: "你好，世界".to_owned(),
+            voice: "alloy".to_owned(),
+            format: "WAV".to_owned(),
+        });
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-4o-mini-tts",
+                "input": "你好，世界",
+                "voice": "alloy",
+                "response_format": "wav",
+            })
+        );
+        assert_eq!(speech_mime("mp3"), "audio/mpeg");
+        assert_eq!(speech_mime("WAV"), "audio/wav");
+        assert_eq!(speech_mime("opus"), "audio/ogg");
+        assert_eq!(speech_mime("unknown"), "audio/mpeg");
     }
 }

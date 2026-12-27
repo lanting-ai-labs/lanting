@@ -22,7 +22,9 @@ use lanting_computer::{
     max_computers_per_space_from_env, runtime_from_env,
 };
 use lanting_knowledge::S3Store;
-use lanting_provider::{EmbedRequest, ModelProvider, OpenAiProvider};
+use lanting_provider::{
+    EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
+};
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
@@ -42,6 +44,7 @@ use uuid::Uuid;
 
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::rate_limit::RateLimiter;
+use crate::speech::{SpeechClip, SpeechError, SpeechInput};
 use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
 
 /// The model runs are created against when the caller does not choose one.
@@ -1089,6 +1092,15 @@ pub trait Backend: Send + Sync {
         artifact_id: Uuid,
     ) -> Result<(), StoreError>;
 
+    /// Synthesizes speech, stores it as generated media and returns its URL.
+    async fn synthesize_speech(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: Option<SessionId>,
+        input: SpeechInput,
+    ) -> Result<SpeechClip, SpeechError>;
+
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
 
@@ -1676,6 +1688,44 @@ impl PgBackend {
     pub fn with_embedder(mut self, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
         self.embedder = embedder;
         self
+    }
+
+    async fn speech_api_key(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<String, SpeechError> {
+        let aliases = [
+            "openai",
+            "openai-compat",
+            "openai_compat",
+            "openai-compatible",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases).await?;
+        tx.commit().await?;
+        if let Some(secret) = secret {
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                SpeechError::Credential(
+                    "space has an OpenAI BYOK credential, but LANTING_MASTER_KEY is unavailable"
+                        .to_owned(),
+                )
+            })?;
+            let plaintext = cipher
+                .decrypt(&secret.ciphertext, &secret.nonce)
+                .map_err(|err| {
+                    SpeechError::Credential(format!("could not decrypt BYOK credential: {err}"))
+                })?;
+            return String::from_utf8(plaintext).map_err(|_| {
+                SpeechError::Credential("decrypted BYOK credential is not UTF-8".to_owned())
+            });
+        }
+        std::env::var("LANTING_OPENAI_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(SpeechError::NotConfigured)
     }
 }
 
@@ -2730,6 +2780,53 @@ impl Backend for PgBackend {
         artifacts::delete(&mut tx, space_id, artifact_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn synthesize_speech(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: Option<SessionId>,
+        input: SpeechInput,
+    ) -> Result<SpeechClip, SpeechError> {
+        let api_key = self.speech_api_key(tenant_id, space_id).await?;
+        let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
+        let provider = OpenAiProvider::new(api_key, base_url);
+        let response = provider
+            .synthesize_speech(ProviderSpeechRequest {
+                model: input.model.clone(),
+                input: input.input,
+                voice: input.voice.clone(),
+                format: input.format,
+            })
+            .await
+            .map_err(|err| SpeechError::Provider(err.to_string()))?;
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        media::create(
+            &mut tx,
+            media::NewGeneratedMedia {
+                space_id,
+                session_id,
+                run_id: None,
+                kind: "audio",
+                mime: &response.mime,
+                bytes: &response.bytes,
+                token_hash: &token_hash,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(SpeechClip {
+            url: format!("/media/{token}"),
+            mime: response.mime,
+            model: input.model,
+            voice: input.voice,
+        })
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
