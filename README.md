@@ -298,7 +298,8 @@ HTTP/stdio MCP、工具白名单与审批策略由 worker 加载，工具名为
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
 run 上下文按置顶优先并用 pgvector 相似度召回，用户消息含 `remember` 或“记住”时
-抽取为去重后的空间记忆。
+抽取为去重后的空间记忆。个人设置可分别关闭“引用已保存的记忆”和“引用历史对话”；
+开启历史引用时会从同空间其他非临时会话检索相关文本片段并注入 system prompt。
 
 M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `handoff` 工具在
 同一 session 下创建带 `parent_run_id` 的子 run，并发出 `subrun.started` / `agent.handoff`

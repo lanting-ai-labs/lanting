@@ -41,6 +41,6 @@ pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
 pub use quota::{ENV_QUOTA_MAX_RUNS_PER_DAY, Quota};
 pub use resolver::ModelProviderResolver;
 pub use storage::{
-    NewAssistantMessage, NewUsageRecord, PgRunStorage, RunAgentRecord, RunRecord, RunStorage,
-    StoredMessage,
+    HistoryMessage, NewAssistantMessage, NewUsageRecord, PgRunStorage, RunAgentRecord, RunRecord,
+    RunStorage, StoredMessage,
 };

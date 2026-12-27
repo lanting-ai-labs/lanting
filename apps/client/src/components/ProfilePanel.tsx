@@ -22,6 +22,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const defaultModel = signal("");
   const customInstructions = signal("");
   const showArchived = signal(false);
+  const referenceSavedMemories = signal(true);
+  const referenceChatHistory = signal(true);
   const basePreferences = signal<Record<string, unknown>>({});
   const message = signal<string | null>(null);
   const saved = signal(false);
@@ -43,6 +45,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           : "",
       );
       showArchived.set(Boolean(preferences.show_archived));
+      referenceSavedMemories.set(preferences.reference_saved_memories !== false);
+      referenceChatHistory.set(preferences.reference_chat_history !== false);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -72,6 +76,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         delete preferences.custom_instructions;
       }
       preferences.show_archived = showArchived();
+      preferences.reference_saved_memories = referenceSavedMemories();
+      preferences.reference_chat_history = referenceChatHistory();
       const updated = await updateMe({
         display_name: name,
         preferences,
@@ -146,6 +152,26 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
         >
           <Text class="text-sm text-foreground">启动时默认打开归档箱</Text>
+        </Checkbox>
+        <Checkbox
+          testID="profile-reference-memories"
+          checked={referenceSavedMemories()}
+          onChange={({ checked }) => referenceSavedMemories.set(checked)}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-sm text-foreground">引用已保存的记忆</Text>
+        </Checkbox>
+        <Checkbox
+          testID="profile-reference-chat-history"
+          checked={referenceChatHistory()}
+          onChange={({ checked }) => referenceChatHistory.set(checked)}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-sm text-foreground">引用历史对话</Text>
         </Checkbox>
         <Button
           testID="profile-save"

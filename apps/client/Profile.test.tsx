@@ -81,6 +81,8 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
   await app.type("id:profile-default-model", "openai:gpt-4o");
   await app.type("id:profile-custom-instructions", "Use tables");
   await app.press("id:profile-show-archived");
+  await app.press("id:profile-reference-memories");
+  await app.press("id:profile-reference-chat-history");
   await app.press("id:profile-save");
   await app.waitFor("id:profile-saved");
 
@@ -94,6 +96,8 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
       default_model: "openai:gpt-4o",
       custom_instructions: "Use tables",
       show_archived: true,
+      reference_saved_memories: false,
+      reference_chat_history: false,
     },
   });
 });

@@ -11,6 +11,20 @@ use crate::tx::TenantTx;
 /// The maximum number of messages a single [`list_by_session`] call returns.
 pub const MAX_LIST_LIMIT: i64 = 500;
 
+/// One matching text message from another conversation, used for chat-history
+/// reference during prompt assembly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryMessage {
+    /// Conversation the message belongs to.
+    pub session_id: SessionId,
+    /// Title of that conversation.
+    pub session_title: String,
+    /// Author role (`user` or `assistant`).
+    pub role: String,
+    /// Plain text extracted from the message parts.
+    pub text: String,
+}
+
 /// Fields required to append a message to a session.
 #[derive(Clone, Debug)]
 pub struct NewMessage<'a> {
@@ -160,4 +174,118 @@ pub async fn list_before_message(
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
+}
+
+const HISTORY_SEARCH_SQL: &str = "SELECT s.id, s.title, m.role,
+            string_agg(part->>'text', E'\\n' ORDER BY part_ord)
+       FROM messages AS m
+       JOIN sessions AS s
+         ON s.tenant_id = m.tenant_id AND s.id = m.session_id
+       CROSS JOIN LATERAL jsonb_array_elements(m.parts)
+         WITH ORDINALITY AS p(part, part_ord)
+      WHERE m.tenant_id = $1
+        AND m.space_id = $2
+        AND m.session_id <> $3
+        AND m.role IN ('user', 'assistant')
+        AND NOT s.temporary
+        AND p.part->>'type' = 'text'
+        AND p.part->>'text' ILIKE ANY($4::text[])
+      GROUP BY s.id, s.title, m.id, m.role, m.created_at
+      ORDER BY m.created_at DESC, m.id DESC
+      LIMIT $5";
+
+/// Searches recent user/assistant messages in other conversations of a space.
+///
+/// Temporary chats and the current conversation are excluded. Matching is
+/// case-insensitive and literal per keyword; results are newest first.
+pub async fn search_history(
+    tx: &mut TenantTx<'_>,
+    space_id: lanting_types::SpaceId,
+    exclude_session_id: SessionId,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<HistoryMessage>> {
+    let patterns = history_patterns(query);
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(HISTORY_SEARCH_SQL)
+        .bind(tenant_id.into_inner())
+        .bind(space_id.into_inner())
+        .bind(exclude_session_id.into_inner())
+        .bind(&patterns)
+        .bind(limit.clamp(1, 20))
+        .fetch_all(tx.conn())
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(session_id, session_title, role, text)| HistoryMessage {
+            session_id: SessionId::new(session_id),
+            session_title,
+            role,
+            text,
+        })
+        .collect())
+}
+
+/// Extracts literal `ILIKE` patterns from the user's query.
+///
+/// Words are split on punctuation and whitespace, short tokens are ignored and
+/// wildcard characters are escaped so user text cannot widen the match.
+pub fn history_patterns(query: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    let mut current = String::new();
+    let flush = |token: &mut String, patterns: &mut Vec<String>| {
+        let trimmed = token.trim();
+        if trimmed.chars().count() >= 2 && patterns.len() < 8 {
+            let mut pattern = String::with_capacity(trimmed.len() + 2);
+            pattern.push('%');
+            for ch in trimmed.chars() {
+                if matches!(ch, '%' | '_' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(ch);
+            }
+            pattern.push('%');
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+        token.clear();
+    };
+    for ch in query.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else {
+            flush(&mut current, &mut patterns);
+        }
+    }
+    flush(&mut current, &mut patterns);
+    patterns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_patterns_split_words_and_ignore_short_tokens() {
+        assert_eq!(
+            history_patterns("coffee, 拿铁 and 100%_done"),
+            vec!["%coffee%", "%拿铁%", "%and%", "%100%", "%done%"]
+        );
+        assert!(history_patterns("a  !").is_empty());
+        assert_eq!(history_patterns("coffee coffee").len(), 1);
+        assert!(history_patterns(&"word ".repeat(20)).len() <= 8);
+    }
+
+    #[test]
+    fn history_search_sql_scopes_to_space_and_excludes_current_and_temporary() {
+        assert!(HISTORY_SEARCH_SQL.contains("m.space_id = $2"));
+        assert!(HISTORY_SEARCH_SQL.contains("m.session_id <> $3"));
+        assert!(HISTORY_SEARCH_SQL.contains("AND NOT s.temporary"));
+        assert!(HISTORY_SEARCH_SQL.contains("ILIKE ANY($4::text[])"));
+        assert!(HISTORY_SEARCH_SQL.contains("m.role IN ('user', 'assistant')"));
+    }
 }

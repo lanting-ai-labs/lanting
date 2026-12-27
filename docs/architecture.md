@@ -68,7 +68,7 @@ flowchart LR
 | `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 只证明 OIDC 身份，空间和角色通过数据库 membership resolver 解析。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、空间选择与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
-| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；按置顶优先注入长期记忆，并抽取显式 `remember` / “记住”请求 | 已实现，带 provider 解析、工具循环、审批与记忆抽取测试 |
+| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；按置顶优先注入长期记忆，并抽取显式 `remember` / “记住”请求；按用户偏好 `reference_saved_memories` / `reference_chat_history` 门控记忆与其他会话历史片段注入 | 已实现，带 provider 解析、工具循环、审批与记忆引用测试 |
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
 | `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`skill_load`、`spawn_agent`、`handoff`、`artifact`、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
@@ -98,7 +98,7 @@ flowchart LR
 | `0011_integrations_agent_runtime.sql` | MCP server、Skill、space 设置、会话摘要与 Agent 运行字段 |
 | `0012_memory_embeddings.sql` | 记忆向量列与 HNSW 索引 |
 | `0013_workspace_identity.sql` | OIDC identity 与邀请生命周期 |
-| `0014_user_preferences.sql` | `users.preferences jsonb`，保存默认模型与归档箱偏好 |
+| `0014_user_preferences.sql` | `users.preferences jsonb`，保存默认模型、归档箱偏好与记忆/历史对话引用开关 |
 | `0015_chatgpt_parity.sql` | `sessions.temporary` / `created_by_user_id`、全局 `session_shares`（只存 token hash）、按用户隔离的 `message_feedback` |
 | `0016_scheduled_tasks.sql` | `scheduled_tasks`：周期提示词、启停、下次执行、最近 run，带 RLS 与到期扫描索引 |
 | `0017_artifacts.sql` | `artifacts`：会话级文档/代码画布、版本号、来源 run/message，带 RLS 与更新时间索引 |

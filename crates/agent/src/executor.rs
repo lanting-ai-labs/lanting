@@ -33,8 +33,8 @@ use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_even
 use crate::publisher::EventPublisher;
 use crate::resolver::ModelProviderResolver;
 use crate::storage::{
-    NewApprovalRecord, NewAssistantMessage, NewUsageRecord, PgRunStorage, RunRecord, RunStorage,
-    StoredMessage,
+    HistoryMessage, NewApprovalRecord, NewAssistantMessage, NewUsageRecord, PgRunStorage,
+    RunRecord, RunStorage, StoredMessage,
 };
 
 /// How long deltas may be buffered before they are appended.
@@ -179,14 +179,21 @@ impl RunExecutor {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let recalled = if run.temporary {
+        let recalled = if run.temporary || !run.reference_saved_memories {
             Vec::new()
         } else {
             storage
                 .load_memories(tenant_id, run.space_id, &input_text)
                 .await?
         };
-        let system = build_system_prompt(&run, &recalled);
+        let past_history = if run.temporary || !run.reference_chat_history {
+            Vec::new()
+        } else {
+            storage
+                .load_chat_history(tenant_id, run.space_id, run.session_id, &input_text)
+                .await?
+        };
+        let system = build_system_prompt(&run, &recalled, &past_history);
 
         storage
             .set_status(tenant_id, run_id, RunStatus::Streaming, None)
@@ -1006,7 +1013,11 @@ impl RunBudget {
     }
 }
 
-fn build_system_prompt(run: &RunRecord, memories: &[String]) -> Option<String> {
+fn build_system_prompt(
+    run: &RunRecord,
+    memories: &[String],
+    past_history: &[HistoryMessage],
+) -> Option<String> {
     let mut sections = Vec::new();
     if let Some(agent) = &run.agent
         && !agent.system_prompt.trim().is_empty()
@@ -1042,7 +1053,32 @@ fn build_system_prompt(run: &RunRecord, memories: &[String]) -> Option<String> {
             memories.join("\n- ")
         ));
     }
+    if !past_history.is_empty() {
+        let lines = past_history
+            .iter()
+            .map(|message| {
+                format!(
+                    "- [{} · {}] {}",
+                    message.session_title.trim(),
+                    message.role,
+                    compact_history_text(&message.text)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!(
+            "Relevant past chat history (from other conversations; use only when helpful):\n{lines}"
+        ));
+    }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+fn compact_history_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= 600 {
+        return collapsed;
+    }
+    format!("{}…", collapsed.chars().take(599).collect::<String>())
 }
 
 fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
@@ -1325,6 +1361,7 @@ mod tests {
         approvals: Mutex<HashMap<String, ApprovalStatus>>,
         auto_approval: Mutex<Option<ApprovalStatus>>,
         memories: Mutex<Vec<String>>,
+        history: Mutex<Vec<HistoryMessage>>,
         next_seq: AtomicI64,
         next_message: AtomicUsize,
     }
@@ -1342,6 +1379,8 @@ mod tests {
                     budget: json!({}),
                     project_instructions: String::new(),
                     custom_instructions: String::new(),
+                    reference_saved_memories: true,
+                    reference_chat_history: true,
                     temporary: false,
                     summary: None,
                     agent: None,
@@ -1355,6 +1394,7 @@ mod tests {
                 approvals: Mutex::new(HashMap::new()),
                 auto_approval: Mutex::new(None),
                 memories: Mutex::new(Vec::new()),
+                history: Mutex::new(Vec::new()),
                 next_seq: AtomicI64::new(0),
                 next_message: AtomicUsize::new(0),
             }
@@ -1523,6 +1563,16 @@ mod tests {
             _query: &str,
         ) -> Result<Vec<String>, StoreError> {
             Ok(self.memories.lock().unwrap().clone())
+        }
+
+        async fn load_chat_history(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            _exclude_session_id: SessionId,
+            _query: &str,
+        ) -> Result<Vec<HistoryMessage>, StoreError> {
+            Ok(self.history.lock().unwrap().clone())
         }
 
         async fn insert_memory(
@@ -2333,6 +2383,78 @@ mod tests {
                 .as_deref()
                 .is_none_or(|system| !system.contains("existing private memory"))
         );
+    }
+
+    #[tokio::test]
+    async fn memory_reference_preferences_hide_memories_and_history() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "What coffee do I like?");
+        {
+            let mut run = storage.run.lock().unwrap();
+            run.reference_saved_memories = false;
+            run.reference_chat_history = false;
+        }
+        storage
+            .memories
+            .lock()
+            .unwrap()
+            .push("saved preference: oat latte".to_owned());
+        storage.history.lock().unwrap().push(HistoryMessage {
+            session_id: SessionId::new(Uuid::from_u128(0x99)),
+            session_title: "Coffee chat".to_owned(),
+            role: "user".to_owned(),
+            text: "I usually order an espresso".to_owned(),
+        });
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(!system.contains("oat latte"));
+        assert!(!system.contains("espresso"));
+        assert!(!system.contains("Relevant past chat history"));
+    }
+
+    #[tokio::test]
+    async fn saved_memories_and_history_are_injected_by_default() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "What coffee do I like?");
+        storage
+            .memories
+            .lock()
+            .unwrap()
+            .push("saved preference: oat latte".to_owned());
+        storage.history.lock().unwrap().push(HistoryMessage {
+            session_id: SessionId::new(Uuid::from_u128(0x99)),
+            session_title: "Coffee chat".to_owned(),
+            role: "user".to_owned(),
+            text: "I usually order an espresso".to_owned(),
+        });
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("oat latte"));
+        assert!(system.contains("Relevant past chat history"));
+        assert!(system.contains("Coffee chat"));
+        assert!(system.contains("espresso"));
     }
 
     #[tokio::test]

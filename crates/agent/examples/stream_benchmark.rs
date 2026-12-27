@@ -86,6 +86,8 @@ impl RunStorage for BenchStorage {
             budget: json!({}),
             project_instructions: String::new(),
             custom_instructions: String::new(),
+            reference_saved_memories: true,
+            reference_chat_history: true,
             temporary: false,
             summary: None,
             agent: None,
@@ -184,6 +186,16 @@ impl RunStorage for BenchStorage {
         _space: SpaceId,
         _query: &str,
     ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn load_chat_history(
+        &self,
+        _tenant: TenantId,
+        _space: SpaceId,
+        _exclude_session: SessionId,
+        _query: &str,
+    ) -> Result<Vec<lanting_agent::storage::HistoryMessage>, StoreError> {
         Ok(Vec::new())
     }
 

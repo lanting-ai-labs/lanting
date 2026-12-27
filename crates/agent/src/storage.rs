@@ -17,6 +17,8 @@ use lanting_types::{
 };
 use serde_json::Value;
 
+pub use lanting_store::messages::HistoryMessage;
+
 /// The run row fields the executor needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunRecord {
@@ -38,6 +40,10 @@ pub struct RunRecord {
     pub project_instructions: String,
     /// Per-user custom instructions stored in `users.preferences`.
     pub custom_instructions: String,
+    /// Whether the user allows saved long-term memories to be recalled.
+    pub reference_saved_memories: bool,
+    /// Whether the user allows other conversations to be referenced.
+    pub reference_chat_history: bool,
     /// Temporary sessions are excluded from long-term memory and summaries.
     pub temporary: bool,
     /// Rolling summary of earlier turns in this session.
@@ -201,6 +207,15 @@ pub trait RunStorage: Send + Sync {
         query: &str,
     ) -> Result<Vec<String>, StoreError>;
 
+    /// Recalls relevant messages from other conversations in the same space.
+    async fn load_chat_history(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        exclude_session_id: SessionId,
+        query: &str,
+    ) -> Result<Vec<HistoryMessage>, StoreError>;
+
     /// Stores one automatically extracted memory.
     async fn insert_memory(
         &self,
@@ -233,17 +248,23 @@ impl RunStorage for PgRunStorage {
             Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
             None => String::new(),
         };
-        let custom_instructions = match session.created_by_user_id {
-            Some(user_id) => users::get(&mut tx, user_id)
-                .await?
-                .preferences
-                .get("custom_instructions")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned(),
-            None => String::new(),
-        };
+        let (custom_instructions, reference_saved_memories, reference_chat_history) =
+            match session.created_by_user_id {
+                Some(user_id) => {
+                    let preferences = users::get(&mut tx, user_id).await?.preferences;
+                    (
+                        preferences
+                            .get("custom_instructions")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned(),
+                        preference_bool(&preferences, "reference_saved_memories"),
+                        preference_bool(&preferences, "reference_chat_history"),
+                    )
+                }
+                None => (String::new(), true, true),
+            };
         let summary = integrations::get_summary(&mut tx, row.session_id)
             .await?
             .filter(|_| !session.temporary)
@@ -272,6 +293,8 @@ impl RunStorage for PgRunStorage {
             budget: row.budget,
             project_instructions,
             custom_instructions,
+            reference_saved_memories,
+            reference_chat_history,
             temporary: session.temporary,
             summary,
             agent,
@@ -416,6 +439,20 @@ impl RunStorage for PgRunStorage {
         Ok(rows)
     }
 
+    async fn load_chat_history(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        exclude_session_id: SessionId,
+        query: &str,
+    ) -> Result<Vec<HistoryMessage>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows =
+            messages::search_history(&mut tx, space_id, exclude_session_id, query, 5).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
     async fn insert_memory(
         &self,
         tenant_id: TenantId,
@@ -449,4 +486,29 @@ async fn query_embedding(text: &str) -> Option<Vec<f32>> {
         .drain(..)
         .next()
         .filter(|vector| vector.len() == lanting_knowledge::SCHEMA_EMBEDDING_DIM)
+}
+
+fn preference_bool(preferences: &Value, key: &str) -> bool {
+    preferences
+        .get(key)
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reference_preferences_default_to_enabled() {
+        let preferences = json!({"reference_saved_memories": false});
+        assert!(!preference_bool(&preferences, "reference_saved_memories"));
+        assert!(preference_bool(&preferences, "reference_chat_history"));
+        assert!(preference_bool(&json!({}), "reference_saved_memories"));
+        assert!(preference_bool(
+            &json!({"reference_chat_history": "invalid"}),
+            "reference_chat_history"
+        ));
+    }
 }
