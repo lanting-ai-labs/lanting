@@ -1959,6 +1959,10 @@ impl Backend for MockBackend {
             command: input.command,
             args: input.args,
             has_bearer: input.bearer.is_some(),
+            oauth_enabled: input.oauth_enabled,
+            oauth_connected: false,
+            oauth_expires_at: None,
+            oauth_scope: None,
             allowed_tools: input.allowed_tools,
             approval_policy: input.approval_policy,
             enabled: input.enabled,
@@ -1998,6 +2002,9 @@ impl Backend for MockBackend {
         if let Some(enabled) = patch.enabled {
             server.enabled = enabled;
         }
+        if let Some(oauth_enabled) = patch.oauth_enabled {
+            server.oauth_enabled = oauth_enabled;
+        }
         server.updated_at = timestamp();
         Ok(server.clone())
     }
@@ -2014,6 +2021,69 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("mcp_server", id));
         }
         Ok(())
+    }
+
+    async fn start_mcp_oauth(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        id: McpServerId,
+        _redirect_uri: &str,
+    ) -> Result<McpOAuthStart, McpOAuthError> {
+        if !self
+            .mcp_servers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|server| server.id == id && server.oauth_enabled)
+        {
+            return Err(McpOAuthError::Config(
+                "OAuth is not enabled for this MCP server".to_owned(),
+            ));
+        }
+        Ok(McpOAuthStart {
+            authorization_url:
+                "https://auth.example.invalid/authorize?state=test-state&code_challenge=abc"
+                    .to_owned(),
+            expires_at: timestamp(),
+        })
+    }
+
+    async fn complete_mcp_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<McpOAuthCompletion, McpOAuthError> {
+        if code != "test-code" || state != "test-state" {
+            return Err(McpOAuthError::InvalidState);
+        }
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .first_mut()
+            .ok_or_else(|| McpOAuthError::InvalidState)?;
+        server.oauth_connected = true;
+        Ok(McpOAuthCompletion {
+            server_id: server.id,
+            name: server.name.clone(),
+            connected_at: timestamp(),
+        })
+    }
+
+    async fn disconnect_mcp_oauth(
+        &self,
+        _tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<McpServerView, StoreError> {
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .iter_mut()
+            .find(|server| server.id == id)
+            .ok_or_else(|| StoreError::not_found("mcp_server", id))?;
+        server.oauth_connected = false;
+        server.oauth_expires_at = None;
+        server.oauth_scope = None;
+        Ok(server.clone())
     }
 
     async fn list_skills(
@@ -5130,6 +5200,93 @@ async fn mcp_registration_redacts_bearer_and_honours_admin_write() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mcp_oauth_start_callback_and_disconnect_work() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "docs",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/tools",
+                "oauth_enabled": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let server = body_json(response).await;
+    assert_eq!(server["oauth_enabled"], true);
+    assert_eq!(server["oauth_connected"], false);
+    let id = server["id"].as_str().unwrap();
+
+    let start = Request::builder()
+        .method("POST")
+        .uri(format!("/mcp-servers/{id}/oauth/start"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("host", "api.lanting.example")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(start).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(
+        body["authorization_url"]
+            .as_str()
+            .unwrap()
+            .contains("state=test-state")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/mcp-servers/oauth/callback?code=test-code&state=test-state",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.contains("MCP 授权成功"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/mcp-servers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(response).await;
+    assert_eq!(listed[0]["oauth_connected"], true);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/mcp-servers/{id}/oauth"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["oauth_connected"], false);
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/mcp-servers/oauth/callback?code=test-code&state=wrong-state",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

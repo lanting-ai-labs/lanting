@@ -19,9 +19,11 @@ chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 lanting-knowledge = { path = "../knowledge" }
+lanting-mcp = { path = "../mcp" }
 lanting-provider = { path = "../provider" }
 lanting-skills = { path = "../skills" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

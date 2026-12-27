@@ -26,7 +26,7 @@
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
-| MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP、内置工具、SKILL.md 渐进披露、签名扩展包 | 已有 |
+| MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256、加密 access/refresh token 与到期前自动刷新，设置页可连接/断开/刷新状态 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
@@ -46,7 +46,7 @@
 
 以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
 
-1. 浏览器操作（Agent mode）、MCP OAuth 等外围能力。
+1. 浏览器操作（Agent mode）等外围能力。
 
 ## 本轮新增接口
 
@@ -93,6 +93,10 @@
   `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。
 - 客户端连续语音模式：`SpeechStream` 将流式回复按句切分并交给 `SpeechPlayer` 排队合成，
   朗读期间识别器持续监听；检测到用户开口时立即清空播放队列、打断当前 run 并发送新一轮语音。
+- MCP OAuth：`POST /mcp-servers/{id}/oauth/start` 返回授权地址（自动发现 protected-resource
+  与 authorization-server 元数据，必要时动态注册客户端）；`GET /mcp-servers/oauth/callback`
+  为公开回调，按一次性 state hash 与 PKCE verifier 换票并加密保存；`DELETE /mcp-servers/{id}/oauth`
+  断开连接。worker 读取 OAuth access token，到期前用 refresh token 自动续期并写回。
 
 ## 配置
 
@@ -101,5 +105,7 @@
 - 配置 SearXNG 后同时注册 `deep_research`；抓取页面沿用 `LANTING_WEB_FETCH_HOSTS` 白名单。
 - `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 与音频转写的部署级回退凭据；
   优先使用 space 的 OpenAI BYOK 凭据。
+- `LANTING_PUBLIC_URL`：MCP OAuth 回调的公开基址（如 `https://app.example.com`）；未设置时
+  使用请求的 `Host` / `X-Forwarded-Proto` 推导 `.../mcp-servers/oauth/callback`。
 
 以上 Web 工具默认关闭；未配置时不会向模型暴露对应工具。

@@ -45,6 +45,8 @@ test("注册 MCP server 后显示并加密标记 bearer", async () => {
           transport: body.transport,
           endpoint: body.endpoint,
           has_bearer: Boolean(body.bearer),
+          oauth_enabled: Boolean(body.oauth_enabled),
+          oauth_connected: false,
           allowed_tools: body.allowed_tools,
           approval_policy: body.approval_policy,
           enabled: true,
@@ -55,6 +57,8 @@ test("注册 MCP server 后显示并加密标记 bearer", async () => {
   await app.type("id:mcp-name-input", "docs");
   await app.type("id:mcp-endpoint-input", "https://mcp.example.invalid/mcp");
   await app.type("id:mcp-bearer-input", "placeholder-token");
+  await app.press("id:mcp-oauth-enabled");
+  await app.type("id:mcp-oauth-client-id", "client-123");
   await app.type("id:mcp-tools-input", "search, fetch");
   await app.press("id:mcp-create");
   await app.waitFor("id:mcp-row-mcp-1");
@@ -66,7 +70,58 @@ test("注册 MCP server 后显示并加密标记 bearer", async () => {
   const body = JSON.parse(post?.body ?? "{}");
   expect(body.transport).toBe("http");
   expect(body.bearer).toBe("placeholder-token");
+  expect(body.oauth_enabled).toBe(true);
+  expect(body.oauth_client_id).toBe("client-123");
   expect(body.allowed_tools).toEqual(["search", "fetch"]);
+});
+
+test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async () => {
+  let server = {
+    id: "mcp-oauth",
+    name: "oauth-docs",
+    transport: "http",
+    endpoint: "https://mcp.example.invalid/mcp",
+    has_bearer: false,
+    oauth_enabled: true,
+    oauth_connected: false,
+    allowed_tools: [],
+    approval_policy: "ask",
+    enabled: true,
+  };
+  const app = await openIntegrations({
+    [`GET ${BASE}/mcp-servers`]: () => ({ body: [server] }),
+    [`POST ${BASE}/mcp-servers/mcp-oauth/oauth/start`]: {
+      body: {
+        authorization_url: "https://auth.example.invalid/authorize?state=test-state",
+        expires_at: "2026-01-01T00:00:00Z",
+      },
+    },
+    [`DELETE ${BASE}/mcp-servers/mcp-oauth/oauth`]: () => {
+      server = { ...server, oauth_connected: false };
+      return { body: server };
+    },
+  });
+  await app.press("id:mcp-oauth-connect-mcp-oauth");
+  await app.waitUntil(() =>
+    app
+      .openedUrls()
+      .some((url) => url.startsWith("https://auth.example.invalid/authorize")),
+  );
+  await app.waitFor("id:mcp-oauth-message");
+
+  server = { ...server, oauth_connected: true };
+  await app.press("id:mcp-refresh");
+  await app.waitFor("id:mcp-oauth-disconnect-mcp-oauth");
+  await app.press("id:mcp-oauth-disconnect-mcp-oauth");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/mcp-servers/mcp-oauth/oauth`,
+      ),
+  );
 });
 
 test("导入 SKILL.md 后出现在列表", async () => {

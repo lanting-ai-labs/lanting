@@ -289,6 +289,10 @@ export interface McpServer {
   command?: string | null;
   args?: unknown;
   has_bearer: boolean;
+  oauth_enabled: boolean;
+  oauth_connected: boolean;
+  oauth_expires_at?: string | null;
+  oauth_scope?: string | null;
   allowed_tools: string[];
   approval_policy: "auto" | "ask" | "deny";
   enabled: boolean;
@@ -303,9 +307,16 @@ export interface CreateMcpServerInput {
   command?: string;
   args?: string[];
   bearer?: string;
+  oauth_enabled?: boolean;
+  oauth_client_id?: string;
   allowed_tools?: string[];
   approval_policy?: "auto" | "ask" | "deny";
   enabled?: boolean;
+}
+
+export interface McpOAuthStart {
+  authorization_url: string;
+  expires_at: string;
 }
 
 export interface UpdateMcpServerInput {
@@ -315,6 +326,7 @@ export interface UpdateMcpServerInput {
   allowed_tools?: string[];
   approval_policy?: "auto" | "ask" | "deny";
   enabled?: boolean;
+  oauth_enabled?: boolean;
 }
 
 export interface Skill {
@@ -2026,6 +2038,29 @@ export function deleteMcpServer(id: string, options: ApiOptions = {}): Promise<v
   return request<void>(
     "DELETE",
     `/mcp-servers/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Start an OAuth authorization flow for an MCP server. */
+export function startMcpOAuth(id: string, options: ApiOptions = {}): Promise<McpOAuthStart> {
+  return request<McpOAuthStart>(
+    "POST",
+    `/mcp-servers/${encodeURIComponent(id)}/oauth/start`,
+    undefined,
+    options,
+  );
+}
+
+/** Remove the stored OAuth token from an MCP server. */
+export function disconnectMcpOAuth(
+  id: string,
+  options: ApiOptions = {},
+): Promise<McpServer> {
+  return request<McpServer>(
+    "DELETE",
+    `/mcp-servers/${encodeURIComponent(id)}/oauth`,
     undefined,
     options,
   );

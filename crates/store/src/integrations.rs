@@ -2,11 +2,12 @@
 //! rolling session summaries.
 
 use chrono::{DateTime, Utc};
-use lanting_types::{SessionId, SpaceId, TenantId};
+use lanting_types::{SessionId, SpaceId, TenantId, UserId};
 use serde_json::Value;
 use sqlx::Row as _;
 use uuid::Uuid;
 
+use crate::Store;
 use crate::error::{Result, StoreError};
 use crate::models::{
     McpServerId, McpServerRow, SessionSummaryRow, SkillId, SkillRow, SpaceSettingsRow,
@@ -32,6 +33,8 @@ pub struct NewMcpServer<'a> {
     pub bearer_ciphertext: Option<&'a [u8]>,
     /// Bearer token nonce.
     pub bearer_nonce: Option<&'a [u8]>,
+    /// OAuth metadata and sealed tokens.
+    pub oauth: &'a Value,
     /// Tool allowlist; empty allows every tool.
     pub allowed_tools: &'a [String],
     /// `auto`, `ask` or `deny`.
@@ -53,6 +56,8 @@ pub struct McpServerPatch {
     pub approval_policy: Option<String>,
     /// Replacement enabled flag.
     pub enabled: Option<bool>,
+    /// Enable or disable OAuth without replacing the rest of the JSON.
+    pub oauth_enabled: Option<bool>,
 }
 
 /// A worker-facing MCP server including optional sealed bearer material.
@@ -64,6 +69,8 @@ pub struct WorkerMcpServer {
     pub bearer_ciphertext: Option<Vec<u8>>,
     /// Bearer token nonce.
     pub bearer_nonce: Option<Vec<u8>>,
+    /// OAuth metadata and sealed tokens.
+    pub oauth: Value,
 }
 
 struct RawWorkerMcp {
@@ -77,6 +84,7 @@ struct RawWorkerMcp {
     args: Value,
     bearer_ciphertext: Option<Vec<u8>>,
     bearer_nonce: Option<Vec<u8>>,
+    oauth: Value,
     allowed_tools: Vec<String>,
     approval_policy: String,
     enabled: bool,
@@ -97,6 +105,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for RawWorkerMcp {
             args: row.try_get("args")?,
             bearer_ciphertext: row.try_get("bearer_ciphertext")?,
             bearer_nonce: row.try_get("bearer_nonce")?,
+            oauth: row.try_get("oauth")?,
             allowed_tools: row.try_get("allowed_tools")?,
             approval_policy: row.try_get("approval_policy")?,
             enabled: row.try_get("enabled")?,
@@ -116,8 +125,8 @@ pub async fn create_mcp_server(
     sqlx::query(
         "INSERT INTO mcp_servers
              (id, tenant_id, space_id, name, transport, endpoint, command, args,
-              bearer_ciphertext, bearer_nonce, allowed_tools, approval_policy)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+              bearer_ciphertext, bearer_nonce, oauth, allowed_tools, approval_policy)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(id.into_inner())
     .bind(tenant_id.into_inner())
@@ -129,6 +138,7 @@ pub async fn create_mcp_server(
     .bind(new.args)
     .bind(new.bearer_ciphertext)
     .bind(new.bearer_nonce)
+    .bind(new.oauth)
     .bind(new.allowed_tools)
     .bind(new.approval_policy)
     .execute(tx.conn())
@@ -144,7 +154,7 @@ pub async fn list_mcp_servers(
     let tenant_id = tx.tenant_id();
     let rows = sqlx::query_as::<_, McpServerRow>(
         "SELECT id, tenant_id, space_id, name, transport, endpoint, command, args,
-                bearer_ciphertext IS NOT NULL AS has_bearer, allowed_tools,
+                bearer_ciphertext IS NOT NULL AS has_bearer, oauth, allowed_tools,
                 approval_policy, enabled, created_at, updated_at
            FROM mcp_servers
           WHERE tenant_id = $1 AND space_id = $2
@@ -162,7 +172,7 @@ pub async fn get_mcp_server(tx: &mut TenantTx<'_>, id: McpServerId) -> Result<Mc
     let tenant_id = tx.tenant_id();
     let row = sqlx::query_as::<_, McpServerRow>(
         "SELECT id, tenant_id, space_id, name, transport, endpoint, command, args,
-                bearer_ciphertext IS NOT NULL AS has_bearer, allowed_tools,
+                bearer_ciphertext IS NOT NULL AS has_bearer, oauth, allowed_tools,
                 approval_policy, enabled, created_at, updated_at
            FROM mcp_servers
           WHERE tenant_id = $1 AND id = $2",
@@ -189,6 +199,10 @@ pub async fn update_mcp_server(
                 allowed_tools = COALESCE($6, allowed_tools),
                 approval_policy = COALESCE($7, approval_policy),
                 enabled = COALESCE($8, enabled),
+                oauth = CASE
+                    WHEN $9::boolean IS NULL THEN oauth
+                    ELSE jsonb_set(oauth, '{enabled}', to_jsonb($9::boolean), true)
+                END,
                 updated_at = now()
           WHERE tenant_id = $1 AND id = $2",
     )
@@ -200,6 +214,7 @@ pub async fn update_mcp_server(
     .bind(patch.allowed_tools)
     .bind(patch.approval_policy)
     .bind(patch.enabled)
+    .bind(patch.oauth_enabled)
     .execute(tx.conn())
     .await?
     .rows_affected();
@@ -232,7 +247,7 @@ pub async fn worker_mcp_servers(
     let tenant_id = tx.tenant_id();
     let rows = sqlx::query_as::<_, RawWorkerMcp>(
         "SELECT id, tenant_id, space_id, name, transport, endpoint, command, args,
-                bearer_ciphertext, bearer_nonce, allowed_tools, approval_policy,
+                bearer_ciphertext, bearer_nonce, oauth, allowed_tools, approval_policy,
                 enabled, created_at, updated_at
            FROM mcp_servers
           WHERE tenant_id = $1 AND space_id = $2 AND enabled
@@ -255,6 +270,7 @@ pub async fn worker_mcp_servers(
                 command: row.command,
                 args: row.args,
                 has_bearer: row.bearer_ciphertext.is_some(),
+                oauth: row.oauth.clone(),
                 allowed_tools: row.allowed_tools,
                 approval_policy: row.approval_policy,
                 enabled: row.enabled,
@@ -263,8 +279,121 @@ pub async fn worker_mcp_servers(
             },
             bearer_ciphertext: row.bearer_ciphertext,
             bearer_nonce: row.bearer_nonce,
+            oauth: row.oauth,
         })
         .collect())
+}
+
+/// Replaces the OAuth metadata/token JSON of one MCP server.
+pub async fn set_mcp_oauth(
+    tx: &mut TenantTx<'_>,
+    id: McpServerId,
+    oauth: &Value,
+) -> Result<McpServerRow> {
+    let tenant_id = tx.tenant_id();
+    let changed = sqlx::query(
+        "UPDATE mcp_servers
+            SET oauth = $3, updated_at = now()
+          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(oauth)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(StoreError::not_found("mcp_server", id));
+    }
+    get_mcp_server(tx, id).await
+}
+
+/// Pending OAuth authorization state consumed by the public callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpOAuthState {
+    /// Tenant of the MCP server.
+    pub tenant_id: TenantId,
+    /// Space of the MCP server.
+    pub space_id: SpaceId,
+    /// MCP server being connected.
+    pub mcp_server_id: McpServerId,
+    /// User who started the flow.
+    pub user_id: UserId,
+    /// PKCE code verifier.
+    pub code_verifier: String,
+    /// Redirect URI registered with the authorization server.
+    pub redirect_uri: String,
+}
+
+/// Fields required to create a pending OAuth state.
+#[derive(Clone, Debug)]
+pub struct NewMcpOAuthState<'a> {
+    /// SHA-256 hex digest of the random state parameter.
+    pub state_hash: &'a str,
+    /// Tenant of the MCP server.
+    pub tenant_id: TenantId,
+    /// Space of the MCP server.
+    pub space_id: SpaceId,
+    /// MCP server being connected.
+    pub mcp_server_id: McpServerId,
+    /// User who started the flow.
+    pub user_id: UserId,
+    /// PKCE code verifier.
+    pub code_verifier: &'a str,
+    /// Redirect URI registered with the authorization server.
+    pub redirect_uri: &'a str,
+    /// Expiry timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl Store {
+    /// Stores a pending OAuth state and prunes expired rows.
+    pub async fn create_mcp_oauth_state(&self, new: NewMcpOAuthState<'_>) -> Result<()> {
+        sqlx::query("DELETE FROM mcp_oauth_states WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO mcp_oauth_states
+                 (state_hash, tenant_id, space_id, mcp_server_id, user_id,
+                  code_verifier, redirect_uri, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(new.state_hash)
+        .bind(new.tenant_id.into_inner())
+        .bind(new.space_id.into_inner())
+        .bind(new.mcp_server_id.into_inner())
+        .bind(new.user_id.into_inner())
+        .bind(new.code_verifier)
+        .bind(new.redirect_uri)
+        .bind(new.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically consumes an unexpired OAuth state.
+    pub async fn consume_mcp_oauth_state(&self, state_hash: &str) -> Result<Option<McpOAuthState>> {
+        let row = sqlx::query(
+            "DELETE FROM mcp_oauth_states
+              WHERE state_hash = $1 AND expires_at > now()
+             RETURNING tenant_id, space_id, mcp_server_id, user_id,
+                       code_verifier, redirect_uri",
+        )
+        .bind(state_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(McpOAuthState {
+            tenant_id: TenantId::new(row.try_get("tenant_id")?),
+            space_id: SpaceId::new(row.try_get("space_id")?),
+            mcp_server_id: McpServerId::new(row.try_get("mcp_server_id")?),
+            user_id: UserId::new(row.try_get("user_id")?),
+            code_verifier: row.try_get("code_verifier")?,
+            redirect_uri: row.try_get("redirect_uri")?,
+        }))
+    }
 }
 
 /// Fields required to import a skill.

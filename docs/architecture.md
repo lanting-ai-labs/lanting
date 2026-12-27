@@ -72,10 +72,10 @@ flowchart LR
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
 | `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`skill_load`、`spawn_agent`、`handoff`、`artifact`、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
-| `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
+| `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、调用桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 |
 
@@ -109,6 +109,7 @@ flowchart LR
 | `0022_session_branches.sql` | `sessions.parent_session_id` / `branch_point_message_id` / `branch_point_index`：隐藏分支挂在根会话下，列表与搜索排除分支 |
 | `0023_prompt_library.sql` | `prompt_templates`：按用户/空间保存提示词，带 RLS 与更新时间索引 |
 | `0024_video_provider_metadata.sql` | `generated_media.provider` / `provider_id` / `model`：记录上游生成任务标识，供会话内视频 remix 与故事板继续生成，附按会话查询最新视频的索引 |
+| `0025_mcp_oauth.sql` | `mcp_servers.oauth jsonb` 保存 OAuth 元数据与加密令牌；全局 `mcp_oauth_states` 保存一次性 state hash、PKCE verifier、redirect URI 与 10 分钟过期时间 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -124,6 +125,7 @@ flowchart LR
 | `LANTING_OIDC_CLIENT_ID` | `lanting-auth` | 客户端从 `/auth/config` 自动获取的公开 client id，缺省 `lanting-client` |
 | `LANTING_DEFAULT_TENANT_ID` | `lanting-auth` | 单租户部署在 token 未携带 `tenant_id` 时使用的 tenant UUID |
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
+| `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |

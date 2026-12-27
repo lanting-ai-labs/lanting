@@ -15,6 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
+pub mod oauth;
+
 /// MCP client error.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum McpError {

@@ -3710,6 +3710,10 @@ pub struct CreateMcpServerRequest {
     #[serde(default)]
     pub bearer: Option<String>,
     #[serde(default)]
+    pub oauth_enabled: bool,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
     pub allowed_tools: Vec<String>,
     #[serde(default = "default_mcp_approval")]
     pub approval_policy: String,
@@ -3803,6 +3807,11 @@ pub async fn create_mcp_server(
                 command,
                 args,
                 bearer: body.bearer,
+                oauth_enabled: body.oauth_enabled,
+                oauth_client_id: body
+                    .oauth_client_id
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
                 allowed_tools,
                 approval_policy,
                 enabled: body.enabled,
@@ -3827,6 +3836,8 @@ pub struct UpdateMcpServerRequest {
     pub approval_policy: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub oauth_enabled: Option<bool>,
 }
 
 /// `PATCH /mcp-servers/{id}`.
@@ -3866,6 +3877,7 @@ pub async fn update_mcp_server(
                 allowed_tools: body.allowed_tools.map(normalize_names),
                 approval_policy,
                 enabled: body.enabled,
+                oauth_enabled: body.oauth_enabled,
             },
         )
         .await?;
@@ -3884,6 +3896,144 @@ pub async fn delete_mcp_server(
         .delete_mcp_server(principal.tenant_id, id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /mcp-servers/{id}/oauth/start` — starts an OAuth authorization flow.
+pub async fn start_mcp_oauth(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<McpServerId>,
+    headers: HeaderMap,
+) -> Result<Json<crate::mcp_oauth::McpOAuthStart>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let redirect_uri = mcp_oauth_redirect_uri(&headers)?;
+    let start = state
+        .backend
+        .start_mcp_oauth(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            id,
+            &redirect_uri,
+        )
+        .await?;
+    Ok(Json(start))
+}
+
+/// Query of the public OAuth callback.
+#[derive(Debug, Deserialize)]
+pub struct McpOAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+/// `GET /mcp-servers/oauth/callback` — public authorization-code callback.
+pub async fn mcp_oauth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<McpOAuthCallbackQuery>,
+) -> Response {
+    if let Some(error) = query.error.as_deref().filter(|value| !value.is_empty()) {
+        let detail = query.error_description.unwrap_or_else(|| error.to_owned());
+        return oauth_html(
+            StatusCode::BAD_REQUEST,
+            "MCP 授权失败",
+            &format!("授权服务器返回错误：{detail}"),
+        );
+    }
+    let (Some(code), Some(state_token)) = (
+        query.code.filter(|value| !value.is_empty()),
+        query.state.filter(|value| !value.is_empty()),
+    ) else {
+        return oauth_html(
+            StatusCode::BAD_REQUEST,
+            "MCP 授权失败",
+            "回调缺少 code 或 state 参数",
+        );
+    };
+    match state.backend.complete_mcp_oauth(&code, &state_token).await {
+        Ok(done) => oauth_html(
+            StatusCode::OK,
+            "MCP 授权成功",
+            &format!(
+                "已连接 {}。返回 Lanting 后点击 MCP 列表的“刷新”即可使用。",
+                done.name
+            ),
+        ),
+        Err(err) => oauth_html(StatusCode::BAD_REQUEST, "MCP 授权失败", &err.to_string()),
+    }
+}
+
+/// `DELETE /mcp-servers/{id}/oauth` — disconnects the stored OAuth token.
+pub async fn disconnect_mcp_oauth(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<McpServerId>,
+) -> Result<Json<McpServerView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .disconnect_mcp_oauth(principal.tenant_id, id)
+            .await?,
+    ))
+}
+
+fn mcp_oauth_redirect_uri(headers: &HeaderMap) -> Result<String, ApiError> {
+    if let Ok(base) = std::env::var("LANTING_PUBLIC_URL") {
+        let trimmed = base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Ok(format!("{trimmed}/mcp-servers/oauth/callback"));
+        }
+    }
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(axum::http::header::HOST))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_public_url",
+                "set LANTING_PUBLIC_URL or send a Host header",
+            )
+        })?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| *value == "http" || *value == "https")
+        .unwrap_or("http");
+    Ok(format!("{proto}://{host}/mcp-servers/oauth/callback"))
+}
+
+fn oauth_html(status: StatusCode, title: &str, message: &str) -> Response {
+    let body = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1.5rem;line-height:1.6\"><h1>{title}</h1><p>{message}</p></body></html>",
+        title = html_escape(title),
+        message = html_escape(message),
+    );
+    (
+        status,
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn validate_approval_policy(value: &str) -> Result<(), ApiError> {

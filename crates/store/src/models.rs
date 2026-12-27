@@ -1216,6 +1216,8 @@ pub struct McpServerRow {
     pub args: Value,
     /// Whether a sealed bearer token is configured.
     pub has_bearer: bool,
+    /// OAuth metadata and sealed tokens (JSON object).
+    pub oauth: Value,
     /// Tool allowlist; empty allows every tool.
     pub allowed_tools: Vec<String>,
     /// `auto`, `ask` or `deny`.
@@ -1238,6 +1240,7 @@ pg_row!(McpServerRow, |row| {
     command: row.try_get("command")?,
     args: row.try_get("args")?,
     has_bearer: row.try_get("has_bearer")?,
+    oauth: row.try_get("oauth")?,
     allowed_tools: row.try_get("allowed_tools")?,
     approval_policy: row.try_get("approval_policy")?,
     enabled: row.try_get("enabled")?,

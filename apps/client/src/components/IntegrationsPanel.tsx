@@ -1,13 +1,15 @@
-import { Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Input } from "nsh/base";
+import { openUrl, Scroll, signal, Text, View } from "nsh";
+import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
 
 import {
   createMcpServer,
   deleteMcpServer,
   deleteSkill,
+  disconnectMcpOAuth,
   importSkills,
   listMcpServers,
   listSkills,
+  startMcpOAuth,
   updateMcpServer,
 } from "../api";
 import type { McpServer, Skill } from "../api";
@@ -49,11 +51,14 @@ export function IntegrationsPanel() {
   const command = signal("");
   const args = signal("");
   const bearer = signal("");
+  const oauthEnabled = signal(false);
+  const oauthClientId = signal("");
   const allowedTools = signal("");
   const approval = signal<"auto" | "ask" | "deny">("ask");
   const repositoryUrl = signal("");
   const markdown = signal("");
   const message = signal<string | null>(null);
+  const oauthMessage = signal<string | null>(null);
   const busy = signal(false);
   const extensions = signal<Array<ExtensionInfo & { installed: boolean }>>([]);
   const extensionFeed = signal("");
@@ -84,6 +89,9 @@ export function IntegrationsPanel() {
         command: transport() === "stdio" ? command().trim() : undefined,
         args: transport() === "stdio" ? splitArgs(args()) : undefined,
         bearer: bearer().trim() || undefined,
+        oauth_enabled: transport() === "http" && oauthEnabled(),
+        oauth_client_id:
+          transport() === "http" && oauthEnabled() ? oauthClientId().trim() || undefined : undefined,
         allowed_tools: splitNames(allowedTools()),
         approval_policy: approval(),
       });
@@ -93,6 +101,8 @@ export function IntegrationsPanel() {
       command.set("");
       args.set("");
       bearer.set("");
+      oauthEnabled.set(false);
+      oauthClientId.set("");
       allowedTools.set("");
     } catch (error) {
       message.set(describeError(error));
@@ -125,6 +135,35 @@ export function IntegrationsPanel() {
     try {
       await deleteMcpServer(server.id);
       servers.update((items) => items.filter((item) => item.id !== server.id));
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const connectOAuth = async (server: McpServer): Promise<void> => {
+    message.set(null);
+    oauthMessage.set(null);
+    busy.set(true);
+    try {
+      const start = await startMcpOAuth(server.id);
+      await openUrl(start.authorization_url);
+      oauthMessage.set("请在浏览器完成授权，然后点击“刷新”");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const disconnectOAuth = async (server: McpServer): Promise<void> => {
+    message.set(null);
+    oauthMessage.set(null);
+    try {
+      const updated = await disconnectMcpOAuth(server.id);
+      servers.update((items) =>
+        items.map((item) => (item.id === server.id ? updated : item)),
+      );
+      oauthMessage.set("已断开 OAuth");
     } catch (error) {
       message.set(describeError(error));
     }
@@ -204,6 +243,13 @@ export function IntegrationsPanel() {
           </View>
         )}
       </If>
+      <If when={oauthMessage()}>
+        {(text) => (
+          <Text testID="mcp-oauth-message" class="text-xs text-muted-foreground">
+            {text()}
+          </Text>
+        )}
+      </If>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">Skill UI 扩展</Text>
@@ -244,7 +290,18 @@ export function IntegrationsPanel() {
       </View>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">MCP Server</Text>
+        <View class="flex-row items-center justify-between">
+          <Text class="text-sm font-medium text-foreground">MCP Server</Text>
+          <Button
+            testID="mcp-refresh"
+            onPress={() => {
+              void load();
+            }}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
         <Input
           testID="mcp-name-input"
           value={name()}
@@ -321,6 +378,31 @@ export function IntegrationsPanel() {
           autoCorrect={false}
           style={fieldStyle}
         />
+        <If when={transport() === "http"}>
+          <View class="gap-1">
+            <Checkbox
+              testID="mcp-oauth-enabled"
+              checked={oauthEnabled()}
+              onChange={({ checked }) => oauthEnabled.set(checked)}
+              class="flex-row items-center gap-2 py-1"
+              indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+              indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+            >
+              <Text class="text-sm text-foreground">使用 OAuth 授权</Text>
+            </Checkbox>
+            <If when={oauthEnabled()}>
+              <Input
+                testID="mcp-oauth-client-id"
+                value={oauthClientId()}
+                onChange={({ value }) => oauthClientId.set(value)}
+                placeholder="OAuth Client ID（可选，留空自动注册）"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={fieldStyle}
+              />
+            </If>
+          </View>
+        </If>
         <Input
           testID="mcp-tools-input"
           value={allowedTools()}
@@ -374,8 +456,30 @@ export function IntegrationsPanel() {
             <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
               {server().endpoint ?? server().command ?? ""}
               {server().has_bearer ? " · token 已加密" : ""}
+              {server().oauth_enabled
+                ? ` · OAuth ${server().oauth_connected ? "已连接" : "未连接"}`
+                : ""}
             </Text>
             <View class="flex-row items-center gap-1">
+              <If when={server().oauth_enabled}>
+                <Button
+                  testID={
+                    server().oauth_connected
+                      ? `mcp-oauth-disconnect-${server().id}`
+                      : `mcp-oauth-connect-${server().id}`
+                  }
+                  disabled={busy()}
+                  onPress={() => {
+                    if (server().oauth_connected) void disconnectOAuth(server());
+                    else void connectOAuth(server());
+                  }}
+                  class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                >
+                  <Text class="text-xs text-primary">
+                    {server().oauth_connected ? "断开 OAuth" : "连接 OAuth"}
+                  </Text>
+                </Button>
+              </If>
               <Button
                 testID={`mcp-toggle-${server().id}`}
                 onPress={() => {

@@ -14,6 +14,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver};
@@ -22,6 +24,7 @@ use lanting_computer::{
     max_computers_per_space_from_env, runtime_from_env,
 };
 use lanting_knowledge::S3Store;
+use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
 use lanting_provider::{
     EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
     TranscriptionRequest as ProviderTranscriptionRequest,
@@ -39,12 +42,14 @@ use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
     UserId,
 };
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
+use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 use crate::rate_limit::RateLimiter;
 use crate::speech::{
     AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
@@ -557,6 +562,10 @@ pub struct McpServerView {
     pub command: Option<String>,
     pub args: serde_json::Value,
     pub has_bearer: bool,
+    pub oauth_enabled: bool,
+    pub oauth_connected: bool,
+    pub oauth_expires_at: Option<DateTime<Utc>>,
+    pub oauth_scope: Option<String>,
     pub allowed_tools: Vec<String>,
     pub approval_policy: String,
     pub enabled: bool,
@@ -573,6 +582,8 @@ pub struct NewMcpServerInput {
     pub command: Option<String>,
     pub args: serde_json::Value,
     pub bearer: Option<String>,
+    pub oauth_enabled: bool,
+    pub oauth_client_id: Option<String>,
     pub allowed_tools: Vec<String>,
     pub approval_policy: String,
     pub enabled: bool,
@@ -587,6 +598,7 @@ pub struct McpServerPatchInput {
     pub allowed_tools: Option<Vec<String>>,
     pub approval_policy: Option<String>,
     pub enabled: Option<bool>,
+    pub oauth_enabled: Option<bool>,
 }
 
 /// An imported skill as the client sees it.
@@ -1610,6 +1622,30 @@ pub trait Backend: Send + Sync {
         id: McpServerId,
     ) -> Result<(), StoreError>;
 
+    /// Starts an OAuth authorization-code flow for one MCP server.
+    async fn start_mcp_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: McpServerId,
+        redirect_uri: &str,
+    ) -> Result<McpOAuthStart, McpOAuthError>;
+
+    /// Completes the public OAuth callback by exchanging the code for tokens.
+    async fn complete_mcp_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<McpOAuthCompletion, McpOAuthError>;
+
+    /// Removes the stored OAuth token while keeping the server metadata.
+    async fn disconnect_mcp_oauth(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<McpServerView, StoreError>;
+
     /// Lists imported skills.
     async fn list_skills(
         &self,
@@ -2291,6 +2327,7 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
 }
 
 fn mcp_server_view(row: McpServerRow) -> McpServerView {
+    let oauth = StoredOAuth::from_value(&row.oauth);
     McpServerView {
         id: row.id,
         name: row.name,
@@ -2299,12 +2336,94 @@ fn mcp_server_view(row: McpServerRow) -> McpServerView {
         command: row.command,
         args: row.args,
         has_bearer: row.has_bearer,
+        oauth_enabled: oauth.enabled,
+        oauth_connected: oauth.connected(),
+        oauth_expires_at: oauth
+            .expires_at
+            .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+        oauth_scope: oauth.scope,
         allowed_tools: row.allowed_tools,
         approval_policy: row.approval_policy,
         enabled: row.enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+fn stored_oauth_metadata(
+    stored: &StoredOAuth,
+) -> Result<AuthorizationServerMetadata, McpOAuthError> {
+    let authorization_endpoint = stored.authorization_endpoint.clone().ok_or_else(|| {
+        McpOAuthError::Config("OAuth authorization endpoint is missing".to_owned())
+    })?;
+    let token_endpoint = stored
+        .token_endpoint
+        .clone()
+        .ok_or_else(|| McpOAuthError::Config("OAuth token endpoint is missing".to_owned()))?;
+    Ok(AuthorizationServerMetadata {
+        issuer: None,
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint: stored.registration_endpoint.clone(),
+        scopes_supported: stored.scopes.clone(),
+        code_challenge_methods_supported: vec!["S256".to_owned()],
+    })
+}
+
+fn random_oauth_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn encrypt_oauth_field(cipher: &Cipher, value: &[u8]) -> Result<(String, String), McpOAuthError> {
+    let (ciphertext, nonce) = cipher
+        .encrypt(value)
+        .map_err(|err| McpOAuthError::Config(err.to_string()))?;
+    Ok((
+        URL_SAFE_NO_PAD.encode(ciphertext),
+        URL_SAFE_NO_PAD.encode(nonce),
+    ))
+}
+
+fn decrypt_oauth_field(
+    cipher: &Cipher,
+    ciphertext: &str,
+    nonce: &str,
+) -> Result<String, McpOAuthError> {
+    let ciphertext = URL_SAFE_NO_PAD
+        .decode(ciphertext)
+        .map_err(|err| McpOAuthError::Config(err.to_string()))?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(nonce)
+        .map_err(|err| McpOAuthError::Config(err.to_string()))?;
+    let plaintext = cipher
+        .decrypt(&ciphertext, &nonce)
+        .map_err(|err| McpOAuthError::Config(err.to_string()))?;
+    String::from_utf8(plaintext).map_err(|err| McpOAuthError::Config(err.to_string()))
+}
+
+fn apply_oauth_token(
+    cipher: &Cipher,
+    stored: &mut StoredOAuth,
+    token: TokenResponse,
+) -> Result<(), McpOAuthError> {
+    let (ciphertext, nonce) = encrypt_oauth_field(cipher, token.access_token.as_bytes())?;
+    stored.access_token_ciphertext = Some(ciphertext);
+    stored.access_token_nonce = Some(nonce);
+    if let Some(refresh_token) = token.refresh_token {
+        let (ciphertext, nonce) = encrypt_oauth_field(cipher, refresh_token.as_bytes())?;
+        stored.refresh_token_ciphertext = Some(ciphertext);
+        stored.refresh_token_nonce = Some(nonce);
+    }
+    stored.token_type = token.token_type.or_else(|| Some("Bearer".to_owned()));
+    if let Some(scope) = token.scope {
+        stored.scope = Some(scope);
+    }
+    stored.expires_at = token
+        .expires_in
+        .map(|seconds| Utc::now().timestamp() + seconds.max(0));
+    Ok(())
 }
 
 fn skill_view(row: SkillRow) -> SkillView {
@@ -3891,6 +4010,11 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         input: NewMcpServerInput,
     ) -> Result<McpServerView, StoreError> {
+        if input.oauth_enabled && input.transport != "http" {
+            return Err(StoreError::Conflict(
+                "OAuth is only supported for HTTP MCP servers".to_owned(),
+            ));
+        }
         let sealed = match input.bearer.filter(|token| !token.trim().is_empty()) {
             Some(token) => {
                 let cipher = self.cipher.as_ref().ok_or_else(|| {
@@ -3905,6 +4029,12 @@ impl Backend for PgBackend {
             }
             None => None,
         };
+        let oauth = StoredOAuth {
+            enabled: input.oauth_enabled,
+            client_id: input.oauth_client_id,
+            ..StoredOAuth::default()
+        }
+        .to_value();
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = integrations::create_mcp_server(
             &mut tx,
@@ -3917,6 +4047,7 @@ impl Backend for PgBackend {
                 args: input.args,
                 bearer_ciphertext: sealed.as_ref().map(|(value, _)| value.as_slice()),
                 bearer_nonce: sealed.as_ref().map(|(_, value)| value.as_slice()),
+                oauth: &oauth,
                 allowed_tools: &input.allowed_tools,
                 approval_policy: &input.approval_policy,
             },
@@ -3943,6 +4074,7 @@ impl Backend for PgBackend {
                 allowed_tools: patch.allowed_tools,
                 approval_policy: patch.approval_policy,
                 enabled: patch.enabled,
+                oauth_enabled: patch.oauth_enabled,
             },
         )
         .await?;
@@ -3959,6 +4091,175 @@ impl Backend for PgBackend {
         integrations::delete_mcp_server(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn start_mcp_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: McpServerId,
+        redirect_uri: &str,
+    ) -> Result<McpOAuthStart, McpOAuthError> {
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            McpOAuthError::Config(
+                "LANTING_MASTER_KEY is required to store MCP OAuth tokens".to_owned(),
+            )
+        })?;
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::get_mcp_server(&mut tx, id).await?;
+        if row.space_id != space_id {
+            return Err(StoreError::not_found("mcp_server", id).into());
+        }
+        let endpoint = row
+            .endpoint
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| McpOAuthError::Config("MCP server has no HTTP endpoint".to_owned()))?;
+        if row.transport != "http" {
+            return Err(McpOAuthError::Config(
+                "OAuth is only supported for HTTP MCP servers".to_owned(),
+            ));
+        }
+        let mut stored = StoredOAuth::from_value(&row.oauth);
+        if !stored.enabled {
+            return Err(McpOAuthError::Config(
+                "OAuth is not enabled for this MCP server".to_owned(),
+            ));
+        }
+        if stored.authorization_endpoint.is_none()
+            || stored.token_endpoint.is_none()
+            || stored.client_id.is_none()
+        {
+            let discovered =
+                oauth::discover_and_register(&endpoint, redirect_uri, stored.client_id.as_deref())
+                    .await?;
+            stored.authorization_endpoint = Some(discovered.metadata.authorization_endpoint);
+            stored.token_endpoint = Some(discovered.metadata.token_endpoint);
+            stored.registration_endpoint = discovered.metadata.registration_endpoint;
+            if stored.scopes.is_empty() {
+                stored.scopes = discovered.scopes;
+            }
+            stored.client_id = Some(discovered.client_id);
+            stored.token_endpoint_auth_method = discovered.token_endpoint_auth_method;
+            if let Some(secret) = discovered.client_secret {
+                let (ciphertext, nonce) = encrypt_oauth_field(cipher, secret.as_bytes())?;
+                stored.client_secret_ciphertext = Some(ciphertext);
+                stored.client_secret_nonce = Some(nonce);
+            }
+            integrations::set_mcp_oauth(&mut tx, id, &stored.to_value()).await?;
+        }
+        let metadata = stored_oauth_metadata(&stored)?;
+        let client_id = stored
+            .client_id
+            .clone()
+            .ok_or_else(|| McpOAuthError::Config("OAuth client id is missing".to_owned()))?;
+        let state = random_oauth_token();
+        let verifier = random_oauth_token();
+        let challenge = oauth::pkce_challenge(&verifier);
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        let expires_at = Utc::now() + Duration::minutes(10);
+        self.store
+            .create_mcp_oauth_state(integrations::NewMcpOAuthState {
+                state_hash: &state_hash,
+                tenant_id,
+                space_id,
+                mcp_server_id: id,
+                user_id,
+                code_verifier: &verifier,
+                redirect_uri,
+                expires_at,
+            })
+            .await?;
+        tx.commit().await?;
+        let authorization_url = oauth::authorization_url(
+            &metadata,
+            &client_id,
+            redirect_uri,
+            &state,
+            &challenge,
+            &stored.scopes,
+        )?;
+        Ok(McpOAuthStart {
+            authorization_url,
+            expires_at,
+        })
+    }
+
+    async fn complete_mcp_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<McpOAuthCompletion, McpOAuthError> {
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            McpOAuthError::Config(
+                "LANTING_MASTER_KEY is required to store MCP OAuth tokens".to_owned(),
+            )
+        })?;
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        let pending = self
+            .store
+            .consume_mcp_oauth_state(&state_hash)
+            .await?
+            .ok_or(McpOAuthError::InvalidState)?;
+        let mut tx = self.store.begin_tenant(pending.tenant_id).await?;
+        let row = integrations::get_mcp_server(&mut tx, pending.mcp_server_id).await?;
+        let mut stored = StoredOAuth::from_value(&row.oauth);
+        let metadata = stored_oauth_metadata(&stored)?;
+        let client_id = stored
+            .client_id
+            .clone()
+            .ok_or_else(|| McpOAuthError::Config("OAuth client id is missing".to_owned()))?;
+        let client_secret = match (
+            stored.client_secret_ciphertext.as_deref(),
+            stored.client_secret_nonce.as_deref(),
+        ) {
+            (Some(ciphertext), Some(nonce)) => {
+                Some(decrypt_oauth_field(cipher, ciphertext, nonce)?)
+            }
+            _ => None,
+        };
+        let token = oauth::exchange_code(
+            &metadata,
+            &client_id,
+            client_secret.as_deref(),
+            stored.token_endpoint_auth_method.as_deref(),
+            code,
+            &pending.redirect_uri,
+            &pending.code_verifier,
+        )
+        .await?;
+        apply_oauth_token(cipher, &mut stored, token)?;
+        let connected_at = Utc::now();
+        stored.connected_at = Some(connected_at.timestamp());
+        integrations::set_mcp_oauth(&mut tx, row.id, &stored.to_value()).await?;
+        tx.commit().await?;
+        Ok(McpOAuthCompletion {
+            server_id: row.id,
+            name: row.name,
+            connected_at,
+        })
+    }
+
+    async fn disconnect_mcp_oauth(
+        &self,
+        tenant_id: TenantId,
+        id: McpServerId,
+    ) -> Result<McpServerView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = integrations::get_mcp_server(&mut tx, id).await?;
+        let mut stored = StoredOAuth::from_value(&row.oauth);
+        stored.access_token_ciphertext = None;
+        stored.access_token_nonce = None;
+        stored.refresh_token_ciphertext = None;
+        stored.refresh_token_nonce = None;
+        stored.token_type = None;
+        stored.scope = None;
+        stored.expires_at = None;
+        stored.connected_at = None;
+        let updated = integrations::set_mcp_oauth(&mut tx, id, &stored.to_value()).await?;
+        tx.commit().await?;
+        Ok(mcp_server_view(updated))
     }
 
     async fn list_skills(

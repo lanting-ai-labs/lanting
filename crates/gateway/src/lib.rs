@@ -13,6 +13,7 @@
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
+pub mod mcp_oauth;
 pub mod rate_limit;
 pub mod routes;
 pub mod speech;
@@ -26,6 +27,7 @@ pub use computer_ops::{
     HttpComputerOps,
 };
 pub use error::ApiError;
+pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
@@ -277,6 +279,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/mcp-servers/{id}",
             patch(routes::update_mcp_server).delete(routes::delete_mcp_server),
+        )
+        .route(
+            "/mcp-servers/oauth/callback",
+            get(routes::mcp_oauth_callback),
+        )
+        .route(
+            "/mcp-servers/{id}/oauth/start",
+            post(routes::start_mcp_oauth),
+        )
+        .route(
+            "/mcp-servers/{id}/oauth",
+            delete(routes::disconnect_mcp_oauth),
         )
         .route("/skills", get(routes::list_skills))
         .route("/skills/import", post(routes::import_skills))

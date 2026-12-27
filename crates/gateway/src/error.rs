@@ -12,6 +12,7 @@ use lanting_computer::ComputerError;
 use lanting_store::StoreError;
 use serde_json::json;
 
+use crate::mcp_oauth::McpOAuthError;
 use crate::speech::SpeechError;
 
 /// An error that maps onto an HTTP status and a stable code.
@@ -118,6 +119,27 @@ impl From<SpeechError> for ApiError {
             SpeechError::Provider(_) => Self::new(
                 StatusCode::BAD_GATEWAY,
                 "speech_provider_error",
+                err.to_string(),
+            ),
+        }
+    }
+}
+
+impl From<McpOAuthError> for ApiError {
+    fn from(err: McpOAuthError) -> Self {
+        match err {
+            McpOAuthError::Store(store_err) => Self::from(store_err),
+            McpOAuthError::Protocol(protocol) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "mcp_oauth_failed",
+                protocol.to_string(),
+            ),
+            McpOAuthError::Config(message) => {
+                Self::new(StatusCode::CONFLICT, "mcp_oauth_unavailable", message)
+            }
+            McpOAuthError::InvalidState => Self::new(
+                StatusCode::BAD_REQUEST,
+                "mcp_oauth_invalid_state",
                 err.to_string(),
             ),
         }

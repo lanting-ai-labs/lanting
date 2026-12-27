@@ -26,6 +26,7 @@ use lanting_agent::{
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
+use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
@@ -1530,25 +1531,38 @@ async fn load_persisted_mcp_servers(
     let cipher = Cipher::from_env().ok();
     let mut clients = Vec::new();
     for server in rows {
-        let bearer = match (
+        let oauth_bearer = load_mcp_oauth_token(
+            store,
+            tenant_id,
+            server.row.id,
+            &server.row.name,
+            &server.oauth,
             cipher.as_ref(),
-            server.bearer_ciphertext.as_deref(),
-            server.bearer_nonce.as_deref(),
-        ) {
-            (Some(cipher), Some(ciphertext), Some(nonce)) => {
-                match cipher.decrypt(ciphertext, nonce) {
-                    Ok(value) => Some(String::from_utf8_lossy(&value).into_owned()),
-                    Err(err) => {
-                        tracing::warn!(server = %server.row.name, error = %err, "could not decrypt MCP bearer token");
-                        continue;
+        )
+        .await;
+        let bearer = if oauth_bearer.is_some() {
+            oauth_bearer
+        } else {
+            match (
+                cipher.as_ref(),
+                server.bearer_ciphertext.as_deref(),
+                server.bearer_nonce.as_deref(),
+            ) {
+                (Some(cipher), Some(ciphertext), Some(nonce)) => {
+                    match cipher.decrypt(ciphertext, nonce) {
+                        Ok(value) => Some(String::from_utf8_lossy(&value).into_owned()),
+                        Err(err) => {
+                            tracing::warn!(server = %server.row.name, error = %err, "could not decrypt MCP bearer token");
+                            continue;
+                        }
                     }
                 }
+                (None, Some(_), Some(_)) => {
+                    tracing::warn!(server = %server.row.name, "LANTING_MASTER_KEY is missing; skipping MCP server");
+                    continue;
+                }
+                _ => None,
             }
-            (None, Some(_), Some(_)) => {
-                tracing::warn!(server = %server.row.name, "LANTING_MASTER_KEY is missing; skipping MCP server");
-                continue;
-            }
-            _ => None,
         };
         let client: Arc<dyn lanting_mcp::McpClient> = if server.row.transport == "http" {
             let Some(endpoint) = server.row.endpoint else {
@@ -1587,6 +1601,163 @@ async fn load_persisted_mcp_servers(
         clients.push((server.row.name, client, server.row.allowed_tools, approval));
     }
     Ok(clients)
+}
+
+async fn load_mcp_oauth_token(
+    store: &Store,
+    tenant_id: TenantId,
+    server_id: lanting_store::McpServerId,
+    server_name: &str,
+    oauth_value: &serde_json::Value,
+    cipher: Option<&Cipher>,
+) -> Option<String> {
+    let mut stored = StoredOAuth::from_value(oauth_value);
+    if !stored.connected() {
+        return None;
+    }
+    let Some(cipher) = cipher else {
+        tracing::warn!(server = %server_name, "LANTING_MASTER_KEY is missing; skipping MCP OAuth token");
+        return None;
+    };
+    let access = decrypt_worker_oauth_field(
+        cipher,
+        stored.access_token_ciphertext.as_deref()?,
+        stored.access_token_nonce.as_deref()?,
+    )
+    .ok()?;
+    let now = unix_timestamp();
+    let expiring = stored
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= now + 60);
+    if !expiring {
+        return Some(access);
+    }
+    let metadata = worker_oauth_metadata(&stored)?;
+    let client_id = stored.client_id.as_deref()?;
+    let client_secret = match (
+        stored.client_secret_ciphertext.as_deref(),
+        stored.client_secret_nonce.as_deref(),
+    ) {
+        (Some(ciphertext), Some(nonce)) => {
+            decrypt_worker_oauth_field(cipher, ciphertext, nonce).ok()
+        }
+        _ => None,
+    };
+    let refresh_token = match (
+        stored.refresh_token_ciphertext.as_deref(),
+        stored.refresh_token_nonce.as_deref(),
+    ) {
+        (Some(ciphertext), Some(nonce)) => {
+            decrypt_worker_oauth_field(cipher, ciphertext, nonce).ok()?
+        }
+        _ => {
+            return (stored.expires_at.is_none_or(|expires_at| expires_at > now)).then_some(access);
+        }
+    };
+    match oauth::refresh_access_token(
+        &metadata,
+        client_id,
+        client_secret.as_deref(),
+        stored.token_endpoint_auth_method.as_deref(),
+        &refresh_token,
+    )
+    .await
+    {
+        Ok(token) => {
+            let refreshed = token.access_token.clone();
+            if let Err(err) = apply_worker_oauth_token(cipher, &mut stored, token) {
+                tracing::warn!(server = %server_name, error = %err, "could not seal refreshed MCP OAuth token");
+                return (stored.expires_at.is_none_or(|expires_at| expires_at > now))
+                    .then_some(access);
+            }
+            if let Err(err) = persist_mcp_oauth(store, tenant_id, server_id, &stored).await {
+                tracing::warn!(server = %server_name, error = %err, "could not persist refreshed MCP OAuth token");
+            }
+            Some(refreshed)
+        }
+        Err(err) => {
+            tracing::warn!(server = %server_name, error = %err, "could not refresh MCP OAuth token");
+            (stored.expires_at.is_none_or(|expires_at| expires_at > now)).then_some(access)
+        }
+    }
+}
+
+fn worker_oauth_metadata(stored: &StoredOAuth) -> Option<AuthorizationServerMetadata> {
+    Some(AuthorizationServerMetadata {
+        issuer: None,
+        authorization_endpoint: stored.authorization_endpoint.clone()?,
+        token_endpoint: stored.token_endpoint.clone()?,
+        registration_endpoint: stored.registration_endpoint.clone(),
+        scopes_supported: stored.scopes.clone(),
+        code_challenge_methods_supported: vec!["S256".to_owned()],
+    })
+}
+
+fn decrypt_worker_oauth_field(
+    cipher: &Cipher,
+    ciphertext: &str,
+    nonce: &str,
+) -> Result<String, String> {
+    let ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(ciphertext)
+        .map_err(|err| err.to_string())?;
+    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(nonce)
+        .map_err(|err| err.to_string())?;
+    let plaintext = cipher
+        .decrypt(&ciphertext, &nonce)
+        .map_err(|err| err.to_string())?;
+    String::from_utf8(plaintext).map_err(|err| err.to_string())
+}
+
+fn encrypt_worker_oauth_field(cipher: &Cipher, value: &[u8]) -> Result<(String, String), String> {
+    let (ciphertext, nonce) = cipher.encrypt(value).map_err(|err| err.to_string())?;
+    Ok((
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+    ))
+}
+
+fn apply_worker_oauth_token(
+    cipher: &Cipher,
+    stored: &mut StoredOAuth,
+    token: TokenResponse,
+) -> Result<(), String> {
+    let (ciphertext, nonce) = encrypt_worker_oauth_field(cipher, token.access_token.as_bytes())?;
+    stored.access_token_ciphertext = Some(ciphertext);
+    stored.access_token_nonce = Some(nonce);
+    if let Some(refresh_token) = token.refresh_token {
+        let (ciphertext, nonce) = encrypt_worker_oauth_field(cipher, refresh_token.as_bytes())?;
+        stored.refresh_token_ciphertext = Some(ciphertext);
+        stored.refresh_token_nonce = Some(nonce);
+    }
+    stored.token_type = token.token_type.or_else(|| Some("Bearer".to_owned()));
+    if let Some(scope) = token.scope {
+        stored.scope = Some(scope);
+    }
+    stored.expires_at = token
+        .expires_in
+        .map(|seconds| unix_timestamp() + seconds.max(0));
+    Ok(())
+}
+
+async fn persist_mcp_oauth(
+    store: &Store,
+    tenant_id: TenantId,
+    server_id: lanting_store::McpServerId,
+    stored: &StoredOAuth,
+) -> Result<(), lanting_store::StoreError> {
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    integrations::set_mcp_oauth(&mut tx, server_id, &stored.to_value()).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn unix_timestamp() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn load_persisted_skills(

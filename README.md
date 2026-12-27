@@ -293,7 +293,9 @@ Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要�
 
 M4 工具能力：`/mcp-servers` 与 `/skills` 提供 space 级持久化管理和 UI；
 HTTP/stdio MCP、工具白名单与审批策略由 worker 加载，工具名为
-`mcp:<server>:<tool>`。Skill 支持 Git 仓库/单个 `SKILL.md` 导入、渐进披露
+`mcp:<server>:<tool>`。HTTP MCP 可启用 OAuth：自动发现授权服务器、动态注册客户端、
+PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动刷新；设置页可连接、
+断开并刷新授权状态。Skill 支持 Git 仓库/单个 `SKILL.md` 导入、渐进披露
 `skill_load` 和签名 UI 扩展包；网关 `POST /mcp` 提供外部 JSON-RPC MCP 入口。
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
