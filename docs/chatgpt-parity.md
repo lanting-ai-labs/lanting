@@ -33,7 +33,7 @@
 | 实时语音模式 | 语音输入/输出 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 自动朗读；支持自动发送、自动朗读开关、逐条消息“朗读” | 本轮补齐 |
 | 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
 | 图片编辑与变体 | 改图 / 局部编辑 / 遮罩 | Agent 工具 `edit_image`：默认编辑会话中最新图片（或传入 data URL），支持 `mask`、`size`、`quality`、`count`；OpenAI `/images/edits` multipart 适配；客户端“改图”入口 | 本轮补齐 |
-| 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media`，消息只保存 `/media/{token}` 引用 | 本轮补齐 |
+| 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media` 并记录 provider/provider_id/model，消息只保存 `/media/{token}` 引用；`remix_video` 可基于会话内最新视频（或指定 video_id）重混，`video_storyboard` 按顺序生成 2–4 个分镜片段 | 本轮补齐 |
 | 媒体库 | Library | `GET /media?session_id=&limit=` 列出空间生成的图片/视频/音频并为每项签发新令牌 URL；设置 → 媒体库网格展示，支持图片/视频预览、音频播放、打开与复制链接；`generated_media_tokens` 让原消息 URL 继续有效 | 本轮补齐 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布与版本 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
@@ -47,8 +47,7 @@
 以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
 
 1. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
-2. 视频 remix / extend 与故事板编辑。
-3. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关等外围能力。
+2. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关等外围能力。
 
 ## 本轮新增接口
 
@@ -81,6 +80,12 @@
   客户端“改图”按钮会明确指示模型调用该工具。
 - Agent 工具 `generate_video`：通过 OpenAI Videos（默认 `sora-2`）或兼容 BYOK 生成 4–12 秒视频，
   客户端“视频”按钮会明确指示模型调用；结果作为 assistant `Part::Video` 持久化并在消息中播放。
+- Agent 工具 `remix_video`：`{prompt, video_id?, model?}`，未传 `video_id` 时从
+  `generated_media` 读取当前会话最新视频的上游 job id，调用 OpenAI `/videos/{id}/remix`
+  生成重混片段；新片段同样持久化 provider/provider_id/model 供后续继续 remix。
+- Agent 工具 `video_storyboard`：`{scenes: [{prompt, seconds?}], model?, size?}`，
+  要求 2–4 个场景，按顺序逐个生成并发布片段，返回多条 `video_urls` 与逐场景元数据；
+  任一场景失败会标明场景序号。
 - `POST /audio/speech`：`{input, voice?, model?, format?, session_id?}`，调用 OpenAI
   `/audio/speech`（默认 `gpt-4o-mini-tts` / `alloy`），音频字节写入 `generated_media` 并返回
   `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。

@@ -29,6 +29,12 @@ pub struct NewGeneratedMedia<'a> {
     pub bytes: &'a [u8],
     /// SHA-256 hex digest of the public media token.
     pub token_hash: &'a str,
+    /// Provider that produced the media, when known.
+    pub provider: Option<&'a str>,
+    /// Upstream job or clip identifier, when known.
+    pub provider_id: Option<&'a str>,
+    /// Upstream model identifier, when known.
+    pub model: Option<&'a str>,
 }
 
 /// Resolved media payload served for a public token.
@@ -53,8 +59,8 @@ pub async fn create(
     let row = sqlx::query_as::<_, GeneratedMediaRow>(
         "INSERT INTO generated_media
              (id, tenant_id, space_id, session_id, run_id, kind, mime, byte_size,
-              bytes, token_hash)
-         SELECT $1, $2, sp.id, $4, $5, $6, $7, $8, $9, $10
+              bytes, token_hash, provider, provider_id, model)
+         SELECT $1, $2, sp.id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
            FROM spaces AS sp
           WHERE sp.tenant_id = $2
             AND sp.id = $3
@@ -79,6 +85,9 @@ pub async fn create(
     .bind(byte_size)
     .bind(new.bytes)
     .bind(new.token_hash)
+    .bind(new.provider)
+    .bind(new.provider_id)
+    .bind(new.model)
     .fetch_optional(tx.conn())
     .await?;
     row.ok_or_else(|| match new.session_id {
@@ -168,4 +177,31 @@ pub async fn mint_token(
     .await?
     .rows_affected();
     Ok(inserted > 0)
+}
+
+/// Returns the latest video's `(provider, provider_id)` in one conversation.
+pub async fn latest_video_provider(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    session_id: SessionId,
+) -> Result<Option<(String, String)>> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT provider, provider_id
+           FROM generated_media
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND session_id = $3
+            AND kind = 'video'
+            AND provider IS NOT NULL
+            AND provider_id IS NOT NULL
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(session_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(row)
 }

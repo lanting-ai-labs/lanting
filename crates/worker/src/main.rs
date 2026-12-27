@@ -29,7 +29,8 @@ use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
-    ModelProvider, OpenAiProvider, ScriptedTurn, StreamEvent, ToolSpec, VideoRequest,
+    ModelProvider, OpenAiProvider, RemixVideoRequest, ScriptedTurn, StreamEvent, ToolSpec,
+    VideoRequest,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
@@ -776,6 +777,9 @@ trait VideoPublisher: Send + Sync {
         ctx: &ToolContext,
         mime: &str,
         bytes: &[u8],
+        provider: &str,
+        provider_id: Option<&str>,
+        model: &str,
     ) -> Result<String, ToolError>;
 }
 
@@ -790,6 +794,9 @@ impl VideoPublisher for StoreVideoPublisher {
         ctx: &ToolContext,
         mime: &str,
         bytes: &[u8],
+        provider: &str,
+        provider_id: Option<&str>,
+        model: &str,
     ) -> Result<String, ToolError> {
         let token = format!(
             "{}{}",
@@ -812,6 +819,9 @@ impl VideoPublisher for StoreVideoPublisher {
                 mime,
                 bytes,
                 token_hash: &token_hash,
+                provider: Some(provider),
+                provider_id,
+                model: Some(model),
             },
         )
         .await
@@ -917,6 +927,8 @@ impl Tool for VideoGenerateTool {
             })
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let upstream_model = lanting_provider::upstream_model_id(&selector).to_owned();
+        let provider_name = selector.split(':').next().unwrap_or("openai");
         let Some(video) = response.videos.into_iter().next() else {
             return Ok(ToolOutput {
                 content: "video provider returned no video".to_owned(),
@@ -927,7 +939,14 @@ impl Tool for VideoGenerateTool {
         };
         let url = self
             .publisher
-            .publish(ctx, &video.mime, &video.bytes)
+            .publish(
+                ctx,
+                &video.mime,
+                &video.bytes,
+                provider_name,
+                video.provider_id.as_deref(),
+                &upstream_model,
+            )
             .await?;
         let content = serde_json::json!({
             "status": "generated",
@@ -935,6 +954,7 @@ impl Tool for VideoGenerateTool {
             "count": 1,
             "mime": video.mime,
             "seconds": seconds,
+            "provider_id": video.provider_id,
         })
         .to_string();
         Ok(ToolOutput {
@@ -942,6 +962,332 @@ impl Tool for VideoGenerateTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: vec![url],
+        })
+    }
+}
+
+struct RemixVideoTool {
+    resolver: Arc<dyn ModelProviderResolver>,
+    publisher: Arc<dyn VideoPublisher>,
+    store: Option<Store>,
+}
+
+impl RemixVideoTool {
+    fn new(resolver: Arc<dyn ModelProviderResolver>, store: Store) -> Self {
+        Self {
+            resolver,
+            publisher: Arc::new(StoreVideoPublisher {
+                store: store.clone(),
+            }),
+            store: Some(store),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_publisher(
+        resolver: Arc<dyn ModelProviderResolver>,
+        publisher: Arc<dyn VideoPublisher>,
+    ) -> Self {
+        Self {
+            resolver,
+            publisher,
+            store: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for RemixVideoTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "remix_video".to_owned(),
+            description:
+                "Remix or extend a previously generated video in this conversation using a text prompt"
+                    .to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "video_id": {"type": "string"},
+                    "model": {"type": "string"}
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let prompt = args
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("sora-2");
+        let selector = if model.contains(':') {
+            model.to_owned()
+        } else {
+            format!("openai:{model}")
+        };
+        let explicit_video_id = args
+            .get("video_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let video_id = match explicit_video_id {
+            Some(video_id) => video_id,
+            None => {
+                let store = self.store.as_ref().ok_or_else(|| {
+                    ToolError::Daemon("store is unavailable for video lookup".to_owned())
+                })?;
+                let mut tx = store
+                    .begin_tenant(ctx.tenant_id)
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                let latest = media::latest_video_provider(&mut tx, ctx.space_id, ctx.session_id)
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                tx.commit()
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                let (_, video_id) = latest.ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "no generated video found in this conversation; generate one first"
+                            .to_owned(),
+                    )
+                })?;
+                video_id
+            }
+        };
+        let provider = self
+            .resolver
+            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .await
+            .map_err(ToolError::Daemon)?;
+        let response = provider
+            .remix_video(RemixVideoRequest {
+                video_id,
+                prompt: prompt.to_owned(),
+            })
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let upstream_model = lanting_provider::upstream_model_id(&selector).to_owned();
+        let provider_name = selector.split(':').next().unwrap_or("openai");
+        let Some(video) = response.videos.into_iter().next() else {
+            return Ok(ToolOutput {
+                content: "video provider returned no video".to_owned(),
+                is_error: true,
+                image_urls: Vec::new(),
+                video_urls: Vec::new(),
+            });
+        };
+        let url = self
+            .publisher
+            .publish(
+                ctx,
+                &video.mime,
+                &video.bytes,
+                provider_name,
+                video.provider_id.as_deref(),
+                &upstream_model,
+            )
+            .await?;
+        let content = serde_json::json!({
+            "status": "remixed",
+            "model": model,
+            "count": 1,
+            "provider_id": video.provider_id,
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: vec![url],
+        })
+    }
+}
+
+struct VideoStoryboardTool {
+    resolver: Arc<dyn ModelProviderResolver>,
+    publisher: Arc<dyn VideoPublisher>,
+}
+
+impl VideoStoryboardTool {
+    fn new(resolver: Arc<dyn ModelProviderResolver>, store: Store) -> Self {
+        Self {
+            resolver,
+            publisher: Arc::new(StoreVideoPublisher { store }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_publisher(
+        resolver: Arc<dyn ModelProviderResolver>,
+        publisher: Arc<dyn VideoPublisher>,
+    ) -> Self {
+        Self {
+            resolver,
+            publisher,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for VideoStoryboardTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "video_storyboard".to_owned(),
+            description:
+                "Generate a short multi-scene video storyboard by producing one clip per scene in order"
+                    .to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "scenes": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": {"type": "string"},
+                                "seconds": {"type": "integer", "minimum": 4, "maximum": 12}
+                            },
+                            "required": ["prompt"]
+                        }
+                    },
+                    "model": {"type": "string"},
+                    "size": {"enum": ["1280x720", "720x1280"]}
+                },
+                "required": ["scenes"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let scenes = args
+            .get("scenes")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| ToolError::InvalidArguments("scenes is required".to_owned()))?;
+        if !(2..=4).contains(&scenes.len()) {
+            return Err(ToolError::InvalidArguments(
+                "storyboard requires between 2 and 4 scenes".to_owned(),
+            ));
+        }
+        let mut parsed = Vec::with_capacity(scenes.len());
+        for (index, scene) in scenes.iter().enumerate() {
+            let prompt = scene
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("scene {} prompt is required", index + 1))
+                })?
+                .to_owned();
+            let seconds = scene
+                .get("seconds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(8)
+                .clamp(4, 12) as u8;
+            parsed.push((prompt, seconds));
+        }
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("sora-2");
+        let selector = if model.contains(':') {
+            model.to_owned()
+        } else {
+            format!("openai:{model}")
+        };
+        let size = args
+            .get("size")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let provider = self
+            .resolver
+            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .await
+            .map_err(ToolError::Daemon)?;
+        let upstream_model = lanting_provider::upstream_model_id(&selector).to_owned();
+        let provider_name = selector.split(':').next().unwrap_or("openai");
+        let mut video_urls = Vec::with_capacity(parsed.len());
+        let mut scene_meta = Vec::with_capacity(parsed.len());
+        for (index, (prompt, seconds)) in parsed.into_iter().enumerate() {
+            let response = provider
+                .generate_video(VideoRequest {
+                    model: upstream_model.clone(),
+                    prompt: prompt.clone(),
+                    size: size.clone(),
+                    seconds: Some(seconds),
+                })
+                .await
+                .map_err(|err| {
+                    ToolError::Daemon(format!("storyboard scene {} failed: {err}", index + 1))
+                })?;
+            let Some(video) = response.videos.into_iter().next() else {
+                return Err(ToolError::Daemon(format!(
+                    "storyboard scene {} returned no video",
+                    index + 1
+                )));
+            };
+            let url = self
+                .publisher
+                .publish(
+                    ctx,
+                    &video.mime,
+                    &video.bytes,
+                    provider_name,
+                    video.provider_id.as_deref(),
+                    &upstream_model,
+                )
+                .await?;
+            video_urls.push(url);
+            scene_meta.push(serde_json::json!({
+                "index": index + 1,
+                "provider_id": video.provider_id,
+                "prompt": prompt,
+                "seconds": seconds,
+            }));
+        }
+        let count = video_urls.len();
+        let content = serde_json::json!({
+            "status": "storyboard",
+            "count": count,
+            "scenes": scene_meta,
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls,
         })
     }
 }
@@ -1076,6 +1422,14 @@ async fn build_space_tool_executor(
             store.clone(),
         )))
         .register(Arc::new(VideoGenerateTool::new(
+            provider_resolver.clone(),
+            store.clone(),
+        )))
+        .register(Arc::new(RemixVideoTool::new(
+            provider_resolver.clone(),
+            store.clone(),
+        )))
+        .register(Arc::new(VideoStoryboardTool::new(
             provider_resolver,
             store.clone(),
         )));
@@ -2068,6 +2422,22 @@ mod tests {
                 videos: vec![lanting_provider::GeneratedVideo {
                     bytes: vec![0, 1, 2, 3],
                     mime: "video/mp4".to_owned(),
+                    provider_id: Some("video_job_1".to_owned()),
+                }],
+            })
+        }
+
+        async fn remix_video(
+            &self,
+            req: RemixVideoRequest,
+        ) -> Result<lanting_provider::VideoResponse, lanting_provider::ProviderError> {
+            assert_eq!(req.video_id, "video_123");
+            assert_eq!(req.prompt, "make it rain");
+            Ok(lanting_provider::VideoResponse {
+                videos: vec![lanting_provider::GeneratedVideo {
+                    bytes: vec![4, 5, 6, 7],
+                    mime: "video/mp4".to_owned(),
+                    provider_id: Some("video_remixed".to_owned()),
                 }],
             })
         }
@@ -2087,9 +2457,17 @@ mod tests {
         }
     }
 
+    struct PublishedVideo {
+        mime: String,
+        bytes: Vec<u8>,
+        provider: String,
+        provider_id: Option<String>,
+        model: String,
+    }
+
     #[derive(Default)]
     struct RecordingPublisher {
-        published: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        published: std::sync::Mutex<Vec<PublishedVideo>>,
     }
 
     #[async_trait::async_trait]
@@ -2099,11 +2477,17 @@ mod tests {
             _ctx: &ToolContext,
             mime: &str,
             bytes: &[u8],
+            provider: &str,
+            provider_id: Option<&str>,
+            model: &str,
         ) -> Result<String, ToolError> {
-            self.published
-                .lock()
-                .unwrap()
-                .push((mime.to_owned(), bytes.to_vec()));
+            self.published.lock().unwrap().push(PublishedVideo {
+                mime: mime.to_owned(),
+                bytes: bytes.to_vec(),
+                provider: provider.to_owned(),
+                provider_id: provider_id.map(str::to_owned),
+                model: model.to_owned(),
+            });
             Ok("/media/video-token".to_owned())
         }
     }
@@ -2136,8 +2520,70 @@ mod tests {
         assert!(output.content.contains("\"seconds\":8"));
         let published = publisher.published.lock().unwrap();
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0].0, "video/mp4");
-        assert_eq!(published[0].1, vec![0, 1, 2, 3]);
+        assert_eq!(published[0].mime, "video/mp4");
+        assert_eq!(published[0].bytes, vec![0, 1, 2, 3]);
+        assert_eq!(published[0].provider, "openai");
+        assert_eq!(published[0].provider_id.as_deref(), Some("video_job_1"));
+        assert_eq!(published[0].model, "sora-2");
+    }
+
+    #[tokio::test]
+    async fn video_remix_tool_publishes_remixed_clip() {
+        let publisher = Arc::new(RecordingPublisher::default());
+        let tool = RemixVideoTool::with_publisher(Arc::new(VideoResolver), publisher.clone());
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant_id(1),
+                    space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+                    session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+                    run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    computer_id: None,
+                },
+                serde_json::json!({
+                    "prompt": "make it rain",
+                    "video_id": "video_123",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.video_urls, vec!["/media/video-token"]);
+        assert!(output.content.contains("\"status\":\"remixed\""));
+        assert!(output.content.contains("video_remixed"));
+        let published = publisher.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].bytes, vec![4, 5, 6, 7]);
+        assert_eq!(published[0].provider_id.as_deref(), Some("video_remixed"));
+    }
+
+    #[tokio::test]
+    async fn video_storyboard_tool_publishes_each_scene() {
+        let publisher = Arc::new(RecordingPublisher::default());
+        let tool = VideoStoryboardTool::with_publisher(Arc::new(VideoResolver), publisher.clone());
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant_id(1),
+                    space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+                    session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+                    run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    computer_id: None,
+                },
+                serde_json::json!({
+                    "scenes": [
+                        {"prompt": "a fox wakes up"},
+                        {"prompt": "the fox runs through snow"}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.video_urls.len(), 2);
+        assert!(output.content.contains("\"status\":\"storyboard\""));
+        assert!(output.content.contains("\"count\":2"));
+        assert_eq!(publisher.published.lock().unwrap().len(), 2);
     }
 
     struct EditProvider;

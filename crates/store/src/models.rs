@@ -683,6 +683,12 @@ pub struct GeneratedMediaRow {
     pub byte_size: i32,
     /// SHA-256 hash of the public media token.
     pub token_hash: String,
+    /// Provider that produced the media, when known.
+    pub provider: Option<String>,
+    /// Upstream job or clip identifier, when known.
+    pub provider_id: Option<String>,
+    /// Upstream model identifier, when known.
+    pub model: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -699,6 +705,9 @@ pg_row!(GeneratedMediaRow, |row| {
     mime: row.try_get("mime")?,
     byte_size: row.try_get("byte_size")?,
     token_hash: row.try_get("token_hash")?,
+    provider: row.try_get("provider")?,
+    provider_id: row.try_get("provider_id")?,
+    model: row.try_get("model")?,
     created_at: row.try_get("created_at")?,
 });
 

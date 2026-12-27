@@ -31,8 +31,8 @@ use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
     ChatMessage, ChatRequest, EditImageRequest, EmbedRequest, EventStream, GeneratedImage,
     GeneratedVideo, ImageEditInput, ImageRequest, ImageResponse, ModelCapabilities, ModelProvider,
-    ProviderError, SpeechRequest, SpeechResponse, StreamEvent, ToolSpec, TranscriptionRequest,
-    VideoRequest, VideoResponse,
+    ProviderError, RemixVideoRequest, SpeechRequest, SpeechResponse, StreamEvent, ToolSpec,
+    TranscriptionRequest, VideoRequest, VideoResponse,
 };
 
 /// Largest generated video accepted from an upstream provider (25 MiB).
@@ -120,6 +120,128 @@ impl OpenAiProvider {
     {
         let request = self.client.post(url).bearer_auth(&self.api_key).json(body);
         send_stream(request, decoder).await
+    }
+
+    async fn submit_video_job(&self, path: &str, body: &Value) -> Result<VideoJob, ProviderError> {
+        let response = self
+            .client
+            .post(self.endpoint(path))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        parse_video_job(&text)
+    }
+
+    async fn wait_for_video(&self, mut job: VideoJob) -> Result<VideoJob, ProviderError> {
+        let poll_url = self.endpoint(&format!("videos/{}", job.id));
+        let deadline = tokio::time::Instant::now() + VIDEO_POLL_TIMEOUT;
+        loop {
+            match job.status {
+                VideoJobStatus::Completed => return Ok(job),
+                VideoJobStatus::Failed => {
+                    return Err(ProviderError::Transport(format!(
+                        "video generation failed: {}",
+                        job.error
+                            .unwrap_or_else(|| "upstream reported failure".to_owned())
+                    )));
+                }
+                VideoJobStatus::Queued | VideoJobStatus::InProgress => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProviderError::Transport(
+                    "video generation timed out".to_owned(),
+                ));
+            }
+            tokio::time::sleep(VIDEO_POLL_INTERVAL).await;
+            let response = self
+                .client
+                .get(&poll_url)
+                .bearer_auth(&self.api_key)
+                .send()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(ProviderError::Http {
+                    status: status.as_u16(),
+                    body: truncate_body(&body),
+                });
+            }
+            let text = response
+                .text()
+                .await
+                .map_err(|err| ProviderError::Transport(err.to_string()))?;
+            job = parse_video_job(&text)?;
+        }
+    }
+
+    async fn download_video(&self, job_id: &str) -> Result<VideoResponse, ProviderError> {
+        let response = self
+            .client
+            .get(self.endpoint(&format!("videos/{job_id}/content")))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_VIDEO_BYTES as u64)
+        {
+            return Err(ProviderError::Decode(format!(
+                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
+            )));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.starts_with("video/"))
+            .unwrap_or("video/mp4")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        if bytes.is_empty() {
+            return Err(ProviderError::Decode(
+                "video response contained no content".to_owned(),
+            ));
+        }
+        if bytes.len() > MAX_VIDEO_BYTES {
+            return Err(ProviderError::Decode(format!(
+                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
+            )));
+        }
+        Ok(VideoResponse {
+            videos: vec![GeneratedVideo {
+                bytes: bytes.to_vec(),
+                mime,
+                provider_id: Some(job_id.to_owned()),
+            }],
+        })
     }
 }
 
@@ -661,6 +783,11 @@ pub fn build_speech_body(req: &SpeechRequest) -> Value {
     })
 }
 
+/// Encodes a [`RemixVideoRequest`] into an OpenAI `/videos/{id}/remix` body.
+pub fn build_remix_video_body(req: &RemixVideoRequest) -> Value {
+    json!({ "prompt": req.prompt })
+}
+
 /// Builds a multipart `/images/edits` request body.
 pub fn build_image_edit_body(boundary: &str, req: &EditImageRequest) -> Vec<u8> {
     let mut body = Vec::new();
@@ -982,119 +1109,26 @@ impl ModelProvider for OpenAiProvider {
         if let Some(seconds) = req.seconds {
             body["seconds"] = json!(seconds.to_string());
         }
-        let response = self
-            .client
-            .post(self.endpoint("videos"))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: truncate_body(&body),
-            });
-        }
-        let text = response
-            .text()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-        let mut job = parse_video_job(&text)?;
-        let poll_url = self.endpoint(&format!("videos/{}", job.id));
-        let deadline = tokio::time::Instant::now() + VIDEO_POLL_TIMEOUT;
-        loop {
-            match job.status {
-                VideoJobStatus::Completed => break,
-                VideoJobStatus::Failed => {
-                    return Err(ProviderError::Transport(format!(
-                        "video generation failed: {}",
-                        job.error
-                            .unwrap_or_else(|| "upstream reported failure".to_owned())
-                    )));
-                }
-                VideoJobStatus::Queued | VideoJobStatus::InProgress => {}
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ProviderError::Transport(
-                    "video generation timed out".to_owned(),
-                ));
-            }
-            tokio::time::sleep(VIDEO_POLL_INTERVAL).await;
-            let response = self
-                .client
-                .get(&poll_url)
-                .bearer_auth(&self.api_key)
-                .send()
-                .await
-                .map_err(|err| ProviderError::Transport(err.to_string()))?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(ProviderError::Http {
-                    status: status.as_u16(),
-                    body: truncate_body(&body),
-                });
-            }
-            let text = response
-                .text()
-                .await
-                .map_err(|err| ProviderError::Transport(err.to_string()))?;
-            job = parse_video_job(&text)?;
-        }
+        let job = self.submit_video_job("videos", &body).await?;
+        let job = self.wait_for_video(job).await?;
+        self.download_video(&job.id).await
+    }
 
-        let response = self
-            .client
-            .get(self.endpoint(&format!("videos/{}/content", job.id)))
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body: truncate_body(&body),
-            });
+    async fn remix_video(&self, req: RemixVideoRequest) -> Result<VideoResponse, ProviderError> {
+        let video_id = req.video_id.trim();
+        if video_id.is_empty() {
+            return Err(ProviderError::Unsupported("video id is empty".to_owned()));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_VIDEO_BYTES as u64)
-        {
-            return Err(ProviderError::Decode(format!(
-                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
-            )));
-        }
-        let mime = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| value.starts_with("video/"))
-            .unwrap_or("video/mp4")
-            .to_owned();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| ProviderError::Transport(err.to_string()))?;
-        if bytes.is_empty() {
-            return Err(ProviderError::Decode(
-                "video response contained no content".to_owned(),
+        if req.prompt.trim().is_empty() {
+            return Err(ProviderError::Unsupported(
+                "remix prompt is empty".to_owned(),
             ));
         }
-        if bytes.len() > MAX_VIDEO_BYTES {
-            return Err(ProviderError::Decode(format!(
-                "generated video exceeds the {MAX_VIDEO_BYTES} byte limit"
-            )));
-        }
-        Ok(VideoResponse {
-            videos: vec![GeneratedVideo {
-                bytes: bytes.to_vec(),
-                mime,
-            }],
-        })
+        let body = build_remix_video_body(&req);
+        let path = format!("videos/{video_id}/remix");
+        let job = self.submit_video_job(&path, &body).await?;
+        let job = self.wait_for_video(job).await?;
+        self.download_video(&job.id).await
     }
 
     async fn synthesize_speech(&self, req: SpeechRequest) -> Result<SpeechResponse, ProviderError> {
@@ -1721,6 +1755,15 @@ mod tests {
             parse_video_job(r#"{"status":"queued"}"#),
             Err(ProviderError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn remix_video_body_carries_the_prompt() {
+        let body = build_remix_video_body(&RemixVideoRequest {
+            video_id: "video_123".to_owned(),
+            prompt: "make it rain".to_owned(),
+        });
+        assert_eq!(body, json!({ "prompt": "make it rain" }));
     }
 
     #[test]

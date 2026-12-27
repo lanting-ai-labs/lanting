@@ -264,6 +264,8 @@ pub struct GeneratedVideo {
     pub bytes: Vec<u8>,
     /// MIME type of the encoded bytes.
     pub mime: String,
+    /// Upstream job identifier, when the provider returns one.
+    pub provider_id: Option<String>,
 }
 
 /// Provider response for one video-generation request.
@@ -271,6 +273,15 @@ pub struct GeneratedVideo {
 pub struct VideoResponse {
     /// Generated videos in request order.
     pub videos: Vec<GeneratedVideo>,
+}
+
+/// A request to remix an existing upstream video clip.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemixVideoRequest {
+    /// Upstream video identifier.
+    pub video_id: String,
+    /// Prompt describing the change.
+    pub prompt: String,
 }
 
 /// A request to synthesize speech from text.
@@ -442,6 +453,16 @@ pub trait ModelProvider: Send + Sync {
     async fn generate_video(&self, _req: VideoRequest) -> Result<VideoResponse, ProviderError> {
         Err(ProviderError::Unsupported(
             "video generation is not supported by this provider".to_owned(),
+        ))
+    }
+
+    /// Remixes an existing upstream video clip with a prompt.
+    ///
+    /// Providers that do not implement video remixing return
+    /// [`ProviderError::Unsupported`].
+    async fn remix_video(&self, _req: RemixVideoRequest) -> Result<VideoResponse, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "video remixing is not supported by this provider".to_owned(),
         ))
     }
 

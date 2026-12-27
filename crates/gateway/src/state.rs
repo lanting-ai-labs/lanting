@@ -3155,6 +3155,9 @@ impl Backend for PgBackend {
                 mime: &response.mime,
                 bytes: &response.bytes,
                 token_hash: &token_hash,
+                provider: Some("openai"),
+                provider_id: None,
+                model: Some(input.model.as_str()),
             },
         )
         .await?;
