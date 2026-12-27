@@ -18,6 +18,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
+use lanting_computerd::browser::{BrowserError, BrowserManager, BrowserRequest, BrowserResponse};
 use lanting_computerd::frame::Frame;
 use lanting_computerd::ops::{
     ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest, OpsError, Workspace,
@@ -44,6 +45,7 @@ const DEFAULT_ROWS: u16 = 24;
 #[derive(Clone, Default)]
 struct DaemonState {
     workspace: Option<Workspace>,
+    browser: BrowserManager,
 }
 
 /// One event produced by the PTY reader thread.
@@ -90,8 +92,10 @@ async fn main() -> ExitCode {
         .route("/fs", get(fs_list))
         .route("/fs/read", get(fs_read))
         .route("/fs/write", put(fs_write))
+        .route("/browser", post(browser))
         .with_state(DaemonState {
             workspace: Some(workspace),
+            browser: BrowserManager::default(),
         });
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -165,6 +169,14 @@ async fn fs_write(
 ) -> Result<StatusCode, OpsError> {
     workspace(&state)?.write(request).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /browser` — executes one headless Chromium action over CDP.
+async fn browser(
+    State(state): State<DaemonState>,
+    Json(request): Json<BrowserRequest>,
+) -> Result<Json<BrowserResponse>, BrowserError> {
+    Ok(Json(state.browser.execute(request).await?))
 }
 
 /// `GET /terminal` — upgrades to a WebSocket carrying the PTY frame protocol.

@@ -4346,6 +4346,31 @@ fn agent_templates() -> Vec<AgentTemplateView> {
             }],
         },
         AgentTemplateView {
+            id: "browser-agent",
+            name: "Browser Operator",
+            description: "Drives the headless browser in the cloud computer to inspect pages, click, type and capture screenshots.",
+            agents: vec![TemplateAgentView {
+                name: "Browser Operator",
+                role: "expert",
+                model: "gpt-5",
+                system_prompt: "You are a careful browser operator. Use the browser tool to open URLs, inspect the returned element refs before clicking or typing, and take screenshots when visual verification matters. Prefer read-only inspection first; confirm with the user before submitting forms, making purchases or performing other irreversible actions. Report the final URL, key evidence and any blocked step.",
+                tools: vec![
+                    "browser",
+                    "web_search",
+                    "web_fetch",
+                    "computer_exec",
+                    "search_knowledge",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 20,
+                    "max_tool_calls": 30,
+                    "max_tokens": 80000,
+                    "max_wall_time_secs": 900,
+                })),
+            }],
+        },
+        AgentTemplateView {
             id: "research-team",
             name: "Research team",
             description: "A lead delegates research, implementation and review to three specialists.",

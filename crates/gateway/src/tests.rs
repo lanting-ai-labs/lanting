@@ -6504,6 +6504,19 @@ async fn agent_templates_include_deep_research_with_its_own_budget() {
             .iter()
             .any(|template| template["id"] == json!("writing-editor"))
     );
+    let browser = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == json!("browser-agent"))
+        .expect("browser-agent template");
+    assert!(
+        browser["agents"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "browser")
+    );
 }
 
 #[tokio::test]

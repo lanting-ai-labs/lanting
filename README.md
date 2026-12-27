@@ -283,7 +283,9 @@ docker build -t lanting-computer:dev images/computer
 `no-new-privileges`。容器不是强安全边界，正式处理不可信代码前仍需按
 `docs/adr/0010-remote-computer.md` 切换到 microVM 隔离。
 
-Agent 工具循环会向模型暴露 `computer_exec` 与 `computer_fs`。需要审批的调用写入
+Agent 工具循环会向模型暴露 `computer_exec`、`computer_fs` 与 `browser`。`browser`
+在云电脑内懒启动无头 Chromium，通过 CDP 打开页面、读取带 `ref` 的交互元素快照、点击、
+输入、按键、滚动、前进后退并截图；需要审批的调用写入
 `tool_approvals` 后进入 `waiting_approval`，客户端在对话页批准或拒绝后继续执行；
 工具循环与工具调用数量均有硬预算，超限以 `budget_exceeded` 收尾。
 

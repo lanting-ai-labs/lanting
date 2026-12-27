@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use lanting_computerd::browser::{BrowserRequest, BrowserResponse};
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
 use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
@@ -180,7 +181,8 @@ impl ToolRegistry {
     pub fn with_computer_tools(mut self, base_url_template: impl Into<String>) -> Self {
         let template = base_url_template.into();
         self = self.register(Arc::new(ComputerExecTool::new(template.clone())));
-        self = self.register(Arc::new(ComputerFsTool::new(template)));
+        self = self.register(Arc::new(ComputerFsTool::new(template.clone())));
+        self = self.register(Arc::new(BrowserTool::new(template)));
         self
     }
 
@@ -1427,6 +1429,99 @@ impl Tool for ComputerFsTool {
     }
 }
 
+struct BrowserTool {
+    client: reqwest::Client,
+    template: String,
+}
+
+impl BrowserTool {
+    fn new(template: String) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            template,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BrowserTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser".to_owned(),
+            description: "Control the headless browser inside the attached cloud computer: open a URL, inspect interactive elements with refs, click or type, press keys, scroll, navigate history and capture screenshots".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "enum": ["open", "snapshot", "click", "type", "key", "scroll", "back", "forward", "screenshot"]
+                    },
+                    "url": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "selector": {"type": "string"},
+                    "text": {"type": "string"},
+                    "key": {"type": "string"},
+                    "amount": {"type": "integer", "minimum": -5000, "maximum": 5000},
+                    "full_page": {"type": "boolean"}
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Ask
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let request: BrowserRequest = serde_json::from_value(args)
+            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        if request.action.trim().is_empty() {
+            return Err(ToolError::InvalidArguments("action is required".to_owned()));
+        }
+        let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
+        let base = self
+            .template
+            .replace("{computer_id}", &computer.to_string());
+        let response = self
+            .client
+            .post(format!("{}/browser", base.trim_end_matches('/')))
+            .json(&request)
+            .send()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(ToolError::Daemon(format!(
+                "browser action failed ({status}): {body}"
+            )));
+        }
+        let result = response
+            .json::<BrowserResponse>()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let image_urls = result
+            .screenshot_png_base64
+            .as_ref()
+            .map(|data| vec![format!("data:image/png;base64,{data}")])
+            .unwrap_or_default();
+        let content = json!({
+            "action": result.action,
+            "url": result.url,
+            "title": result.title,
+            "text": result.text,
+            "elements": result.elements,
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls,
+            video_urls: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,9 +1530,74 @@ mod tests {
     fn registry_exposes_sorted_specs_and_policies() {
         let registry = ToolRegistry::new().with_computer_tools("http://127.0.0.1:7777");
         let names: Vec<_> = registry.specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(names, vec!["computer_exec", "computer_fs"]);
+        assert_eq!(names, vec!["browser", "computer_exec", "computer_fs"]);
         assert_eq!(registry.approval("computer_exec"), ApprovalPolicy::Ask);
+        assert_eq!(registry.approval("browser"), ApprovalPolicy::Ask);
         assert_eq!(registry.approval("unknown"), ApprovalPolicy::Deny);
+    }
+
+    #[tokio::test]
+    async fn browser_tool_requires_an_attached_computer() {
+        let registry = ToolRegistry::new().with_computer_tools("http://127.0.0.1:7777");
+        let error = registry
+            .execute(
+                &ToolContext {
+                    tenant_id: TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    computer_id: None,
+                },
+                "browser",
+                json!({"action": "snapshot"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, ToolError::NoComputer);
+    }
+
+    #[tokio::test]
+    async fn browser_tool_forwards_actions_and_returns_screenshots() {
+        let app = axum::Router::new().route(
+            "/computers/{id}/browser",
+            axum::routing::post(
+                |axum::Json(request): axum::Json<BrowserRequest>| async move {
+                    assert_eq!(request.action, "open");
+                    assert_eq!(request.url.as_deref(), Some("https://example.com"));
+                    axum::Json(BrowserResponse {
+                        action: request.action,
+                        url: "https://example.com/".to_owned(),
+                        title: "Example".to_owned(),
+                        text: "Example Domain".to_owned(),
+                        elements: vec![],
+                        screenshot_png_base64: Some("QUJD".to_owned()),
+                    })
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let registry = ToolRegistry::new()
+            .with_computer_tools(format!("http://{addr}/computers/{{computer_id}}"));
+        let output = registry
+            .execute(
+                &ToolContext {
+                    tenant_id: TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    computer_id: Some(ComputerId::new(uuid::Uuid::from_u128(0x55))),
+                },
+                "browser",
+                json!({"action": "open", "url": "https://example.com"}),
+            )
+            .await
+            .unwrap();
+        assert!(output.content.contains("Example Domain"));
+        assert_eq!(output.image_urls, vec!["data:image/png;base64,QUJD"]);
     }
 
     #[tokio::test]

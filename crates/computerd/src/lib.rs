@@ -25,6 +25,7 @@
 //! The protocol is deliberately JSON text so it can be proxied unchanged by
 //! the gateway's `GET /computers/{id}/terminal` WebSocket route.
 
+pub mod browser;
 pub mod frame;
 pub mod ops;
 pub mod pty;

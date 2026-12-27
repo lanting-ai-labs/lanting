@@ -1456,11 +1456,13 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "portable-pty",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1627,6 +1629,7 @@ name = "lanting-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "futures-util",
  "lanting-computerd",
  "lanting-knowledge",
