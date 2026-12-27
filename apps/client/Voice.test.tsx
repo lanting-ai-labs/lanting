@@ -13,6 +13,30 @@ const BASE = "https://api.lanting.example";
 const SPACE_ID = "00000000-0000-0000-0000-0000000007f1";
 const USER_ID = "00000000-0000-0000-0000-0000000007f2";
 
+function runFrames(...deltas: string[]): string {
+  let seq = 1;
+  const frame = (event: string, kind: Record<string, unknown>): string => {
+    const body = JSON.stringify({
+      run_id: RUN_ID,
+      seq,
+      kind,
+      created_at: "2023-11-14T22:13:20Z",
+    });
+    const line = `id: ${seq}\nevent: ${event}\ndata: ${body}\n\n`;
+    seq += 1;
+    return line;
+  };
+  let out = frame("run.started", { type: "run_started", model: "mock-model" });
+  for (const text of deltas) {
+    out += frame("message.delta", { type: "message_delta", text });
+  }
+  out += frame("run.completed", {
+    type: "run_completed",
+    message_id: "00000000-0000-0000-0000-000000000055",
+  });
+  return out;
+}
+
 function workspace(overrides: Record<string, unknown> = {}) {
   return {
     [`GET ${BASE}/auth/config`]: {
@@ -152,4 +176,129 @@ test("助手消息的朗读按钮会调用语音合成", async () => {
     .requests()
     .find((request) => request.method === "POST" && request.url === `${BASE}/audio/speech`);
   expect(JSON.parse(speech?.body ?? "{}").input).toBe("这是回答内容");
+});
+
+test("流式回复会分句排队朗读", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
+        status: 201,
+        body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: runFrames("第一句。", "第二句。"),
+      },
+      [`POST ${BASE}/audio/speech`]: {
+        body: {
+          url: "/media/audio-token",
+          mime: "audio/mpeg",
+          model: "gpt-4o-mini-tts",
+          voice: "alloy",
+        },
+      },
+    }),
+  });
+
+  await app.press("id:voice-mode");
+  await app.waitFor("id:voice-dialog");
+  await app.press("id:voice-start");
+  await app.fake("nsh-extra/speech", "hear", ["请回答"]);
+  await app.fake("nsh-extra/speech", "end", []);
+  await app.waitUntil(() => {
+    const speech = app
+      .requests()
+      .filter((request) => request.method === "POST" && request.url === `${BASE}/audio/speech`);
+    return speech.length >= 1 && JSON.parse(speech[0].body ?? "{}").input === "第一句。";
+  });
+  await app.endAudio();
+  await app.waitUntil(() => {
+    const speech = app
+      .requests()
+      .filter((request) => request.method === "POST" && request.url === `${BASE}/audio/speech`);
+    return speech.length >= 2 && JSON.parse(speech[1].body ?? "{}").input === "第二句。";
+  });
+});
+
+test("连续语音对话在朗读时保持监听并可开口打断", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
+        status: 201,
+        body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: COMPLETED_RUN_FRAMES,
+      },
+      [`POST ${BASE}/audio/speech`]: {
+        body: {
+          url: "/media/audio-token",
+          mime: "audio/mpeg",
+          model: "gpt-4o-mini-tts",
+          voice: "alloy",
+        },
+      },
+    }),
+  });
+
+  await app.press("id:voice-mode");
+  await app.waitFor("id:voice-dialog");
+  await app.press("id:voice-continuous");
+  await app.waitUntil(() => app.shows("id:voice-stop"));
+
+  await app.fake("nsh-extra/speech", "hear", ["你好"]);
+  await app.fake("nsh-extra/speech", "end", []);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.method === "POST" && request.url === `${BASE}/audio/speech`),
+  );
+  await app.waitUntil(() =>
+    app.audio().some((call) => call.command === "open" && call.src.endsWith("/media/audio-token")),
+  );
+
+  await app.fake("nsh-extra/speech", "hear", ["等一下"]);
+  await app.waitUntil(() =>
+    app.audio().some((call) => call.command === "pause" || call.command === "close"),
+  );
+  await app.fake("nsh-extra/speech", "end", []);
+  await app.waitUntil(
+    () =>
+      app
+        .requests()
+        .filter(
+          (request) =>
+            request.method === "POST" &&
+            request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`,
+        ).length >= 2,
+  );
+  const runs = app
+    .requests()
+    .filter(
+      (request) =>
+        request.method === "POST" &&
+        request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`,
+    );
+  expect(JSON.parse(runs[1].body ?? "{}").input.text).toBe("等一下");
 });

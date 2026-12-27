@@ -30,7 +30,7 @@
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
-| 实时语音模式 | 语音输入/输出 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 自动朗读；支持自动发送、自动朗读开关、逐条消息“朗读” | 本轮补齐 |
+| 实时语音模式 | 语音输入/输出、连续对话、可打断 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 排队朗读；回复按句流式切分，边生成边合成播放；连续对话模式在朗读期间保持监听，用户开口立即停止播放、取消当前 run 并发送新语音，支持自动朗读开关与逐条消息“朗读” | 本轮补齐 |
 | 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
 | 图片编辑与变体 | 改图 / 局部编辑 / 遮罩 | Agent 工具 `edit_image`：默认编辑会话中最新图片（或传入 data URL），支持 `mask`、`size`、`quality`、`count`；OpenAI `/images/edits` multipart 适配；客户端“改图”入口 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media` 并记录 provider/provider_id/model，消息只保存 `/media/{token}` 引用；`remix_video` 可基于会话内最新视频（或指定 video_id）重混，`video_storyboard` 按顺序生成 2–4 个分镜片段 | 本轮补齐 |
@@ -46,8 +46,7 @@
 
 以下为对照 ChatGPT 当前产品面继续补齐的后续项，按优先级排列：
 
-1. 全双工实时语音：当前为系统 STT + 整段 TTS，后续升级为流式语音对话。
-2. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关等外围能力。
+1. 浏览器操作（Agent mode）、MCP OAuth、记忆引用开关等外围能力。
 
 ## 本轮新增接口
 
@@ -89,6 +88,8 @@
 - `POST /audio/speech`：`{input, voice?, model?, format?, session_id?}`，调用 OpenAI
   `/audio/speech`（默认 `gpt-4o-mini-tts` / `alloy`），音频字节写入 `generated_media` 并返回
   `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。
+- 客户端连续语音模式：`SpeechStream` 将流式回复按句切分并交给 `SpeechPlayer` 排队合成，
+  朗读期间识别器持续监听；检测到用户开口时立即清空播放队列、打断当前 run 并发送新一轮语音。
 
 ## 配置
 

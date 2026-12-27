@@ -198,7 +198,9 @@ flowchart LR
 发送 / 停止按钮；`src/api.ts` 封装 REST（`listSessions` / `createSession` /
 `createRun` / `cancelRun`），`src/sse.ts` 是自写的 SSE 客户端（`from_seq` 续传、
 指数退避重连、约 16 ms 的 delta 节流合并、`AbortController` 取消），
-`App.test.tsx` 与 `src/sse.test.ts` 覆盖流式渲染与 SSE 解析。详见
+`App.test.tsx` 与 `src/sse.test.ts` 覆盖流式渲染与 SSE 解析；`src/voice.ts` 的
+`SpeechStream` / `SpeechPlayer` 负责分句流式朗读与连续监听，用户开口时清空播放队列并取消
+当前 run。详见
 `apps/client/README.md`。
 
 ## 4. 一次提问的完整时序

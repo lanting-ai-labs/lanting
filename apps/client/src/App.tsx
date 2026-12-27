@@ -98,6 +98,7 @@ import {
   speakableText,
   speechAvailable,
   SpeechPlayer,
+  SpeechStream,
   startDictation,
 } from "./voice";
 import type { Dictation } from "./voice";
@@ -294,6 +295,7 @@ export function App() {
   const voiceStatus = signal<string | null>(null);
   const voiceError = signal<string | null>(null);
   const voiceAutoSpeak = signal(true);
+  const voiceContinuous = signal(false);
   const speaking = signal(false);
   const prompts = signal<PromptTemplate[]>([]);
   const promptOpen = signal(false);
@@ -317,6 +319,10 @@ export function App() {
   let activeAssistantId: string | null = null;
   let dictation: Dictation | null = null;
   let speechPlayer: SpeechPlayer | null = null;
+  let speechStream: SpeechStream | null = null;
+  let speechMutedForRun = false;
+  let dictationBargeIn = false;
+  let sendGeneration = 0;
   let collab: ArtifactCollabConnection | null = null;
   let collabArtifactId: string | null = null;
   let collabConnecting: string | null = null;
@@ -557,9 +563,48 @@ export function App() {
     }
   };
 
-  const stopSpeaking = (): void => {
+  const stopSpeaking = (muteRun = false): void => {
+    if (muteRun) speechMutedForRun = true;
+    speechStream?.dispose();
+    speechStream = null;
     speechPlayer?.stop();
     speaking.set(false);
+  };
+
+  const beginSpeechStream = (): void => {
+    speechStream?.dispose();
+    let stream: SpeechStream;
+    stream = new SpeechStream({
+      sessionId: activeSessionId(),
+      onStart: () => {
+        if (!voiceOpen() || !voiceAutoSpeak() || speechMutedForRun) {
+          stream.stop();
+          speaking.set(false);
+          return;
+        }
+        speaking.set(true);
+        voiceStatus.set(voiceContinuous() ? "正在回复（可随时打断）" : "正在朗读回复…");
+      },
+      onEnd: () => {
+        if (speechStream === stream) speechStream = null;
+        speaking.set(false);
+        if (!voiceOpen()) return;
+        if (voiceContinuous()) {
+          voiceStatus.set("正在聆听（可随时打断）");
+          if (!voiceListening()) startVoiceListening();
+        } else {
+          voiceStatus.set("朗读完成");
+        }
+      },
+      onError: (message) => {
+        if (speechStream === stream) speechStream = null;
+        speaking.set(false);
+        if (!voiceOpen()) return;
+        voiceStatus.set(message);
+        if (voiceContinuous() && !voiceListening()) startVoiceListening();
+      },
+    });
+    speechStream = stream;
   };
 
   const speakText = async (text: string): Promise<void> => {
@@ -570,13 +615,14 @@ export function App() {
       voiceStatus.set("当前平台无法播放语音");
       return;
     }
-    stopSpeaking();
+    stopSpeaking(false);
     speaking.set(true);
     voiceStatus.set("正在朗读…");
     try {
       if (!speechPlayer) speechPlayer = new SpeechPlayer();
       await speechPlayer.speak(spoken, {
         sessionId: activeSessionId(),
+        onStart: () => speaking.set(true),
         onEnd: () => {
           if (!speaking()) return;
           speaking.set(false);
@@ -602,7 +648,7 @@ export function App() {
     dictation?.dispose();
     dictation = null;
     voiceListening.set(false);
-    stopSpeaking();
+    stopSpeaking(true);
     voiceOpen.set(false);
     voiceStatus.set(null);
     voiceError.set(null);
@@ -622,20 +668,45 @@ export function App() {
     else void openVoice();
   };
 
+  const interruptVoiceTurn = (): void => {
+    if (dictationBargeIn) return;
+    dictationBargeIn = true;
+    if (speaking() || speechStream) stopSpeaking(true);
+    if (running()) stop();
+    if (voiceOpen()) voiceStatus.set("已打断，继续聆听…");
+  };
+
   const startVoiceListening = (): void => {
     if (voiceListening()) return;
-    stopSpeaking();
+    dictationBargeIn = false;
     voiceError.set(null);
     voiceTranscript.set("");
-    voiceStatus.set("正在聆听…");
+    voiceStatus.set(
+      voiceContinuous() && (running() || speaking())
+        ? "正在聆听（可随时打断）"
+        : "正在聆听…",
+    );
     dictation?.dispose();
+    voiceListening.set(true);
     dictation = startDictation({
       onStart: () => {
         voiceListening.set(true);
-        voiceStatus.set("正在聆听…");
+        voiceStatus.set(
+          voiceContinuous() && (running() || speaking())
+            ? "正在聆听（可随时打断）"
+            : "正在聆听…",
+        );
       },
       onTranscript: (text) => {
         voiceTranscript.set(text);
+        if (
+          voiceContinuous() &&
+          text.trim() &&
+          (speaking() || running()) &&
+          !dictationBargeIn
+        ) {
+          interruptVoiceTurn();
+        }
       },
       onEnd: (text, error) => {
         voiceListening.set(false);
@@ -650,21 +721,27 @@ export function App() {
           voiceStatus.set("没有听到说话内容");
           return;
         }
+        if (voiceContinuous() && (speaking() || running()) && !dictationBargeIn) {
+          interruptVoiceTurn();
+        }
         voiceTranscript.set(finalText);
         draft.set(finalText);
-        if (running()) {
+        if (!voiceContinuous() && running()) {
           voiceStatus.set("回复生成中，可稍后发送");
           return;
         }
         voiceStatus.set("已识别，正在发送…");
-        void send("chat").then(() => {
+        const sending = send("chat").then(() => {
           if (running()) voiceStatus.set("正在生成回复…");
         });
+        if (voiceContinuous()) startVoiceListening();
+        void sending;
       },
     });
   };
 
   const stopVoiceListening = (): void => {
+    voiceContinuous.set(false);
     dictation?.stop();
   };
 
@@ -675,7 +752,27 @@ export function App() {
     voiceStatus.set("正在发送…");
     void send("chat").then(() => {
       if (running()) voiceStatus.set("正在生成回复…");
+      if (voiceContinuous() && voiceOpen() && !voiceListening()) startVoiceListening();
     });
+  };
+
+  const toggleVoiceContinuous = (): void => {
+    const next = !voiceContinuous();
+    voiceContinuous.set(next);
+    if (next && voiceAvailable() && voiceOpen() && !voiceListening()) {
+      startVoiceListening();
+    }
+  };
+
+  const toggleVoiceAutoSpeak = (): void => {
+    const next = !voiceAutoSpeak();
+    voiceAutoSpeak.set(next);
+    if (!next) {
+      speechStream?.dispose();
+      speechStream = null;
+      speechPlayer?.stop();
+      speaking.set(false);
+    }
   };
 
   const openPromptLibrary = (): void => {
@@ -733,6 +830,9 @@ export function App() {
       case "message.delta":
         if (typeof event.text === "string") {
           deltaBuffer?.push(event.text);
+          if (voiceOpen() && voiceAutoSpeak() && !speechMutedForRun) {
+            speechStream?.push(event.text);
+          }
         }
         break;
       case "run.completed": {
@@ -750,10 +850,21 @@ export function App() {
         void refreshUsage();
         if (event.runId) void refreshRunTree(event.runId);
         void loadSessionMessages(activeSessionId(), true);
-        if (voiceOpen() && voiceAutoSpeak() && reply.trim()) {
-          voiceStatus.set("正在朗读回复…");
-          void speakText(reply);
+        if (voiceOpen() && voiceAutoSpeak() && !speechMutedForRun) {
+          if (speechStream) {
+            voiceStatus.set(
+              voiceContinuous() ? "正在回复（可随时打断）" : "正在朗读回复…",
+            );
+            speechStream.finish(reply);
+          } else if (reply.trim()) {
+            voiceStatus.set("正在朗读回复…");
+            void speakText(reply);
+          }
+        } else {
+          speechStream?.dispose();
+          speechStream = null;
         }
+        if (voiceOpen() && voiceContinuous() && !voiceListening()) startVoiceListening();
         break;
       }
       case "run.error":
@@ -765,8 +876,12 @@ export function App() {
         currentRunId.set(null);
         approvals.set([]);
         errorText.set(event.message ?? event.code ?? "运行失败");
+        speechStream?.dispose();
+        speechStream = null;
+        speaking.set(false);
         if (voiceOpen()) {
           voiceStatus.set("回复生成失败");
+          if (voiceContinuous() && !voiceListening()) startVoiceListening();
         }
         break;
       case "tool.call":
@@ -842,6 +957,12 @@ export function App() {
 
   const stop = (): void => {
     const runId = currentRunId();
+    sendGeneration += 1;
+    speechMutedForRun = true;
+    speechStream?.dispose();
+    speechStream = null;
+    speechPlayer?.stop();
+    speaking.set(false);
     deltaBuffer?.flush();
     deltaBuffer = null;
     finishStreaming();
@@ -858,6 +979,15 @@ export function App() {
   };
 
   const startRun = (runId: string, assistantId: string, token: string): void => {
+    speechMutedForRun = false;
+    speechPlayer?.stop();
+    speaking.set(false);
+    if (voiceOpen() && voiceAutoSpeak()) {
+      beginSpeechStream();
+    } else {
+      speechStream?.dispose();
+      speechStream = null;
+    }
     deltaBuffer = new DeltaBuffer((chunk) => {
       updateMessage(assistantId, (message) => ({ ...message, text: message.text + chunk }));
     });
@@ -894,6 +1024,8 @@ export function App() {
     const text = draft().trim();
     const attachments = pendingAttachments();
     if ((!text && attachments.length === 0) || running()) return;
+    const generation = ++sendGeneration;
+    stopSpeaking(true);
     errorText.set(null);
     statusText.set(null);
     approvals.set([]);
@@ -939,12 +1071,19 @@ export function App() {
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
       });
+      if (generation !== sendGeneration || !running()) {
+        cancelRun(run.id).catch((error) =>
+          console.warn("cancelRun failed:", describeError(error)),
+        );
+        return;
+      }
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
       appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
       currentRunId.set(run.id);
       startRun(run.id, assistantId, token);
     } catch (error) {
+      if (generation !== sendGeneration) return;
       if (attachments.length > 0) pendingAttachments.set(attachments);
       running.set(false);
       currentRunId.set(null);
@@ -2205,6 +2344,8 @@ export function App() {
     subscription = null;
     dictation?.dispose();
     dictation = null;
+    speechStream?.dispose();
+    speechStream = null;
     speechPlayer?.dispose();
     speechPlayer = null;
     resetCollab();
@@ -2990,17 +3131,26 @@ export function App() {
             <View class="flex-row flex-wrap items-center justify-center gap-2">
               <Button
                 testID="voice-autospeak"
-                onPress={() => voiceAutoSpeak.update((value) => !value)}
+                onPress={toggleVoiceAutoSpeak}
                 class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
               >
                 <Text class="text-xs text-foreground">
                   {voiceAutoSpeak() ? "自动朗读：开" : "自动朗读：关"}
                 </Text>
               </Button>
+              <Button
+                testID="voice-continuous"
+                onPress={toggleVoiceContinuous}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">
+                  {voiceContinuous() ? "连续对话：开" : "连续对话：关"}
+                </Text>
+              </Button>
               <If when={speaking()}>
                 <Button
                   testID="voice-stop-speaking"
-                  onPress={stopSpeaking}
+                  onPress={() => stopSpeaking(true)}
                   class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-destructive/10"
                 >
                   <Text class="text-xs text-destructive">停止朗读</Text>
