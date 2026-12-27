@@ -900,6 +900,38 @@ pub struct ProjectRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A row of `prompt_templates`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTemplateRow {
+    /// Prompt identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the prompt belongs to.
+    pub space_id: SpaceId,
+    /// User who owns the prompt.
+    pub user_id: UserId,
+    /// Short title.
+    pub title: String,
+    /// Prompt body inserted into the composer.
+    pub body: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(PromptTemplateRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    title: row.try_get("title")?,
+    body: row.try_get("body")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 pg_row!(ProjectRow, |row| {
     id: ProjectId::new(row.try_get("id")?),
     tenant_id: TenantId::new(row.try_get("tenant_id")?),

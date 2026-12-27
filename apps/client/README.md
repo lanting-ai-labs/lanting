@@ -152,6 +152,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 输入框“改图”按钮要求模型调用 `edit_image` 编辑会话中的最新图片；设置 → 媒体库通过 `GET /media` 列出当前空间生成的图片/视频/音频，支持预览、播放、打开与复制链接。
 - 设置 → 知识库顶部“项目范围”选择器可按项目过滤集合/文档并在该项目下新建集合；对话页知识库检索自动带上当前项目的 `project_id`。
 - 编辑/重新生成后进入同一会话的隐藏分支；消息区上方显示 `分支 i/N` 切换器（`branch-prev` / `branch-next`），侧栏只显示根会话，`GET /sessions/{id}/family` 提供分支列表。
+- 标题栏“提示词”打开提示词库对话框：列出当前空间已保存的提示词，支持“使用”填入输入框、删除，以及把当前输入保存为新提示词（`GET/POST /prompts`、`DELETE /prompts/{id}`）。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 

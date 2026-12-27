@@ -32,8 +32,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
     approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, media, memberships, memories, messages, projects, runs, sessions,
-    shares, spaces, tasks, usage, users,
+    integrations, invitations, media, memberships, memories, messages, projects, prompts, runs,
+    sessions, shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -370,6 +370,21 @@ pub struct MediaItemView {
     pub created_at: DateTime<Utc>,
     /// Fresh token-scoped URL (`/media/<token>`).
     pub url: String,
+}
+
+/// One saved prompt in the caller's prompt library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromptView {
+    /// Prompt identifier.
+    pub id: Uuid,
+    /// Short title.
+    pub title: String,
+    /// Prompt body inserted into the composer.
+    pub body: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -1244,6 +1259,44 @@ pub trait Backend: Send + Sync {
         limit: i64,
     ) -> Result<Vec<MediaItemView>, StoreError>;
 
+    /// Lists the caller's saved prompts in one space.
+    async fn list_prompts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Vec<PromptView>, StoreError>;
+
+    /// Creates a saved prompt for the caller.
+    async fn create_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        title: &str,
+        body: &str,
+    ) -> Result<PromptView, StoreError>;
+
+    /// Updates one of the caller's saved prompts.
+    async fn update_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        prompt_id: Uuid,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<PromptView, StoreError>;
+
+    /// Deletes one of the caller's saved prompts.
+    async fn delete_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        prompt_id: Uuid,
+    ) -> Result<(), StoreError>;
+
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
 
@@ -2015,6 +2068,16 @@ fn session_family_view(row: lanting_store::SessionRow) -> SessionFamilyView {
         parent_session_id: row.parent_session_id,
         branch_point_message_id: row.branch_point_message_id,
         branch_point_index: row.branch_point_index,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn prompt_view(row: lanting_store::PromptTemplateRow) -> PromptView {
+    PromptView {
+        id: row.id,
+        title: row.title,
+        body: row.body,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -3155,6 +3218,60 @@ impl Backend for PgBackend {
         }
         tx.commit().await?;
         Ok(items)
+    }
+
+    async fn list_prompts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Vec<PromptView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = prompts::list(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(prompt_view).collect())
+    }
+
+    async fn create_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        title: &str,
+        body: &str,
+    ) -> Result<PromptView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = prompts::create(&mut tx, space_id, user_id, title, body).await?;
+        tx.commit().await?;
+        Ok(prompt_view(row))
+    }
+
+    async fn update_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        prompt_id: Uuid,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<PromptView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = prompts::update(&mut tx, space_id, user_id, prompt_id, title, body).await?;
+        tx.commit().await?;
+        Ok(prompt_view(row))
+    }
+
+    async fn delete_prompt(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        prompt_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        prompts::delete(&mut tx, space_id, user_id, prompt_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {

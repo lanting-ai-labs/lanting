@@ -122,6 +122,7 @@ pub(crate) struct MockBackend {
     shares: Mutex<Vec<(SessionShareView, String)>>,
     media: Mutex<Vec<(String, GeneratedMediaContent)>>,
     media_items: Mutex<Vec<MediaItemView>>,
+    prompts: Mutex<Vec<PromptView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
@@ -171,6 +172,7 @@ impl Default for MockBackend {
             shares: Mutex::new(Vec::new()),
             media: Mutex::new(Vec::new()),
             media_items: Mutex::new(Vec::new()),
+            prompts: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
@@ -1243,6 +1245,74 @@ impl Backend for MockBackend {
             .filter(|item| session_id.is_none_or(|id| item.session_id == Some(id)))
             .take(limit.max(0) as usize)
             .collect())
+    }
+
+    async fn list_prompts(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<Vec<PromptView>, StoreError> {
+        Ok(self.prompts.lock().unwrap().clone())
+    }
+
+    async fn create_prompt(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        title: &str,
+        body: &str,
+    ) -> Result<PromptView, StoreError> {
+        let view = PromptView {
+            id: Uuid::new_v4(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.prompts.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_prompt(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        prompt_id: Uuid,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<PromptView, StoreError> {
+        let mut prompts = self.prompts.lock().unwrap();
+        let prompt = prompts
+            .iter_mut()
+            .find(|prompt| prompt.id == prompt_id)
+            .ok_or_else(|| StoreError::not_found("prompt", prompt_id))?;
+        if let Some(title) = title {
+            prompt.title = title.to_owned();
+        }
+        if let Some(body) = body {
+            prompt.body = body.to_owned();
+        }
+        prompt.updated_at = timestamp();
+        Ok(prompt.clone())
+    }
+
+    async fn delete_prompt(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        prompt_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut prompts = self.prompts.lock().unwrap();
+        let before = prompts.len();
+        prompts.retain(|prompt| prompt.id != prompt_id);
+        if prompts.len() == before {
+            return Err(StoreError::not_found("prompt", prompt_id));
+        }
+        Ok(())
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
@@ -5730,6 +5800,80 @@ async fn media_library_lists_space_items_and_requires_auth() {
     assert_eq!(items.as_array().unwrap().len(), 1);
     assert_eq!(items[0]["kind"], json!("image"));
     assert_eq!(items[0]["url"], json!("/media/library-token"));
+}
+
+#[tokio::test]
+async fn prompt_library_crud_roundtrip() {
+    let app = router(Role::Member, MockBackend::default());
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/prompts",
+            Some(TOKEN),
+            Some(json!({"title": "Summarize", "body": "Summarize this in 3 bullets"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let prompt = body_json(created).await;
+    let prompt_id = prompt["id"].as_str().unwrap().to_owned();
+    assert_eq!(prompt["title"], json!("Summarize"));
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/prompts", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/prompts/{prompt_id}"),
+            Some(TOKEN),
+            Some(json!({"title": "Brief summary"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(body_json(updated).await["title"], json!("Brief summary"));
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/prompts/{prompt_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let empty = app
+        .clone()
+        .oneshot(request("GET", "/prompts", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(empty).await.as_array().unwrap().len(), 0);
+
+    let invalid = app
+        .oneshot(request(
+            "POST",
+            "/prompts",
+            Some(TOKEN),
+            Some(json!({"title": " ", "body": "x"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_prompt_title")
+    );
 }
 
 #[tokio::test]

@@ -107,6 +107,7 @@ flowchart LR
 | `0020_media_library.sql` | `generated_media_tokens`：媒体库逐次签发的访问令牌 hash → media_id，保留 `generated_media.token_hash` 原消息 URL 有效 |
 | `0021_project_knowledge.sql` | `collections.project_id` 绑定项目；空间级/项目级集合名称分别唯一；删除项目级联集合并清理其文档 |
 | `0022_session_branches.sql` | `sessions.parent_session_id` / `branch_point_message_id` / `branch_point_index`：隐藏分支挂在根会话下，列表与搜索排除分支 |
+| `0023_prompt_library.sql` | `prompt_templates`：按用户/空间保存提示词，带 RLS 与更新时间索引 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -418,6 +419,8 @@ sequenceDiagram
 | `GET` | `/shares/{token}/json` | — | 隐私过滤后的公开 JSON | public |
 | `GET` | `/media/{token}` | — | 令牌保护的生成媒体字节（`Content-Type` 来自入库 MIME，`nosniff`） | public |
 | `GET` | `/media` | `?session_id=&limit=` | 空间媒体库列表（每项带新签发 `/media/{token}` URL） | `ReadSession` |
+| `GET` / `POST` | `/prompts` | `{title, body}` | 当前用户的提示词列表 / 新提示词（201） | `ReadSession` |
+| `PATCH` / `DELETE` | `/prompts/{id}` | `{title?, body?}` | 更新后的提示词 / 204 | `ReadSession` |
 | `POST` | `/audio/speech` | `{input, voice?, model?, format?, session_id?}` | 合成语音并返回 `{url, mime, model, voice}` | `ReadSession` |
 | `GET` / `POST` | `/tasks` | `{name, prompt, interval_minutes, model?, project_id?, session_id?}` | 定时任务列表 / 新任务 | `ReadSession` / `WriteSession` |
 | `PATCH` / `DELETE` | `/tasks/{id}` | 任意任务字段 | 更新后的任务 / 204 | `WriteSession` |

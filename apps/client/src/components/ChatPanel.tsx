@@ -50,6 +50,7 @@ export interface ChatPanelProps {
   onSaveArtifact?: (message: ChatMessage) => void;
   onSpeakMessage?: (message: ChatMessage) => void;
   onToggleVoice?: () => void;
+  onOpenPrompts?: () => void;
 }
 
 const keyboardDismissMode =
@@ -102,6 +103,15 @@ export function ChatPanel(props: ChatPanelProps) {
           {props.title() ?? "新会话"}
         </Text>
         <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onOpenPrompts)}>
+            <Button
+              testID="prompt-library"
+              onPress={() => props.onOpenPrompts?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">提示词</Text>
+            </Button>
+          </If>
           <If when={Boolean(props.onToggleVoice)}>
             <Button
               testID="voice-mode"

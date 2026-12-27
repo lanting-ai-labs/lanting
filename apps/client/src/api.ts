@@ -351,6 +351,14 @@ export interface AgentTemplate {
   }>;
 }
 
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  body: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
 
 export interface CreateRunOptions extends ApiOptions {
@@ -2078,6 +2086,43 @@ export function installAgentTemplate(
     "POST",
     `/agent-templates/${encodeURIComponent(templateId)}/install`,
     {},
+    options,
+  );
+}
+
+/** List the caller's saved prompts in the active space. */
+export function listPrompts(options: ApiOptions = {}): Promise<PromptTemplate[]> {
+  return request<PromptTemplate[]>("GET", "/prompts", undefined, options);
+}
+
+/** Save a prompt to the caller's prompt library. */
+export function createPrompt(
+  input: { title: string; body: string },
+  options: ApiOptions = {},
+): Promise<PromptTemplate> {
+  return request<PromptTemplate>("POST", "/prompts", input, options);
+}
+
+/** Edit one saved prompt. */
+export function updatePrompt(
+  id: string,
+  patch: { title?: string; body?: string },
+  options: ApiOptions = {},
+): Promise<PromptTemplate> {
+  return request<PromptTemplate>(
+    "PATCH",
+    `/prompts/${encodeURIComponent(id)}`,
+    definedFields(patch),
+    options,
+  );
+}
+
+/** Delete one saved prompt. */
+export function deletePrompt(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/prompts/${encodeURIComponent(id)}`,
+    undefined,
     options,
   );
 }

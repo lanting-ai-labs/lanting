@@ -36,10 +36,10 @@ pub use state::{
     McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
     MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
     NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
-    PgPrincipalResolver, ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage,
-    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
+    PublicShareMessage, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -225,6 +225,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/media/{token}", get(routes::public_generated_media))
         .route("/media", get(routes::list_generated_media))
+        .route(
+            "/prompts",
+            get(routes::list_prompts).post(routes::create_prompt),
+        )
+        .route(
+            "/prompts/{id}",
+            patch(routes::update_prompt).delete(routes::delete_prompt),
+        )
         .route("/audio/speech", post(routes::synthesize_speech))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))

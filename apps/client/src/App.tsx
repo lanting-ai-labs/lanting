@@ -18,11 +18,13 @@ import {
   createArtifact,
   createBranch,
   createProject,
+  createPrompt,
   createRun,
   createSession,
   createSessionShare,
   decideApproval,
   deleteArtifact,
+  deletePrompt,
   deleteProject,
   deleteSession,
   exportSession,
@@ -38,6 +40,7 @@ import {
   listSessionShares,
   listMessages,
   listModels,
+  listPrompts,
   listProjects,
   listSessions,
   readActiveSpace,
@@ -59,6 +62,7 @@ import type {
   Membership,
   ModelInfo,
   Project,
+  PromptTemplate,
   ReasoningEffort,
   RunAttachment,
   RunTreeNode,
@@ -291,6 +295,11 @@ export function App() {
   const voiceError = signal<string | null>(null);
   const voiceAutoSpeak = signal(true);
   const speaking = signal(false);
+  const prompts = signal<PromptTemplate[]>([]);
+  const promptOpen = signal(false);
+  const promptTitle = signal("");
+  const promptMessage = signal<string | null>(null);
+  const promptBusy = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -667,6 +676,55 @@ export function App() {
     void send("chat").then(() => {
       if (running()) voiceStatus.set("正在生成回复…");
     });
+  };
+
+  const openPromptLibrary = (): void => {
+    promptOpen.set(true);
+    promptMessage.set(null);
+    promptTitle.set("");
+    void loadPrompts();
+  };
+
+  const closePromptLibrary = (): void => {
+    promptOpen.set(false);
+    promptMessage.set(null);
+  };
+
+  const saveDraftAsPrompt = async (): Promise<void> => {
+    const body = draft().trim();
+    if (!body) {
+      promptMessage.set("输入框内容为空，无法保存为提示词");
+      return;
+    }
+    const title = promptTitle().trim() || body.split("\n")[0].slice(0, 40);
+    promptBusy.set(true);
+    promptMessage.set(null);
+    try {
+      const created = await createPrompt({ title, body });
+      prompts.update((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+      promptTitle.set("");
+      promptMessage.set("提示词已保存");
+    } catch (error) {
+      promptMessage.set(describeError(error));
+    } finally {
+      promptBusy.set(false);
+    }
+  };
+
+  const usePrompt = (prompt: PromptTemplate): void => {
+    draft.set(prompt.body);
+    promptOpen.set(false);
+    promptMessage.set(null);
+  };
+
+  const removePrompt = async (id: string): Promise<void> => {
+    try {
+      await deletePrompt(id);
+      prompts.update((list) => list.filter((item) => item.id !== id));
+      promptMessage.set("提示词已删除");
+    } catch (error) {
+      promptMessage.set(describeError(error));
+    }
   };
 
   const handleEvent = (event: RunEvent): void => {
@@ -1687,6 +1745,14 @@ export function App() {
     }
   };
 
+  const loadPrompts = async (): Promise<void> => {
+    try {
+      prompts.set(await listPrompts());
+    } catch {
+      // The prompt library is optional; the dialog still lets the user save one.
+    }
+  };
+
   const loadStoredRunOptions = async (): Promise<void> => {
     try {
       const [storedAgent, storedReasoning] = await Promise.all([
@@ -1713,6 +1779,7 @@ export function App() {
       loadProjects(),
       loadModels(),
       loadAgents(),
+      loadPrompts(),
       refreshUsage(),
     ]);
   };
@@ -1788,6 +1855,8 @@ export function App() {
     projects.set([]);
     models.set([]);
     agents.set([]);
+    prompts.set([]);
+    promptOpen.set(false);
     usage.set(null);
     clearMessages();
     activeSessionId.set(null);
@@ -2281,6 +2350,7 @@ export function App() {
               }}
               onSpeakMessage={speakMessage}
               onToggleVoice={toggleVoice}
+              onOpenPrompts={openPromptLibrary}
             />
           </View>
         </If>
@@ -2746,6 +2816,110 @@ export function App() {
                   : "新画布")}
             </Text>
           </View>
+        </Dialog>
+      </If>
+
+      <If when={promptOpen()}>
+        <Dialog
+          testID="prompt-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closePromptLibrary();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="提示词库"
+          class="m-auto w-[560px] gap-3 rounded-(--radius) bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">提示词库</Text>
+            <Button
+              testID="prompt-close"
+              onPress={closePromptLibrary}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <View class="flex-row items-center gap-2">
+            <Input
+              testID="prompt-title-input"
+              value={promptTitle()}
+              onChange={({ value }) => promptTitle.set(value)}
+              placeholder="提示词标题（可选）"
+              style={{
+                flex: 1,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderWidth: 1,
+                borderColor: "#d0d7de",
+                borderRadius: 8,
+              }}
+            />
+            <Button
+              testID="prompt-save"
+              disabled={promptBusy() || !draft().trim()}
+              onPress={() => {
+                void saveDraftAsPrompt();
+              }}
+              class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {promptBusy() ? "保存中…" : "保存当前输入"}
+              </Text>
+            </Button>
+          </View>
+          <If when={promptMessage()}>
+            {(text) => (
+              <Text testID="prompt-message" class="text-xs text-muted-foreground">
+                {text()}
+              </Text>
+            )}
+          </If>
+          <If when={prompts().length === 0}>
+            <Text testID="prompt-empty" class="text-sm text-muted-foreground">
+              还没有保存的提示词
+            </Text>
+          </If>
+          <Scroll style={{ maxHeight: 320 }} contentStyle={{ gap: 6 }}>
+            <Each of={prompts()} key={(prompt) => prompt.id}>
+              {(prompt) => (
+                <View
+                  testID={`prompt-row-${prompt().id}`}
+                  class="flex-row items-center gap-2 rounded-(--radius) border border-border p-2"
+                >
+                  <View class="flex-1 gap-0.5">
+                    <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                      {prompt().title}
+                    </Text>
+                    <Text
+                      class="text-xs text-muted-foreground"
+                      style={{ numberOfLines: 2 }}
+                    >
+                      {prompt().body}
+                    </Text>
+                  </View>
+                  <Button
+                    testID={`prompt-use-${prompt().id}`}
+                    onPress={() => usePrompt(prompt())}
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                  >
+                    <Text class="text-xs text-foreground">使用</Text>
+                  </Button>
+                  <Button
+                    testID={`prompt-delete-${prompt().id}`}
+                    onPress={() => {
+                      void removePrompt(prompt().id);
+                    }}
+                    class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                  >
+                    <Text class="text-xs text-destructive">删除</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </Scroll>
         </Dialog>
       </If>
 

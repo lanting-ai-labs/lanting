@@ -97,8 +97,8 @@ use crate::state::{
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
     MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
     NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunOptions,
-    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    NewTaskInput, PatView, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
+    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
     SessionExportData, SessionFamilyView, SessionFilter, SessionPatch, SessionShareView,
     SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
@@ -1282,6 +1282,137 @@ pub async fn list_generated_media(
             )
             .await?,
     ))
+}
+
+const MAX_PROMPT_TITLE_CHARS: usize = 200;
+const MAX_PROMPT_BODY_CHARS: usize = 20_000;
+
+/// `GET /prompts` — the caller's saved prompts in the active space.
+pub async fn list_prompts(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<PromptView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_prompts(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Body of `POST /prompts`.
+#[derive(Debug, Deserialize)]
+pub struct CreatePromptRequest {
+    /// Short title.
+    pub title: String,
+    /// Prompt body.
+    pub body: String,
+}
+
+fn validate_prompt_fields(title: Option<&str>, body: Option<&str>) -> Result<(), ApiError> {
+    if let Some(title) = title {
+        let length = title.trim().chars().count();
+        if length == 0 || length > MAX_PROMPT_TITLE_CHARS {
+            return Err(ApiError::bad_request(
+                "invalid_prompt_title",
+                format!("prompt title must be 1..={MAX_PROMPT_TITLE_CHARS} characters"),
+            ));
+        }
+    }
+    if let Some(body) = body {
+        let length = body.trim().chars().count();
+        if length == 0 || length > MAX_PROMPT_BODY_CHARS {
+            return Err(ApiError::bad_request(
+                "invalid_prompt_body",
+                format!("prompt body must be 1..={MAX_PROMPT_BODY_CHARS} characters"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /prompts` — saves a prompt for the caller.
+pub async fn create_prompt(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreatePromptRequest>,
+) -> Result<(StatusCode, Json<PromptView>), ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    validate_prompt_fields(Some(&body.title), Some(&body.body))?;
+    let prompt = state
+        .backend
+        .create_prompt(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            body.title.trim(),
+            body.body.trim(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(prompt)))
+}
+
+/// Body of `PATCH /prompts/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdatePromptRequest {
+    /// New title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New body.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// `PATCH /prompts/{id}` — edits one of the caller's saved prompts.
+pub async fn update_prompt(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(prompt_id): Path<Uuid>,
+    Json(body): Json<UpdatePromptRequest>,
+) -> Result<Json<PromptView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    if body.title.is_none() && body.body.is_none() {
+        return Err(ApiError::bad_request(
+            "empty_prompt_patch",
+            "at least one prompt field is required",
+        ));
+    }
+    validate_prompt_fields(body.title.as_deref(), body.body.as_deref())?;
+    let title = body.title.as_deref().map(str::trim);
+    let body_text = body.body.as_deref().map(str::trim);
+    Ok(Json(
+        state
+            .backend
+            .update_prompt(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                prompt_id,
+                title,
+                body_text,
+            )
+            .await?,
+    ))
+}
+
+/// `DELETE /prompts/{id}` — deletes one of the caller's saved prompts.
+pub async fn delete_prompt(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(prompt_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    state
+        .backend
+        .delete_prompt(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            prompt_id,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Request body of `POST /audio/speech`.
