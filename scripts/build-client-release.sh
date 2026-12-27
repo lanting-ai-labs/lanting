@@ -9,6 +9,8 @@ set -euo pipefail
 #   LANTING_NSH_ROOT_PUBLIC_KEY   root public key (.pub), outside the repo
 # Optional:
 #   LANTING_NSH_PUBLIC_KEY        release public key (.pub), defaults beside key
+#   LANTING_NSH_ROOT_PUBLIC_KEY_PEM  inline root public key for unsigned CI jobs
+#   LANTING_NSH_PUBLIC_KEY_PEM       inline release public key for unsigned CI jobs
 #   LANTING_CLIENT_VERSION        version override for nsh.json and artifact names
 #   LANTING_CLIENT_BUILD          build override for nsh.json and artifact names
 #   LANTING_CLIENT_DISPLAY_NAME   display name (default: Lanting)
@@ -164,16 +166,33 @@ tar -C "$ROOT_DIR/apps/client" \
   --exclude='./ext/*/target' \
   -cf - . | tar -C "$stage/client" -xf -
 
-release_public=""
-root_public=""
-release_key=""
-release_cert=""
-if [[ -n "${LANTING_NSH_RELEASE_KEY:-}" ]]; then
-  release_key="$LANTING_NSH_RELEASE_KEY"
-  release_cert="${LANTING_NSH_RELEASE_CERT:?set LANTING_NSH_RELEASE_CERT}"
-  root_public="${LANTING_NSH_ROOT_PUBLIC_KEY:?set LANTING_NSH_ROOT_PUBLIC_KEY}"
-  release_public="${LANTING_NSH_PUBLIC_KEY:-${release_key%.secret}.pub}"
-  [[ -f "$release_key" && -f "$release_cert" && -f "$root_public" && -f "$release_public" ]]
+release_key="${LANTING_NSH_RELEASE_KEY:-}"
+release_cert="${LANTING_NSH_RELEASE_CERT:-}"
+root_public="${LANTING_NSH_ROOT_PUBLIC_KEY:-}"
+release_public="${LANTING_NSH_PUBLIC_KEY:-}"
+if [[ -n "${LANTING_NSH_ROOT_PUBLIC_KEY_PEM:-}" ]]; then
+  root_public="$stage/nsh-root.pub"
+  printf '%s\n' "$LANTING_NSH_ROOT_PUBLIC_KEY_PEM" >"$root_public"
+fi
+if [[ -n "${LANTING_NSH_PUBLIC_KEY_PEM:-}" ]]; then
+  release_public="$stage/nsh-release.pub"
+  printf '%s\n' "$LANTING_NSH_PUBLIC_KEY_PEM" >"$release_public"
+fi
+if [[ -n "$release_key" ]]; then
+  release_cert="${release_cert:?set LANTING_NSH_RELEASE_CERT}"
+  root_public="${root_public:?set LANTING_NSH_ROOT_PUBLIC_KEY}"
+  release_public="${release_public:-${release_key%.secret}.pub}"
+  if [[ ! -f "$release_key" || ! -f "$release_cert" ||
+        ! -f "$root_public" || ! -f "$release_public" ]]; then
+    echo "release signing material is incomplete" >&2
+    exit 1
+  fi
+elif [[ -n "$root_public" || -n "$release_public" ]]; then
+  if [[ -z "$root_public" || -z "$release_public" ||
+        ! -f "$root_public" || ! -f "$release_public" ]]; then
+    echo "set both updater public keys to valid files or PEM values" >&2
+    exit 1
+  fi
 else
   echo "LANTING_NSH_RELEASE_KEY is unset; building unsigned installers" >&2
 fi

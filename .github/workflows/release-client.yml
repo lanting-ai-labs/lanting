@@ -91,6 +91,8 @@ jobs:
       LANTING_ALLOW_UNSIGNED: ${{ needs.prepare.outputs.allow_unsigned_flag }}
       LANTING_SKIP_MANIFEST: "1"
       LANTING_SKIP_CHECKSUMS: "1"
+      LANTING_NSH_ROOT_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_ROOT_PUBLIC_KEY }}
+      LANTING_NSH_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -113,8 +115,6 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux
-          - os: macos-latest
-            target: macos
           - os: windows-latest
             target: windows
     runs-on: ${{ matrix.os }}
@@ -124,6 +124,8 @@ jobs:
       LANTING_ALLOW_UNSIGNED: ${{ needs.prepare.outputs.allow_unsigned_flag }}
       LANTING_SKIP_MANIFEST: "1"
       LANTING_SKIP_CHECKSUMS: "1"
+      LANTING_NSH_ROOT_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_ROOT_PUBLIC_KEY }}
+      LANTING_NSH_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -134,36 +136,6 @@ jobs:
           sudo apt-get install -y clang lld llvm pkg-config \
             libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev \
             libxkbcommon-dev libwayland-dev libvulkan-dev libssl-dev libfontconfig1-dev
-      - name: Add macOS Rust targets
-        if: matrix.target == 'macos'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Prepare Apple signing material
-        if: matrix.target == 'macos'
-        shell: bash
-        env:
-          APPLE_P12_BASE64: ${{ secrets.LANTING_APPLE_P12_BASE64 }}
-          APPLE_P12_PASSWORD: ${{ secrets.LANTING_APPLE_P12_PASSWORD }}
-          MACOS_PROFILE: ${{ secrets.LANTING_MACOS_PROFILE }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$MACOS_PROFILE" ]]; then
-            printf '%s' "$MACOS_PROFILE" >"$RUNNER_TEMP/release.provisionprofile"
-            echo "LANTING_MACOS_PROFILE=$RUNNER_TEMP/release.provisionprofile" >>"$GITHUB_ENV"
-          fi
-          if [[ -n "$APPLE_P12_BASE64" ]]; then
-            python3 -c 'import base64,sys; open(sys.argv[1],"wb").write(base64.b64decode(sys.stdin.buffer.read()))' \
-              "$RUNNER_TEMP/apple.p12" <<<"$APPLE_P12_BASE64"
-            keychain_password="$(openssl rand -hex 16)"
-            security create-keychain -p "$keychain_password" "$RUNNER_TEMP/build.keychain-db"
-            security default-keychain -s "$RUNNER_TEMP/build.keychain-db"
-            security list-keychains -d user -s "$RUNNER_TEMP/build.keychain-db"
-            security unlock-keychain -p "$keychain_password" "$RUNNER_TEMP/build.keychain-db"
-            security import "$RUNNER_TEMP/apple.p12" -k "$RUNNER_TEMP/build.keychain-db" \
-              -P "$APPLE_P12_PASSWORD" -T /usr/bin/codesign
-            security set-key-partition-list -S apple-tool:,apple:,codesign: \
-              -s -k "$keychain_password" "$RUNNER_TEMP/build.keychain-db" >/dev/null
-            echo "LANTING_KEYCHAIN=$RUNNER_TEMP/build.keychain-db" >>"$GITHUB_ENV"
-          fi
       - name: Prepare Windows signing material
         if: matrix.target == 'windows'
         shell: bash
@@ -191,77 +163,45 @@ jobs:
       - name: Package desktop target
         shell: bash
         env:
-          LANTING_MACOS_SIGN_ID: ${{ secrets.LANTING_MACOS_SIGN_ID }}
-          LANTING_MACOS_INSTALLER_SIGN: ${{ secrets.LANTING_MACOS_INSTALLER_SIGN }}
           NSH_WINDOWS_CERT_PASSWORD: ${{ secrets.LANTING_WINDOWS_PFX_PASSWORD }}
         run: scripts/build-client-release.sh "${{ matrix.target }}"
-      - name: Clean up Apple keychain
-        if: always() && matrix.target == 'macos'
-        shell: bash
-        run: |
-          if [[ -n "${LANTING_KEYCHAIN:-}" ]]; then
-            security delete-keychain "$LANTING_KEYCHAIN" >/dev/null 2>&1 || true
-          fi
       - uses: actions/upload-artifact@v4
         with:
           name: lanting-client-${{ matrix.target }}
           path: dist/client/lanting-*
 
-  mobile:
+  apple:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: ios
-          - os: ubuntu-latest
-            target: android
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     env:
       LANTING_CLIENT_VERSION: ${{ needs.prepare.outputs.version }}
       LANTING_CLIENT_BUILD: ${{ needs.prepare.outputs.build }}
       LANTING_ALLOW_UNSIGNED: ${{ needs.prepare.outputs.allow_unsigned_flag }}
       LANTING_SKIP_MANIFEST: "1"
       LANTING_SKIP_CHECKSUMS: "1"
+      LANTING_NSH_ROOT_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_ROOT_PUBLIC_KEY }}
+      LANTING_NSH_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Add iOS Rust targets
-        if: matrix.target == 'ios'
-        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-      - uses: actions/setup-java@v4
-        if: matrix.target == 'android'
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Install Android SDK packages
-        if: matrix.target == 'android'
-        shell: bash
+      - name: Add Apple Rust targets
         run: |
-          set -euo pipefail
-          rustup target add aarch64-linux-android armv7-linux-androideabi
-          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
-          if [[ ! -x "$sdkmanager" ]]; then
-            sdkmanager="$(command -v sdkmanager)"
-          fi
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.1" "ndk;27.2.12479018"
-          {
-            echo "ANDROID_HOME=$sdk_root"
-            echo "ANDROID_SDK_ROOT=$sdk_root"
-            echo "ANDROID_NDK_HOME=$sdk_root/ndk/27.2.12479018"
-          } >>"$GITHUB_ENV"
+          rustup target add \
+            aarch64-apple-darwin x86_64-apple-darwin \
+            aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
       - name: Prepare Apple signing material
-        if: matrix.target == 'ios'
         shell: bash
         env:
           APPLE_P12_BASE64: ${{ secrets.LANTING_APPLE_P12_BASE64 }}
           APPLE_P12_PASSWORD: ${{ secrets.LANTING_APPLE_P12_PASSWORD }}
+          MACOS_PROFILE: ${{ secrets.LANTING_MACOS_PROFILE }}
           IOS_PROFILE: ${{ secrets.LANTING_IOS_PROFILE }}
         run: |
           set -euo pipefail
+          if [[ -n "$MACOS_PROFILE" ]]; then
+            printf '%s' "$MACOS_PROFILE" >"$RUNNER_TEMP/release.provisionprofile"
+            echo "LANTING_MACOS_PROFILE=$RUNNER_TEMP/release.provisionprofile" >>"$GITHUB_ENV"
+          fi
           if [[ -n "$IOS_PROFILE" ]]; then
             printf '%s' "$IOS_PROFILE" >"$RUNNER_TEMP/release.mobileprovision"
             echo "LANTING_IOS_PROFILE=$RUNNER_TEMP/release.mobileprovision" >>"$GITHUB_ENV"
@@ -280,8 +220,67 @@ jobs:
               -s -k "$keychain_password" "$RUNNER_TEMP/build.keychain-db" >/dev/null
             echo "LANTING_KEYCHAIN=$RUNNER_TEMP/build.keychain-db" >>"$GITHUB_ENV"
           fi
+      - uses: jdx/mise-action@v2
+      - run: mise install nsh@0.10.0
+      - name: Package macOS desktop target
+        shell: bash
+        env:
+          LANTING_MACOS_SIGN_ID: ${{ secrets.LANTING_MACOS_SIGN_ID }}
+          LANTING_MACOS_INSTALLER_SIGN: ${{ secrets.LANTING_MACOS_INSTALLER_SIGN }}
+        run: scripts/build-client-release.sh macos
+      - name: Package iOS target
+        shell: bash
+        env:
+          LANTING_IOS_SIGN_ID: ${{ secrets.LANTING_IOS_SIGN_ID }}
+        run: scripts/build-client-release.sh ios
+      - name: Clean up Apple keychain
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${LANTING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$LANTING_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanting-client-apple
+          path: dist/client/lanting-*
+
+  mobile:
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      LANTING_CLIENT_VERSION: ${{ needs.prepare.outputs.version }}
+      LANTING_CLIENT_BUILD: ${{ needs.prepare.outputs.build }}
+      LANTING_ALLOW_UNSIGNED: ${{ needs.prepare.outputs.allow_unsigned_flag }}
+      LANTING_SKIP_MANIFEST: "1"
+      LANTING_SKIP_CHECKSUMS: "1"
+      LANTING_NSH_ROOT_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_ROOT_PUBLIC_KEY }}
+      LANTING_NSH_PUBLIC_KEY_PEM: ${{ secrets.LANTING_NSH_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager="$(command -v sdkmanager)"
+          fi
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platform-tools" "platforms;android-35" "build-tools;35.0.1" "ndk;27.2.12479018"
+          {
+            echo "ANDROID_HOME=$sdk_root"
+            echo "ANDROID_SDK_ROOT=$sdk_root"
+            echo "ANDROID_NDK_HOME=$sdk_root/ndk/27.2.12479018"
+          } >>"$GITHUB_ENV"
       - name: Prepare Android signing material
-        if: matrix.target == 'android'
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.LANTING_ANDROID_KEYSTORE_BASE64 }}
@@ -298,24 +297,16 @@ jobs:
       - name: Package mobile target
         shell: bash
         env:
-          LANTING_IOS_SIGN_ID: ${{ secrets.LANTING_IOS_SIGN_ID }}
           LANTING_ANDROID_KEY_ALIAS: ${{ secrets.LANTING_ANDROID_KEY_ALIAS }}
           NSH_KEYSTORE_PASSWORD: ${{ secrets.LANTING_ANDROID_KEYSTORE_PASSWORD }}
-        run: scripts/build-client-release.sh "${{ matrix.target }}"
-      - name: Clean up Apple keychain
-        if: always() && matrix.target == 'ios'
-        shell: bash
-        run: |
-          if [[ -n "${LANTING_KEYCHAIN:-}" ]]; then
-            security delete-keychain "$LANTING_KEYCHAIN" >/dev/null 2>&1 || true
-          fi
+        run: scripts/build-client-release.sh android
       - uses: actions/upload-artifact@v4
         with:
-          name: lanting-client-${{ matrix.target }}
+          name: lanting-client-android
           path: dist/client/lanting-*
 
   finalize:
-    needs: [prepare, web, desktop, mobile]
+    needs: [prepare, web, desktop, apple, mobile]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -15,15 +15,17 @@
 - 配置了 release key 时，脚本用 `nsh publish --extension` 生成
   `ai.lanting.skill-ui.nshpkg`，再用 `nsh update-manifest` 生成签名的
   `latest.json` 与 `.sig`。
-- `.github/workflows/release-client.yml` 按 OS 拆分矩阵构建 Web、Linux、macOS、
-  Windows、iOS、Android；签名材料由 GitHub Secrets 注入 `$RUNNER_TEMP`，
-  每个目标上传规范化命名的 artifact，随后由 `finalize` job 生成一份跨平台
-  `latest.json`、应用 `.nshpkg`、扩展 feed zip 和 `SHA256SUMS`，并创建/更新
-  GitHub Release。手动触发的 unsigned/ad-hoc 构建会作为 prerelease 发布。
+- `.github/workflows/release-client.yml` 并行构建 Web、Linux、Windows、
+  Android，并在单个 `macos-15-intel` job 中顺序构建 macOS universal 与 iOS；
+  签名材料由 GitHub Secrets 注入 `$RUNNER_TEMP`，每个目标上传规范化命名的
+  artifact，随后由 `finalize` job 生成一份跨平台 `latest.json`、应用
+  `.nshpkg`、扩展 feed zip 和 `SHA256SUMS`，并创建/更新 GitHub Release。
+  手动触发的 unsigned/ad-hoc 构建会作为 prerelease 发布。
 - `scripts/finalize-client-release.sh` 负责汇总所有平台的安装包、桌面 OTA
   archive、iOS/Android 下载链接和应用代码包；`scripts/build-client-release.sh`
   支持 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖版本与 build，
-  并使用统一的 `lanting-<version>-<os>-<arch>.*` 资产命名。
+  并使用统一的 `lanting-<version>-<os>-<arch>.*` 资产命名。CI 的 unsigned
+  矩阵任务仍会注入 root/release 公钥，使安装包携带 updater 信任根。
 - `SHA256SUMS` 始终生成；可选 detached OpenSSL 签名用于不经过 NSH updater 的
   分发渠道。
 

@@ -78,7 +78,9 @@ available. In CI each matrix job sets `LANTING_SKIP_MANIFEST=1`; the
 creates the cross-platform `latest.json`/`latest.json.sig`, extension feed zip,
 `SHA256SUMS` and optional `SHA256SUMS.sig`. Secrets are never written into the
 workspace. `scripts/publish-skill-extension.sh` can publish only the extension
-feed.
+feed. CI passes the public root/release keys to unsigned packaging jobs so
+desktop and mobile bundles still embed updater trust roots without exposing the
+release secret key.
 
 ### GitHub Release workflow
 
@@ -93,6 +95,9 @@ gh workflow run release-client.yml \
 Tag and manual builds use signing material when present. When the NSH release
 key, iOS signing, or Android AAB signing is absent, the workflow builds
 unsigned/ad-hoc artifacts and marks the GitHub Release as a prerelease.
+macOS desktop and iOS builds share one Intel macOS job so universal desktop
+builds and simulator archives run sequentially without competing for arm64
+runner capacity.
 Required/optional secrets:
 
 - `LANTING_NSH_RELEASE_KEY`, `LANTING_NSH_RELEASE_CERT`,
