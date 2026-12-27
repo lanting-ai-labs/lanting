@@ -10,6 +10,7 @@
 //! The paths and payloads are aligned with `apps/client/src/api.ts` and
 //! `apps/client/src/sse.ts`; see [`routes`] for the route table.
 
+pub mod collab;
 pub mod computer_ops;
 pub mod error;
 pub mod rate_limit;
@@ -19,6 +20,7 @@ pub mod sse;
 pub mod state;
 pub mod terminal;
 
+pub use collab::{CollabHub, CursorPosition, Participant};
 pub use computer_ops::{
     ComputerOps, ComputerOpsError, DEFAULT_COMPUTERD_HTTP_URL, ENV_COMPUTERD_HTTP_URL,
     HttpComputerOps,
@@ -27,16 +29,17 @@ pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use speech::{SpeechClip, SpeechError, SpeechInput};
 pub use state::{
-    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
-    Backend, CitationView, CollectionView, ComputerView, CreatedInvitationView,
-    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
-    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView,
-    PublicSessionShareView, PublicShareMessage, RunTreeNodeView, RunView, ScheduledTaskView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    AgentPatch, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
+    ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,
+    CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
+    DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
+    PgPrincipalResolver, ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage,
+    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFilter, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -205,6 +208,11 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(routes::update_artifact)
                 .delete(routes::delete_artifact),
         )
+        .route(
+            "/artifacts/{id}/versions",
+            get(routes::list_artifact_versions),
+        )
+        .route("/artifacts/{id}/collab", get(routes::artifact_collab))
         .route("/messages/{id}/feedback", put(routes::set_message_feedback))
         .route(
             "/shares/{id}",

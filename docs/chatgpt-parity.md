@@ -29,8 +29,10 @@
 | 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media`，消息只保存 `/media/{token}` 引用 | 本轮补齐 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布与版本 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新 | 本轮补齐 |
-| 实时多人协作 | 多人同时编辑同一画布 | 当前是持久化单用户编辑与版本历史，尚无 CRDT/WebSocket 协同编辑 | 未实现 |
+| 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
 | 定时任务 | Tasks | `scheduled_tasks` 表、CRUD/立即运行 API、worker 原子领取到期任务并创建普通 run，设置页支持创建/编辑/暂停/删除 | 本轮补齐 |
+
+当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
 
 ## 本轮新增接口
 
@@ -44,6 +46,10 @@
   定时提示词管理与立即执行。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：
   持久化画布与版本递增。
+- `GET /artifacts/{id}/versions`：按版本号倒序列出 `artifact_versions` 中的历史修订。
+- `GET /artifacts/{id}/collab`（WebSocket，`?token=` 或 Bearer）：协作房间，支持
+  `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /
+  `update` / `error`；`ReadSession` 可旁观，`WriteSession` 才能编辑。
 - Agent 工具 `generate_image`：通过 OpenAI Images 或兼容 BYOK 生成图片，客户端“生图”按钮会明确指示模型调用该工具。
 - `GET /media/{token}`：免登录按 256-bit 随机令牌读取生成的视频/音频字节；仅存 SHA-256 摘要，
   `Content-Type` 来自入库 MIME，响应带 `nosniff` 与私有缓存头。

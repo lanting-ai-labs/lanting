@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 |
 
@@ -103,6 +103,7 @@ flowchart LR
 | `0016_scheduled_tasks.sql` | `scheduled_tasks`：周期提示词、启停、下次执行、最近 run，带 RLS 与到期扫描索引 |
 | `0017_artifacts.sql` | `artifacts`：会话级文档/代码画布、版本号、来源 run/message，带 RLS 与更新时间索引 |
 | `0018_generated_media.sql` | 全局 `generated_media`：生成视频/音频字节、MIME、大小与 token hash；消息只保存 `/media/{token}` |
+| `0019_artifact_collab.sql` | `artifact_versions`：画布每次修订的标题/语言/内容/编辑者，带 RLS；回填现有画布的当前版本，供并发编辑三方合并 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -418,6 +419,8 @@ sequenceDiagram
 | `POST` | `/tasks/{id}/run-now` | — | 标记为立即到期 | `WriteSession` |
 | `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
 | `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
+| `GET` | `/artifacts/{id}/versions` | — | `ArtifactVersionView[]`（版本倒序） | `ReadSession` |
+| `GET` | `/artifacts/{id}/collab` | WebSocket，`?token=` 或 Bearer | 协作房间帧：`sync` / `participants` / `presence` / `update` / `error` | `ReadSession` 连接，`WriteSession` 编辑 |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |
 | `GET` | `/runs/{id}/approvals` | — | `Approval[]` | `ReadSession` |

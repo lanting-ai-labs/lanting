@@ -69,6 +69,14 @@ import {
   watchOidcCallbacks,
 } from "./auth";
 import { API_BASE_URL, MODEL_STORAGE_KEY } from "./config";
+import { openArtifactCollab } from "./collab";
+import type { ArtifactCollabConnection } from "./collab";
+import {
+  presenceLabel,
+  rebaseLocalEdit,
+  withParticipantCursor,
+} from "./collab-protocol";
+import type { CollabParticipant, CursorPosition } from "./collab-protocol";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
 import { storedMessagesToChat } from "./messages";
@@ -223,6 +231,11 @@ export function App() {
   const artifactContent = signal("");
   const artifactMessage = signal<string | null>(null);
   const artifactBusy = signal(false);
+  const collabParticipants = signal<CollabParticipant[]>([]);
+  const collabConnected = signal(false);
+  const collabCanWrite = signal(false);
+  const collabStatus = signal<string | null>(null);
+  const displayName = signal("");
   const voiceOpen = signal(false);
   const voiceAvailable = signal(false);
   const voiceListening = signal(false);
@@ -248,6 +261,22 @@ export function App() {
   let activeAssistantId: string | null = null;
   let dictation: Dictation | null = null;
   let speechPlayer: SpeechPlayer | null = null;
+  let collab: ArtifactCollabConnection | null = null;
+  let collabArtifactId: string | null = null;
+  let collabConnecting: string | null = null;
+  let collabClientId = "";
+  let collabBaseVersion = 0;
+  let collabSeq = 0;
+  let collabEditTimer: number | null = null;
+  let collabPresenceTimer: number | null = null;
+  let collabPendingCursor: CursorPosition | null = null;
+  let collabInFlight: {
+    opId: string;
+    content: string;
+    title: string;
+    language: string;
+  } | null = null;
+  let collabDirty = false;
   let nextLocalId = 0;
   let listSeq = 0;
   let sharesSeq = 0;
@@ -985,12 +1014,257 @@ export function App() {
     }
   };
 
+  const resetCollab = (): void => {
+    collabSeq += 1;
+    if (collabEditTimer !== null) {
+      clearTimeout(collabEditTimer);
+      collabEditTimer = null;
+    }
+    if (collabPresenceTimer !== null) {
+      clearTimeout(collabPresenceTimer);
+      collabPresenceTimer = null;
+    }
+    collabPendingCursor = null;
+    collab?.close();
+    collab = null;
+    collabArtifactId = null;
+    collabConnecting = null;
+    collabClientId = "";
+    collabBaseVersion = 0;
+    collabInFlight = null;
+    collabDirty = false;
+    collabConnected.set(false);
+    collabCanWrite.set(false);
+    collabParticipants.set([]);
+    collabStatus.set(null);
+  };
+
+  const applyCollabArtifact = (
+    artifact: Artifact,
+    content = artifact.content,
+    title = artifact.title,
+    language = artifact.language,
+  ): void => {
+    artifactTitle.set(title);
+    artifactLanguage.set(language);
+    artifactContent.set(content);
+    artifacts.update((list) =>
+      list.map((item) =>
+        item.id === artifact.id
+          ? { ...item, ...artifact, title, language, content }
+          : item,
+      ),
+    );
+  };
+
+  const flushCollabEdit = (force = false): void => {
+    if (!collab || !collabConnected() || !collabCanWrite() || collabInFlight) return;
+    if (!collabDirty && !force) return;
+    const content = artifactContent();
+    const title = artifactTitle();
+    const language = artifactLanguage();
+    const opId = localId("op");
+    collabInFlight = { opId, content, title, language };
+    collabDirty = false;
+    collab.sendEdit({
+      baseVersion: collabBaseVersion,
+      opId,
+      title: title.trim() ? title : undefined,
+      language,
+      content,
+    });
+  };
+
+  const scheduleCollabFlush = (): void => {
+    if (collabEditTimer !== null) clearTimeout(collabEditTimer);
+    collabEditTimer = setTimeout(() => {
+      collabEditTimer = null;
+      flushCollabEdit();
+    }, 220);
+  };
+
+  const queueCollabEdit = (): void => {
+    if (!collabConnected() || !collabCanWrite()) return;
+    collabDirty = true;
+    scheduleCollabFlush();
+  };
+
+  const sendCollabPresence = (cursor: CursorPosition): void => {
+    if (!collab || !collabConnected() || !collabCanWrite()) return;
+    collabPendingCursor = cursor;
+    if (collabPresenceTimer !== null) return;
+    collabPresenceTimer = setTimeout(() => {
+      collabPresenceTimer = null;
+      const pending = collabPendingCursor;
+      collabPendingCursor = null;
+      if (pending && collab) collab.sendPresence(pending);
+    }, 120);
+  };
+
+  const connectCollab = async (artifact: Artifact): Promise<void> => {
+    if (
+      collabArtifactId === artifact.id &&
+      (collab !== null || collabConnecting === artifact.id)
+    ) {
+      return;
+    }
+    resetCollab();
+    if (!canvasOpen()) return;
+    const seq = collabSeq;
+    collabArtifactId = artifact.id;
+    collabConnecting = artifact.id;
+    collabBaseVersion = artifact.version;
+    collabStatus.set("协作连接中…");
+    try {
+      const conn = await openArtifactCollab(
+        artifact.id,
+        {
+          onSync: (message) => {
+            if (seq !== collabSeq) return;
+            collabClientId = message.client_id;
+            collabBaseVersion = message.artifact.version;
+            collabConnecting = null;
+            collabConnected.set(true);
+            collabCanWrite.set(message.can_write);
+            collabParticipants.set(message.participants);
+            collabStatus.set(presenceLabel(message.participants));
+            if (!collabInFlight && !collabDirty) applyCollabArtifact(message.artifact);
+          },
+          onParticipants: (participants) => {
+            if (seq !== collabSeq) return;
+            collabParticipants.set(participants);
+            collabStatus.set(presenceLabel(participants));
+          },
+          onPresence: (clientId, cursor) => {
+            if (seq !== collabSeq) return;
+            collabParticipants.update((list) =>
+              withParticipantCursor(list, clientId, cursor),
+            );
+          },
+          onUpdate: (message) => {
+            if (seq !== collabSeq) return;
+            const own =
+              message.author_client_id === collabClientId &&
+              collabInFlight?.opId === message.op_id;
+            if (own && collabInFlight) {
+              const sent = collabInFlight;
+              collabInFlight = null;
+              collabBaseVersion = message.artifact.version;
+              const local = artifactContent();
+              const nextContent =
+                local === sent.content
+                  ? message.artifact.content
+                  : rebaseLocalEdit(sent.content, local, message.artifact.content);
+              const nextTitle =
+                artifactTitle() === sent.title
+                  ? message.artifact.title
+                  : artifactTitle();
+              const nextLanguage =
+                artifactLanguage() === sent.language
+                  ? message.artifact.language
+                  : artifactLanguage();
+              applyCollabArtifact(
+                message.artifact,
+                nextContent,
+                nextTitle,
+                nextLanguage,
+              );
+              artifactMessage.set(
+                message.overlapping > 0
+                  ? `已合并为版本 ${message.artifact.version}`
+                  : `已同步为版本 ${message.artifact.version}`,
+              );
+              if (
+                collabDirty ||
+                nextContent !== message.artifact.content ||
+                nextTitle !== message.artifact.title ||
+                nextLanguage !== message.artifact.language
+              ) {
+                collabDirty = true;
+                scheduleCollabFlush();
+              }
+              return;
+            }
+            if (collabInFlight || collabDirty) return;
+            collabBaseVersion = message.artifact.version;
+            applyCollabArtifact(message.artifact);
+          },
+          onConflict: (message) => {
+            if (seq !== collabSeq) return;
+            collabInFlight = null;
+            collabDirty = false;
+            collabBaseVersion = message.artifact.version;
+            applyCollabArtifact(message.artifact);
+            artifactMessage.set("已同步最新版本");
+          },
+          onError: (message) => {
+            if (seq !== collabSeq) return;
+            collabStatus.set(`协作错误：${message}`);
+          },
+          onClose: () => {
+            if (seq !== collabSeq) return;
+            collabConnecting = null;
+            collabConnected.set(false);
+            collabStatus.set("协作连接已断开，可继续编辑并保存");
+          },
+        },
+        { name: displayName() || "成员" },
+      );
+      if (seq !== collabSeq) {
+        conn.close();
+        return;
+      }
+      collab = conn;
+    } catch (error) {
+      if (seq !== collabSeq) return;
+      collabConnecting = null;
+      collabStatus.set("协作连接不可用，可继续离线编辑并保存");
+      console.warn("artifact collab failed:", describeError(error));
+    }
+  };
+
+  const collabDecorations = (): Array<{
+    range: { start: CursorPosition; end: CursorPosition };
+    label: string;
+    labelStyle: { backgroundColor: string; color: string };
+  }> => {
+    const remote = collabParticipants().filter(
+      (participant) =>
+        participant.client_id !== collabClientId &&
+        participant.can_write &&
+        Boolean(participant.cursor),
+    );
+    if (remote.length === 0) return [];
+    const lines = artifactContent().split("\n");
+    return remote.map((participant) => {
+      const cursor = participant.cursor!;
+      const line = Math.max(0, Math.min(cursor.line, Math.max(0, lines.length - 1)));
+      const column = Math.max(
+        0,
+        Math.min(cursor.column, lines[line]?.length ?? 0),
+      );
+      return {
+        range: {
+          start: { line, column },
+          end: { line, column },
+        },
+        label: participant.name,
+        labelStyle: { backgroundColor: participant.color, color: "#ffffff" },
+      };
+    });
+  };
+
   const selectArtifact = (artifact: Artifact | null): void => {
     activeArtifactId.set(artifact?.id ?? null);
     artifactTitle.set(artifact?.title ?? "");
     artifactLanguage.set(artifact?.language ?? "markdown");
     artifactContent.set(artifact?.content ?? "");
     artifactMessage.set(null);
+    if (artifact) {
+      void connectCollab(artifact);
+    } else {
+      resetCollab();
+    }
   };
 
   const refreshArtifacts = async (
@@ -1015,6 +1289,7 @@ export function App() {
   const openCanvas = (): void => {
     const sessionId = activeSessionId();
     if (!sessionId) return;
+    resetCollab();
     canvasOpen.set(true);
     artifactMessage.set(null);
     activeArtifactId.set(null);
@@ -1023,6 +1298,11 @@ export function App() {
     artifactContent.set("");
     artifacts.set([]);
     void refreshArtifacts(sessionId, true);
+  };
+
+  const closeCanvas = (): void => {
+    resetCollab();
+    canvasOpen.set(false);
   };
 
   const newArtifactDraft = (): void => {
@@ -1037,10 +1317,20 @@ export function App() {
       artifactMessage.set("请填写画布标题");
       return;
     }
+    const activeId = activeArtifactId();
+    if (activeId && collabConnected() && collabCanWrite()) {
+      if (collabEditTimer !== null) {
+        clearTimeout(collabEditTimer);
+        collabEditTimer = null;
+      }
+      collabDirty = true;
+      artifactMessage.set("正在保存…");
+      flushCollabEdit(true);
+      return;
+    }
     artifactBusy.set(true);
     artifactMessage.set(null);
     try {
-      const activeId = activeArtifactId();
       const saved = activeId
         ? await updateArtifact(activeId, {
             title,
@@ -1057,6 +1347,7 @@ export function App() {
         saved,
         ...list.filter((artifact) => artifact.id !== saved.id),
       ]);
+      if (activeId) resetCollab();
       selectArtifact(saved);
       artifactMessage.set(activeId ? `已保存为版本 ${saved.version}` : "画布已创建");
     } catch (error) {
@@ -1089,6 +1380,7 @@ export function App() {
     });
     if (result.action !== "delete") return;
     try {
+      resetCollab();
       await deleteArtifact(id);
       const remaining = artifacts().filter((artifact) => artifact.id !== id);
       artifacts.set(remaining);
@@ -1234,6 +1526,7 @@ export function App() {
       experimental.set(authConfig.features?.experimental ?? true);
       const current = await getMe();
       spaces.set(current.memberships);
+      displayName.set(current.display_name ?? "");
       const preferences = current.preferences ?? {};
       showArchived.set(Boolean(preferences.show_archived));
       if (
@@ -1307,6 +1600,7 @@ export function App() {
     shares.set([]);
     editMessage.set(null);
     editDraft.set("");
+    resetCollab();
     canvasOpen.set(false);
     artifacts.set([]);
     activeArtifactId.set(null);
@@ -1592,6 +1886,7 @@ export function App() {
     dictation = null;
     speechPlayer?.dispose();
     speechPlayer = null;
+    resetCollab();
   });
 
   return (
@@ -1996,7 +2291,7 @@ export function App() {
           testID="canvas-dialog"
           open={true}
           onOpenChange={({ open }) => {
-            if (!open) canvasOpen.set(false);
+            if (!open) closeCanvas();
           }}
           animation="fade"
           backdropClass="bg-black/30"
@@ -2008,12 +2303,41 @@ export function App() {
             <Text class="text-base font-semibold text-foreground">画布</Text>
             <Button
               testID="canvas-close"
-              onPress={() => canvasOpen.set(false)}
+              onPress={closeCanvas}
               class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
             >
               <Text class="text-sm text-foreground">关闭</Text>
             </Button>
           </View>
+
+          <If when={Boolean(activeArtifactId())}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Text testID="collab-status" class="text-xs text-muted-foreground">
+                {collabStatus() ?? "实时协作未连接"}
+              </Text>
+              <Each
+                of={collabParticipants()}
+                key={(participant) => participant.client_id}
+              >
+                {(participant) => (
+                  <View class="flex-row items-center gap-1 rounded-(--radius) bg-muted/40 px-1.5 py-0.5">
+                    <View
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: participant().color,
+                      }}
+                    />
+                    <Text class="text-[11px] text-foreground">
+                      {participant().name}
+                      {participant().can_write ? "" : "（只读）"}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
 
           <Scroll
             horizontal
@@ -2051,7 +2375,10 @@ export function App() {
             <Input
               testID="artifact-title-input"
               value={artifactTitle()}
-              onChange={({ value }) => artifactTitle.set(value)}
+              onChange={({ value }) => {
+                artifactTitle.set(value);
+                queueCollabEdit();
+              }}
               placeholder="画布标题"
               style={{
                 flex: 1,
@@ -2065,7 +2392,10 @@ export function App() {
             <Input
               testID="artifact-language-input"
               value={artifactLanguage()}
-              onChange={({ value }) => artifactLanguage.set(value)}
+              onChange={({ value }) => {
+                artifactLanguage.set(value);
+                queueCollabEdit();
+              }}
               placeholder="markdown / rust / tsx"
               autoCapitalize="none"
               autoCorrect={false}
@@ -2087,7 +2417,16 @@ export function App() {
             <Editor
               testID="artifact-editor"
               value={artifactContent()}
-              onChange={({ value }) => artifactContent.set(value)}
+              onChange={({ value }) => {
+                artifactContent.set(value);
+                queueCollabEdit();
+              }}
+              onSelectionChange={({ selections }) => {
+                const head = selections[selections.length - 1]?.head;
+                if (head) sendCollabPresence({ line: head.line, column: head.column });
+              }}
+              decorations={collabDecorations()}
+              readOnly={collabConnected() && !collabCanWrite()}
               language={artifactLanguage() || "markdown"}
               softWrap
               lineNumbers={false}

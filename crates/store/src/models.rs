@@ -831,6 +831,43 @@ pg_row!(ArtifactRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `artifact_versions`: one persisted revision of an artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactVersionRow {
+    /// Artifact the revision belongs to.
+    pub artifact_id: Uuid,
+    /// Monotonic version number.
+    pub version: i32,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the artifact.
+    pub space_id: SpaceId,
+    /// Title at this revision.
+    pub title: String,
+    /// Language or syntax hint at this revision.
+    pub language: String,
+    /// Content at this revision.
+    pub content: String,
+    /// User who produced this revision, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(ArtifactVersionRow, |row| {
+    artifact_id: row.try_get("artifact_id")?,
+    version: row.try_get("version")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    title: row.try_get("title")?,
+    language: row.try_get("language")?,
+    content: row.try_get("content")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `projects`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectRow {

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -121,6 +122,7 @@ struct MockBackend {
     media: Mutex<Vec<(String, GeneratedMediaContent)>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
+    artifact_versions: Mutex<Vec<ArtifactVersionView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -167,6 +169,7 @@ impl Default for MockBackend {
             media: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
+            artifact_versions: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -203,6 +206,20 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
+    fn record_artifact_version(&self, artifact: &ArtifactView, user_id: Option<UserId>) {
+        self.artifact_versions
+            .lock()
+            .unwrap()
+            .push(ArtifactVersionView {
+                version: artifact.version,
+                title: artifact.title.clone(),
+                language: artifact.language.clone(),
+                content: artifact.content.clone(),
+                created_by_user_id: user_id,
+                created_at: artifact.updated_at,
+            });
+    }
+
     fn with_session(self, id: SessionId) -> Self {
         self.with_session_view(SessionView {
             id,
@@ -1008,6 +1025,7 @@ impl Backend for MockBackend {
             updated_at: timestamp(),
         };
         self.artifacts.lock().unwrap().push(view.clone());
+        self.record_artifact_version(&view, Some(_user_id));
         Ok(view)
     }
 
@@ -1034,7 +1052,113 @@ impl Backend for MockBackend {
         }
         artifact.version += 1;
         artifact.updated_at = timestamp();
-        Ok(artifact.clone())
+        let view = artifact.clone();
+        drop(artifacts);
+        self.record_artifact_version(&view, patch.user_id);
+        Ok(view)
+    }
+
+    async fn list_artifact_versions(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactVersionView>, StoreError> {
+        if !self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|artifact| artifact.id == artifact_id)
+        {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let mut rows: Vec<ArtifactVersionView> = self.artifact_versions.lock().unwrap().clone();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.version));
+        Ok(rows)
+    }
+
+    async fn apply_artifact_edit(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        edit: ArtifactCollabEdit,
+    ) -> Result<ArtifactCollabResult, StoreError> {
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let artifact = artifacts
+            .iter_mut()
+            .find(|artifact| artifact.id == artifact_id)
+            .ok_or_else(|| StoreError::not_found("artifact", artifact_id))?;
+        let exact = edit.base_version == artifact.version;
+        let base = if exact {
+            None
+        } else {
+            self.artifact_versions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|version| version.version == edit.base_version)
+                .cloned()
+        };
+        let merge =
+            |base: Option<&str>, current: &str, incoming: Option<String>| -> (String, usize) {
+                let Some(incoming) = incoming else {
+                    return (current.to_owned(), 0);
+                };
+                if incoming == current {
+                    return (current.to_owned(), 0);
+                }
+                if exact {
+                    return (incoming, 0);
+                }
+                let Some(base) = base else {
+                    return (incoming, 0);
+                };
+                if incoming == base {
+                    return (current.to_owned(), 0);
+                }
+                if current == base {
+                    return (incoming, 0);
+                }
+                let merged = lanting_store::merge::merge_text(base, current, &incoming);
+                (merged.text, merged.overlapping)
+            };
+        let (title, title_overlap) = merge(
+            base.as_ref().map(|version| version.title.as_str()),
+            &artifact.title,
+            edit.title,
+        );
+        let (language, language_overlap) = merge(
+            base.as_ref().map(|version| version.language.as_str()),
+            &artifact.language,
+            edit.language,
+        );
+        let (content, content_overlap) = merge(
+            base.as_ref().map(|version| version.content.as_str()),
+            &artifact.content,
+            edit.content,
+        );
+        let overlapping = title_overlap + language_overlap + content_overlap;
+        if title != artifact.title || language != artifact.language || content != artifact.content {
+            artifact.title = title;
+            artifact.language = language;
+            artifact.content = content;
+            artifact.version += 1;
+            artifact.updated_at = timestamp();
+            let view = artifact.clone();
+            drop(artifacts);
+            self.record_artifact_version(&view, Some(user_id));
+            return Ok(ArtifactCollabResult {
+                artifact: view,
+                overlapping,
+            });
+        }
+        Ok(ArtifactCollabResult {
+            artifact: artifact.clone(),
+            overlapping,
+        })
     }
 
     async fn delete_artifact(
@@ -5546,6 +5670,258 @@ async fn speech_synthesis_returns_token_scoped_audio_and_validates_input() {
         .await
         .unwrap();
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn artifact_versions_and_collaborative_merge_roundtrip() {
+    let backend = MockBackend::default().with_session(session_id());
+    let owner = UserId::new(Uuid::from_u128(0x0e));
+    let created = backend
+        .create_artifact(
+            tenant_id(),
+            space_id(),
+            session_id(),
+            owner,
+            NewArtifactInput {
+                title: "Doc".to_owned(),
+                kind: "document".to_owned(),
+                language: "markdown".to_owned(),
+                content: "a b c".to_owned(),
+                message_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let first = backend
+        .apply_artifact_edit(
+            tenant_id(),
+            space_id(),
+            created.id,
+            owner,
+            ArtifactCollabEdit {
+                base_version: 1,
+                content: Some("a X b c".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.artifact.version, 2);
+
+    let merged = backend
+        .apply_artifact_edit(
+            tenant_id(),
+            space_id(),
+            created.id,
+            owner,
+            ArtifactCollabEdit {
+                base_version: 1,
+                content: Some("a b c Y".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged.artifact.version, 3);
+    assert_eq!(merged.artifact.content, "a X b c Y");
+    assert_eq!(merged.overlapping, 0);
+
+    let app = router(Role::Owner, backend);
+    let versions = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{}/versions", created.id),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(versions.status(), StatusCode::OK);
+    let rows = body_json(versions).await;
+    let numbers: Vec<i64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, vec![3, 2, 1]);
+
+    let unauthenticated = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{}/collab", created.id),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+    let no_upgrade = app
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{}/collab", created.id),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(no_upgrade.status().is_client_error());
+}
+
+#[tokio::test]
+async fn artifact_collab_websocket_syncs_edits_and_presence() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    async fn next_json<S>(socket: &mut S) -> Value
+    where
+        S: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("frame timed out")
+                .expect("socket closed")
+                .expect("socket error");
+            if let Ok(text) = message.to_text() {
+                return serde_json::from_str(text).expect("json frame");
+            }
+        }
+    }
+
+    let artifact_id = Uuid::from_u128(0x9a);
+    let backend = MockBackend::default().with_session(session_id());
+    let seed = ArtifactView {
+        id: artifact_id,
+        session_id: session_id(),
+        run_id: None,
+        message_id: None,
+        title: "Doc".to_owned(),
+        kind: "document".to_owned(),
+        language: "markdown".to_owned(),
+        content: "a b c".to_owned(),
+        version: 1,
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    };
+    backend.artifacts.lock().unwrap().push(seed.clone());
+    backend.record_artifact_version(&seed, None);
+    let app = router(Role::Owner, backend);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("ws://{addr}/artifacts/{artifact_id}/collab?token={TOKEN}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+
+    let sync = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == json!("sync") {
+            break frame;
+        }
+    };
+    assert_eq!(sync["artifact"]["version"], json!(1));
+    assert_eq!(sync["can_write"], json!(true));
+    assert_eq!(sync["participants"].as_array().unwrap().len(), 1);
+    let client_id = sync["client_id"].as_str().unwrap().to_owned();
+
+    socket
+        .send(WsMessage::Text(
+            json!({ "type": "hello", "name": "Alice" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let participants = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == json!("participants")
+            && frame["participants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|participant| participant["name"] == json!("Alice"))
+        {
+            break frame;
+        }
+    };
+    assert_eq!(participants["participants"][0]["can_write"], json!(true));
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "type": "edit",
+                "base_version": 1,
+                "op_id": "op-1",
+                "content": "a X b c",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let first = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == json!("update") {
+            break frame;
+        }
+    };
+    assert_eq!(first["artifact"]["version"], json!(2));
+    assert_eq!(first["artifact"]["content"], json!("a X b c"));
+    assert_eq!(first["author_client_id"], json!(client_id));
+    assert_eq!(first["op_id"], json!("op-1"));
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "type": "presence",
+                "cursor": { "line": 1, "column": 2 },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let presence = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == json!("presence") {
+            break frame;
+        }
+    };
+    assert_eq!(presence["client_id"], json!(client_id));
+    assert_eq!(presence["cursor"]["line"], json!(1));
+
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "type": "edit",
+                "base_version": 1,
+                "op_id": "op-2",
+                "content": "a b c Y",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let merged = loop {
+        let frame = next_json(&mut socket).await;
+        if frame["type"] == json!("update") && frame["op_id"] == json!("op-2") {
+            break frame;
+        }
+    };
+    assert_eq!(merged["artifact"]["version"], json!(3));
+    assert_eq!(merged["artifact"]["content"], json!("a X b c Y"));
+    assert_eq!(merged["overlapping"], json!(0));
+
+    socket.close(None).await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

@@ -331,7 +331,8 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 `generate_image` 生成图片、用 `generate_video` 生成短视频，客户端“生图”“视频”入口会引导
 模型调用，图片保存为助手图片、视频以令牌媒体地址持久化并在消息气泡内播放。语音模式下，
 客户端通过 NSH `speech` 模块把说话实时转成文字并发送，回复由网关 `POST /audio/speech`
-合成语音后自动朗读，每条助手消息也可单独“朗读”。
+合成语音后自动朗读，每条助手消息也可单独“朗读”。画布支持多人实时协作：同一 artifact
+的 WebSocket 房间同步在线成员、光标与编辑，并发修改通过版本历史做字符级三方合并。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

@@ -80,7 +80,9 @@ use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
     ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
-use lanting_types::{Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId};
+use lanting_types::{
+    Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -89,15 +91,16 @@ use crate::error::ApiError;
 use crate::speech::{SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
-    CitationView, CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView,
-    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, ProjectPatch,
-    ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, ScheduledTaskView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactVersionView,
+    ArtifactView, AuditEventView, CitationView, CollectionView, ComputerView,
+    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
+    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
+    NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFilter,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1506,9 +1509,9 @@ pub async fn trigger_task(
     ))
 }
 
-const MAX_ARTIFACT_CONTENT_CHARS: usize = 500_000;
+pub(crate) const MAX_ARTIFACT_CONTENT_CHARS: usize = 500_000;
 
-fn validate_artifact_fields(
+pub(crate) fn validate_artifact_fields(
     title: Option<&str>,
     language: Option<&str>,
     content: Option<&str>,
@@ -1665,10 +1668,97 @@ pub async fn update_artifact(
                 title: body.title.map(|value| value.trim().to_owned()),
                 language: body.language.map(|value| value.trim().to_owned()),
                 content: body.content,
+                user_id: Some(principal.user_id),
             },
         )
         .await?;
     Ok(Json(artifact))
+}
+
+/// `GET /artifacts/{id}/versions` — stored revisions, newest first.
+pub async fn list_artifact_versions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Json<Vec<ArtifactVersionView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_artifact_versions(principal.tenant_id, principal.space_id, artifact_id)
+            .await?,
+    ))
+}
+
+/// Query of the collaborative artifact WebSocket.
+#[derive(Debug, Deserialize)]
+pub struct CollabQuery {
+    /// Bearer token for platforms whose WebSocket constructor takes no headers.
+    pub token: Option<String>,
+    /// Active workspace space.
+    pub space: Option<SpaceId>,
+}
+
+/// `GET /artifacts/{id}/collab` — real-time collaborative editing WebSocket.
+///
+/// Authentication accepts `Authorization: Bearer <token>` or `?token=`, as the
+/// terminal socket does. `ReadSession` is enough to watch; sending edits
+/// requires `WriteSession`.
+pub async fn artifact_collab(
+    State(state): State<AppState>,
+    Path(artifact_id): Path<Uuid>,
+    Query(query): Query<CollabQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|token| format!("Bearer {token}"))
+        });
+    let principal = state
+        .auth
+        .authenticate_with_space(authorization.as_deref(), query.space)
+        .await
+        .map_err(|err| match err {
+            AuthError::Misconfigured => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                err.to_string(),
+            ),
+            AuthError::MissingToken | AuthError::InvalidToken => {
+                ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", err.to_string())
+            }
+            AuthError::ProviderUnavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                err.to_string(),
+            ),
+            AuthError::MembershipRequired | AuthError::Forbidden => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
+        })?;
+    authorize(&state, principal, Action::ReadSession)?;
+    let artifact = state
+        .backend
+        .get_artifact(principal.tenant_id, principal.space_id, artifact_id)
+        .await?;
+    let can_write = authorize(&state, principal, Action::WriteSession).is_ok();
+    let ws = ws.map_err(|rejection| {
+        let status = rejection.status();
+        ApiError::new(status, "upgrade_required", rejection.body_text())
+    })?;
+    let hub = state.collab.clone();
+    Ok(ws
+        .on_upgrade(move |socket| {
+            crate::collab::serve(socket, state, principal, artifact, can_write, hub)
+        })
+        .into_response())
 }
 
 /// `DELETE /artifacts/{id}` — delete a canvas artifact.

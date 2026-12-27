@@ -790,6 +790,7 @@ impl Tool for ArtifactTool {
                         title: args.get("title").and_then(Value::as_str),
                         language: args.get("language").and_then(Value::as_str),
                         content: args.get("content").and_then(Value::as_str),
+                        user_id: None,
                     },
                 )
                 .await

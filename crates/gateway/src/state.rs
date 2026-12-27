@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::rate_limit::RateLimiter;
 use crate::speech::{SpeechClip, SpeechError, SpeechInput};
@@ -274,6 +275,47 @@ pub struct ArtifactPatch {
     pub language: Option<String>,
     /// New content.
     pub content: Option<String>,
+    /// User performing the update, when known.
+    pub user_id: Option<UserId>,
+}
+
+/// One stored revision of an artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactVersionView {
+    /// Monotonic version number.
+    pub version: i32,
+    /// Title at this revision.
+    pub title: String,
+    /// Language or syntax hint at this revision.
+    pub language: String,
+    /// Content at this revision.
+    pub content: String,
+    /// User who produced this revision, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One collaborative edit sent over the artifact WebSocket.
+#[derive(Clone, Debug, Default)]
+pub struct ArtifactCollabEdit {
+    /// Version the client based its text on.
+    pub base_version: i32,
+    /// New title, when changed.
+    pub title: Option<String>,
+    /// New language hint, when changed.
+    pub language: Option<String>,
+    /// New content, when changed.
+    pub content: Option<String>,
+}
+
+/// Outcome of applying a collaborative edit.
+#[derive(Clone, Debug)]
+pub struct ArtifactCollabResult {
+    /// Artifact after the edit.
+    pub artifact: ArtifactView,
+    /// Existing edits replaced because the incoming edit overlapped them.
+    pub overlapping: usize,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -1092,6 +1134,24 @@ pub trait Backend: Send + Sync {
         artifact_id: Uuid,
     ) -> Result<(), StoreError>;
 
+    /// Lists the stored revisions of one artifact, newest first.
+    async fn list_artifact_versions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactVersionView>, StoreError>;
+
+    /// Applies a collaborative edit, merging stale edits against history.
+    async fn apply_artifact_edit(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        edit: ArtifactCollabEdit,
+    ) -> Result<ArtifactCollabResult, StoreError>;
+
     /// Synthesizes speech, stores it as generated media and returns its URL.
     async fn synthesize_speech(
         &self,
@@ -1871,6 +1931,17 @@ fn artifact_view(row: lanting_store::ArtifactRow) -> ArtifactView {
         version: row.version,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn artifact_version_view(row: lanting_store::ArtifactVersionRow) -> ArtifactVersionView {
+    ArtifactVersionView {
+        version: row.version,
+        title: row.title,
+        language: row.language,
+        content: row.content,
+        created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
     }
 }
 
@@ -2759,6 +2830,7 @@ impl Backend for PgBackend {
                 title: patch.title.as_deref(),
                 language: patch.language.as_deref(),
                 content: patch.content.as_deref(),
+                user_id: patch.user_id,
             },
         )
         .await?;
@@ -2780,6 +2852,51 @@ impl Backend for PgBackend {
         artifacts::delete(&mut tx, space_id, artifact_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn list_artifact_versions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactVersionView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = artifacts::get(&mut tx, artifact_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let rows = artifacts::list_versions(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(artifact_version_view).collect())
+    }
+
+    async fn apply_artifact_edit(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        edit: ArtifactCollabEdit,
+    ) -> Result<ArtifactCollabResult, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let result = artifacts::apply_collaborative_edit(
+            &mut tx,
+            space_id,
+            artifact_id,
+            edit.base_version,
+            artifacts::ArtifactPatch {
+                title: edit.title.as_deref(),
+                language: edit.language.as_deref(),
+                content: edit.content.as_deref(),
+                user_id: Some(user_id),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ArtifactCollabResult {
+            artifact: artifact_view(result.artifact),
+            overlapping: result.overlapping,
+        })
     }
 
     async fn synthesize_speech(
@@ -3996,6 +4113,8 @@ pub struct AppState {
     pub computer_ops: Arc<dyn ComputerOps>,
     /// Optional S3-compatible object store for direct uploads.
     pub object_store: Option<S3Store>,
+    /// In-process fan-out hub for collaborative artifact editing.
+    pub collab: Arc<CollabHub>,
 }
 
 impl AppState {
@@ -4020,6 +4139,7 @@ impl AppState {
             rate_limiter: RateLimiter::from_env(),
             computer_ops: Arc::new(HttpComputerOps::from_env()),
             object_store: S3Store::from_env(),
+            collab: Arc::new(CollabHub::new()),
         }
     }
 
