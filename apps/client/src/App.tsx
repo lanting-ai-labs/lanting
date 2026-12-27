@@ -111,6 +111,7 @@ import type { RunEvent, RunSubscription } from "./sse";
 import { ChatPanel } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
+import { PulsePanel } from "./components/PulsePanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TopBar } from "./components/TopBar";
@@ -306,6 +307,7 @@ export function App() {
   const promptTitle = signal("");
   const promptMessage = signal<string | null>(null);
   const promptBusy = signal(false);
+  const pulseOpen = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -2501,6 +2503,7 @@ export function App() {
               onSelectAgent={selectAgent}
               onSelectReasoning={selectReasoning}
               onSelectSpace={selectSpace}
+              onOpenPulse={() => pulseOpen.set(true)}
               onOpenSettings={() => settingsOpen.set(true)}
             />
             <ChatPanel
@@ -3251,6 +3254,9 @@ export function App() {
             </If>
           </View>
         </Dialog>
+      </If>
+      <If when={pulseOpen()}>
+        <PulsePanel onClose={() => pulseOpen.set(false)} />
       </If>
     </View>
   );

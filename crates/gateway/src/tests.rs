@@ -126,6 +126,7 @@ pub(crate) struct MockBackend {
     media_items: Mutex<Vec<MediaItemView>>,
     prompts: Mutex<Vec<PromptView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
+    pulses: Mutex<Vec<PulseDigestView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
     memories: Mutex<Vec<MemoryView>>,
@@ -178,6 +179,7 @@ impl Default for MockBackend {
             media_items: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
+            pulses: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
@@ -1135,6 +1137,66 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("scheduled_task", task_id));
         }
         Ok(())
+    }
+
+    async fn list_pulse_digests(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<PulseDigestView>, StoreError> {
+        let mut pulses = self.pulses.lock().unwrap().clone();
+        pulses.sort_by_key(|pulse| std::cmp::Reverse(pulse.created_at));
+        pulses.truncate(limit.clamp(1, 100) as usize);
+        Ok(pulses)
+    }
+
+    async fn generate_pulse_digest(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<PulseDigestView, StoreError> {
+        let digest = PulseDigestView {
+            id: Uuid::new_v4(),
+            title: "Pulse · 2026-01-01".to_owned(),
+            summary: "1 个最近会话 · 1 条记忆 · 1 个待办".to_owned(),
+            items: vec![
+                PulseItemView {
+                    kind: "session".to_owned(),
+                    title: "Recent chat".to_owned(),
+                    detail: "最近更新".to_owned(),
+                    link: Some(format!("session:{}", session_id())),
+                },
+                PulseItemView {
+                    kind: "memory".to_owned(),
+                    title: "长期记忆".to_owned(),
+                    detail: "Prefer concise answers".to_owned(),
+                    link: None,
+                },
+            ],
+            created_at: timestamp(),
+            read_at: None,
+        };
+        self.pulses.lock().unwrap().push(digest.clone());
+        Ok(digest)
+    }
+
+    async fn mark_pulse_read(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        id: Uuid,
+    ) -> Result<PulseDigestView, StoreError> {
+        let mut pulses = self.pulses.lock().unwrap();
+        let pulse = pulses
+            .iter_mut()
+            .find(|pulse| pulse.id == id)
+            .ok_or_else(|| StoreError::not_found("pulse_digest", id))?;
+        pulse.read_at = Some(timestamp());
+        Ok(pulse.clone())
     }
 
     async fn trigger_task(
@@ -6899,6 +6961,41 @@ async fn scheduled_tasks_crud_and_run_now_roundtrip() {
         .await
         .unwrap();
     assert_eq!(body_json(empty).await, json!([]));
+}
+
+#[tokio::test]
+async fn pulse_generate_list_and_read_roundtrip() {
+    let app = router(Role::Owner, MockBackend::default());
+    let generated = app
+        .clone()
+        .oneshot(request("POST", "/pulse/generate", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), StatusCode::OK);
+    let digest = body_json(generated).await;
+    let id = digest["id"].as_str().unwrap().to_owned();
+    assert!(digest["title"].as_str().unwrap().starts_with("Pulse"));
+    assert_eq!(digest["items"].as_array().unwrap().len(), 2);
+    assert!(digest["read_at"].is_null());
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/pulse?limit=5", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let read = app
+        .oneshot(request(
+            "POST",
+            &format!("/pulse/{id}/read"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    assert!(body_json(read).await["read_at"].is_string());
 }
 
 #[tokio::test]

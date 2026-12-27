@@ -35,8 +35,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
     approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, media, memberships, memories, messages, projects, prompts, runs,
-    sessions, shares, spaces, tasks, usage, users,
+    integrations, invitations, media, memberships, memories, messages, projects, prompts, pulse,
+    runs, sessions, shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -146,6 +146,36 @@ pub struct MessageAuthorView {
     pub message_id: MessageId,
     /// User who authored the message.
     pub user_id: UserId,
+}
+
+/// One item in a Pulse digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PulseItemView {
+    /// `session`, `memory`, `task` or `tip`.
+    pub kind: String,
+    /// Item title.
+    pub title: String,
+    /// Supporting detail.
+    pub detail: String,
+    /// Optional client link target (`session:<id>` or `task:<id>`).
+    pub link: Option<String>,
+}
+
+/// A personalized Pulse digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PulseDigestView {
+    /// Digest identifier.
+    pub id: Uuid,
+    /// Digest title.
+    pub title: String,
+    /// Short summary.
+    pub summary: String,
+    /// Structured items.
+    pub items: Vec<PulseItemView>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// When marked read.
+    pub read_at: Option<DateTime<Utc>>,
 }
 
 /// One session and its full transcript, used by the export endpoint.
@@ -1247,6 +1277,32 @@ pub trait Backend: Send + Sync {
         task_id: Uuid,
     ) -> Result<(), StoreError>;
 
+    /// Lists Pulse digests for one user, newest first.
+    async fn list_pulse_digests(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<PulseDigestView>, StoreError>;
+
+    /// Generates and stores a new Pulse digest from workspace signals.
+    async fn generate_pulse_digest(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<PulseDigestView, StoreError>;
+
+    /// Marks one Pulse digest read.
+    async fn mark_pulse_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<PulseDigestView, StoreError>;
+
     /// Makes a task due on the next worker scan.
     async fn trigger_task(
         &self,
@@ -2175,6 +2231,17 @@ fn participant_view(row: sessions::SessionParticipant) -> SessionParticipantView
         display_name: row.display_name,
         email: row.email,
         role: row.role,
+    }
+}
+
+fn pulse_view(row: lanting_store::PulseDigestRow) -> PulseDigestView {
+    PulseDigestView {
+        id: row.id,
+        title: row.title,
+        summary: row.summary,
+        items: serde_json::from_value(row.items).unwrap_or_default(),
+        created_at: row.created_at,
+        read_at: row.read_at,
     }
 }
 
@@ -3236,6 +3303,119 @@ impl Backend for PgBackend {
         tasks::delete(&mut tx, task_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn list_pulse_digests(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<PulseDigestView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = pulse::list_for_user(&mut tx, space_id, user_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(pulse_view).collect())
+    }
+
+    async fn generate_pulse_digest(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<PulseDigestView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let recalled = memories::recall(&mut tx, space_id, 5).await?;
+        let recent_sessions = sessions::list(
+            &mut tx,
+            sessions::SessionFilter {
+                space_id: Some(space_id),
+                project_id: None,
+                archived: Some(false),
+                limit: 5,
+                offset: 0,
+            },
+        )
+        .await?;
+        let mut upcoming: Vec<_> = tasks::list(&mut tx, space_id)
+            .await?
+            .into_iter()
+            .filter(|task| task.enabled)
+            .collect();
+        upcoming.sort_by_key(|task| task.next_run_at);
+        upcoming.truncate(5);
+
+        let mut items = Vec::new();
+        for session in &recent_sessions {
+            items.push(PulseItemView {
+                kind: "session".to_owned(),
+                title: if session.title.trim().is_empty() {
+                    "未命名会话".to_owned()
+                } else {
+                    session.title.clone()
+                },
+                detail: format!("最近更新 · {}", session.updated_at.format("%m-%d %H:%M")),
+                link: Some(format!("session:{}", session.id)),
+            });
+        }
+        for memory in &recalled {
+            items.push(PulseItemView {
+                kind: "memory".to_owned(),
+                title: "长期记忆".to_owned(),
+                detail: memory.clone(),
+                link: None,
+            });
+        }
+        for task in &upcoming {
+            items.push(PulseItemView {
+                kind: "task".to_owned(),
+                title: task.name.clone(),
+                detail: format!("下次运行 · {}", task.next_run_at.format("%m-%d %H:%M")),
+                link: Some(format!("task:{}", task.id)),
+            });
+        }
+        if items.is_empty() {
+            items.push(PulseItemView {
+                kind: "tip".to_owned(),
+                title: "开始使用 Pulse".to_owned(),
+                detail: "创建会话、保存记忆或添加定时任务后，Pulse 会在这里汇总。".to_owned(),
+                link: None,
+            });
+        }
+        let title = format!("Pulse · {}", Utc::now().format("%Y-%m-%d"));
+        let summary = format!(
+            "{} 个最近会话 · {} 条记忆 · {} 个待办",
+            recent_sessions.len(),
+            recalled.len(),
+            upcoming.len()
+        );
+        let items_value = serde_json::to_value(&items)?;
+        let row = pulse::create(
+            &mut tx,
+            pulse::NewPulseDigest {
+                space_id,
+                user_id,
+                title: &title,
+                summary: &summary,
+                items: items_value,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(pulse_view(row))
+    }
+
+    async fn mark_pulse_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<PulseDigestView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = pulse::mark_read(&mut tx, space_id, user_id, id).await?;
+        tx.commit().await?;
+        Ok(pulse_view(row))
     }
 
     async fn trigger_task(

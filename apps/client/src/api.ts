@@ -60,6 +60,22 @@ export interface MessageAuthor {
   user_id: string;
 }
 
+export interface PulseItem {
+  kind: "session" | "memory" | "task" | "tip" | string;
+  title: string;
+  detail: string;
+  link?: string | null;
+}
+
+export interface PulseDigest {
+  id: string;
+  title: string;
+  summary: string;
+  items: PulseItem[];
+  created_at: string;
+  read_at?: string | null;
+}
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type MessagePart =
@@ -1158,6 +1174,26 @@ export function listMessageAuthors(
   return request<MessageAuthor[]>(
     "GET",
     `/sessions/${encodeURIComponent(sessionId)}/message-authors`,
+    undefined,
+    options,
+  );
+}
+
+/** List Pulse digests of the authenticated user. */
+export function listPulse(limit = 10, options: ApiOptions = {}): Promise<PulseDigest[]> {
+  return request<PulseDigest[]>("GET", `/pulse?limit=${encodeURIComponent(String(limit))}`, undefined, options);
+}
+
+/** Generate and store a new Pulse digest. */
+export function generatePulse(options: ApiOptions = {}): Promise<PulseDigest> {
+  return request<PulseDigest>("POST", "/pulse/generate", undefined, options);
+}
+
+/** Mark one Pulse digest read. */
+export function markPulseRead(id: string, options: ApiOptions = {}): Promise<PulseDigest> {
+  return request<PulseDigest>(
+    "POST",
+    `/pulse/${encodeURIComponent(id)}/read`,
     undefined,
     options,
   );

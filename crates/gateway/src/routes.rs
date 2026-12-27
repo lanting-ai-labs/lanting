@@ -98,10 +98,10 @@ use crate::state::{
     MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicSessionShareView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageView,
+    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1772,6 +1772,68 @@ pub async fn trigger_task(
         state
             .backend
             .trigger_task(principal.tenant_id, principal.space_id, task_id)
+            .await?,
+    ))
+}
+
+/// Query of `GET /pulse`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PulseQuery {
+    /// Maximum number of digests to return.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /pulse` — Pulse digests of the authenticated user, newest first.
+pub async fn list_pulse(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<PulseQuery>,
+) -> Result<Json<Vec<PulseDigestView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_pulse_digests(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                query.limit.unwrap_or(10),
+            )
+            .await?,
+    ))
+}
+
+/// `POST /pulse/generate` — builds and stores a new Pulse digest.
+pub async fn generate_pulse(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<PulseDigestView>, ApiError> {
+    authorize(&state, principal, Action::CreateSession)?;
+    Ok(Json(
+        state
+            .backend
+            .generate_pulse_digest(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// `POST /pulse/{id}/read` — marks one Pulse digest read.
+pub async fn mark_pulse_read(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<PulseDigestView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .mark_pulse_read(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                id,
+            )
             .await?,
     ))
 }

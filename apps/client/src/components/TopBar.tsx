@@ -20,6 +20,7 @@ export interface TopBarProps {
   onSelectAgent: (value: string | null) => void;
   onSelectReasoning: (value: ReasoningEffort | null) => void;
   onSelectSpace: (value: string) => void;
+  onOpenPulse: () => void;
   onOpenSettings: () => void;
 }
 
@@ -138,6 +139,13 @@ export function TopBar(props: TopBarProps) {
       </View>
 
       <If when={!props.narrow()}>
+        <Button
+          testID="pulse-button"
+          onPress={props.onOpenPulse}
+          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+        >
+          <Text class="text-sm text-foreground">Pulse</Text>
+        </Button>
         <Button
           testID="settings-button"
           onPress={props.onOpenSettings}

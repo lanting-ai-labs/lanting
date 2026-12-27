@@ -804,6 +804,41 @@ pg_row!(ScheduledTaskRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `pulse_digests`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PulseDigestRow {
+    /// Digest identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the digest belongs to.
+    pub space_id: SpaceId,
+    /// User who owns the digest.
+    pub user_id: UserId,
+    /// Digest title.
+    pub title: String,
+    /// Short summary.
+    pub summary: String,
+    /// Structured digest items.
+    pub items: Value,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// When the user marked it read.
+    pub read_at: Option<DateTime<Utc>>,
+}
+
+pg_row!(PulseDigestRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    title: row.try_get("title")?,
+    summary: row.try_get("summary")?,
+    items: row.try_get("items")?,
+    created_at: row.try_get("created_at")?,
+    read_at: row.try_get("read_at")?,
+});
+
 /// A row of `artifacts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArtifactRow {

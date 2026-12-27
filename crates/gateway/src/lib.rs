@@ -39,10 +39,11 @@ pub use state::{
     MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
-    ProjectView, PromptView, PublicSessionShareView, PublicShareMessage, RunOptions,
-    RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    ProjectView, PromptView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
+    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -214,6 +215,9 @@ pub fn build_router(state: AppState) -> Router {
             patch(routes::update_task).delete(routes::delete_task),
         )
         .route("/tasks/{id}/run-now", post(routes::trigger_task))
+        .route("/pulse", get(routes::list_pulse))
+        .route("/pulse/generate", post(routes::generate_pulse))
+        .route("/pulse/{id}/read", post(routes::mark_pulse_read))
         .route(
             "/sessions/{id}/artifacts",
             get(routes::list_artifacts).post(routes::create_artifact),
