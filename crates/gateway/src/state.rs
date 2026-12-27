@@ -28,9 +28,9 @@ use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
-    audit, collections, credentials, documents, events, feedback, identities, integrations,
-    invitations, memberships, memories, messages, projects, runs, sessions, shares, spaces, tasks,
-    usage, users,
+    artifacts, audit, collections, credentials, documents, events, feedback, identities,
+    integrations, invitations, memberships, memories, messages, projects, runs, sessions, shares,
+    spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -218,6 +218,59 @@ pub struct TaskPatch {
     pub interval_minutes: Option<i32>,
     /// New enabled flag.
     pub enabled: Option<bool>,
+}
+
+/// A persistent editable canvas artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactView {
+    /// Artifact identifier.
+    pub id: Uuid,
+    /// Session containing the artifact.
+    pub session_id: SessionId,
+    /// Run that created or updated it.
+    pub run_id: Option<RunId>,
+    /// Source message, when saved from chat.
+    pub message_id: Option<MessageId>,
+    /// Display title.
+    pub title: String,
+    /// `document` or `code`.
+    pub kind: String,
+    /// Language or syntax hint.
+    pub language: String,
+    /// Editable content.
+    pub content: String,
+    /// Monotonic version number.
+    pub version: i32,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create an artifact from the client.
+#[derive(Clone, Debug)]
+pub struct NewArtifactInput {
+    /// Display title.
+    pub title: String,
+    /// `document` or `code`.
+    pub kind: String,
+    /// Language or syntax hint.
+    pub language: String,
+    /// Initial content.
+    pub content: String,
+    /// Source message.
+    pub message_id: Option<MessageId>,
+}
+
+/// Partial update of an artifact.
+#[derive(Clone, Debug, Default)]
+pub struct ArtifactPatch {
+    /// New title.
+    pub title: Option<String>,
+    /// New language hint.
+    pub language: Option<String>,
+    /// New content.
+    pub content: Option<String>,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -987,6 +1040,49 @@ pub trait Backend: Send + Sync {
         task_id: Uuid,
     ) -> Result<ScheduledTaskView, StoreError>;
 
+    /// Lists artifacts of one session.
+    async fn list_artifacts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<ArtifactView>, StoreError>;
+
+    /// Loads one artifact in the caller's space.
+    async fn get_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<ArtifactView, StoreError>;
+
+    /// Creates an artifact in one session.
+    async fn create_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        input: NewArtifactInput,
+    ) -> Result<ArtifactView, StoreError>;
+
+    /// Updates an artifact and increments its version.
+    async fn update_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        patch: ArtifactPatch,
+    ) -> Result<ArtifactView, StoreError>;
+
+    /// Deletes an artifact.
+    async fn delete_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError>;
+
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
 
@@ -1701,6 +1797,22 @@ fn task_view(row: lanting_store::ScheduledTaskRow) -> ScheduledTaskView {
         last_run_at: row.last_run_at,
         next_run_at: row.next_run_at,
         last_run_id: row.last_run_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn artifact_view(row: lanting_store::ArtifactRow) -> ArtifactView {
+    ArtifactView {
+        id: row.id,
+        session_id: row.session_id,
+        run_id: row.run_id,
+        message_id: row.message_id,
+        title: row.title,
+        kind: row.kind,
+        language: row.language,
+        content: row.content,
+        version: row.version,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -2503,6 +2615,108 @@ impl Backend for PgBackend {
         let row = tasks::trigger_now(&mut tx, task_id).await?;
         tx.commit().await?;
         Ok(task_view(row))
+    }
+
+    async fn list_artifacts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<ArtifactView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = artifacts::list_for_session(&mut tx, space_id, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(artifact_view).collect())
+    }
+
+    async fn get_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = artifacts::get(&mut tx, artifact_id).await?;
+        if row.space_id != space_id {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        tx.commit().await?;
+        Ok(artifact_view(row))
+    }
+
+    async fn create_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        input: NewArtifactInput,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = artifacts::create(
+            &mut tx,
+            artifacts::NewArtifact {
+                space_id,
+                session_id,
+                run_id: None,
+                message_id: input.message_id,
+                user_id: Some(user_id),
+                title: &input.title,
+                kind: &input.kind,
+                language: &input.language,
+                content: &input.content,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(artifact_view(row))
+    }
+
+    async fn update_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        patch: ArtifactPatch,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = artifacts::get(&mut tx, artifact_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let row = artifacts::update(
+            &mut tx,
+            space_id,
+            artifact_id,
+            artifacts::ArtifactPatch {
+                title: patch.title.as_deref(),
+                language: patch.language.as_deref(),
+                content: patch.content.as_deref(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(artifact_view(row))
+    }
+
+    async fn delete_artifact(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = artifacts::get(&mut tx, artifact_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        artifacts::delete(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {

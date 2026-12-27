@@ -10,16 +10,18 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { AlertDialog, Button, Dialog, Editor, TextView } from "nsh/base";
+import { AlertDialog, Button, Dialog, Editor, Input, TextView } from "nsh/base";
 
 import {
   cancelRun,
+  createArtifact,
   createBranch,
   createProject,
   createRun,
   createSession,
   createSessionShare,
   decideApproval,
+  deleteArtifact,
   deleteProject,
   deleteSession,
   exportSession,
@@ -27,6 +29,7 @@ import {
   getMe,
   getRunTree,
   getUsage,
+  listArtifacts,
   listMessageFeedback,
   listRunApprovals,
   listSessionShares,
@@ -40,12 +43,14 @@ import {
   searchSessions,
   revokeSessionShare,
   setMessageFeedback,
+  updateArtifact,
   updateProject,
   updateSession,
   writeActiveSpace,
 } from "./api";
 import type {
   Approval,
+  Artifact,
   FeedbackRating,
   Membership,
   ModelInfo,
@@ -153,6 +158,25 @@ function documentMime(mime: string, name: string): string {
   }
 }
 
+function artifactDefaults(text: string): {
+  title: string;
+  kind: "document" | "code";
+  language: string;
+} {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const first = (lines.find((line) => !line.startsWith("```")) ?? "Untitled artifact")
+    .replace(/^#+\s*/, "")
+    .slice(0, 60);
+  const fence = text.match(/```([A-Za-z0-9_+-]+)/);
+  if (fence) {
+    return { title: first || "Code artifact", kind: "code", language: fence[1] };
+  }
+  return { title: first || "Document artifact", kind: "document", language: "markdown" };
+}
+
 export function App() {
   const sessions = signal<Session[]>([]);
   const activeSessionId = signal<string | null>(null);
@@ -183,6 +207,14 @@ export function App() {
   const editMessage = signal<ChatMessage | null>(null);
   const editDraft = signal("");
   const editBusy = signal(false);
+  const canvasOpen = signal(false);
+  const artifacts = signal<Artifact[]>([]);
+  const activeArtifactId = signal<string | null>(null);
+  const artifactTitle = signal("");
+  const artifactLanguage = signal("markdown");
+  const artifactContent = signal("");
+  const artifactMessage = signal<string | null>(null);
+  const artifactBusy = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -201,6 +233,7 @@ export function App() {
   let nextLocalId = 0;
   let listSeq = 0;
   let sharesSeq = 0;
+  let artifactsSeq = 0;
   let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
@@ -795,6 +828,145 @@ export function App() {
     }
   };
 
+  const selectArtifact = (artifact: Artifact | null): void => {
+    activeArtifactId.set(artifact?.id ?? null);
+    artifactTitle.set(artifact?.title ?? "");
+    artifactLanguage.set(artifact?.language ?? "markdown");
+    artifactContent.set(artifact?.content ?? "");
+    artifactMessage.set(null);
+  };
+
+  const refreshArtifacts = async (
+    sessionId: string,
+    selectFirst = false,
+  ): Promise<void> => {
+    const seq = ++artifactsSeq;
+    try {
+      const rows = await listArtifacts(sessionId);
+      if (seq !== artifactsSeq || !canvasOpen()) return;
+      artifacts.set(rows);
+      const activeId = activeArtifactId();
+      const active = rows.find((artifact) => artifact.id === activeId);
+      if (active) selectArtifact(active);
+      else if (selectFirst && rows.length > 0) selectArtifact(rows[0]);
+      else if (selectFirst) selectArtifact(null);
+    } catch (error) {
+      if (seq === artifactsSeq) artifactMessage.set(describeError(error));
+    }
+  };
+
+  const openCanvas = (): void => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return;
+    canvasOpen.set(true);
+    artifactMessage.set(null);
+    activeArtifactId.set(null);
+    artifactTitle.set("");
+    artifactLanguage.set("markdown");
+    artifactContent.set("");
+    artifacts.set([]);
+    void refreshArtifacts(sessionId, true);
+  };
+
+  const newArtifactDraft = (): void => {
+    selectArtifact(null);
+    artifactMessage.set(null);
+  };
+
+  const saveArtifact = async (): Promise<void> => {
+    const sessionId = activeSessionId();
+    const title = artifactTitle().trim();
+    if (!sessionId || !title) {
+      artifactMessage.set("请填写画布标题");
+      return;
+    }
+    artifactBusy.set(true);
+    artifactMessage.set(null);
+    try {
+      const activeId = activeArtifactId();
+      const saved = activeId
+        ? await updateArtifact(activeId, {
+            title,
+            language: artifactLanguage().trim(),
+            content: artifactContent(),
+          })
+        : await createArtifact(sessionId, {
+            title,
+            kind: artifactDefaults(artifactContent()).kind,
+            language: artifactLanguage().trim(),
+            content: artifactContent(),
+          });
+      artifacts.update((list) => [
+        saved,
+        ...list.filter((artifact) => artifact.id !== saved.id),
+      ]);
+      selectArtifact(saved);
+      artifactMessage.set(activeId ? `已保存为版本 ${saved.version}` : "画布已创建");
+    } catch (error) {
+      artifactMessage.set(describeError(error));
+    } finally {
+      artifactBusy.set(false);
+    }
+  };
+
+  const copyArtifact = async (): Promise<void> => {
+    if (!artifactContent()) return;
+    try {
+      const result = await Clipboard.writeText(artifactContent());
+      artifactMessage.set(result === "failed" ? "复制失败" : "画布内容已复制");
+    } catch (error) {
+      artifactMessage.set(describeError(error));
+    }
+  };
+
+  const removeArtifact = async (): Promise<void> => {
+    const id = activeArtifactId();
+    if (!id) return;
+    const result = await AlertDialog.show({
+      title: "删除画布？",
+      description: "删除后无法恢复。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    try {
+      await deleteArtifact(id);
+      const remaining = artifacts().filter((artifact) => artifact.id !== id);
+      artifacts.set(remaining);
+      if (remaining.length > 0) selectArtifact(remaining[0]);
+      else newArtifactDraft();
+      artifactMessage.set("画布已删除");
+    } catch (error) {
+      artifactMessage.set(describeError(error));
+    }
+  };
+
+  const saveMessageAsArtifact = async (message: ChatMessage): Promise<void> => {
+    const sessionId = activeSessionId();
+    if (!sessionId || !message.text.trim()) return;
+    const defaults = artifactDefaults(message.text);
+    try {
+      const created = await createArtifact(sessionId, {
+        title: defaults.title,
+        kind: defaults.kind,
+        language: defaults.language,
+        content: message.text,
+        message_id: message.messageId,
+      });
+      canvasOpen.set(true);
+      artifacts.update((list) => [
+        created,
+        ...list.filter((artifact) => artifact.id !== created.id),
+      ]);
+      selectArtifact(created);
+      artifactMessage.set("已从消息创建画布");
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
   const applySessions = (
     list: Session[],
     opts: { keepActive?: boolean; append?: boolean } = {},
@@ -978,6 +1150,13 @@ export function App() {
     shares.set([]);
     editMessage.set(null);
     editDraft.set("");
+    canvasOpen.set(false);
+    artifacts.set([]);
+    activeArtifactId.set(null);
+    artifactTitle.set("");
+    artifactLanguage.set("markdown");
+    artifactContent.set("");
+    artifactMessage.set(null);
     pendingAttachments.set([]);
     feedback.set({});
     hasMoreSessions.set(false);
@@ -1347,6 +1526,7 @@ export function App() {
               }}
               onExport={openExport}
               onShare={openShareDialog}
+              onOpenCanvas={openCanvas}
               onPickFiles={() => {
                 void pickTextFiles();
               }}
@@ -1365,6 +1545,9 @@ export function App() {
               onRegenerate={regenerateMessage}
               onFeedback={(message, rating) => {
                 void toggleMessageFeedback(message, rating);
+              }}
+              onSaveArtifact={(message) => {
+                void saveMessageAsArtifact(message);
               }}
             />
           </View>
@@ -1636,6 +1819,155 @@ export function App() {
               </Text>
             )}
           </If>
+        </Dialog>
+      </If>
+
+      <If when={canvasOpen()}>
+        <Dialog
+          testID="canvas-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) canvasOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="画布"
+          class="m-auto w-[820px] gap-3 rounded-(--radius) bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">画布</Text>
+            <Button
+              testID="canvas-close"
+              onPress={() => canvasOpen.set(false)}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+
+          <Scroll
+            horizontal
+            scrollbar={false}
+            style={{ flexGrow: 0 }}
+            contentStyle={{ gap: 6, paddingVertical: 2 }}
+          >
+            <Button
+              testID="artifact-new"
+              onPress={newArtifactDraft}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">新建</Text>
+            </Button>
+            <Each of={artifacts()} key={(artifact) => artifact.id}>
+              {(artifact) => (
+                <Button
+                  testID={`artifact-tab-${artifact().id}`}
+                  onPress={() => selectArtifact(artifact())}
+                  class={
+                    artifact().id === activeArtifactId()
+                      ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                      : "rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                  }
+                >
+                  <Text class="text-xs text-foreground">
+                    {artifact().title} · v{artifact().version}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+
+          <View class="flex-row items-center gap-2">
+            <Input
+              testID="artifact-title-input"
+              value={artifactTitle()}
+              onChange={({ value }) => artifactTitle.set(value)}
+              placeholder="画布标题"
+              style={{
+                flex: 1,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderWidth: 1,
+                borderColor: "#d0d7de",
+                borderRadius: 8,
+              }}
+            />
+            <Input
+              testID="artifact-language-input"
+              value={artifactLanguage()}
+              onChange={({ value }) => artifactLanguage.set(value)}
+              placeholder="markdown / rust / tsx"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{
+                width: 170,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderWidth: 1,
+                borderColor: "#d0d7de",
+                borderRadius: 8,
+              }}
+            />
+          </View>
+
+          <View
+            class="overflow-hidden rounded-(--radius) border border-border"
+            style={{ height: 320 }}
+          >
+            <Editor
+              testID="artifact-editor"
+              value={artifactContent()}
+              onChange={({ value }) => artifactContent.set(value)}
+              language={artifactLanguage() || "markdown"}
+              softWrap
+              lineNumbers={false}
+              style={{ flex: 1 }}
+            />
+          </View>
+
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2">
+              <Button
+                testID="artifact-save"
+                disabled={artifactBusy() || !artifactTitle().trim()}
+                onPress={() => {
+                  void saveArtifact();
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">
+                  {artifactBusy() ? "保存中…" : "保存"}
+                </Text>
+              </Button>
+              <Button
+                testID="artifact-copy"
+                onPress={() => {
+                  void copyArtifact();
+                }}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">复制</Text>
+              </Button>
+              <If when={Boolean(activeArtifactId())}>
+                <Button
+                  testID="artifact-delete"
+                  onPress={() => {
+                    void removeArtifact();
+                  }}
+                  class="rounded-(--radius) px-3 py-1.5 active:bg-destructive/10"
+                >
+                  <Text class="text-sm text-destructive">删除</Text>
+                </Button>
+              </If>
+            </View>
+            <Text testID="artifact-status" class="text-xs text-muted-foreground">
+              {artifactMessage() ??
+                (activeArtifactId()
+                  ? `版本 ${artifacts().find((item) => item.id === activeArtifactId())?.version ?? 1}`
+                  : "新画布")}
+            </Text>
+          </View>
         </Dialog>
       </If>
     </View>

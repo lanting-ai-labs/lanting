@@ -739,6 +739,58 @@ pg_row!(ScheduledTaskRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `artifacts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtifactRow {
+    /// Artifact identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the artifact.
+    pub space_id: SpaceId,
+    /// Session containing the artifact.
+    pub session_id: SessionId,
+    /// Run that created or updated the artifact, when known.
+    pub run_id: Option<RunId>,
+    /// Source message, when saved from chat.
+    pub message_id: Option<MessageId>,
+    /// User who created the artifact.
+    pub user_id: Option<UserId>,
+    /// Display title.
+    pub title: String,
+    /// `document` or `code`.
+    pub kind: String,
+    /// Language or syntax hint.
+    pub language: String,
+    /// Editable content.
+    pub content: String,
+    /// Monotonic version number.
+    pub version: i32,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ArtifactRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    run_id: row.try_get::<Option<Uuid>, _>("run_id")?.map(RunId::new),
+    message_id: row
+        .try_get::<Option<Uuid>, _>("message_id")?
+        .map(MessageId::new),
+    user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
+    title: row.try_get("title")?,
+    kind: row.try_get("kind")?,
+    language: row.try_get("language")?,
+    content: row.try_get("content")?,
+    version: row.try_get("version")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `projects`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectRow {

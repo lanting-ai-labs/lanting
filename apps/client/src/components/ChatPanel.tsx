@@ -30,6 +30,7 @@ export interface ChatPanelProps {
   onDecideApproval: (id: string, decision: "approved" | "denied") => void;
   onExport?: () => void;
   onShare?: () => void;
+  onOpenCanvas?: () => void;
   onPickFiles: () => void;
   onPickImages: () => void;
   onRemoveAttachment: (index: number) => void;
@@ -37,6 +38,7 @@ export interface ChatPanelProps {
   onEditMessage?: (message: ChatMessage) => void;
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
+  onSaveArtifact?: (message: ChatMessage) => void;
 }
 
 const keyboardDismissMode =
@@ -84,6 +86,15 @@ export function ChatPanel(props: ChatPanelProps) {
           {props.title() ?? "新会话"}
         </Text>
         <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onOpenCanvas && props.title())}>
+            <Button
+              testID="open-canvas"
+              onPress={() => props.onOpenCanvas?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">画布</Text>
+            </Button>
+          </If>
           <If when={Boolean(props.onShare && props.title())}>
             <Button
               testID="share-session"
@@ -129,6 +140,7 @@ export function ChatPanel(props: ChatPanelProps) {
             onEditMessage={props.onEditMessage}
             onRegenerate={props.onRegenerate}
             onFeedback={props.onFeedback}
+            onSaveArtifact={props.onSaveArtifact}
           />
         )}
       </List>
@@ -360,6 +372,7 @@ function MessageRow(props: {
   onEditMessage?: (message: ChatMessage) => void;
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
+  onSaveArtifact?: (message: ChatMessage) => void;
 }) {
   const currentRating = (): FeedbackRating | undefined => {
     const messageId = props.message().messageId;
@@ -445,6 +458,21 @@ function MessageRow(props: {
                     class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
                   >
                     <Text class="text-[11px] text-muted-foreground">重新生成</Text>
+                  </Button>
+                </If>
+                <If
+                  when={
+                    props.message().role === "assistant" &&
+                    Boolean(props.message().text) &&
+                    Boolean(props.onSaveArtifact)
+                  }
+                >
+                  <Button
+                    testID={`canvas-message-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onSaveArtifact?.(props.message())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-[11px] text-muted-foreground">画布</Text>
                   </Button>
                 </If>
                 <If

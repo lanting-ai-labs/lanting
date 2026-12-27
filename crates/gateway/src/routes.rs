@@ -88,12 +88,13 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, CitationView, CollectionView,
-    ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView,
-    ProjectPatch, ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, ScheduledTaskView,
+    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
+    CitationView, CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView,
+    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, ProjectPatch,
+    ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, ScheduledTaskView,
     SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
     SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
@@ -1417,6 +1418,185 @@ pub async fn trigger_task(
             .trigger_task(principal.tenant_id, principal.space_id, task_id)
             .await?,
     ))
+}
+
+const MAX_ARTIFACT_CONTENT_CHARS: usize = 500_000;
+
+fn validate_artifact_fields(
+    title: Option<&str>,
+    language: Option<&str>,
+    content: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(title) = title {
+        let length = title.trim().chars().count();
+        if length == 0 || length > 200 {
+            return Err(ApiError::bad_request(
+                "invalid_artifact_title",
+                "artifact title must be 1..=200 characters",
+            ));
+        }
+    }
+    if let Some(language) = language
+        && language.trim().chars().count() > 64
+    {
+        return Err(ApiError::bad_request(
+            "invalid_artifact_language",
+            "artifact language must be at most 64 characters",
+        ));
+    }
+    if let Some(content) = content
+        && content.chars().count() > MAX_ARTIFACT_CONTENT_CHARS
+    {
+        return Err(ApiError::bad_request(
+            "artifact_too_large",
+            format!("artifact content must be at most {MAX_ARTIFACT_CONTENT_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /sessions/{id}/artifacts` — editable canvas documents of a session.
+pub async fn list_artifacts(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<ArtifactView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_artifacts(principal.tenant_id, principal.space_id, session_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /sessions/{id}/artifacts`.
+#[derive(Debug, Deserialize)]
+pub struct CreateArtifactRequest {
+    /// Display title.
+    pub title: String,
+    /// `document` or `code`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Language or syntax hint.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Initial content.
+    pub content: String,
+    /// Source chat message.
+    #[serde(default)]
+    pub message_id: Option<MessageId>,
+}
+
+/// `POST /sessions/{id}/artifacts` — save a new canvas artifact.
+pub async fn create_artifact(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<CreateArtifactRequest>,
+) -> Result<(StatusCode, Json<ArtifactView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let kind = body.kind.unwrap_or_else(|| "document".to_owned());
+    if !matches!(kind.as_str(), "document" | "code") {
+        return Err(ApiError::bad_request(
+            "invalid_artifact_kind",
+            "artifact kind must be document or code",
+        ));
+    }
+    let language = body.language.unwrap_or_default();
+    validate_artifact_fields(Some(&body.title), Some(&language), Some(&body.content))?;
+    let artifact = state
+        .backend
+        .create_artifact(
+            principal.tenant_id,
+            principal.space_id,
+            session_id,
+            principal.user_id,
+            NewArtifactInput {
+                title: body.title.trim().to_owned(),
+                kind,
+                language: language.trim().to_owned(),
+                content: body.content,
+                message_id: body.message_id,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(artifact)))
+}
+
+/// `GET /artifacts/{id}` — load one canvas artifact.
+pub async fn get_artifact(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Json<ArtifactView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .get_artifact(principal.tenant_id, principal.space_id, artifact_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PATCH /artifacts/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateArtifactRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+/// `PATCH /artifacts/{id}` — edit an artifact and bump its version.
+pub async fn update_artifact(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+    Json(body): Json<UpdateArtifactRequest>,
+) -> Result<Json<ArtifactView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if body.title.is_none() && body.language.is_none() && body.content.is_none() {
+        return Err(ApiError::bad_request(
+            "empty_artifact_patch",
+            "at least one artifact field is required",
+        ));
+    }
+    validate_artifact_fields(
+        body.title.as_deref(),
+        body.language.as_deref(),
+        body.content.as_deref(),
+    )?;
+    let artifact = state
+        .backend
+        .update_artifact(
+            principal.tenant_id,
+            principal.space_id,
+            artifact_id,
+            ArtifactPatch {
+                title: body.title.map(|value| value.trim().to_owned()),
+                language: body.language.map(|value| value.trim().to_owned()),
+                content: body.content,
+            },
+        )
+        .await?;
+    Ok(Json(artifact))
+}
+
+/// `DELETE /artifacts/{id}` — delete a canvas artifact.
+pub async fn delete_artifact(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    state
+        .backend
+        .delete_artifact(principal.tenant_id, principal.space_id, artifact_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Query parameters of `GET /sessions/search`.

@@ -101,6 +101,7 @@ flowchart LR
 | `0014_user_preferences.sql` | `users.preferences jsonb`，保存默认模型与归档箱偏好 |
 | `0015_chatgpt_parity.sql` | `sessions.temporary` / `created_by_user_id`、全局 `session_shares`（只存 token hash）、按用户隔离的 `message_feedback` |
 | `0016_scheduled_tasks.sql` | `scheduled_tasks`：周期提示词、启停、下次执行、最近 run，带 RLS 与到期扫描索引 |
+| `0017_artifacts.sql` | `artifacts`：会话级文档/代码画布、版本号、来源 run/message，带 RLS 与更新时间索引 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -412,6 +413,8 @@ sequenceDiagram
 | `GET` / `POST` | `/tasks` | `{name, prompt, interval_minutes, model?, project_id?, session_id?}` | 定时任务列表 / 新任务 | `ReadSession` / `WriteSession` |
 | `PATCH` / `DELETE` | `/tasks/{id}` | 任意任务字段 | 更新后的任务 / 204 | `WriteSession` |
 | `POST` | `/tasks/{id}/run-now` | — | 标记为立即到期 | `WriteSession` |
+| `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
+| `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |
 | `GET` | `/runs/{id}/approvals` | — | `Approval[]` | `ReadSession` |
@@ -501,7 +504,8 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
 `0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
 `0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、
-`0014_user_preferences.sql`、`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`，
+`0014_user_preferences.sql`、`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`、
+`0017_artifacts.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

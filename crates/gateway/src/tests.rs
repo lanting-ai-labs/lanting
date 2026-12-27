@@ -118,6 +118,7 @@ struct MockBackend {
     feedback: Mutex<Vec<MessageFeedbackView>>,
     shares: Mutex<Vec<(SessionShareView, String)>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
+    artifacts: Mutex<Vec<ArtifactView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -162,6 +163,7 @@ impl Default for MockBackend {
             feedback: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
+            artifacts: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -935,6 +937,103 @@ impl Backend for MockBackend {
         task.next_run_at = timestamp();
         task.updated_at = timestamp();
         Ok(task.clone())
+    }
+
+    async fn list_artifacts(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<ArtifactView>, StoreError> {
+        Ok(self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|artifact| artifact.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn get_artifact(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<ArtifactView, StoreError> {
+        self.artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact.id == artifact_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("artifact", artifact_id))
+    }
+
+    async fn create_artifact(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        _user_id: UserId,
+        input: NewArtifactInput,
+    ) -> Result<ArtifactView, StoreError> {
+        let view = ArtifactView {
+            id: Uuid::new_v4(),
+            session_id,
+            run_id: None,
+            message_id: input.message_id,
+            title: input.title,
+            kind: input.kind,
+            language: input.language,
+            content: input.content,
+            version: 1,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.artifacts.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_artifact(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+        patch: ArtifactPatch,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let artifact = artifacts
+            .iter_mut()
+            .find(|artifact| artifact.id == artifact_id)
+            .ok_or_else(|| StoreError::not_found("artifact", artifact_id))?;
+        if let Some(title) = patch.title {
+            artifact.title = title;
+        }
+        if let Some(language) = patch.language {
+            artifact.language = language;
+        }
+        if let Some(content) = patch.content {
+            artifact.content = content;
+        }
+        artifact.version += 1;
+        artifact.updated_at = timestamp();
+        Ok(artifact.clone())
+    }
+
+    async fn delete_artifact(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let before = artifacts.len();
+        artifacts.retain(|artifact| artifact.id != artifact_id);
+        if artifacts.len() == before {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        Ok(())
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
@@ -5371,4 +5470,68 @@ async fn scheduled_tasks_crud_and_run_now_roundtrip() {
         .await
         .unwrap();
     assert_eq!(body_json(empty).await, json!([]));
+}
+
+#[tokio::test]
+async fn artifacts_can_be_saved_versioned_and_deleted() {
+    let backend = MockBackend::default().with_session(session_id());
+    let app = router(Role::Owner, backend);
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Release plan",
+                "kind": "document",
+                "language": "markdown",
+                "content": "# Draft"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let artifact_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["version"], json!(1));
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/artifacts/{artifact_id}"),
+            Some(TOKEN),
+            Some(json!({"content": "# Revised"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated = body_json(updated).await;
+    assert_eq!(updated["version"], json!(2));
+    assert_eq!(updated["content"], json!("# Revised"));
+
+    let listed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/artifacts/{artifact_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 }

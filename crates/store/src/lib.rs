@@ -70,6 +70,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 pub mod agents;
 pub mod approvals;
+pub mod artifacts;
 pub mod audit;
 pub mod chunks;
 pub mod collections;
@@ -103,8 +104,8 @@ pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, AuditEventRow, ChunkId,
-    CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
+    AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow, AuditEventRow,
+    ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
     CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
     InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
     MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScheduledTaskRow,

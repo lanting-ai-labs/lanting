@@ -86,7 +86,8 @@ docker compose -f deploy/docker-compose.yml up -d
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
 `0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
 `0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、`0014_user_preferences.sql`、
-`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`）→ `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
+`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`、`0017_artifacts.sql`）→
+`99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
 2. 导出连接配置（`crates/config` 的默认值就是前两条，写出来是为了看清连的是谁）：
@@ -325,7 +326,8 @@ ChatGPT 对标补齐：会话搜索同时匹配标题与消息正文；用户消
 SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`；个人设置支持全局
 `custom_instructions`，与项目指令一起注入每轮 system prompt；输入框可直接挂载
 PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；设置页支持创建定时任务，worker 到期
-自动创建 run。完整差异矩阵见
+自动创建 run；助手消息可保存为带版本的持久化画布，客户端可编辑、复制、删除，
+Agent 可通过 `artifact` 工具创建或更新画布。完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 
 当前仓库覆盖 M0–M7 的完整可运行骨架：多租户 RLS、OIDC/PAT、四类模型适配器、SSE

@@ -11,7 +11,7 @@ use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
-use lanting_store::{Store, agents, messages, runs};
+use lanting_store::{Store, agents, artifacts, messages, runs};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -190,6 +190,12 @@ impl ToolRegistry {
     pub fn with_team_tools(mut self, store: Store) -> Self {
         self = self.register(Arc::new(TeamTool::new(store.clone(), false)));
         self = self.register(Arc::new(TeamTool::new(store, true)));
+        self
+    }
+
+    /// Registers the persistent canvas/artifact tool.
+    pub fn with_artifacts(mut self, store: Store) -> Self {
+        self = self.register(Arc::new(ArtifactTool::new(store)));
         self
     }
 
@@ -663,6 +669,143 @@ impl Tool for KnowledgeSearchTool {
 struct TeamTool {
     store: Store,
     handoff: bool,
+}
+
+struct ArtifactTool {
+    store: Store,
+}
+
+impl ArtifactTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ArtifactTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "artifact".to_owned(),
+            description:
+                "Create or update a persistent editable canvas artifact for this conversation"
+                    .to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"enum": ["create", "update"]},
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "kind": {"enum": ["document", "code"]},
+                    "language": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("action is required".to_owned()))?;
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let row = match action {
+            "create" => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| ToolError::InvalidArguments("title is required".to_owned()))?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArguments("content is required".to_owned()))?;
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("document");
+                if !matches!(kind, "document" | "code") {
+                    return Err(ToolError::InvalidArguments(
+                        "kind must be document or code".to_owned(),
+                    ));
+                }
+                let language = args.get("language").and_then(Value::as_str).unwrap_or("");
+                artifacts::create(
+                    &mut tx,
+                    artifacts::NewArtifact {
+                        space_id: ctx.space_id,
+                        session_id: ctx.session_id,
+                        run_id: Some(ctx.run_id),
+                        message_id: None,
+                        user_id: None,
+                        title,
+                        kind,
+                        language,
+                        content,
+                    },
+                )
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?
+            }
+            "update" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArguments("id is required".to_owned()))?
+                    .parse::<uuid::Uuid>()
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                let existing = artifacts::get(&mut tx, id)
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                if existing.space_id != ctx.space_id || existing.session_id != ctx.session_id {
+                    return Err(ToolError::InvalidArguments(
+                        "artifact belongs to another conversation".to_owned(),
+                    ));
+                }
+                artifacts::update(
+                    &mut tx,
+                    ctx.space_id,
+                    id,
+                    artifacts::ArtifactPatch {
+                        title: args.get("title").and_then(Value::as_str),
+                        language: args.get("language").and_then(Value::as_str),
+                        content: args.get("content").and_then(Value::as_str),
+                    },
+                )
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?
+            }
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "unsupported artifact action {other}"
+                )));
+            }
+        };
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "id": row.id,
+                "title": row.title,
+                "kind": row.kind,
+                "language": row.language,
+                "version": row.version
+            })
+            .to_string(),
+            is_error: false,
+        })
+    }
 }
 
 impl TeamTool {

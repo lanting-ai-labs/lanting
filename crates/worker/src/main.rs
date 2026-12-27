@@ -561,6 +561,7 @@ async fn build_space_tool_executor(
     let local = ToolRegistry::new()
         .with_computer_tools(computerd_url)
         .with_team_tools(store.clone())
+        .with_artifacts(store.clone())
         .with_knowledge_search(store.clone(), Some(embedder))
         .with_web_tools_from_env();
     let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {

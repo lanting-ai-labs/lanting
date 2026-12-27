@@ -25,16 +25,16 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, Backend, CitationView,
-    CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
-    DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageFeedbackView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend, PgPrincipalResolver,
-    ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFilter,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageView,
+    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactView, AuditEventView,
+    Backend, CitationView, CollectionView, ComputerView, CreatedInvitationView,
+    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
+    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
+    NewTaskInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView,
+    PublicSessionShareView, PublicShareMessage, RunTreeNodeView, RunView, ScheduledTaskView,
+    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -191,6 +191,16 @@ pub fn build_router(state: AppState) -> Router {
             patch(routes::update_task).delete(routes::delete_task),
         )
         .route("/tasks/{id}/run-now", post(routes::trigger_task))
+        .route(
+            "/sessions/{id}/artifacts",
+            get(routes::list_artifacts).post(routes::create_artifact),
+        )
+        .route(
+            "/artifacts/{id}",
+            get(routes::get_artifact)
+                .patch(routes::update_artifact)
+                .delete(routes::delete_artifact),
+        )
         .route("/messages/{id}/feedback", put(routes::set_message_feedback))
         .route(
             "/shares/{id}",

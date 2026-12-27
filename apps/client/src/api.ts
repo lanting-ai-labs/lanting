@@ -412,6 +412,34 @@ export interface UpdateScheduledTaskInput {
   enabled?: boolean;
 }
 
+export interface Artifact {
+  id: string;
+  session_id: string;
+  run_id?: string | null;
+  message_id?: string | null;
+  title: string;
+  kind: "document" | "code";
+  language: string;
+  content: string;
+  version: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateArtifactInput {
+  title: string;
+  kind?: "document" | "code";
+  language?: string;
+  content: string;
+  message_id?: string | null;
+}
+
+export interface UpdateArtifactInput {
+  title?: string;
+  language?: string;
+  content?: string;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -1313,6 +1341,80 @@ export function triggerTask(taskId: string, options: ApiOptions = {}): Promise<S
     "POST",
     `/tasks/${encodeURIComponent(taskId)}/run-now`,
     {},
+    options,
+  );
+}
+
+/** List canvas artifacts for a session. */
+export async function listArtifacts(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<Artifact[]> {
+  const data = await request<Artifact[] | { artifacts?: Artifact[] }>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.artifacts ?? []);
+}
+
+/** Save a new canvas artifact. */
+export function createArtifact(
+  sessionId: string,
+  input: CreateArtifactInput,
+  options: ApiOptions = {},
+): Promise<Artifact> {
+  const body = definedFields({
+    title: input.title,
+    kind: input.kind,
+    language: input.language,
+    content: input.content,
+    message_id: input.message_id,
+  });
+  return request<Artifact>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+    body,
+    options,
+  );
+}
+
+/** Load one artifact. */
+export function getArtifact(artifactId: string, options: ApiOptions = {}): Promise<Artifact> {
+  return request<Artifact>(
+    "GET",
+    `/artifacts/${encodeURIComponent(artifactId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Edit an artifact; the server increments its version. */
+export function updateArtifact(
+  artifactId: string,
+  patch: UpdateArtifactInput,
+  options: ApiOptions = {},
+): Promise<Artifact> {
+  const body = definedFields({
+    title: patch.title,
+    language: patch.language,
+    content: patch.content,
+  });
+  return request<Artifact>(
+    "PATCH",
+    `/artifacts/${encodeURIComponent(artifactId)}`,
+    body,
+    options,
+  );
+}
+
+/** Delete an artifact. */
+export function deleteArtifact(artifactId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/artifacts/${encodeURIComponent(artifactId)}`,
+    undefined,
     options,
   );
 }
