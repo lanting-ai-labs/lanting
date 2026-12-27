@@ -37,11 +37,14 @@ import {
   listArtifacts,
   listMessageAuthors,
   listMessageFeedback,
+  listNotifications,
   listRunApprovals,
   listSessionShares,
   listSessionParticipants,
   listMessages,
   listModels,
+  markAllNotificationsRead,
+  markNotificationRead,
   listPrompts,
   listProjects,
   listSessions,
@@ -63,6 +66,7 @@ import type {
   FeedbackRating,
   Membership,
   MessageAuthor,
+  NotificationItem,
   ModelInfo,
   Project,
   PromptTemplate,
@@ -112,6 +116,7 @@ import { ChatPanel } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
+import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TopBar } from "./components/TopBar";
@@ -308,6 +313,8 @@ export function App() {
   const promptMessage = signal<string | null>(null);
   const promptBusy = signal(false);
   const pulseOpen = signal(false);
+  const notifications = signal<NotificationItem[]>([]);
+  const notificationsOpen = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -1958,6 +1965,44 @@ export function App() {
     }
   };
 
+  const loadNotifications = async (): Promise<void> => {
+    try {
+      notifications.set(await listNotifications(50));
+    } catch {
+      // Notifications are optional for older gateways and offline fixtures.
+    }
+  };
+
+  const markOneNotification = async (id: string): Promise<void> => {
+    try {
+      const updated = await markNotificationRead(id);
+      notifications.update((list) =>
+        list.map((item) => (item.id === id ? updated : item)),
+      );
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const markAllNotifications = async (): Promise<void> => {
+    try {
+      await markAllNotificationsRead();
+      const now = new Date().toISOString();
+      notifications.update((list) =>
+        list.map((item) => (item.read_at ? item : { ...item, read_at: now })),
+      );
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const openNotificationLink = (link: string): void => {
+    if (!link.startsWith("session:")) return;
+    const sessionId = link.slice("session:".length);
+    notificationsOpen.set(false);
+    if (sessionId) selectSession(sessionId);
+  };
+
   const loadWorkspaceData = async (): Promise<void> => {
     await Promise.all([
       loadSessions(),
@@ -1966,6 +2011,7 @@ export function App() {
       loadAgents(),
       loadPrompts(),
       refreshUsage(),
+      loadNotifications(),
     ]);
   };
 
@@ -2498,12 +2544,19 @@ export function App() {
               selectedAgent={selectedAgentId}
               reasoningEffort={reasoningEffort}
               usage={usage}
+              unreadNotifications={() =>
+                notifications().filter((item) => !item.read_at).length
+              }
               narrow={narrow}
               onSelectModel={selectModel}
               onSelectAgent={selectAgent}
               onSelectReasoning={selectReasoning}
               onSelectSpace={selectSpace}
               onOpenPulse={() => pulseOpen.set(true)}
+              onOpenNotifications={() => {
+                notificationsOpen.set(true);
+                void loadNotifications();
+              }}
               onOpenSettings={() => settingsOpen.set(true)}
             />
             <ChatPanel
@@ -3257,6 +3310,22 @@ export function App() {
       </If>
       <If when={pulseOpen()}>
         <PulsePanel onClose={() => pulseOpen.set(false)} />
+      </If>
+      <If when={notificationsOpen()}>
+        <NotificationsPanel
+          notifications={notifications}
+          onRefresh={() => {
+            void loadNotifications();
+          }}
+          onMarkRead={(id) => {
+            void markOneNotification(id);
+          }}
+          onMarkAllRead={() => {
+            void markAllNotifications();
+          }}
+          onOpenLink={openNotificationLink}
+          onClose={() => notificationsOpen.set(false)}
+        />
       </If>
     </View>
   );

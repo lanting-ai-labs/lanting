@@ -37,7 +37,8 @@ use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
     ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
-    documents, integrations, media, messages, projects, provisioning, runs, sessions, tasks,
+    documents, integrations, media, messages, notifications, projects, provisioning, runs,
+    sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
@@ -438,6 +439,21 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                 )
                 .await?;
                 tasks::record_run(&mut tx, task.id, run.id, now).await?;
+                if let Some(user_id) = task.user_id {
+                    let link = format!("session:{session_id}");
+                    notifications::create(
+                        &mut tx,
+                        notifications::NewNotification {
+                            space_id: task.space_id,
+                            user_id,
+                            kind: "task",
+                            title: "定时任务已运行",
+                            body: &task.name,
+                            link: Some(&link),
+                        },
+                    )
+                    .await?;
+                }
                 enqueued += 1;
             }
             tx.commit().await?;

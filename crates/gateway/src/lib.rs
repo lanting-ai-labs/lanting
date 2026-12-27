@@ -38,12 +38,12 @@ pub use state::{
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
     MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
-    ProjectView, PromptView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
-    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageView,
+    NewSkillInput, NewTaskInput, NotificationView, PatView, PgBackend, PgPrincipalResolver,
+    ProjectPatch, ProjectView, PromptView, PublicSessionShareView, PublicShareMessage,
+    PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
+    SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -218,6 +218,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pulse", get(routes::list_pulse))
         .route("/pulse/generate", post(routes::generate_pulse))
         .route("/pulse/{id}/read", post(routes::mark_pulse_read))
+        .route("/notifications", get(routes::list_notifications))
+        .route(
+            "/notifications/read-all",
+            post(routes::mark_all_notifications_read),
+        )
+        .route(
+            "/notifications/{id}/read",
+            post(routes::mark_notification_read),
+        )
         .route(
             "/sessions/{id}/artifacts",
             get(routes::list_artifacts).post(routes::create_artifact),

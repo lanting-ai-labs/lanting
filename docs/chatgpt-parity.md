@@ -43,6 +43,7 @@
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
 | 定时任务 | Tasks | `scheduled_tasks` 表、CRUD/立即运行 API、worker 原子领取到期任务并创建普通 run，设置页支持创建/编辑/暂停/删除 | 本轮补齐 |
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
+| 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
@@ -67,6 +68,8 @@
   定时提示词管理与立即执行。
 - `GET /pulse?limit=`、`POST /pulse/generate`、`POST /pulse/{id}/read`：Pulse 每日摘要列表、
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
+- `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：
+  应用内通知列表、单条已读与全部已读；群聊新消息与定时任务触发会产生通知。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：
   持久化画布与版本递增。
 - `GET /collections?project_id=`、`POST /collections {name, project_id?}`、

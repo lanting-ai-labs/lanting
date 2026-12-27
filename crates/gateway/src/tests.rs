@@ -127,6 +127,7 @@ pub(crate) struct MockBackend {
     prompts: Mutex<Vec<PromptView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     pulses: Mutex<Vec<PulseDigestView>>,
+    notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
     memories: Mutex<Vec<MemoryView>>,
@@ -180,6 +181,7 @@ impl Default for MockBackend {
             prompts: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             pulses: Mutex::new(Vec::new()),
+            notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
@@ -1197,6 +1199,53 @@ impl Backend for MockBackend {
             .ok_or_else(|| StoreError::not_found("pulse_digest", id))?;
         pulse.read_at = Some(timestamp());
         Ok(pulse.clone())
+    }
+
+    async fn list_notifications(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<NotificationView>, StoreError> {
+        let notifications = self.notifications.lock().unwrap().clone();
+        Ok(notifications
+            .into_iter()
+            .take(limit.clamp(1, 200) as usize)
+            .collect())
+    }
+
+    async fn mark_notification_read(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        id: Uuid,
+    ) -> Result<NotificationView, StoreError> {
+        let mut notifications = self.notifications.lock().unwrap();
+        let notification = notifications
+            .iter_mut()
+            .find(|notification| notification.id == id)
+            .ok_or_else(|| StoreError::not_found("notification", id))?;
+        notification.read_at = Some(timestamp());
+        Ok(notification.clone())
+    }
+
+    async fn mark_all_notifications_read(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<u64, StoreError> {
+        let mut notifications = self.notifications.lock().unwrap();
+        let mut changed = 0u64;
+        for notification in notifications.iter_mut() {
+            if notification.read_at.is_none() {
+                notification.read_at = Some(timestamp());
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     async fn trigger_task(
@@ -6996,6 +7045,59 @@ async fn pulse_generate_list_and_read_roundtrip() {
         .unwrap();
     assert_eq!(read.status(), StatusCode::OK);
     assert!(body_json(read).await["read_at"].is_string());
+}
+
+#[tokio::test]
+async fn notifications_list_mark_one_and_mark_all_read() {
+    let backend = MockBackend::default();
+    let first = Uuid::from_u128(0x901);
+    let second = Uuid::from_u128(0x902);
+    for (id, title) in [(first, "群聊新消息"), (second, "定时任务已运行")] {
+        backend
+            .notifications
+            .lock()
+            .unwrap()
+            .push(NotificationView {
+                id,
+                kind: "test".to_owned(),
+                title: title.to_owned(),
+                body: "detail".to_owned(),
+                link: Some(format!("session:{}", session_id())),
+                read_at: None,
+                created_at: timestamp(),
+            });
+    }
+    let app = router(Role::Owner, backend);
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/notifications?limit=20", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/notifications/{first}/read"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(body_json(response).await["read_at"].is_string());
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/notifications/read-all",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["updated"], json!(1));
 }
 
 #[tokio::test]

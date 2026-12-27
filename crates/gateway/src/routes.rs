@@ -97,7 +97,7 @@ use crate::state::{
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
     MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, PatView, ProjectPatch, ProjectView, PromptView,
+    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
     PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
     ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
     SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
@@ -1836,6 +1836,67 @@ pub async fn mark_pulse_read(
             )
             .await?,
     ))
+}
+
+/// Query of `GET /notifications`.
+#[derive(Debug, Default, Deserialize)]
+pub struct NotificationQuery {
+    /// Maximum number of notifications to return.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /notifications` — in-app notifications of the authenticated user.
+pub async fn list_notifications(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<NotificationQuery>,
+) -> Result<Json<Vec<NotificationView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_notifications(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                query.limit.unwrap_or(50),
+            )
+            .await?,
+    ))
+}
+
+/// `POST /notifications/{id}/read` — marks one notification read.
+pub async fn mark_notification_read(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<NotificationView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .mark_notification_read(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                id,
+            )
+            .await?,
+    ))
+}
+
+/// `POST /notifications/read-all` — marks every unread notification read.
+pub async fn mark_all_notifications_read(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let changed = state
+        .backend
+        .mark_all_notifications_read(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "updated": changed })))
 }
 
 pub(crate) const MAX_ARTIFACT_CONTENT_CHARS: usize = 500_000;

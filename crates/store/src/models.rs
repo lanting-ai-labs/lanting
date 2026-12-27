@@ -839,6 +839,44 @@ pg_row!(PulseDigestRow, |row| {
     read_at: row.try_get("read_at")?,
 });
 
+/// A row of `notifications`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationRow {
+    /// Notification identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space the notification belongs to.
+    pub space_id: SpaceId,
+    /// Recipient user.
+    pub user_id: UserId,
+    /// Notification kind (`group_message`, `task`, ...).
+    pub kind: String,
+    /// Short title.
+    pub title: String,
+    /// Body text.
+    pub body: String,
+    /// Optional client link (`session:<id>`).
+    pub link: Option<String>,
+    /// When marked read.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(NotificationRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    kind: row.try_get("kind")?,
+    title: row.try_get("title")?,
+    body: row.try_get("body")?,
+    link: row.try_get("link")?,
+    read_at: row.try_get("read_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `artifacts`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArtifactRow {

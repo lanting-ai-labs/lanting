@@ -76,6 +76,16 @@ export interface PulseDigest {
   read_at?: string | null;
 }
 
+export interface NotificationItem {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  link?: string | null;
+  read_at?: string | null;
+  created_at: string;
+}
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type MessagePart =
@@ -1194,6 +1204,44 @@ export function markPulseRead(id: string, options: ApiOptions = {}): Promise<Pul
   return request<PulseDigest>(
     "POST",
     `/pulse/${encodeURIComponent(id)}/read`,
+    undefined,
+    options,
+  );
+}
+
+/** List in-app notifications of the authenticated user. */
+export function listNotifications(
+  limit = 50,
+  options: ApiOptions = {},
+): Promise<NotificationItem[]> {
+  return request<NotificationItem[]>(
+    "GET",
+    `/notifications?limit=${encodeURIComponent(String(limit))}`,
+    undefined,
+    options,
+  );
+}
+
+/** Mark one notification read. */
+export function markNotificationRead(
+  id: string,
+  options: ApiOptions = {},
+): Promise<NotificationItem> {
+  return request<NotificationItem>(
+    "POST",
+    `/notifications/${encodeURIComponent(id)}/read`,
+    undefined,
+    options,
+  );
+}
+
+/** Mark every unread notification read. */
+export function markAllNotificationsRead(
+  options: ApiOptions = {},
+): Promise<{ updated: number }> {
+  return request<{ updated: number }>(
+    "POST",
+    "/notifications/read-all",
     undefined,
     options,
   );

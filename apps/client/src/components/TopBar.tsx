@@ -15,12 +15,14 @@ export interface TopBarProps {
   selectedAgent: Accessor<string | null>;
   reasoningEffort: Accessor<ReasoningEffort | null>;
   usage: Accessor<UsageSummary | null>;
+  unreadNotifications: Accessor<number>;
   narrow: Accessor<boolean>;
   onSelectModel: (value: string | null) => void;
   onSelectAgent: (value: string | null) => void;
   onSelectReasoning: (value: ReasoningEffort | null) => void;
   onSelectSpace: (value: string) => void;
   onOpenPulse: () => void;
+  onOpenNotifications: () => void;
   onOpenSettings: () => void;
 }
 
@@ -139,6 +141,15 @@ export function TopBar(props: TopBarProps) {
       </View>
 
       <If when={!props.narrow()}>
+        <Button
+          testID="notifications-button"
+          onPress={props.onOpenNotifications}
+          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+        >
+          <Text class="text-sm text-foreground">
+            通知{props.unreadNotifications() > 0 ? ` (${props.unreadNotifications()})` : ""}
+          </Text>
+        </Button>
         <Button
           testID="pulse-button"
           onPress={props.onOpenPulse}

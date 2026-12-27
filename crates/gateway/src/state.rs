@@ -35,8 +35,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
     approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, media, memberships, memories, messages, projects, prompts, pulse,
-    runs, sessions, shares, spaces, tasks, usage, users,
+    integrations, invitations, media, memberships, memories, messages, notifications, projects,
+    prompts, pulse, runs, sessions, shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -176,6 +176,25 @@ pub struct PulseDigestView {
     pub created_at: DateTime<Utc>,
     /// When marked read.
     pub read_at: Option<DateTime<Utc>>,
+}
+
+/// One in-app notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationView {
+    /// Notification identifier.
+    pub id: Uuid,
+    /// Notification kind.
+    pub kind: String,
+    /// Short title.
+    pub title: String,
+    /// Body text.
+    pub body: String,
+    /// Optional client link.
+    pub link: Option<String>,
+    /// When marked read.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
 }
 
 /// One session and its full transcript, used by the export endpoint.
@@ -1303,6 +1322,32 @@ pub trait Backend: Send + Sync {
         id: Uuid,
     ) -> Result<PulseDigestView, StoreError>;
 
+    /// Lists in-app notifications for one user.
+    async fn list_notifications(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<NotificationView>, StoreError>;
+
+    /// Marks one notification read.
+    async fn mark_notification_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<NotificationView, StoreError>;
+
+    /// Marks every unread notification read.
+    async fn mark_all_notifications_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<u64, StoreError>;
+
     /// Makes a task due on the next worker scan.
     async fn trigger_task(
         &self,
@@ -2245,6 +2290,18 @@ fn pulse_view(row: lanting_store::PulseDigestRow) -> PulseDigestView {
     }
 }
 
+fn notification_view(row: lanting_store::NotificationRow) -> NotificationView {
+    NotificationView {
+        id: row.id,
+        kind: row.kind,
+        title: row.title,
+        body: row.body,
+        link: row.link,
+        read_at: row.read_at,
+        created_at: row.created_at,
+    }
+}
+
 fn session_family_view(row: lanting_store::SessionRow) -> SessionFamilyView {
     SessionFamilyView {
         id: row.id,
@@ -2954,6 +3011,40 @@ impl Backend for PgBackend {
             actor_user_id,
         )
         .await?;
+        if session.group_chat
+            && let Some(actor_user_id) = actor_user_id
+        {
+            let participants = sessions::list_participants(&mut tx, session_id).await?;
+            let actor_name = participants
+                .iter()
+                .find(|participant| participant.user_id == actor_user_id)
+                .map(|participant| participant.display_name.as_str())
+                .unwrap_or("成员");
+            let session_title = if session.title.trim().is_empty() {
+                "群聊"
+            } else {
+                session.title.trim()
+            };
+            let body = format!("{actor_name} 在“{session_title}”中发送了新消息");
+            let link = format!("session:{session_id}");
+            for participant in participants {
+                if participant.user_id == actor_user_id {
+                    continue;
+                }
+                notifications::create(
+                    &mut tx,
+                    notifications::NewNotification {
+                        space_id,
+                        user_id: participant.user_id,
+                        kind: "group_message",
+                        title: "群聊新消息",
+                        body: &body,
+                        link: Some(&link),
+                    },
+                )
+                .await?;
+            }
+        }
 
         tx.commit().await?;
 
@@ -3416,6 +3507,44 @@ impl Backend for PgBackend {
         let row = pulse::mark_read(&mut tx, space_id, user_id, id).await?;
         tx.commit().await?;
         Ok(pulse_view(row))
+    }
+
+    async fn list_notifications(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<Vec<NotificationView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = notifications::list_for_user(&mut tx, space_id, user_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(notification_view).collect())
+    }
+
+    async fn mark_notification_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<NotificationView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = notifications::mark_read(&mut tx, space_id, user_id, id).await?;
+        tx.commit().await?;
+        Ok(notification_view(row))
+    }
+
+    async fn mark_all_notifications_read(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<u64, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let changed = notifications::mark_all_read(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     async fn trigger_task(
