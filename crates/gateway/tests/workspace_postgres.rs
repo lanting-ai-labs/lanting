@@ -1,5 +1,7 @@
 //! PostgreSQL-backed tests for the OIDC team and invitation lifecycle.
 
+use std::time::Duration;
+
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{Backend, PgBackend, PgPrincipalResolver};
@@ -46,26 +48,6 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     )
     .await
     .expect("create session");
-    for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
-        let parts = vec![Part::Text {
-            text: text.to_owned(),
-        }];
-        messages::insert(
-            &mut tx,
-            messages::NewMessage {
-                session_id: session.id,
-                role: if index % 2 == 0 {
-                    lanting_types::Role::User
-                } else {
-                    lanting_types::Role::Assistant
-                },
-                parts: &parts,
-                run_id: None,
-            },
-        )
-        .await
-        .expect("insert message");
-    }
     let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
         .await
         .expect("create owner");
@@ -82,6 +64,33 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("create owner membership");
     tx.commit().await.expect("commit tenant");
+
+    for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
+        let mut message_tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin message transaction");
+        let parts = vec![Part::Text {
+            text: text.to_owned(),
+        }];
+        messages::insert(
+            &mut message_tx,
+            messages::NewMessage {
+                session_id: session.id,
+                role: if index % 2 == 0 {
+                    lanting_types::Role::User
+                } else {
+                    lanting_types::Role::Assistant
+                },
+                parts: &parts,
+                run_id: None,
+            },
+        )
+        .await
+        .expect("insert message");
+        message_tx.commit().await.expect("commit message");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 
     let other_tenant = TenantId::new(Uuid::new_v4());
     let mut other_tx = store
