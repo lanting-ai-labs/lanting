@@ -294,6 +294,10 @@ for target in "${targets[@]}"; do
       take_file "$target_out" '*.deb' "lanting-${VERSION}-linux-amd64.deb"
       ;;
     web)
+      if ! command -v wasm-bindgen >/dev/null 2>&1; then
+        echo "wasm-bindgen-cli 0.2.129 is required for the web target: cargo install wasm-bindgen-cli --version 0.2.129 --locked" >&2
+        exit 1
+      fi
       args=("${common[@]}" --target web --out "$target_out")
       if [[ -n "${LANTING_WEB_ASSET_URL:-}" ]]; then
         args+=(--asset-url "$LANTING_WEB_ASSET_URL")

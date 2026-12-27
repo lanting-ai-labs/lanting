@@ -8,7 +8,8 @@ RUN apt-get update \
 RUN curl https://mise.run | sh
 ENV PATH="/root/.local/bin:${PATH}"
 RUN rustup target add wasm32-unknown-unknown \
-    && mise install nsh@0.10.0
+    && mise install nsh@0.10.0 \
+    && cargo install wasm-bindgen-cli --version 0.2.129 --locked
 
 WORKDIR /src
 COPY . .
