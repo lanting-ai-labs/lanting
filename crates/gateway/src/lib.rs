@@ -25,13 +25,14 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AgentView, AppState, ApprovalView, AuditEventView, Backend, CitationView, CollectionView,
-    ComputerView, CreatedInvitationView, CredentialView, DEFAULT_MODEL, DocumentView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver,
-    ProjectPatch, ProjectView, RunTreeNodeView, RunView, SearchHitView, SessionFilter,
-    SessionPatch, SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
+    AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, Backend, CitationView,
+    CollectionView, ComputerView, CreatedInvitationView, CredentialView, DEFAULT_MODEL,
+    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
+    MeView, MemberView, MembershipView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend,
+    PgPrincipalResolver, ProjectPatch, ProjectView, RunTreeNodeView, RunView, SearchHitView,
+    SessionExportData, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
+    SpaceView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -113,7 +114,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(routes::healthz))
         .route("/readyz", get(routes::readyz))
         .route("/auth/config", get(routes::auth_config))
-        .route("/me", get(routes::me))
+        .route("/me", get(routes::me).patch(routes::update_me))
         .route(
             "/spaces",
             get(routes::list_spaces).post(routes::create_space),
@@ -156,6 +157,7 @@ pub fn build_router(state: AppState) -> Router {
             patch(routes::update_session).delete(routes::delete_session),
         )
         .route("/sessions/{id}/messages", get(routes::list_messages))
+        .route("/sessions/{id}/export", get(routes::export_session))
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))
@@ -173,7 +175,10 @@ pub fn build_router(state: AppState) -> Router {
             "/collections",
             get(routes::list_collections).post(routes::create_collection),
         )
-        .route("/collections/{id}", delete(routes::delete_collection))
+        .route(
+            "/collections/{id}",
+            patch(routes::rename_collection).delete(routes::delete_collection),
+        )
         .route(
             "/documents",
             get(routes::list_documents).post(routes::create_document),
@@ -217,7 +222,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/agents",
                 get(routes::list_agents).post(routes::create_agent),
             )
-            .route("/agents/{id}", delete(routes::delete_agent))
+            .route(
+                "/agents/{id}",
+                patch(routes::update_agent).delete(routes::delete_agent),
+            )
             .route("/agent-templates", get(routes::list_agent_templates))
             .route(
                 "/agent-templates/{id}/install",

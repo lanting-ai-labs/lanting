@@ -9,6 +9,7 @@ import {
   deleteDocument,
   listCollections,
   listDocuments,
+  renameCollection,
   searchKnowledge,
 } from "../api";
 import type { Collection, Document, DocumentStatus, SearchHit } from "../api";
@@ -50,6 +51,8 @@ export function KnowledgePanel() {
   const selectedCollectionId = signal<string | null>(null);
   const documents = signal<Document[]>([]);
   const newCollectionName = signal("");
+  const renamingCollectionId = signal<string | null>(null);
+  const renameCollectionDraft = signal("");
   const docName = signal("");
   const docMime = signal("text/markdown");
   const docContent = signal("");
@@ -129,6 +132,35 @@ export function KnowledgePanel() {
       await loadCollections();
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const startRenameCollection = (collection: Collection): void => {
+    renamingCollectionId.set(collection.id);
+    renameCollectionDraft.set(collection.name);
+  };
+
+  const cancelRenameCollection = (): void => {
+    renamingCollectionId.set(null);
+    renameCollectionDraft.set("");
+  };
+
+  const commitRenameCollection = async (): Promise<void> => {
+    const id = renamingCollectionId();
+    const name = renameCollectionDraft().trim();
+    if (!id || !name) return;
+    message.set(null);
+    busy.set(true);
+    try {
+      const updated = await renameCollection(id, name);
+      collections.update((list) =>
+        list.map((collection) => (collection.id === id ? updated : collection)),
+      );
+      cancelRenameCollection();
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
     }
   };
 
@@ -280,28 +312,71 @@ export function KnowledgePanel() {
                   testID={`collection-row-${collection().id}`}
                   class="flex-row items-center gap-1"
                 >
-                  <Button
-                    testID={`collection-select-${collection().id}`}
-                    onPress={() => selectCollection(collection().id)}
-                    class={
-                      selectedCollectionId() === collection().id
-                        ? "flex-1 rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
-                        : "flex-1 rounded-(--radius) px-2 py-1.5 active:bg-muted"
+                  <If
+                    when={renamingCollectionId() === collection().id}
+                    else={
+                      <View class="flex-1 flex-row items-center gap-1">
+                        <Button
+                          testID={`collection-select-${collection().id}`}
+                          onPress={() => selectCollection(collection().id)}
+                          class={
+                            selectedCollectionId() === collection().id
+                              ? "flex-1 rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
+                              : "flex-1 rounded-(--radius) px-2 py-1.5 active:bg-muted"
+                          }
+                        >
+                          <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                            {collection().name}
+                          </Text>
+                        </Button>
+                        <Button
+                          testID={`collection-rename-${collection().id}`}
+                          onPress={() => startRenameCollection(collection())}
+                          class="rounded-(--radius) px-2 py-1.5 active:bg-muted"
+                        >
+                          <Text class="text-xs text-muted-foreground">重命名</Text>
+                        </Button>
+                        <Button
+                          testID={`collection-delete-${collection().id}`}
+                          onPress={() => {
+                            void removeCollection(collection());
+                          }}
+                          class="rounded-(--radius) px-2 py-1.5 active:bg-muted"
+                        >
+                          <Text class="text-xs text-destructive">删除</Text>
+                        </Button>
+                      </View>
                     }
                   >
-                    <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                      {collection().name}
-                    </Text>
-                  </Button>
-                  <Button
-                    testID={`collection-delete-${collection().id}`}
-                    onPress={() => {
-                      void removeCollection(collection());
-                    }}
-                    class="rounded-(--radius) px-2 py-1.5 active:bg-muted"
-                  >
-                    <Text class="text-xs text-destructive">删除</Text>
-                  </Button>
+                    <Input
+                      testID="collection-rename-input"
+                      value={renameCollectionDraft()}
+                      onChange={({ value }) => renameCollectionDraft.set(value)}
+                      onSubmit={() => {
+                        void commitRenameCollection();
+                      }}
+                      returnKeyType="done"
+                      submitBehavior="submit"
+                      style={{ flex: 1, ...fieldStyle }}
+                    />
+                    <Button
+                      testID="collection-rename-save"
+                      disabled={busy() || !renameCollectionDraft().trim()}
+                      onPress={() => {
+                        void commitRenameCollection();
+                      }}
+                      class="rounded-(--radius) bg-primary px-2 py-1.5 active:bg-primary/90 disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-primary-foreground">保存</Text>
+                    </Button>
+                    <Button
+                      testID="collection-rename-cancel"
+                      onPress={cancelRenameCollection}
+                      class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+                    >
+                      <Text class="text-xs text-foreground">取消</Text>
+                    </Button>
+                  </If>
                 </View>
               )}
             </Each>

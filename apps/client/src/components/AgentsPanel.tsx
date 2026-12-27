@@ -1,5 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Input } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
 
 import {
   createAgent,
@@ -7,6 +7,7 @@ import {
   installAgentTemplate,
   listAgents,
   listAgentTemplates,
+  updateAgent,
 } from "../api";
 import type { Agent, AgentTemplate } from "../api";
 import { describeError } from "../format";
@@ -21,12 +22,14 @@ const fieldStyle = {
 
 export function AgentsPanel() {
   const agents = signal<Agent[]>([]);
+  const editingId = signal<string | null>(null);
   const name = signal("");
   const model = signal("mock-model");
   const prompt = signal("");
   const tools = signal("");
   const skills = signal("");
   const budget = signal("");
+  const enabled = signal(true);
   const templates = signal<AgentTemplate[]>([]);
   const message = signal<string | null>(null);
   const busy = signal(false);
@@ -40,7 +43,36 @@ export function AgentsPanel() {
     }
   };
 
-  const add = async (): Promise<void> => {
+  const resetForm = (): void => {
+    editingId.set(null);
+    name.set("");
+    model.set("mock-model");
+    prompt.set("");
+    tools.set("");
+    skills.set("");
+    budget.set("");
+    enabled.set(true);
+  };
+
+  const startEdit = (agent: Agent): void => {
+    editingId.set(agent.id);
+    name.set(agent.name);
+    model.set(agent.model);
+    prompt.set(agent.system_prompt ?? "");
+    tools.set(agent.tools.join(", "));
+    skills.set(agent.skills.join(", "));
+    const currentBudget = agent.budget;
+    budget.set(
+      currentBudget &&
+        typeof currentBudget === "object" &&
+        Object.keys(currentBudget as Record<string, unknown>).length > 0
+        ? JSON.stringify(currentBudget)
+        : "",
+    );
+    enabled.set(agent.enabled);
+  };
+
+  const save = async (): Promise<void> => {
     if (!name().trim() || !model().trim()) return;
     message.set(null);
     busy.set(true);
@@ -49,7 +81,7 @@ export function AgentsPanel() {
       if (budget().trim()) {
         parsedBudget = JSON.parse(budget());
       }
-      const created = await createAgent({
+      const input = {
         name: name().trim(),
         model: model().trim(),
         system_prompt: prompt().trim() || undefined,
@@ -62,13 +94,18 @@ export function AgentsPanel() {
           .map((item) => item.trim())
           .filter(Boolean),
         budget: parsedBudget,
-      });
-      agents.update((items) => [created, ...items]);
-      name.set("");
-      prompt.set("");
-      tools.set("");
-      skills.set("");
-      budget.set("");
+      };
+      const id = editingId();
+      if (id) {
+        const updated = await updateAgent(id, { ...input, enabled: enabled() });
+        agents.update((items) =>
+          items.map((item) => (item.id === id ? updated : item)),
+        );
+      } else {
+        const created = await createAgent(input);
+        agents.update((items) => [created, ...items]);
+      }
+      resetForm();
     } catch (error) {
       message.set(describeError(error));
     } finally {
@@ -112,7 +149,9 @@ export function AgentsPanel() {
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">新建 Agent</Text>
+        <Text class="text-sm font-medium text-foreground">
+          {editingId() ? "编辑 Agent" : "新建 Agent"}
+        </Text>
         <Input
           testID="agent-name-input"
           value={name()}
@@ -161,16 +200,39 @@ export function AgentsPanel() {
           placeholder="系统提示（可选）"
           style={fieldStyle}
         />
+        <If when={editingId()}>
+          <Checkbox
+            testID="agent-enabled"
+            checked={enabled()}
+            onChange={({ checked }) => enabled.set(checked)}
+            class="flex-row items-center gap-2 py-1"
+            indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+            indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+          >
+            <Text class="text-sm text-foreground">启用 Agent</Text>
+          </Checkbox>
+        </If>
         <Button
           testID="agent-create"
           onPress={() => {
-            void add();
+            void save();
           }}
           disabled={busy() || !name().trim() || !model().trim()}
           class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
         >
-          <Text class="text-sm text-primary-foreground">创建</Text>
+          <Text class="text-sm text-primary-foreground">
+            {editingId() ? "保存修改" : "创建"}
+          </Text>
         </Button>
+        <If when={editingId()}>
+          <Button
+            testID="agent-cancel-edit"
+            onPress={resetForm}
+            class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+          >
+            <Text class="text-sm text-foreground">取消编辑</Text>
+          </Button>
+        </If>
         <If when={message()}>
           {(text) => (
             <Text testID="agent-error" class="text-xs text-destructive">
@@ -221,15 +283,24 @@ export function AgentsPanel() {
                 {agent().tools.length > 0 ? agent().tools.join(", ") : "无工具白名单"}
               </Text>
             </View>
-            <Button
-              testID={`agent-delete-${agent().id}`}
-              onPress={() => {
-                void remove(agent());
-              }}
-              class="rounded-(--radius) px-2 py-1 active:bg-muted"
-            >
-              <Text class="text-xs text-destructive">删除</Text>
-            </Button>
+            <View class="flex-row items-center gap-1">
+              <Button
+                testID={`agent-edit-${agent().id}`}
+                onPress={() => startEdit(agent())}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">编辑</Text>
+              </Button>
+              <Button
+                testID={`agent-delete-${agent().id}`}
+                onPress={() => {
+                  void remove(agent());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-destructive">删除</Text>
+              </Button>
+            </View>
           </View>
         )}
       </Each>

@@ -105,3 +105,21 @@ pub async fn list_recent_by_session(
 
     Ok(rows)
 }
+
+/// Lists every message of a session in chronological order, for exports.
+pub async fn list_all_by_session(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+) -> Result<Vec<MessageRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM messages
+          WHERE tenant_id = $1 AND session_id = $2
+          ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}

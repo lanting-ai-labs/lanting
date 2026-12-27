@@ -1,0 +1,145 @@
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Checkbox, Input } from "nsh/base";
+
+import { getMe, updateMe } from "../api";
+import { describeError } from "../format";
+
+const fieldStyle = {
+  paddingHorizontal: 10,
+  paddingVertical: 8,
+  borderWidth: 1,
+  borderColor: "#d0d7de",
+  borderRadius: 8,
+};
+
+export interface ProfilePanelProps {
+  onUpdated?: () => void;
+}
+
+export function ProfilePanel(props: ProfilePanelProps = {}) {
+  const email = signal("");
+  const displayName = signal("");
+  const defaultModel = signal("");
+  const showArchived = signal(false);
+  const basePreferences = signal<Record<string, unknown>>({});
+  const message = signal<string | null>(null);
+  const saved = signal(false);
+  const busy = signal(false);
+
+  const load = async (): Promise<void> => {
+    try {
+      const current = await getMe();
+      email.set(current.email);
+      displayName.set(current.display_name);
+      const preferences = current.preferences ?? {};
+      basePreferences.set(preferences);
+      defaultModel.set(
+        typeof preferences.default_model === "string" ? preferences.default_model : "",
+      );
+      showArchived.set(Boolean(preferences.show_archived));
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const save = async (): Promise<void> => {
+    const name = displayName().trim();
+    if (!name) {
+      message.set("请填写显示名称");
+      return;
+    }
+    message.set(null);
+    saved.set(false);
+    busy.set(true);
+    try {
+      const preferences: Record<string, unknown> = { ...basePreferences() };
+      const model = defaultModel().trim();
+      if (model) {
+        preferences.default_model = model;
+      } else {
+        delete preferences.default_model;
+      }
+      preferences.show_archived = showArchived();
+      const updated = await updateMe({
+        display_name: name,
+        preferences,
+      });
+      basePreferences.set(updated.preferences ?? preferences);
+      displayName.set(updated.display_name);
+      saved.set(true);
+      props.onUpdated?.();
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  void load();
+
+  return (
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">个人资料</Text>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">邮箱</Text>
+          <Text testID="profile-email" class="text-sm text-foreground">
+            {email()}
+          </Text>
+        </View>
+        <Input
+          testID="profile-display-name"
+          value={displayName()}
+          onChange={({ value }) => displayName.set(value)}
+          placeholder="显示名称"
+          style={fieldStyle}
+        />
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">偏好设置</Text>
+        <Input
+          testID="profile-default-model"
+          value={defaultModel()}
+          onChange={({ value }) => defaultModel.set(value)}
+          placeholder="默认模型（如 openai:gpt-4o，留空不指定）"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={fieldStyle}
+        />
+        <Checkbox
+          testID="profile-show-archived"
+          checked={showArchived()}
+          onChange={({ checked }) => showArchived.set(checked)}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-sm text-foreground">启动时默认打开归档箱</Text>
+        </Checkbox>
+        <Button
+          testID="profile-save"
+          disabled={busy() || !displayName().trim()}
+          onPress={() => {
+            void save();
+          }}
+          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+        >
+          <Text class="text-sm text-primary-foreground">保存资料与偏好</Text>
+        </Button>
+        <If when={message()}>
+          {(text) => (
+            <Text testID="profile-error" class="text-xs text-destructive">
+              {text()}
+            </Text>
+          )}
+        </If>
+        <If when={saved()}>
+          <Text testID="profile-saved" class="text-xs text-primary">
+            已保存
+          </Text>
+        </If>
+      </View>
+    </Scroll>
+  );
+}

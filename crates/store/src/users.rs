@@ -1,6 +1,7 @@
 //! Repository helpers for global user accounts.
 
 use lanting_types::UserId;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -10,7 +11,7 @@ use crate::tx::TenantTx;
 /// Finds a user by normalized email.
 pub async fn find_by_email(tx: &mut TenantTx<'_>, email: &str) -> Result<Option<UserRow>> {
     let row = sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, display_name, created_at
+        "SELECT id, email, display_name, preferences, created_at
            FROM users
           WHERE email = $1",
     )
@@ -23,7 +24,7 @@ pub async fn find_by_email(tx: &mut TenantTx<'_>, email: &str) -> Result<Option<
 /// Finds a user by id.
 pub async fn get(tx: &mut TenantTx<'_>, user_id: UserId) -> Result<UserRow> {
     let row = sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, display_name, created_at
+        "SELECT id, email, display_name, preferences, created_at
            FROM users
           WHERE id = $1",
     )
@@ -55,7 +56,7 @@ pub async fn upsert_by_email(
                 WHEN users.display_name = '' THEN EXCLUDED.display_name
                 ELSE users.display_name
             END
-         RETURNING id, email, display_name, created_at",
+         RETURNING id, email, display_name, preferences, created_at",
     )
     .bind(id.into_inner())
     .bind(email)
@@ -63,4 +64,26 @@ pub async fn upsert_by_email(
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
+}
+
+/// Updates the caller's display name and/or preference object.
+pub async fn update_profile(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+    display_name: Option<&str>,
+    preferences: Option<Value>,
+) -> Result<UserRow> {
+    let row = sqlx::query_as::<_, UserRow>(
+        "UPDATE users
+            SET display_name = COALESCE($2, display_name),
+                preferences = COALESCE($3, preferences)
+          WHERE id = $1
+         RETURNING id, email, display_name, preferences, created_at",
+    )
+    .bind(user_id.into_inner())
+    .bind(display_name)
+    .bind(preferences)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("user", user_id))
 }

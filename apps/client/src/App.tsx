@@ -1,5 +1,15 @@
-import { cleanup, keyboardFrame, signal, Storage, Text, View, windowSize } from "nsh";
-import { AlertDialog, Button, Dialog } from "nsh/base";
+import {
+  cleanup,
+  Clipboard,
+  keyboardFrame,
+  Scroll,
+  signal,
+  Storage,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
+import { AlertDialog, Button, Dialog, TextView } from "nsh/base";
 
 import {
   cancelRun,
@@ -9,6 +19,7 @@ import {
   decideApproval,
   deleteProject,
   deleteSession,
+  exportSession,
   getAuthConfig,
   getMe,
   getRunTree,
@@ -20,6 +31,7 @@ import {
   listSessions,
   readActiveSpace,
   readToken,
+  SESSION_PAGE_SIZE,
   searchSessions,
   updateProject,
   updateSession,
@@ -70,6 +82,13 @@ export function App() {
   const usage = signal<UsageSummary | null>(null);
   const section = signal<MobileSection>("chat");
   const settingsOpen = signal(false);
+  const hasMoreSessions = signal(false);
+  const loadingMoreSessions = signal(false);
+  const exportOpen = signal(false);
+  const exportFormat = signal<"markdown" | "json">("markdown");
+  const exportText = signal("");
+  const exportMessage = signal<string | null>(null);
+  const exportBusy = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -85,6 +104,7 @@ export function App() {
   let activeAssistantId: string | null = null;
   let nextLocalId = 0;
   let listSeq = 0;
+  let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
 
@@ -176,6 +196,43 @@ export function App() {
       if (seq === messagesSeq) loadedSessionId = null;
       console.warn("load messages failed:", describeError(error));
     }
+  };
+
+  const loadExport = async (format: "markdown" | "json"): Promise<void> => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return;
+    exportFormat.set(format);
+    exportBusy.set(true);
+    exportMessage.set(null);
+    try {
+      exportText.set(await exportSession(sessionId, format));
+    } catch (error) {
+      exportMessage.set(describeError(error));
+    } finally {
+      exportBusy.set(false);
+    }
+  };
+
+  const openExport = (): void => {
+    exportOpen.set(true);
+    exportText.set("");
+    exportMessage.set(null);
+    void loadExport("markdown");
+  };
+
+  const copyExport = async (): Promise<void> => {
+    if (!exportText()) return;
+    try {
+      const result = await Clipboard.writeText(exportText());
+      exportMessage.set(result === "failed" ? "复制失败" : "已复制");
+    } catch (error) {
+      exportMessage.set(describeError(error));
+    }
+  };
+
+  const exportPreview = (): string => {
+    const text = exportText();
+    return exportFormat() === "json" ? `\`\`\`json\n${text}\n\`\`\`` : text;
   };
 
   const decideRunApproval = async (
@@ -378,9 +435,18 @@ export function App() {
     }
   };
 
-  const applySessions = (list: Session[], opts: { keepActive?: boolean } = {}): void => {
-    const sorted = sortSessions(list);
+  const applySessions = (
+    list: Session[],
+    opts: { keepActive?: boolean; append?: boolean } = {},
+  ): void => {
+    let merged = list;
+    if (opts.append) {
+      const seen = new Set(sessions().map((session) => session.id));
+      merged = [...sessions(), ...list.filter((session) => !seen.has(session.id))];
+    }
+    const sorted = sortSessions(merged);
     sessions.set(sorted);
+    if (opts.append) return;
     const active = activeSessionId();
     if (active && sorted.some((session) => session.id === active)) return;
     if (opts.keepActive && active) return;
@@ -401,10 +467,41 @@ export function App() {
               archived: showArchived() ? true : undefined,
             });
       if (seq !== listSeq) return;
+      sessionOffset = list.length;
+      hasMoreSessions.set(list.length === SESSION_PAGE_SIZE);
       applySessions(list, { keepActive: query.length > 0 });
     } catch (error) {
       if (seq !== listSeq) return;
       errorText.set(describeError(error));
+    }
+  };
+
+  const loadMoreSessions = async (): Promise<void> => {
+    if (loadingMoreSessions() || !hasMoreSessions()) return;
+    const query = searchQuery().trim();
+    const offset = sessionOffset;
+    loadingMoreSessions.set(true);
+    try {
+      const list =
+        query.length > 0
+          ? await searchSessions(query, {
+              projectId: activeProjectId(),
+              limit: SESSION_PAGE_SIZE,
+              offset,
+            })
+          : await listSessions({
+              projectId: activeProjectId(),
+              archived: showArchived() ? true : undefined,
+              limit: SESSION_PAGE_SIZE,
+              offset,
+            });
+      sessionOffset += list.length;
+      hasMoreSessions.set(list.length === SESSION_PAGE_SIZE);
+      applySessions(list, { append: true });
+    } catch (error) {
+      errorText.set(describeError(error));
+    } finally {
+      loadingMoreSessions.set(false);
     }
   };
 
@@ -448,6 +545,15 @@ export function App() {
       experimental.set(authConfig.features?.experimental ?? true);
       const current = await getMe();
       spaces.set(current.memberships);
+      const preferences = current.preferences ?? {};
+      showArchived.set(Boolean(preferences.show_archived));
+      if (
+        !selectedModel() &&
+        typeof preferences.default_model === "string" &&
+        preferences.default_model.trim()
+      ) {
+        selectedModel.set(preferences.default_model.trim());
+      }
       let selected = await readActiveSpace();
       if (!selected || !current.memberships.some((item) => item.space_id === selected)) {
         selected = current.memberships[0]?.space_id ?? null;
@@ -503,6 +609,10 @@ export function App() {
     activeSessionId.set(null);
     activeProjectId.set(null);
     settingsOpen.set(false);
+    exportOpen.set(false);
+    hasMoreSessions.set(false);
+    loadingMoreSessions.set(false);
+    sessionOffset = 0;
     statusText.set("已退出登录");
   };
 
@@ -797,6 +907,11 @@ export function App() {
             onCreateProject={createProjectAction}
             onUpdateProject={updateProjectAction}
             onDeleteProject={deleteProjectAction}
+            hasMoreSessions={hasMoreSessions}
+            loadingMoreSessions={loadingMoreSessions}
+            onLoadMoreSessions={() => {
+              void loadMoreSessions();
+            }}
           />
         </If>
 
@@ -830,6 +945,7 @@ export function App() {
               onDecideApproval={(id, decision) => {
                 void decideRunApproval(id, decision);
               }}
+              onExport={openExport}
             />
           </View>
         </If>
@@ -840,6 +956,7 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              onProfileUpdated={() => void refreshWorkspace()}
               onLogout={() => void logout()}
             />
           </View>
@@ -867,11 +984,89 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              onProfileUpdated={() => void refreshWorkspace()}
               onLogout={() => {
                 void logout();
               }}
               onClose={() => settingsOpen.set(false)}
             />
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={exportOpen()}>
+        <Dialog
+          testID="export-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) exportOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="导出会话"
+          class="m-auto w-[640px] gap-2 rounded-(--radius) bg-background p-4"
+        >
+          <View class="gap-2">
+            <View class="flex-row items-center justify-between">
+              <Text class="text-base font-semibold text-foreground">导出会话</Text>
+              <Button
+                testID="export-close"
+                onPress={() => exportOpen.set(false)}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">关闭</Text>
+              </Button>
+            </View>
+            <View class="flex-row items-center gap-2">
+              <Button
+                testID="export-format-markdown"
+                onPress={() => {
+                  void loadExport("markdown");
+                }}
+                class={
+                  exportFormat() === "markdown"
+                    ? "rounded-(--radius) bg-primary/10 px-3 py-1 active:bg-primary/20"
+                    : "rounded-(--radius) px-3 py-1 active:bg-muted"
+                }
+              >
+                <Text class="text-sm text-foreground">Markdown</Text>
+              </Button>
+              <Button
+                testID="export-format-json"
+                onPress={() => {
+                  void loadExport("json");
+                }}
+                class={
+                  exportFormat() === "json"
+                    ? "rounded-(--radius) bg-primary/10 px-3 py-1 active:bg-primary/20"
+                    : "rounded-(--radius) px-3 py-1 active:bg-muted"
+                }
+              >
+                <Text class="text-sm text-foreground">JSON</Text>
+              </Button>
+            </View>
+            <Scroll style={{ height: 320 }}>
+              <TextView
+                markdown={exportPreview()}
+                selectable
+                class="text-sm text-foreground"
+              />
+            </Scroll>
+            <View class="flex-row items-center justify-between gap-2">
+              <Text testID="export-message" class="flex-1 text-xs text-muted-foreground">
+                {exportBusy() ? "正在生成…" : exportMessage() ?? ""}
+              </Text>
+              <Button
+                testID="export-copy"
+                disabled={!exportText() || exportBusy()}
+                onPress={() => {
+                  void copyExport();
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">复制</Text>
+              </Button>
+            </View>
           </View>
         </Dialog>
       </If>

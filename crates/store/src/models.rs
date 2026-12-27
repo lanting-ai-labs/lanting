@@ -418,6 +418,8 @@ pub struct UserRow {
     pub email: String,
     /// Human-readable display name.
     pub display_name: String,
+    /// Client preferences stored as a JSON object.
+    pub preferences: Value,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
@@ -426,6 +428,7 @@ pg_row!(UserRow, |row| {
     id: UserId::new(row.try_get("id")?),
     email: row.try_get("email")?,
     display_name: row.try_get("display_name")?,
+    preferences: row.try_get("preferences")?,
     created_at: row.try_get("created_at")?,
 });
 

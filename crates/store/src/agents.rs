@@ -27,6 +27,25 @@ pub struct NewAgent<'a> {
     pub budget: Option<Value>,
 }
 
+/// Partial update of an agent definition.
+#[derive(Clone, Debug, Default)]
+pub struct AgentUpdate<'a> {
+    /// New name.
+    pub name: Option<&'a str>,
+    /// New system prompt.
+    pub system_prompt: Option<&'a str>,
+    /// New model.
+    pub model: Option<&'a str>,
+    /// New tool allowlist.
+    pub tools: Option<&'a [String]>,
+    /// New skill allowlist.
+    pub skills: Option<&'a [String]>,
+    /// New budget JSON.
+    pub budget: Option<Value>,
+    /// New enabled flag.
+    pub enabled: Option<bool>,
+}
+
 /// Creates an enabled agent.
 pub async fn create(tx: &mut TenantTx<'_>, new: NewAgent<'_>) -> Result<AgentRow> {
     let id = AgentId::new(Uuid::new_v4());
@@ -97,15 +116,53 @@ pub async fn get(tx: &mut TenantTx<'_>, id: crate::models::AgentId) -> Result<Ag
     row.ok_or_else(|| StoreError::not_found("agent", id))
 }
 
-/// Deletes one agent.
-pub async fn delete(tx: &mut TenantTx<'_>, id: AgentId) -> Result<()> {
+/// Applies a partial update to an agent in one space.
+pub async fn update(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    id: AgentId,
+    patch: AgentUpdate<'_>,
+) -> Result<AgentRow> {
     let tenant_id = tx.tenant_id();
-    let deleted = sqlx::query("DELETE FROM agents WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant_id.into_inner())
-        .bind(id.into_inner())
-        .execute(tx.conn())
-        .await?
-        .rows_affected();
+    let row = sqlx::query_as::<_, AgentRow>(
+        "UPDATE agents
+            SET name = COALESCE($3, name),
+                system_prompt = COALESCE($4, system_prompt),
+                model = COALESCE($5, model),
+                tools = COALESCE($6, tools),
+                skills = COALESCE($7, skills),
+                budget = COALESCE($8, budget),
+                enabled = COALESCE($9, enabled),
+                updated_at = now()
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $10
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(patch.name)
+    .bind(patch.system_prompt)
+    .bind(patch.model)
+    .bind(patch.tools)
+    .bind(patch.skills)
+    .bind(patch.budget)
+    .bind(patch.enabled)
+    .bind(id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("agent", id))
+}
+
+/// Deletes one agent.
+pub async fn delete(tx: &mut TenantTx<'_>, space_id: SpaceId, id: AgentId) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let deleted =
+        sqlx::query("DELETE FROM agents WHERE tenant_id = $1 AND space_id = $2 AND id = $3")
+            .bind(tenant_id.into_inner())
+            .bind(space_id.into_inner())
+            .bind(id.into_inner())
+            .execute(tx.conn())
+            .await?
+            .rows_affected();
     if deleted == 0 {
         return Err(StoreError::not_found("agent", id));
     }

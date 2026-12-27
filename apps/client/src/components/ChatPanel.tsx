@@ -20,6 +20,7 @@ export interface ChatPanelProps {
   onStop: () => void;
   onToggleTool: (id: string) => void;
   onDecideApproval: (id: string, decision: "approved" | "denied") => void;
+  onExport?: () => void;
 }
 
 const keyboardDismissMode =
@@ -58,17 +59,24 @@ export function ChatPanel(props: ChatPanelProps) {
 
   return (
     <View class="flex-1" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
-      <If when={props.narrow()}>
-        <View class="flex-row items-center justify-between border-b border-border px-3 py-2">
-          <Text
-            testID="chat-title"
-            class="flex-1 text-sm font-semibold text-foreground"
-            style={{ numberOfLines: 1 }}
+      <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <Text
+          testID="chat-title"
+          class="flex-1 text-sm font-semibold text-foreground"
+          style={{ numberOfLines: 1 }}
+        >
+          {props.title() ?? "新会话"}
+        </Text>
+        <If when={Boolean(props.onExport && props.title())}>
+          <Button
+            testID="export-session"
+            onPress={() => props.onExport?.()}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
           >
-            {props.title() ?? "新会话"}
-          </Text>
-        </View>
-      </If>
+            <Text class="text-xs text-foreground">导出</Text>
+          </Button>
+        </If>
+      </View>
 
       <List
         testID="messages"

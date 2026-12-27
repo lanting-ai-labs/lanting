@@ -105,6 +105,8 @@ struct StoredCredential {
 struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
     messages: Mutex<Vec<Message>>,
+    display_name: Mutex<Option<String>>,
+    preferences: Mutex<Value>,
     runs: Mutex<Vec<RunView>>,
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
@@ -144,6 +146,8 @@ impl Default for MockBackend {
         Self {
             sessions: Mutex::new(Vec::new()),
             messages: Mutex::new(Vec::new()),
+            display_name: Mutex::new(None),
+            preferences: Mutex::new(json!({})),
             runs: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
@@ -353,6 +357,8 @@ impl Backend for MockBackend {
         filter: SessionFilter,
     ) -> Result<Vec<SessionView>, StoreError> {
         let want_archived = filter.archived.unwrap_or(false);
+        let limit = filter.limit.clamp(1, 200) as usize;
+        let offset = filter.offset.max(0) as usize;
         let sessions = self.sessions.lock().unwrap();
         Ok(sessions
             .iter()
@@ -362,6 +368,8 @@ impl Backend for MockBackend {
                     .project_id
                     .is_none_or(|project| session.project_id == Some(project))
             })
+            .skip(offset)
+            .take(limit)
             .cloned()
             .collect())
     }
@@ -445,6 +453,31 @@ impl Backend for MockBackend {
         Ok(filtered.into_iter().skip(skip).collect())
     }
 
+    async fn export_session(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<SessionExportData, StoreError> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        let messages = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .cloned()
+            .collect();
+        Ok(SessionExportData { session, messages })
+    }
+
     async fn search_sessions(
         &self,
         _tenant_id: TenantId,
@@ -457,6 +490,8 @@ impl Backend for MockBackend {
         }
         let needle = query.to_lowercase();
         let want_archived = filter.archived.unwrap_or(false);
+        let limit = filter.limit.clamp(1, 200) as usize;
+        let offset = filter.offset.max(0) as usize;
         let sessions = self.sessions.lock().unwrap();
         Ok(sessions
             .iter()
@@ -467,6 +502,8 @@ impl Backend for MockBackend {
                     .is_none_or(|project| session.project_id == Some(project))
             })
             .filter(|session| session.title.to_lowercase().contains(&needle))
+            .skip(offset)
+            .take(limit)
             .cloned()
             .collect())
     }
@@ -716,6 +753,22 @@ impl Backend for MockBackend {
         };
         self.collections.lock().unwrap().push(view.clone());
         Ok(view)
+    }
+
+    async fn rename_collection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        collection_id: CollectionId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError> {
+        let mut collections = self.collections.lock().unwrap();
+        let collection = collections
+            .iter_mut()
+            .find(|collection| collection.id == collection_id)
+            .ok_or_else(|| StoreError::not_found("collection", collection_id))?;
+        collection.name = name.to_owned();
+        Ok(collection.clone())
     }
 
     async fn delete_collection(
@@ -1017,9 +1070,47 @@ impl Backend for MockBackend {
         Ok(view)
     }
 
+    async fn update_agent(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: lanting_store::AgentId,
+        patch: AgentPatch,
+    ) -> Result<AgentView, StoreError> {
+        let mut agents = self.agents.lock().unwrap();
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
+        if let Some(name) = patch.name {
+            agent.name = name;
+        }
+        if let Some(system_prompt) = patch.system_prompt {
+            agent.system_prompt = system_prompt;
+        }
+        if let Some(model) = patch.model {
+            agent.model = model;
+        }
+        if let Some(tools) = patch.tools {
+            agent.tools = tools;
+        }
+        if let Some(skills) = patch.skills {
+            agent.skills = skills;
+        }
+        if let Some(budget) = patch.budget {
+            agent.budget = budget;
+        }
+        if let Some(enabled) = patch.enabled {
+            agent.enabled = enabled;
+        }
+        agent.updated_at = timestamp();
+        Ok(agent.clone())
+    }
+
     async fn delete_agent(
         &self,
         _tenant_id: TenantId,
+        _space_id: SpaceId,
         agent_id: lanting_store::AgentId,
     ) -> Result<(), StoreError> {
         let mut agents = self.agents.lock().unwrap();
@@ -1290,13 +1381,32 @@ impl Backend for MockBackend {
                 .email
                 .clone()
                 .unwrap_or_else(|| "owner@example.invalid".to_owned()),
-            display_name: identity
+            display_name: self
                 .display_name
+                .lock()
+                .unwrap()
                 .clone()
+                .or_else(|| identity.display_name.clone())
                 .unwrap_or_else(|| "Owner".to_owned()),
             tenant_id: identity.tenant_id,
             memberships: self.spaces.lock().unwrap().clone(),
+            preferences: self.preferences.lock().unwrap().clone(),
         })
+    }
+
+    async fn update_me(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+        display_name: Option<&str>,
+        preferences: Option<Value>,
+    ) -> Result<MeView, StoreError> {
+        if let Some(name) = display_name {
+            *self.display_name.lock().unwrap() = Some(name.to_owned());
+        }
+        if let Some(preferences) = preferences {
+            *self.preferences.lock().unwrap() = preferences;
+        }
+        self.me(identity).await
     }
 
     async fn list_spaces(
@@ -1476,6 +1586,7 @@ impl Backend for MockBackend {
                 .unwrap_or_else(|| "Invited Member".to_owned()),
             tenant_id: identity.tenant_id,
             memberships,
+            preferences: self.preferences.lock().unwrap().clone(),
         })
     }
 
@@ -2989,6 +3100,26 @@ async fn collections_round_trip() {
     let response = app
         .clone()
         .oneshot(request(
+            "PATCH",
+            &format!("/collections/{}", collection_id()),
+            Some(TOKEN),
+            Some(json!({ "name": "  Renamed  " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["name"], json!("Renamed"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/collections", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await[0]["name"], json!("Renamed"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
             "DELETE",
             &format!("/collections/{}", collection_id()),
             Some(TOKEN),
@@ -3009,6 +3140,287 @@ async fn collections_round_trip() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn session_messages_can_be_exported_as_markdown_or_json() {
+    let messages = vec![
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x201)),
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "hello".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        },
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x202)),
+            session_id: session_id(),
+            role: lanting_types::Role::Assistant,
+            parts: vec![
+                Part::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "computer_exec".to_owned(),
+                    args: json!({"command": "pwd"}),
+                },
+                Part::ToolResult {
+                    id: "call-1".to_owned(),
+                    content: "/workspace".to_owned(),
+                    is_error: false,
+                },
+                Part::Text {
+                    text: "done".to_owned(),
+                },
+            ],
+            run_id: None,
+            created_at: timestamp(),
+        },
+    ];
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/export?format=markdown", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/markdown")
+    );
+    assert!(
+        response
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".md")
+    );
+    let markdown = body_text(response).await;
+    assert!(markdown.contains("# seeded"));
+    assert!(markdown.contains("hello"));
+    assert!(markdown.contains("tool.call"));
+    assert!(markdown.contains("/workspace"));
+    assert!(markdown.contains("done"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/export?format=json", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(exported["session"]["id"], json!(session_id().to_string()));
+    assert_eq!(exported["messages"].as_array().unwrap().len(), 2);
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/export?format=pdf", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_export_format")
+    );
+}
+
+#[tokio::test]
+async fn session_pages_honour_limit_and_offset() {
+    let sessions = [
+        SessionId::new(Uuid::from_u128(0x301)),
+        SessionId::new(Uuid::from_u128(0x302)),
+        SessionId::new(Uuid::from_u128(0x303)),
+    ];
+    let mut backend = MockBackend::default();
+    for (index, id) in sessions.into_iter().enumerate() {
+        backend = backend.with_session_view(SessionView {
+            id,
+            title: format!("session-{index}"),
+            pinned: false,
+            archived: false,
+            project_id: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        });
+    }
+    let app = router(Role::Viewer, backend);
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/sessions?limit=2&offset=1",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_json(response).await;
+    assert_eq!(page.as_array().unwrap().len(), 2);
+    assert_eq!(page[0]["title"], json!("session-1"));
+    assert_eq!(page[1]["title"], json!("session-2"));
+}
+
+#[tokio::test]
+async fn agents_can_be_created_updated_and_deleted() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "researcher",
+                "model": "mock-model",
+                "system_prompt": "be concise",
+                "tools": ["search_knowledge"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/agents/{id}"),
+            Some(TOKEN),
+            Some(json!({
+                "name": "analyst",
+                "model": "gpt-4o",
+                "tools": ["search_knowledge", "computer_exec"],
+                "enabled": false
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["name"], json!("analyst"));
+    assert_eq!(updated["model"], json!("gpt-4o"));
+    assert_eq!(updated["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["enabled"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/agents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await[0]["name"], json!("analyst"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/agents/{id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .oneshot(request("GET", "/agents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn profile_display_name_and_preferences_can_be_updated() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({
+                "display_name": "  Ada  ",
+                "preferences": {"default_model": "openai:gpt-4o", "show_archived": true}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["display_name"], json!("Ada"));
+    assert_eq!(updated["preferences"]["show_archived"], json!(true));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let current = body_json(response).await;
+    assert_eq!(current["display_name"], json!("Ada"));
+    assert_eq!(
+        current["preferences"]["default_model"],
+        json!("openai:gpt-4o")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({"preferences": ["not", "an", "object"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_preferences")
+    );
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({"display_name": "   "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_display_name")
+    );
 }
 
 #[tokio::test]

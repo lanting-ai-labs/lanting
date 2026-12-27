@@ -72,6 +72,15 @@ pub struct SessionView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One session and its full transcript, used by the export endpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionExportData {
+    /// Session metadata.
+    pub session: SessionView,
+    /// Every message in chronological order.
+    pub messages: Vec<Message>,
+}
+
 /// A project as the client sees it (`GET /projects`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectView {
@@ -340,6 +349,25 @@ pub struct NewAgentInput {
     pub budget: Option<serde_json::Value>,
 }
 
+/// Partial update of an agent definition.
+#[derive(Clone, Debug, Default)]
+pub struct AgentPatch {
+    /// New name.
+    pub name: Option<String>,
+    /// New system prompt.
+    pub system_prompt: Option<String>,
+    /// New model.
+    pub model: Option<String>,
+    /// New tool allowlist.
+    pub tools: Option<Vec<String>>,
+    /// New skill allowlist.
+    pub skills: Option<Vec<String>>,
+    /// New budget JSON.
+    pub budget: Option<serde_json::Value>,
+    /// New enabled flag.
+    pub enabled: Option<bool>,
+}
+
 /// A remote computer as the client sees it (`GET /computers`).
 ///
 /// The field names and types are the M3 contract:
@@ -366,13 +394,28 @@ pub struct ComputerView {
 }
 
 /// Filters of `GET /sessions`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SessionFilter {
     /// Narrows the list to the sessions of one project.
     pub project_id: Option<ProjectId>,
     /// `None` hides archived sessions (the M0 behaviour); `Some(false)` hides
     /// them explicitly; `Some(true)` returns only the archived ones.
     pub archived: Option<bool>,
+    /// Maximum number of sessions to return.
+    pub limit: i64,
+    /// Number of sessions to skip.
+    pub offset: i64,
+}
+
+impl Default for SessionFilter {
+    fn default() -> Self {
+        Self {
+            project_id: None,
+            archived: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
 }
 
 /// A partial update of a session (`PATCH /sessions/{id}`).
@@ -541,7 +584,7 @@ pub struct SpaceView {
 }
 
 /// Current authenticated user and their workspace memberships.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeView {
     /// Local user identifier.
     pub user_id: UserId,
@@ -553,6 +596,8 @@ pub struct MeView {
     pub tenant_id: TenantId,
     /// Spaces available to this user.
     pub memberships: Vec<MembershipView>,
+    /// Client preferences stored with the account.
+    pub preferences: serde_json::Value,
 }
 
 /// One member of the active space.
@@ -673,6 +718,14 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError>;
+
+    /// Loads one session and its complete transcript for export.
+    async fn export_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<SessionExportData, StoreError>;
 
     /// Creates a queued run and stores its user message.
     ///
@@ -799,6 +852,15 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError>;
+
+    /// Renames a collection in one space.
+    async fn rename_collection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        collection_id: CollectionId,
         name: &str,
     ) -> Result<CollectionView, StoreError>;
 
@@ -941,8 +1003,22 @@ pub trait Backend: Send + Sync {
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError>;
 
+    /// Applies a partial update to an agent definition.
+    async fn update_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+        patch: AgentPatch,
+    ) -> Result<AgentView, StoreError>;
+
     /// Deletes an agent definition.
-    async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError>;
+    async fn delete_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<(), StoreError>;
 
     /// Lists MCP servers registered in a space.
     async fn list_mcp_servers(
@@ -1054,6 +1130,14 @@ pub trait Backend: Send + Sync {
     async fn me(
         &self,
         identity: &lanting_auth::AuthenticatedIdentity,
+    ) -> Result<MeView, StoreError>;
+
+    /// Updates the authenticated user's display name and/or preferences.
+    async fn update_me(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+        display_name: Option<&str>,
+        preferences: Option<serde_json::Value>,
     ) -> Result<MeView, StoreError>;
 
     /// Lists the caller's spaces.
@@ -1604,7 +1688,8 @@ impl Backend for PgBackend {
                 space_id: Some(space_id),
                 project_id: filter.project_id,
                 archived: filter.archived,
-                limit: sessions::MAX_LIST_LIMIT,
+                limit: filter.limit.clamp(1, sessions::MAX_LIST_LIMIT),
+                offset: filter.offset.max(0),
             },
         )
         .await?;
@@ -1684,7 +1769,8 @@ impl Backend for PgBackend {
             filter.project_id,
             filter.archived,
             query,
-            sessions::MAX_LIST_LIMIT,
+            filter.limit.clamp(1, sessions::MAX_LIST_LIMIT),
+            filter.offset.max(0),
         )
         .await?;
         tx.commit().await?;
@@ -1707,6 +1793,25 @@ impl Backend for PgBackend {
         let rows = messages::list_recent_by_session(&mut tx, session_id, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(message_view).collect())
+    }
+
+    async fn export_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<SessionExportData, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = messages::list_all_by_session(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(SessionExportData {
+            session: session_view(session),
+            messages: rows.into_iter().map(message_view).collect(),
+        })
     }
 
     async fn create_run(
@@ -2014,6 +2119,19 @@ impl Backend for PgBackend {
         Ok(collection_view(row))
     }
 
+    async fn rename_collection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        collection_id: CollectionId,
+        name: &str,
+    ) -> Result<CollectionView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = collections::rename(&mut tx, space_id, collection_id, name).await?;
+        tx.commit().await?;
+        Ok(collection_view(row))
+    }
+
     async fn delete_collection(
         &self,
         tenant_id: TenantId,
@@ -2299,9 +2417,41 @@ impl Backend for PgBackend {
         Ok(agent_view(row))
     }
 
-    async fn delete_agent(&self, tenant_id: TenantId, agent_id: AgentId) -> Result<(), StoreError> {
+    async fn update_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+        patch: AgentPatch,
+    ) -> Result<AgentView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        agents::delete(&mut tx, agent_id).await?;
+        let row = agents::update(
+            &mut tx,
+            space_id,
+            agent_id,
+            agents::AgentUpdate {
+                name: patch.name.as_deref(),
+                system_prompt: patch.system_prompt.as_deref(),
+                model: patch.model.as_deref(),
+                tools: patch.tools.as_deref(),
+                skills: patch.skills.as_deref(),
+                budget: patch.budget,
+                enabled: patch.enabled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn delete_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2578,6 +2728,7 @@ impl Backend for PgBackend {
                             .unwrap_or_default(),
                         tenant_id: identity.tenant_id,
                         memberships: Vec::new(),
+                        preferences: serde_json::json!({}),
                     });
                 }
             }
@@ -2590,6 +2741,50 @@ impl Backend for PgBackend {
             display_name: user.display_name,
             tenant_id: identity.tenant_id,
             memberships: memberships.into_iter().map(membership_view).collect(),
+            preferences: user.preferences,
+        })
+    }
+
+    async fn update_me(
+        &self,
+        identity: &AuthenticatedIdentity,
+        display_name: Option<&str>,
+        preferences: Option<serde_json::Value>,
+    ) -> Result<MeView, StoreError> {
+        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let user = if identity.is_dev {
+            users::get(&mut tx, identity.user_id).await?
+        } else {
+            match identities::find_user(&mut tx, &identity.issuer, &identity.subject).await? {
+                Some(user) => user,
+                None => {
+                    let email = identity.email.clone().ok_or_else(|| {
+                        StoreError::Conflict("email is required to create a profile".to_owned())
+                    })?;
+                    let name = identity.display_name.as_deref().unwrap_or(email.as_str());
+                    let user = users::upsert_by_email(&mut tx, &email, name).await?;
+                    identities::upsert(
+                        &mut tx,
+                        user.id,
+                        &identity.issuer,
+                        &identity.subject,
+                        Some(&email),
+                    )
+                    .await?;
+                    user
+                }
+            }
+        };
+        let updated = users::update_profile(&mut tx, user.id, display_name, preferences).await?;
+        let memberships = memberships::list_for_user(&mut tx, updated.id).await?;
+        tx.commit().await?;
+        Ok(MeView {
+            user_id: updated.id,
+            email: updated.email,
+            display_name: updated.display_name,
+            tenant_id: identity.tenant_id,
+            memberships: memberships.into_iter().map(membership_view).collect(),
+            preferences: updated.preferences,
         })
     }
 
@@ -2805,6 +3000,7 @@ impl Backend for PgBackend {
             display_name: user.display_name,
             tenant_id: identity.tenant_id,
             memberships: rows.into_iter().map(membership_view).collect(),
+            preferences: user.preferences,
         })
     }
 

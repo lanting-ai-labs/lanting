@@ -311,6 +311,7 @@ async fn tenant_context_hides_the_rows_of_another_tenant() {
             project_id: None,
             archived: None,
             limit: 200,
+            offset: 0,
         },
     )
     .await

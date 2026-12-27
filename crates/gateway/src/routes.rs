@@ -63,7 +63,7 @@ use axum::Json;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -79,20 +79,20 @@ use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
     ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
-use lanting_types::{Message, ProjectId, RunId, SessionId};
+use lanting_types::{Message, Part, ProjectId, Role as MessageRole, RunId, SessionId};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentView, AppState, ApprovalView, AuditEventView, CitationView, CollectionView, ComputerView,
-    CreatedInvitationView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
-    McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView, MemoryPatch,
-    MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
+    AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, CitationView, CollectionView,
+    ComputerView, CreatedInvitationView, CredentialView, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
     NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunTreeNodeView, RunView,
-    SearchHitView, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
-    SpaceView, UsageView,
+    SearchHitView, SessionExportData, SessionFilter, SessionPatch, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -160,6 +160,48 @@ pub async fn me(
     IdentityAuth(identity): IdentityAuth,
 ) -> Result<Json<MeView>, ApiError> {
     Ok(Json(state.backend.me(&identity).await?))
+}
+
+/// Request body of `PATCH /me`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateMeRequest {
+    /// New display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Complete replacement preference object.
+    #[serde(default)]
+    pub preferences: Option<serde_json::Value>,
+}
+
+/// `PATCH /me` — updates the authenticated user's profile and preferences.
+pub async fn update_me(
+    State(state): State<AppState>,
+    IdentityAuth(identity): IdentityAuth,
+    Json(body): Json<UpdateMeRequest>,
+) -> Result<Json<MeView>, ApiError> {
+    let display_name = body.display_name.map(|value| value.trim().to_owned());
+    if let Some(name) = display_name.as_deref()
+        && (name.is_empty() || name.chars().count() > 120)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_display_name",
+            "display name must be 1..=120 characters",
+        ));
+    }
+    if let Some(preferences) = body.preferences.as_ref()
+        && !preferences.is_object()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_preferences",
+            "preferences must be a JSON object",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .update_me(&identity, display_name.as_deref(), body.preferences)
+            .await?,
+    ))
 }
 
 /// Request body of `POST /spaces` and `PATCH /spaces/{id}`.
@@ -658,6 +700,12 @@ pub struct SessionQuery {
     /// only the live ones (the M0 behaviour).
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Page size, defaulting to 50 and clamped by the backend to 200.
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Number of rows to skip.
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 /// `GET /sessions` — the sessions of the caller's space.
@@ -676,6 +724,8 @@ pub async fn list_sessions(
             SessionFilter {
                 project_id: query.project_id,
                 archived: query.archived,
+                limit: query.limit.unwrap_or(50),
+                offset: query.offset.unwrap_or(0),
             },
         )
         .await?;
@@ -807,6 +857,126 @@ pub async fn list_messages(
     ))
 }
 
+/// Query parameters of `GET /sessions/{id}/export`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportQuery {
+    /// `markdown` (default) or `json`.
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// `GET /sessions/{id}/export` — renders the full transcript as a downloadable
+/// Markdown or JSON document.
+pub async fn export_session(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("markdown")
+        .trim()
+        .to_ascii_lowercase();
+    let data = state
+        .backend
+        .export_session(principal.tenant_id, principal.space_id, session_id)
+        .await?;
+    let (content_type, extension, body) = match format.as_str() {
+        "markdown" | "md" => (
+            "text/markdown; charset=utf-8",
+            "md",
+            render_session_markdown(&data),
+        ),
+        "json" => (
+            "application/json; charset=utf-8",
+            "json",
+            serde_json::to_string_pretty(&data)
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        ),
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_export_format",
+                "format must be markdown or json",
+            ));
+        }
+    };
+    let disposition = format!(
+        "attachment; filename=\"session-{}.{}\"",
+        data.session.id, extension
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn render_session_markdown(data: &SessionExportData) -> String {
+    let mut out = String::new();
+    let title = if data.session.title.trim().is_empty() {
+        data.session.id.to_string()
+    } else {
+        data.session.title.clone()
+    };
+    out.push_str(&format!(
+        "# {title}\n\n- Session: `{}`\n- Created: {}\n- Updated: {}\n\n",
+        data.session.id,
+        data.session.created_at.to_rfc3339(),
+        data.session.updated_at.to_rfc3339()
+    ));
+    for message in &data.messages {
+        let heading = match message.role {
+            MessageRole::System => "System",
+            MessageRole::User => "User",
+            MessageRole::Assistant => "Assistant",
+            MessageRole::Tool => "Tool",
+        };
+        out.push_str(&format!("## {heading}\n\n"));
+        for part in &message.parts {
+            match part {
+                Part::Text { text } => {
+                    out.push_str(text);
+                    out.push_str("\n\n");
+                }
+                Part::Reasoning { text } => {
+                    out.push_str("<details>\n<summary>Reasoning</summary>\n\n");
+                    out.push_str(text);
+                    out.push_str("\n\n</details>\n\n");
+                }
+                Part::ToolCall { id, name, args } => {
+                    out.push_str(&format!(
+                        "> **tool.call** `{name}` (`{id}`): `{}`\n\n",
+                        serde_json::to_string(args).unwrap_or_default()
+                    ));
+                }
+                Part::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                } => {
+                    out.push_str(&format!(
+                        "> **tool.result** `{id}`{}: {content}\n\n",
+                        if *is_error { " (error)" } else { "" }
+                    ));
+                }
+                Part::Image { url } => {
+                    out.push_str(&format!("![image]({url})\n\n"));
+                }
+                Part::File { name, url, mime } => {
+                    out.push_str(&format!("[{name}]({url}) ({mime})\n\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Query parameters of `GET /sessions/search`.
 #[derive(Debug, Default, Deserialize)]
 pub struct SearchQuery {
@@ -820,6 +990,12 @@ pub struct SearchQuery {
     /// live ones, exactly like `GET /sessions`.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Page size, defaulting to 50.
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Number of rows to skip.
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 /// `GET /sessions/search?q=&project_id=&archived=` — case insensitive title
@@ -839,6 +1015,8 @@ pub async fn search_sessions(
             SessionFilter {
                 project_id: query.project_id,
                 archived: query.archived,
+                limit: query.limit.unwrap_or(50),
+                offset: query.offset.unwrap_or(0),
             },
             query.q.trim(),
         )
@@ -1481,6 +1659,29 @@ pub async fn create_collection(
     Ok((StatusCode::CREATED, Json(collection)))
 }
 
+/// `PATCH /collections/{id}` — renames a collection.
+pub async fn rename_collection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(collection_id): Path<CollectionId>,
+    Json(body): Json<CreateCollectionRequest>,
+) -> Result<Json<CollectionView>, ApiError> {
+    authorize(&state, principal, Action::WriteKnowledge)?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_name",
+            "collection name must not be empty",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .rename_collection(principal.tenant_id, principal.space_id, collection_id, name)
+            .await?,
+    ))
+}
+
 /// `DELETE /collections/{id}` — deletes a collection; its documents stay.
 pub async fn delete_collection(
     State(state): State<AppState>,
@@ -1995,6 +2196,62 @@ pub async fn create_agent(
     Ok((StatusCode::CREATED, Json(agent)))
 }
 
+/// Request body of `PATCH /agents/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateAgentRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
+    #[serde(default)]
+    pub budget: Option<serde_json::Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /agents/{id}` — applies a partial update to an agent.
+pub async fn update_agent(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<lanting_store::AgentId>,
+    Json(body): Json<UpdateAgentRequest>,
+) -> Result<Json<AgentView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let name = body.name.map(|value| value.trim().to_owned());
+    let model = body.model.map(|value| value.trim().to_owned());
+    if name.as_deref().is_some_and(str::is_empty) || model.as_deref().is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request(
+            "invalid_agent",
+            "agent name and model must not be empty",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .update_agent(
+                principal.tenant_id,
+                principal.space_id,
+                agent_id,
+                AgentPatch {
+                    name,
+                    system_prompt: body.system_prompt,
+                    model,
+                    tools: body.tools,
+                    skills: body.skills,
+                    budget: body.budget,
+                    enabled: body.enabled,
+                },
+            )
+            .await?,
+    ))
+}
+
 /// `DELETE /agents/{id}`.
 pub async fn delete_agent(
     State(state): State<AppState>,
@@ -2004,7 +2261,7 @@ pub async fn delete_agent(
     authorize(&state, principal, Action::WriteAgent)?;
     state
         .backend
-        .delete_agent(principal.tenant_id, agent_id)
+        .delete_agent(principal.tenant_id, principal.space_id, agent_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

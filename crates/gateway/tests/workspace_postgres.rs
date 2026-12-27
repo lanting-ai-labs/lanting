@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
-use lanting_gateway::{Backend, PgBackend, PgPrincipalResolver};
-use lanting_store::{Store, identities, memberships, messages, sessions, spaces, tenants, users};
+use lanting_gateway::{AgentPatch, Backend, PgBackend, PgPrincipalResolver, SessionFilter};
+use lanting_store::{
+    Store, agents, collections, identities, memberships, messages, sessions, spaces, tenants, users,
+};
 use lanting_types::{Part, TenantId, UserId};
+use serde_json::json;
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
@@ -48,6 +51,30 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     )
     .await
     .expect("create session");
+    let collection = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: space.id,
+            name: "Old Collection",
+        },
+    )
+    .await
+    .expect("create collection");
+    let empty: Vec<String> = Vec::new();
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: space.id,
+            name: "researcher",
+            system_prompt: "be concise",
+            model: "mock-model",
+            tools: &empty,
+            skills: &empty,
+            budget: None,
+        },
+    )
+    .await
+    .expect("create agent");
     let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
         .await
         .expect("create owner");
@@ -138,6 +165,62 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let me = backend.me(&owner_identity).await.expect("load me");
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
+    assert_eq!(me.preferences, json!({}));
+
+    let renamed = backend
+        .rename_collection(tenant, space.id, collection.id, "Renamed Collection")
+        .await
+        .expect("rename collection");
+    assert_eq!(renamed.name, "Renamed Collection");
+
+    let updated_agent = backend
+        .update_agent(
+            tenant,
+            space.id,
+            agent.id,
+            AgentPatch {
+                name: Some("analyst".to_owned()),
+                model: Some("gpt-4o".to_owned()),
+                enabled: Some(false),
+                ..AgentPatch::default()
+            },
+        )
+        .await
+        .expect("update agent");
+    assert_eq!(updated_agent.name, "analyst");
+    assert_eq!(updated_agent.model, "gpt-4o");
+    assert!(!updated_agent.enabled);
+
+    let page = backend
+        .list_sessions(
+            tenant,
+            space.id,
+            SessionFilter {
+                limit: 1,
+                offset: 0,
+                ..SessionFilter::default()
+            },
+        )
+        .await
+        .expect("list session page");
+    assert_eq!(page.len(), 1);
+
+    let exported = backend
+        .export_session(tenant, space.id, session.id)
+        .await
+        .expect("export session");
+    assert_eq!(exported.messages.len(), 3);
+
+    let updated_me = backend
+        .update_me(
+            &owner_identity,
+            Some("Ada"),
+            Some(json!({"default_model": "openai:gpt-4o", "show_archived": true})),
+        )
+        .await
+        .expect("update profile");
+    assert_eq!(updated_me.display_name, "Ada");
+    assert_eq!(updated_me.preferences["show_archived"], json!(true));
 
     let conflict = backend
         .update_member_role(tenant, space.id, owner.id, Role::Member)

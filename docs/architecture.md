@@ -374,7 +374,7 @@ sequenceDiagram
 | `GET` | `/healthz` | — | `{"status":"ok"}` | 无 |
 | `GET` | `/readyz` | — | `{"status":"ready"}` | 无 |
 | `GET` | `/auth/config` | — | `{mode, oidc?}` | 无 |
-| `GET` | `/me` | — | `{user_id,email,display_name,tenant_id,memberships}` | OIDC/dev identity |
+| `GET` / `PATCH` | `/me` | `{display_name?, preferences?}` | `{user_id,email,display_name,tenant_id,memberships,preferences}` | OIDC/dev identity |
 | `GET` / `POST` | `/spaces` | `{name}` | membership / membership list | `ReadWorkspace` / `WriteWorkspace` |
 | `PATCH` / `DELETE` | `/spaces/{id}` | `{name}` | space / 204 | `WriteWorkspace` |
 | `GET` | `/members` | — | `Member[]` | `ReadMember` |
@@ -387,12 +387,13 @@ sequenceDiagram
 | `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
 | `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
-| `GET` | `/sessions` | `?project_id=&archived=` | `Session[]` | `ReadSession` |
+| `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
 | `POST` | `/sessions` | `{title?, project_id?}` | `Session`（201） | `CreateSession` |
-| `GET` | `/sessions/search` | `?q=&project_id=&archived=` | `Session[]` | `ReadSession` |
+| `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |
 | `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/messages` | `?limit=` | 最近消息 `Message[]`（按时间正序） | `ReadSession` |
+| `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
 | `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |
@@ -405,6 +406,7 @@ sequenceDiagram
 | `DELETE` | `/credentials/{id}` | — | 204（吊销，行保留） | `WriteCredential` |
 | `GET` | `/collections` | — | `Collection[]` = `{id, name, created_at}` | `ReadKnowledge` |
 | `POST` | `/collections` | `{name}` | `Collection`（201） | `WriteKnowledge` |
+| `PATCH` | `/collections/{id}` | `{name}` | `Collection` | `WriteKnowledge` |
 | `DELETE` | `/collections/{id}` | — | 204（文档保留，只解除归档） | `WriteKnowledge` |
 | `GET` | `/documents` | `?collection_id=` | `Document[]` = `{id, collection_id, name, mime, byte_size, status, error, created_at}` | `ReadKnowledge` |
 | `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
@@ -419,6 +421,7 @@ sequenceDiagram
 | `DELETE` | `/memories/{id}` | — | 204 | `WriteMemory` |
 | `GET` | `/agents` | — | `Agent[]` | `ReadAgent` |
 | `POST` | `/agents` | `{name, system_prompt?, model, tools?, skills?, budget?}` | `Agent`（201） | `WriteAgent` |
+| `PATCH` | `/agents/{id}` | `{name?, system_prompt?, model?, tools?, skills?, budget?, enabled?}` | `Agent` | `WriteAgent` |
 | `DELETE` | `/agents/{id}` | — | 204 | `WriteAgent` |
 | `GET` | `/api-keys` | — | `Pat[]`（无明文） | `ReadCredential` |
 | `POST` | `/api-keys` | `{name, scopes?}` | `Pat`（明文 token 仅此一次） | `WriteCredential` |
@@ -478,7 +481,8 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
 `0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
-`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`，
+`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、
+`0014_user_preferences.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

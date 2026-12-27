@@ -17,9 +17,11 @@ import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { PolicyPanel } from "./PolicyPanel";
+import { ProfilePanel } from "./ProfilePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 
 type SettingsTab =
+  | "profile"
   | "credentials"
   | "knowledge"
   | "computers"
@@ -35,6 +37,7 @@ export interface SettingsPanelProps {
   experimental?: boolean;
   canReadAudit?: boolean;
   canManageCredentials?: boolean;
+  onProfileUpdated?: () => void;
   onLogout?: () => void;
   onClose?: () => void;
 }
@@ -171,6 +174,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
         contentStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 4 }}
       >
         <Button
+          testID="settings-tab-profile"
+          onPress={() => tab.set("profile")}
+          class={
+            tab() === "profile"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">个人</Text>
+        </Button>
+        <Button
           testID="settings-tab-credentials"
           onPress={() => tab.set("credentials")}
           class={
@@ -290,6 +304,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </If>
       </Scroll>
 
+      <If when={tab() === "profile"}>
+        <ProfilePanel onUpdated={props.onProfileUpdated} />
+      </If>
       <If when={tab() === "knowledge"}>
         <KnowledgePanel />
       </If>

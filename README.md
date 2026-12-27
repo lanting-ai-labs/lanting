@@ -85,7 +85,7 @@ docker compose -f deploy/docker-compose.yml up -d
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
 `0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
-`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`）→
+`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、`0014_user_preferences.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -312,6 +312,10 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 
 PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌，客户端
 “设置 → API 密钥”支持创建与撤销；`/mcp` 同时接受 OIDC/dev bearer 和未撤销 PAT。
+
+产品补齐：`PATCH /me` 支持显示名称与 `preferences`（默认模型、启动时打开归档箱），
+`GET /sessions?limit=&offset=` 支持分页，`GET /sessions/{id}/export?format=markdown|json`
+导出完整会话；知识库集合支持重命名，Agent 支持编辑提示、模型、工具、Skill、预算与启用状态。
 
 当前仓库覆盖 M0–M7 的完整可运行骨架：多租户 RLS、OIDC/PAT、四类模型适配器、SSE
 run 事件、知识库与 RRF 检索、云电脑与审批、MCP/Skill 管理面、记忆与滚动摘要、

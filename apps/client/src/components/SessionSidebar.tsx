@@ -35,6 +35,9 @@ export interface SessionSidebarProps {
   onCreateProject: (name: string, instructions: string) => Promise<boolean>;
   onUpdateProject: (id: string, name: string, instructions: string) => Promise<boolean>;
   onDeleteProject: (project: Project) => Promise<boolean>;
+  hasMoreSessions: Accessor<boolean>;
+  loadingMoreSessions: Accessor<boolean>;
+  onLoadMoreSessions: () => void;
 }
 
 export function SessionSidebar(props: SessionSidebarProps) {
@@ -319,6 +322,21 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </View>
         )}
       </List>
+
+      <If when={props.hasMoreSessions()}>
+        <View class="border-t border-border p-2">
+          <Button
+            testID="load-more-sessions"
+            disabled={props.loadingMoreSessions()}
+            onPress={props.onLoadMoreSessions}
+            class="items-center rounded-(--radius) border border-border bg-background px-3 py-1.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">
+              {props.loadingMoreSessions() ? "加载中…" : "加载更多会话"}
+            </Text>
+          </Button>
+        </View>
+      </If>
 
       <If when={projectDialogOpen()}>
         <Dialog

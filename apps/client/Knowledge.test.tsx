@@ -89,6 +89,32 @@ test("新建集合后列表刷新", async () => {
   expect(JSON.parse(post?.body ?? "{}")).toEqual({ name: "Runbooks" });
 });
 
+test("重命名集合后列表更新", async () => {
+  const app = await openKnowledge({
+    [`PATCH ${BASE}/collections/${COLLECTION_ID}`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { name?: string };
+      return { body: { ...COLLECTION_HANDBOOK, name: body.name ?? "" } };
+    },
+  });
+  await app.waitFor(`id:collection-row-${COLLECTION_ID}`);
+
+  await app.press(`id:collection-rename-${COLLECTION_ID}`);
+  await app.waitFor("id:collection-rename-input");
+  await app.clear("id:collection-rename-input");
+  await app.type("id:collection-rename-input", "新手册");
+  await app.press("id:collection-rename-save");
+  await app.waitFor("text:新手册");
+
+  const patch = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" &&
+        request.url === `${BASE}/collections/${COLLECTION_ID}`,
+    );
+  expect(JSON.parse(patch?.body ?? "{}")).toEqual({ name: "新手册" });
+});
+
 test("上传文档后出现且状态徽标正确", async () => {
   const documents: Document[] = [];
   const app = await openKnowledge({

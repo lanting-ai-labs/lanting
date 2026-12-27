@@ -26,7 +26,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
-- `src/components/SettingsPanel.tsx`：设置面板，分「凭据」「知识库」「云电脑」「记忆」「Agents」「工具」「策略」页签；凭据页含 OIDC issuer/client_id/redirect 与 BYOK，Agents 页含预算、工具/Skill 白名单和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称与偏好，凭据页含 OIDC 与 BYOK，Agents 页支持创建/编辑/删除（提示、模型、工具/Skill、预算、启用状态）和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
@@ -54,7 +54,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 "capabilities": { "network": { "hosts": ["api.lanting.example"] } }
 ```
 
-声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关，因此都没有新增 capability（未申请 `clipboard` 等）。
+声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
 
 ## 认证与接口约定
 
@@ -112,21 +112,25 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /runs/{id}/approvals` → `Approval[]`
   - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
   - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
-  - `GET /me` → `{user_id,email,display_name,tenant_id,memberships}`
+  - `GET/PATCH /me` → `{user_id,email,display_name,tenant_id,memberships,preferences}`（显示名称与偏好）
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
+  - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
+  - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
   - `GET/POST /invitations`、`DELETE /invitations/{id}`、`POST /invitations/{token}/accept`
   - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）
+  - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
 ## 会话管理、项目与模型选择
 
-- 会话列表默认请求 `GET /sessions`（不带 query）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。搜索框输入即调用 `GET /sessions/search?q=&project_id=`（带当前项目，未归档），结果替换列表，清空搜索恢复当前项目/归档视图的列表。
+- 会话列表默认请求 `GET /sessions`（不带 query，服务端默认一页 50 条）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。列表满一页时底部显示“加载更多会话”，用 `limit=50&offset=` 追加下一页。搜索框输入即调用 `GET /sessions/search?q=&project_id=`，结果替换列表并同样支持分页。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
+- 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 
@@ -137,12 +141,13 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
 - 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，member/viewer 不显示入口且 API 返回 403。
 - 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
+- 设置 → 个人页签编辑显示名称、默认模型和“启动时默认打开归档箱”；保存后 `PATCH /me` 写回 `users.preferences`，客户端立即刷新工作区。
 - OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。
 
 ## 知识库面板（M2）
 
 - 入口：桌面端点右上角「设置」打开 Dialog，切到「知识库」页签；窄屏切到「设置」标签后同样切到「知识库」页签（`SettingsPanel` 的两个页签在两种布局下共用）。
-- 集合：输入名字新建（`POST /collections`，成功后重新 `GET /collections` 刷新列表）；删除前用 `AlertDialog` 二次确认（`DELETE /collections/{id}`）；点集合（或「全部集合」）即按 `collection_id` 重新 `GET /documents` 过滤文档。
+- 集合：输入名字新建（`POST /collections`，成功后重新 `GET /collections` 刷新列表）；行内“重命名”走 `PATCH /collections/{id}`；删除前用 `AlertDialog` 二次确认（`DELETE /collections/{id}`）；点集合（或「全部集合」）即按 `collection_id` 重新 `GET /documents` 过滤文档。
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
 - 对话页入口：`ChatPanel` 底部「知识库检索」按钮把当前输入框内容作为 query 发起检索，命中以可折叠卡片展示（默认折叠，点标题展开片段）。

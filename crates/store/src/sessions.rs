@@ -39,6 +39,8 @@ pub struct SessionFilter {
     pub archived: Option<bool>,
     /// Upper bound on the number of rows, clamped to `1..=MAX_LIST_LIMIT`.
     pub limit: i64,
+    /// Number of rows to skip, clamped to non-negative.
+    pub offset: i64,
 }
 
 /// A partial update of a session.
@@ -109,6 +111,7 @@ pub async fn get(tx: &mut TenantTx<'_>, id: SessionId) -> Result<SessionRow> {
 pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<SessionRow>> {
     let tenant_id = tx.tenant_id();
     let limit = filter.limit.clamp(1, MAX_LIST_LIMIT);
+    let offset = filter.offset.max(0);
     let archived = filter.archived.unwrap_or(false);
 
     let rows = sqlx::query_as::<_, SessionRow>(
@@ -118,13 +121,14 @@ pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<Se
             AND ($3::uuid IS NULL OR project_id = $3)
             AND archived = $4
           ORDER BY updated_at DESC, id
-          LIMIT $5",
+          LIMIT $5 OFFSET $6",
     )
     .bind(tenant_id.into_inner())
     .bind(filter.space_id.map(SpaceId::into_inner))
     .bind(filter.project_id.map(ProjectId::into_inner))
     .bind(archived)
     .bind(limit)
+    .bind(offset)
     .fetch_all(tx.conn())
     .await?;
 
@@ -143,7 +147,7 @@ const SEARCH_SQL: &str = r"SELECT * FROM sessions
              AND archived = $4
              AND title ILIKE $5 ESCAPE '\'
            ORDER BY updated_at DESC, id
-           LIMIT $6";
+           LIMIT $6 OFFSET $7";
 
 /// Searches the sessions of the tenant by title, case insensitive.
 ///
@@ -161,6 +165,7 @@ pub async fn search(
     archived: Option<bool>,
     query: &str,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<SessionRow>> {
     if query.trim().is_empty() {
         return Ok(Vec::new());
@@ -168,6 +173,7 @@ pub async fn search(
 
     let tenant_id = tx.tenant_id();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let offset = offset.max(0);
     let archived = archived.unwrap_or(false);
     let pattern = like_pattern(query.trim());
 
@@ -178,6 +184,7 @@ pub async fn search(
         .bind(archived)
         .bind(pattern)
         .bind(limit)
+        .bind(offset)
         .fetch_all(tx.conn())
         .await?;
 

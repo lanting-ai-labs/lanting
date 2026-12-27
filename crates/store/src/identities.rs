@@ -14,7 +14,7 @@ pub async fn find_user(
 ) -> Result<Option<UserRow>> {
     let tenant_id = tx.tenant_id();
     let row = sqlx::query_as::<_, UserRow>(
-        "SELECT u.id, u.email, u.display_name, u.created_at
+        "SELECT u.id, u.email, u.display_name, u.preferences, u.created_at
            FROM oidc_identities AS i
            JOIN users AS u ON u.id = i.user_id
           WHERE i.tenant_id = $1

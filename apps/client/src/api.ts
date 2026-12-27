@@ -23,6 +23,9 @@ export interface ApiOptions {
   fetchImpl?: FetchLike;
 }
 
+/** Page size used when loading more sessions. */
+export const SESSION_PAGE_SIZE = 50;
+
 export interface Session {
   id: string;
   title?: string | null;
@@ -87,6 +90,7 @@ export interface Me {
   display_name: string;
   tenant_id: string;
   memberships: Membership[];
+  preferences?: Record<string, unknown>;
 }
 
 export interface Space {
@@ -403,6 +407,8 @@ export interface ComputerTerminalOptions extends ApiOptions {
 export interface ListSessionsOptions extends ApiOptions {
   projectId?: string | null;
   archived?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 export interface CreateSessionOptions extends ApiOptions {
@@ -411,6 +417,8 @@ export interface CreateSessionOptions extends ApiOptions {
 
 export interface SearchSessionsOptions extends ApiOptions {
   projectId?: string | null;
+  limit?: number;
+  offset?: number;
 }
 
 export interface UpdateSessionInput {
@@ -432,6 +440,11 @@ export interface UpdateProjectInput {
   instructions?: string;
   /** `null` clears the default model; omitted leaves it alone. */
   default_model?: string | null;
+}
+
+export interface UpdateMeInput {
+  display_name?: string;
+  preferences?: Record<string, unknown>;
 }
 
 export interface CreateCredentialInput {
@@ -685,6 +698,36 @@ async function request<T>(
   return JSON.parse(text) as T;
 }
 
+async function requestText(path: string, options: ApiOptions = {}): Promise<string> {
+  const token = await readToken();
+  if (!token) {
+    throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
+  }
+  const headers: Record<string, string> = {
+    Accept: "text/plain, application/json",
+    Authorization: `Bearer ${token}`,
+  };
+  const activeSpace = await Storage.getItem(ACTIVE_SPACE_STORAGE_KEY);
+  if (activeSpace?.trim()) {
+    headers["X-Lanting-Space"] = activeSpace.trim();
+  }
+  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
+    method: "GET",
+    headers,
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    const { code, detail } = await readError(response);
+    throw new ApiError(
+      `GET ${path} 失败（HTTP ${response.status} ${code}）：${detail}`,
+      response.status,
+      code,
+    );
+  }
+  return response.text();
+}
+
 async function publicRequest<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
   const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
@@ -725,6 +768,11 @@ export async function writeActiveSpace(spaceId: string | null): Promise<void> {
 /** Current identity and workspace memberships. */
 export function getMe(options: ApiOptions = {}): Promise<Me> {
   return request<Me>("GET", "/me", undefined, options);
+}
+
+/** Update the current user's display name and preferences. */
+export function updateMe(input: UpdateMeInput, options: ApiOptions = {}): Promise<Me> {
+  return request<Me>("PATCH", "/me", definedFields(input), options);
 }
 
 /** List spaces available to the current user. */
@@ -851,6 +899,8 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
   const path = withQuery("/sessions", [
     ["project_id", options.projectId ?? undefined],
     ["archived", options.archived ? true : undefined],
+    ["limit", options.limit],
+    ["offset", options.offset],
   ]);
   const data = await request<Session[] | { sessions?: Session[] }>(
     "GET",
@@ -918,6 +968,18 @@ export function listMessages(
   );
 }
 
+/** Download a session transcript as Markdown or JSON text. */
+export function exportSession(
+  sessionId: string,
+  format: "markdown" | "json" = "markdown",
+  options: ApiOptions = {},
+): Promise<string> {
+  return requestText(
+    withQuery(`/sessions/${encodeURIComponent(sessionId)}/export`, [["format", format]]),
+    options,
+  );
+}
+
 /** Search session titles (`GET /sessions/search?q=&project_id=`). */
 export async function searchSessions(
   query: string,
@@ -926,6 +988,8 @@ export async function searchSessions(
   const path = withQuery("/sessions/search", [
     ["q", query],
     ["project_id", options.projectId ?? undefined],
+    ["limit", options.limit],
+    ["offset", options.offset],
   ]);
   const data = await request<Session[] | { sessions?: Session[] }>(
     "GET",
@@ -1329,6 +1393,20 @@ export function createCollection(
   return request<Collection>("POST", "/collections", { name: input.name }, options);
 }
 
+/** Rename a collection. */
+export function renameCollection(
+  collectionId: string,
+  name: string,
+  options: ApiOptions = {},
+): Promise<Collection> {
+  return request<Collection>(
+    "PATCH",
+    `/collections/${encodeURIComponent(collectionId)}`,
+    { name },
+    options,
+  );
+}
+
 /** Delete a collection (`DELETE /collections/{id}`); its documents stay. */
 export function deleteCollection(collectionId: string, options: ApiOptions = {}): Promise<void> {
   return request<void>(
@@ -1482,6 +1560,28 @@ export function createAgent(
   options: ApiOptions = {},
 ): Promise<Agent> {
   return request<Agent>("POST", "/agents", definedFields(input), options);
+}
+
+/** Update an agent definition. */
+export function updateAgent(
+  agentId: string,
+  patch: {
+    name?: string;
+    system_prompt?: string;
+    model?: string;
+    tools?: string[];
+    skills?: string[];
+    budget?: unknown;
+    enabled?: boolean;
+  },
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "PATCH",
+    `/agents/${encodeURIComponent(agentId)}`,
+    definedFields(patch),
+    options,
+  );
 }
 
 /** Delete an agent. */

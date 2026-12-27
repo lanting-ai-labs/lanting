@@ -33,6 +33,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0012_memory_embeddings.sql"),
     "\n",
     include_str!("../migrations/0013_workspace_identity.sql"),
+    "\n",
+    include_str!("../migrations/0014_user_preferences.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

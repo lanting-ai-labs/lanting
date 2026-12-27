@@ -74,6 +74,29 @@ pub async fn list(
     Ok(rows)
 }
 
+/// Renames a collection in one space.
+pub async fn rename(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    id: CollectionId,
+    name: &str,
+) -> Result<CollectionRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, CollectionRow>(
+        "UPDATE collections
+            SET name = $4
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id.into_inner())
+    .bind(name)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("collection", id))
+}
+
 /// Deletes a collection; the documents filed into it survive with
 /// `collection_id = NULL` (`ON DELETE SET NULL`), their chunks stay searchable.
 ///
