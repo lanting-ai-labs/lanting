@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use lanting_agent::{
     CancelRegistry, EventPublisher, MemoryPublisher, ModelProviderResolver, Quota, RedisPublisher,
@@ -27,8 +28,8 @@ use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
-    ChatMessage, ChatRequest, ImageRequest, MockProvider, ModelProvider, OpenAiProvider,
-    ScriptedTurn, StreamEvent, ToolSpec, VideoRequest,
+    ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
+    ModelProvider, OpenAiProvider, ScriptedTurn, StreamEvent, ToolSpec, VideoRequest,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
@@ -566,6 +567,207 @@ impl Tool for ImageGenerateTool {
     }
 }
 
+struct EditImageTool {
+    resolver: Arc<dyn ModelProviderResolver>,
+    store: Option<Store>,
+}
+
+impl EditImageTool {
+    fn new(resolver: Arc<dyn ModelProviderResolver>, store: Store) -> Self {
+        Self {
+            resolver,
+            store: Some(store),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_provider(resolver: Arc<dyn ModelProviderResolver>) -> Self {
+        Self {
+            resolver,
+            store: None,
+        }
+    }
+
+    async fn latest_image(&self, ctx: &ToolContext) -> Result<ImageEditInput, ToolError> {
+        let Some(store) = &self.store else {
+            return Err(ToolError::InvalidArguments(
+                "image is required when no conversation history is available".to_owned(),
+            ));
+        };
+        let mut tx = store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let rows = messages::list_all_by_session(&mut tx, ctx.session_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let _ = tx.commit().await;
+        for message in rows.iter().rev() {
+            for part in message.parts.iter().rev() {
+                if let lanting_types::Part::Image { url } = part {
+                    return decode_image_input(url, "source.png");
+                }
+            }
+        }
+        Err(ToolError::InvalidArguments(
+            "no image found in this conversation; attach an image first".to_owned(),
+        ))
+    }
+}
+
+fn decode_image_input(url: &str, filename: &str) -> Result<ImageEditInput, ToolError> {
+    let Some(rest) = url.trim().strip_prefix("data:") else {
+        return Err(ToolError::InvalidArguments(
+            "image must be a data URL; attach or generate the image first".to_owned(),
+        ));
+    };
+    let Some((meta, data)) = rest.split_once(',') else {
+        return Err(ToolError::InvalidArguments(
+            "image data URL is malformed".to_owned(),
+        ));
+    };
+    let Some(mime) = meta.strip_suffix(";base64") else {
+        return Err(ToolError::InvalidArguments(
+            "image data URL must be base64 encoded".to_owned(),
+        ));
+    };
+    if !mime.starts_with("image/") {
+        return Err(ToolError::InvalidArguments(
+            "image data URL must use an image/* MIME type".to_owned(),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|err| ToolError::InvalidArguments(format!("invalid image base64: {err}")))?;
+    if bytes.is_empty() {
+        return Err(ToolError::InvalidArguments(
+            "image file is empty".to_owned(),
+        ));
+    }
+    Ok(ImageEditInput {
+        filename: filename.to_owned(),
+        mime: mime.to_owned(),
+        bytes,
+    })
+}
+
+#[async_trait::async_trait]
+impl Tool for EditImageTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "edit_image".to_owned(),
+            description:
+                "Edit the latest image in this conversation (or a supplied data-URL image) with a text prompt and attach the edited image"
+                    .to_owned(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "image": {"type": "string"},
+                    "mask": {"type": "string"},
+                    "model": {"type": "string"},
+                    "size": {"enum": ["1024x1024", "1536x1024", "1024x1536"]},
+                    "quality": {"enum": ["auto", "low", "medium", "high"]},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 4}
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ToolContext,
+        args: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let prompt = args
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+        let model = args
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("gpt-image-1");
+        let selector = if model.contains(':') {
+            model.to_owned()
+        } else {
+            format!("openai:{model}")
+        };
+        let image = match args.get("image").and_then(serde_json::Value::as_str) {
+            Some(url) => decode_image_input(url, "source.png")?,
+            None => self.latest_image(ctx).await?,
+        };
+        let mask = match args.get("mask").and_then(serde_json::Value::as_str) {
+            Some(url) => Some(decode_image_input(url, "mask.png")?),
+            None => None,
+        };
+        let provider = self
+            .resolver
+            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .await
+            .map_err(ToolError::Daemon)?;
+        let response = provider
+            .edit_image(EditImageRequest {
+                model: lanting_provider::upstream_model_id(&selector).to_owned(),
+                prompt: prompt.to_owned(),
+                images: vec![image],
+                mask,
+                size: args
+                    .get("size")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                quality: args
+                    .get("quality")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                count: args
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 4) as u8,
+            })
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let mut image_urls = Vec::new();
+        for edited in response.images {
+            if let Some(data) = edited.b64_json {
+                image_urls.push(format!("data:image/png;base64,{data}"));
+            } else if let Some(url) = edited.url {
+                image_urls.push(url);
+            }
+        }
+        if image_urls.is_empty() {
+            return Ok(ToolOutput {
+                content: "image provider returned no images".to_owned(),
+                is_error: true,
+                image_urls,
+                video_urls: Vec::new(),
+            });
+        }
+        let content = serde_json::json!({
+            "status": "edited",
+            "model": model,
+            "count": image_urls.len(),
+            "revised_prompt": response.revised_prompt
+        })
+        .to_string();
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls,
+            video_urls: Vec::new(),
+        })
+    }
+}
+
 /// Publishes generated video bytes and returns the token-scoped media path.
 #[async_trait::async_trait]
 trait VideoPublisher: Send + Sync {
@@ -869,6 +1071,10 @@ async fn build_space_tool_executor(
         .with_knowledge_search(store.clone(), Some(embedder))
         .with_web_tools_from_env()
         .register(Arc::new(ImageGenerateTool::new(provider_resolver.clone())))
+        .register(Arc::new(EditImageTool::new(
+            provider_resolver.clone(),
+            store.clone(),
+        )))
         .register(Arc::new(VideoGenerateTool::new(
             provider_resolver,
             store.clone(),
@@ -1932,5 +2138,90 @@ mod tests {
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].0, "video/mp4");
         assert_eq!(published[0].1, vec![0, 1, 2, 3]);
+    }
+
+    struct EditProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for EditProvider {
+        fn name(&self) -> &'static str {
+            "openai"
+        }
+
+        fn capabilities(&self, _model: &str) -> lanting_provider::ModelCapabilities {
+            lanting_provider::ModelCapabilities::conservative()
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ChatRequest,
+        ) -> Result<lanting_provider::EventStream, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn embed(
+            &self,
+            _req: lanting_provider::EmbedRequest,
+        ) -> Result<Vec<Vec<f32>>, lanting_provider::ProviderError> {
+            Err(lanting_provider::ProviderError::Unsupported(
+                "not used".to_owned(),
+            ))
+        }
+
+        async fn edit_image(
+            &self,
+            req: EditImageRequest,
+        ) -> Result<lanting_provider::ImageResponse, lanting_provider::ProviderError> {
+            assert_eq!(req.prompt, "add a hat");
+            assert_eq!(req.images.len(), 1);
+            assert_eq!(req.images[0].bytes, vec![1, 2, 3]);
+            Ok(lanting_provider::ImageResponse {
+                images: vec![lanting_provider::GeneratedImage {
+                    url: None,
+                    b64_json: Some("Rk9Y".to_owned()),
+                }],
+                revised_prompt: Some("a fox with a hat".to_owned()),
+            })
+        }
+    }
+
+    struct EditResolver;
+
+    #[async_trait::async_trait]
+    impl ModelProviderResolver for EditResolver {
+        async fn resolve(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            _model: &str,
+        ) -> Result<Arc<dyn ModelProvider>, String> {
+            Ok(Arc::new(EditProvider))
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_image_tool_returns_inline_edited_image() {
+        let tool = EditImageTool::with_provider(Arc::new(EditResolver));
+        let output = tool
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant_id(1),
+                    space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+                    session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+                    run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    computer_id: None,
+                },
+                serde_json::json!({
+                    "prompt": "add a hat",
+                    "image": "data:image/png;base64,AQID",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!output.is_error);
+        assert_eq!(output.image_urls, vec!["data:image/png;base64,Rk9Y"]);
+        assert!(output.content.contains("a fox with a hat"));
     }
 }

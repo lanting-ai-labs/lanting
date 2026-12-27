@@ -149,6 +149,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
+- 输入框“改图”按钮要求模型调用 `edit_image` 编辑会话中的最新图片；设置 → 媒体库通过 `GET /media` 列出当前空间生成的图片/视频/音频，支持预览、播放、打开与复制链接。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 

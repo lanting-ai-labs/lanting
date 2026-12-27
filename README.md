@@ -336,6 +336,7 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 对话顶部可选择自定义助手（Agent/GPT）与推理强度；内置 Deep Research 助手通过
 `deep_research` 工具多角度检索、抓取并输出来源可引用的研究报告；搜索/研究来源以可点击
 卡片展示。输入框“音频”支持上传语音笔记或音频文件，网关调用 OpenAI 转写后注入上下文。
+“改图”入口调用 `edit_image` 编辑会话最新图片；设置 → 媒体库集中查看生成的图片、视频与音频。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

@@ -29,9 +29,10 @@ use serde_json::{Map, Value, json};
 use crate::sse::SseFrame;
 use crate::transport::{FrameDecoder, send_stream, truncate_body};
 use crate::{
-    ChatMessage, ChatRequest, EmbedRequest, EventStream, GeneratedImage, GeneratedVideo,
-    ImageRequest, ImageResponse, ModelCapabilities, ModelProvider, ProviderError, SpeechRequest,
-    SpeechResponse, StreamEvent, ToolSpec, TranscriptionRequest, VideoRequest, VideoResponse,
+    ChatMessage, ChatRequest, EditImageRequest, EmbedRequest, EventStream, GeneratedImage,
+    GeneratedVideo, ImageEditInput, ImageRequest, ImageResponse, ModelCapabilities, ModelProvider,
+    ProviderError, SpeechRequest, SpeechResponse, StreamEvent, ToolSpec, TranscriptionRequest,
+    VideoRequest, VideoResponse,
 };
 
 /// Largest generated video accepted from an upstream provider (25 MiB).
@@ -43,7 +44,11 @@ pub const MAX_SPEECH_BYTES: usize = 10 * 1024 * 1024;
 /// Largest audio upload accepted for transcription (25 MiB).
 pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
+/// Largest single image accepted for an edit request (25 MiB).
+pub const MAX_IMAGE_EDIT_BYTES: usize = 25 * 1024 * 1024;
+
 static AUDIO_BOUNDARY: AtomicU64 = AtomicU64::new(0);
+static IMAGE_EDIT_BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 /// Delay between `/videos/{id}` status polls.
 const VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -656,6 +661,59 @@ pub fn build_speech_body(req: &SpeechRequest) -> Value {
     })
 }
 
+/// Builds a multipart `/images/edits` request body.
+pub fn build_image_edit_body(boundary: &str, req: &EditImageRequest) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_text_part(&mut body, boundary, "model", &req.model);
+    push_text_part(&mut body, boundary, "prompt", &req.prompt);
+    push_text_part(&mut body, boundary, "n", &req.count.clamp(1, 4).to_string());
+    if let Some(size) = req.size.as_deref().filter(|value| !value.trim().is_empty()) {
+        push_text_part(&mut body, boundary, "size", size);
+    }
+    if let Some(quality) = req
+        .quality
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        push_text_part(&mut body, boundary, "quality", quality);
+    }
+    let image_field = if req.images.len() == 1 {
+        "image"
+    } else {
+        "image[]"
+    };
+    for image in &req.images {
+        push_file_part(&mut body, boundary, image_field, image);
+    }
+    if let Some(mask) = &req.mask {
+        push_file_part(&mut body, boundary, "mask", mask);
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn push_text_part(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .as_bytes(),
+    );
+}
+
+fn push_file_part(body: &mut Vec<u8>, boundary: &str, name: &str, image: &ImageEditInput) {
+    let filename = image.filename.replace(['"', '\r', '\n'], "_");
+    let mime = image.mime.replace(['\r', '\n'], "");
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&image.bytes);
+    body.extend_from_slice(b"\r\n");
+}
+
 /// Builds a multipart `/audio/transcriptions` request body.
 pub fn build_transcription_body(boundary: &str, req: &TranscriptionRequest) -> Vec<u8> {
     let filename = req.filename.replace(['"', '\r', '\n'], "_");
@@ -819,6 +877,80 @@ impl ModelProvider for OpenAiProvider {
             .post(&url)
             .bearer_auth(&self.api_key)
             .json(&body)
+            .send()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ProviderError::Http {
+                status: status.as_u16(),
+                body: truncate_body(&body),
+            });
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ProviderError::Transport(err.to_string()))?;
+        parse_image_response(&text)
+    }
+
+    async fn edit_image(&self, req: EditImageRequest) -> Result<ImageResponse, ProviderError> {
+        if req.prompt.trim().is_empty() {
+            return Err(ProviderError::Unsupported(
+                "image edit prompt is empty".to_owned(),
+            ));
+        }
+        if req.images.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "image editing requires at least one image".to_owned(),
+            ));
+        }
+        let mut payloads: Vec<&[u8]> = Vec::with_capacity(req.images.len() + 1);
+        for image in &req.images {
+            if image.bytes.is_empty() {
+                return Err(ProviderError::Unsupported("image file is empty".to_owned()));
+            }
+            if image.bytes.len() > MAX_IMAGE_EDIT_BYTES {
+                return Err(ProviderError::Decode(format!(
+                    "image file exceeds the {MAX_IMAGE_EDIT_BYTES} byte limit"
+                )));
+            }
+            payloads.push(&image.bytes);
+        }
+        if let Some(mask) = &req.mask {
+            if mask.bytes.is_empty() {
+                return Err(ProviderError::Unsupported("mask image is empty".to_owned()));
+            }
+            if mask.bytes.len() > MAX_IMAGE_EDIT_BYTES {
+                return Err(ProviderError::Decode(format!(
+                    "mask image exceeds the {MAX_IMAGE_EDIT_BYTES} byte limit"
+                )));
+            }
+            payloads.push(&mask.bytes);
+        }
+        let mut boundary = format!(
+            "----lanting-edit-{}-{}",
+            std::process::id(),
+            IMAGE_EDIT_BOUNDARY.fetch_add(1, Ordering::Relaxed)
+        );
+        while payloads.iter().any(|bytes| {
+            bytes
+                .windows(boundary.len())
+                .any(|window| window == boundary.as_bytes())
+        }) {
+            boundary.push('x');
+        }
+        let body = build_image_edit_body(&boundary, &req);
+        let response = self
+            .client
+            .post(self.endpoint("images/edits"))
+            .bearer_auth(&self.api_key)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
             .send()
             .await
             .map_err(|err| ProviderError::Transport(err.to_string()))?;
@@ -1662,5 +1794,35 @@ mod tests {
             parse_transcription_response(r#"{"error":"bad"}"#),
             Err(ProviderError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn image_edit_multipart_includes_prompt_images_and_mask() {
+        let req = EditImageRequest {
+            model: "gpt-image-1".to_owned(),
+            prompt: "add a hat".to_owned(),
+            images: vec![ImageEditInput {
+                filename: "fox.png".to_owned(),
+                mime: "image/png".to_owned(),
+                bytes: vec![1, 2, 3],
+            }],
+            mask: Some(ImageEditInput {
+                filename: "mask.png".to_owned(),
+                mime: "image/png".to_owned(),
+                bytes: vec![4, 5],
+            }),
+            size: Some("1024x1024".to_owned()),
+            quality: Some("high".to_owned()),
+            count: 1,
+        };
+        let body = build_image_edit_body("B", &req);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"prompt\"\r\n\r\nadd a hat"));
+        assert!(text.contains("name=\"model\"\r\n\r\ngpt-image-1"));
+        assert!(text.contains("name=\"image\"; filename=\"fox.png\""));
+        assert!(text.contains("name=\"mask\"; filename=\"mask.png\""));
+        assert!(text.contains("name=\"size\"\r\n\r\n1024x1024"));
+        assert!(text.contains("name=\"quality\"\r\n\r\nhigh"));
+        assert!(text.ends_with("--B--\r\n"));
     }
 }

@@ -16,6 +16,7 @@ import { AuditPanel } from "./AuditPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
+import { MediaPanel } from "./MediaPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { TasksPanel } from "./TasksPanel";
@@ -25,6 +26,7 @@ type SettingsTab =
   | "profile"
   | "credentials"
   | "knowledge"
+  | "media"
   | "computers"
   | "memories"
   | "agents"
@@ -227,6 +229,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">知识库</Text>
         </Button>
+        <Button
+          testID="settings-tab-media"
+          onPress={() => tab.set("media")}
+          class={
+            tab() === "media"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">媒体库</Text>
+        </Button>
         <If when={props.experimental ?? true}>
           <Button
             testID="settings-tab-computers"
@@ -317,6 +330,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "knowledge"}>
         <KnowledgePanel />
+      </If>
+      <If when={tab() === "media"}>
+        <MediaPanel />
       </If>
       <If when={(props.experimental ?? true) && tab() === "computers"}>
         <ComputerPanel />

@@ -121,6 +121,7 @@ pub(crate) struct MockBackend {
     feedback: Mutex<Vec<MessageFeedbackView>>,
     shares: Mutex<Vec<(SessionShareView, String)>>,
     media: Mutex<Vec<(String, GeneratedMediaContent)>>,
+    media_items: Mutex<Vec<MediaItemView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
@@ -169,6 +170,7 @@ impl Default for MockBackend {
             feedback: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
             media: Mutex::new(Vec::new()),
+            media_items: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
@@ -1202,6 +1204,21 @@ impl Backend for MockBackend {
         input: AudioTranscriptionInput,
     ) -> Result<String, SpeechError> {
         Ok(format!("transcript of {}", input.filename))
+    }
+
+    async fn list_generated_media(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: Option<SessionId>,
+        limit: i64,
+    ) -> Result<Vec<MediaItemView>, StoreError> {
+        let rows = self.media_items.lock().unwrap().clone();
+        Ok(rows
+            .into_iter()
+            .filter(|item| session_id.is_none_or(|id| item.session_id == Some(id)))
+            .take(limit.max(0) as usize)
+            .collect())
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
@@ -5620,6 +5637,50 @@ async fn generated_media_is_served_by_bearer_token_without_auth() {
         .await
         .unwrap();
     assert_eq!(malformed.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn media_library_lists_space_items_and_requires_auth() {
+    let backend = Arc::new(MockBackend::default());
+    backend.media_items.lock().unwrap().push(MediaItemView {
+        id: Uuid::from_u128(0x77),
+        kind: "image".to_owned(),
+        mime: "image/png".to_owned(),
+        byte_size: 123,
+        session_id: Some(session_id()),
+        run_id: None,
+        created_at: timestamp(),
+        url: "/media/library-token".to_owned(),
+    });
+    let state = AppState::new(
+        backend,
+        auth_state(Role::Member),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    );
+    let app = build_router(state);
+
+    let unauthenticated = app
+        .clone()
+        .oneshot(request("GET", "/media", None, None))
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/media?session_id={}&limit=10", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let items = body_json(response).await;
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["kind"], json!("image"));
+    assert_eq!(items[0]["url"], json!("/media/library-token"));
 }
 
 #[tokio::test]

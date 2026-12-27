@@ -26,6 +26,7 @@ export interface ChatPanelProps {
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onSendImage?: () => void;
+  onSendEditImage?: () => void;
   onSendVideo?: () => void;
   onStop: () => void;
   onToggleTool: (id: string) => void;
@@ -338,6 +339,16 @@ export function ChatPanel(props: ChatPanelProps) {
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">生图</Text>
+          </Button>
+        </If>
+        <If when={Boolean(props.onSendEditImage)}>
+          <Button
+            testID="edit-image"
+            onPress={() => props.onSendEditImage?.()}
+            disabled={props.draft().trim().length === 0 || props.running()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">改图</Text>
           </Button>
         </If>
         <If when={Boolean(props.onSendVideo)}>

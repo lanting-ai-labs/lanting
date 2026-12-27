@@ -33,7 +33,7 @@ pub use state::{
     ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,
     CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
     DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
     MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
     NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
     PgPrincipalResolver, ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage,
@@ -223,6 +223,7 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::public_session_share_json),
         )
         .route("/media/{token}", get(routes::public_generated_media))
+        .route("/media", get(routes::list_generated_media))
         .route("/audio/speech", post(routes::synthesize_speech))
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))

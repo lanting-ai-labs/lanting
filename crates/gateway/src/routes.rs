@@ -94,8 +94,8 @@ use crate::state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactVersionView,
     ArtifactView, AuditEventView, CitationView, CollectionView, ComputerView,
     CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewArtifactInput,
     NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
     NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunOptions,
     RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
@@ -1228,6 +1228,39 @@ pub async fn public_generated_media(
         media.bytes,
     )
         .into_response())
+}
+
+/// Query of `GET /media`.
+#[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    /// Restrict the listing to one conversation.
+    pub session_id: Option<SessionId>,
+    /// Maximum number of items (1..=200, default 50).
+    pub limit: Option<i64>,
+}
+
+/// `GET /media` — generated media library of the active space.
+///
+/// Each item gets a fresh token-scoped URL; the original message URL keeps
+/// working. Requires `ReadSession`.
+pub async fn list_generated_media(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<MediaQuery>,
+) -> Result<Json<Vec<MediaItemView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    Ok(Json(
+        state
+            .backend
+            .list_generated_media(
+                principal.tenant_id,
+                principal.space_id,
+                query.session_id,
+                limit,
+            )
+            .await?,
+    ))
 }
 
 /// Request body of `POST /audio/speech`.

@@ -214,6 +214,36 @@ pub struct ImageResponse {
     pub revised_prompt: Option<String>,
 }
 
+/// One image file sent to an image edit request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageEditInput {
+    /// File name used in the multipart form.
+    pub filename: String,
+    /// MIME type of the image.
+    pub mime: String,
+    /// Encoded image bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A request to edit one or more existing images with a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditImageRequest {
+    /// Image model identifier.
+    pub model: String,
+    /// Text prompt describing the edit.
+    pub prompt: String,
+    /// Source images, at least one.
+    pub images: Vec<ImageEditInput>,
+    /// Optional mask image (transparent regions are editable).
+    pub mask: Option<ImageEditInput>,
+    /// Optional vendor size such as `1024x1024`.
+    pub size: Option<String>,
+    /// Optional quality hint.
+    pub quality: Option<String>,
+    /// Number of images to generate.
+    pub count: u8,
+}
+
 /// A request to generate a video clip from a text prompt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoRequest {
@@ -392,6 +422,16 @@ pub trait ModelProvider: Send + Sync {
     async fn generate_image(&self, _req: ImageRequest) -> Result<ImageResponse, ProviderError> {
         Err(ProviderError::Unsupported(
             "image generation is not supported by this provider".to_owned(),
+        ))
+    }
+
+    /// Edits existing images with a text prompt.
+    ///
+    /// Providers that do not implement image editing return
+    /// [`ProviderError::Unsupported`].
+    async fn edit_image(&self, _req: EditImageRequest) -> Result<ImageResponse, ProviderError> {
+        Err(ProviderError::Unsupported(
+            "image editing is not supported by this provider".to_owned(),
         ))
     }
 

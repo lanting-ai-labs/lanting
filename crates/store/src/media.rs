@@ -94,11 +94,78 @@ impl Store {
         token_hash: &str,
     ) -> Result<Option<GeneratedMediaContent>> {
         let row = sqlx::query_as::<_, (String, Vec<u8>)>(
-            "SELECT mime, bytes FROM generated_media WHERE token_hash = $1",
+            "SELECT m.mime, m.bytes
+               FROM generated_media AS m
+              WHERE m.token_hash = $1
+                 OR EXISTS (
+                     SELECT 1 FROM generated_media_tokens AS t
+                      WHERE t.token_hash = $1 AND t.media_id = m.id
+                 )",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(mime, bytes)| GeneratedMediaContent { mime, bytes }))
     }
+}
+
+/// Lists generated media metadata of one space, newest first.
+pub async fn list_for_space(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    session_id: Option<SessionId>,
+    limit: i64,
+) -> Result<Vec<GeneratedMediaRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, GeneratedMediaRow>(
+        "SELECT * FROM generated_media
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND ($3::uuid IS NULL OR session_id = $3)
+          ORDER BY created_at DESC, id DESC
+          LIMIT $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(session_id.map(SessionId::into_inner))
+    .bind(limit.clamp(1, 200))
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Mints a fresh library token for one media row in the caller's space.
+///
+/// Previous library tokens of the same media row are revoked so the token
+/// table stays bounded; the original message URL in `generated_media` keeps
+/// working regardless.
+pub async fn mint_token(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    media_id: Uuid,
+    token_hash: &str,
+) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query(
+        "DELETE FROM generated_media_tokens
+          WHERE tenant_id = $1 AND media_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(media_id)
+    .execute(tx.conn())
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO generated_media_tokens (token_hash, media_id, tenant_id, space_id)
+         SELECT $3, m.id, m.tenant_id, m.space_id
+           FROM generated_media AS m
+          WHERE m.tenant_id = $1 AND m.space_id = $2 AND m.id = $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(token_hash)
+    .bind(media_id)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(inserted > 0)
 }

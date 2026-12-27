@@ -2066,3 +2066,35 @@ export async function synthesizeSpeech(
     url: clip.url.startsWith("/media/") ? `${base}${clip.url}` : clip.url,
   };
 }
+
+export interface MediaItem {
+  id: string;
+  kind: "image" | "video" | "audio";
+  mime: string;
+  byte_size: number;
+  session_id?: string | null;
+  run_id?: string | null;
+  created_at: string;
+  url: string;
+}
+
+/** List generated media of the active space with fresh playable URLs. */
+export async function listMedia(
+  input: { sessionId?: string | null; limit?: number } = {},
+  options: ApiOptions = {},
+): Promise<MediaItem[]> {
+  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const rows = await request<MediaItem[]>(
+    "GET",
+    withQuery("/media", [
+      ["session_id", input.sessionId ?? undefined],
+      ["limit", input.limit],
+    ]),
+    undefined,
+    options,
+  );
+  return rows.map((item) => ({
+    ...item,
+    url: item.url.startsWith("/media/") ? `${base}${item.url}` : item.url,
+  }));
+}

@@ -763,7 +763,9 @@ export function App() {
     });
   };
 
-  const send = async (mode: "chat" | "image" | "video" = "chat"): Promise<void> => {
+  const send = async (
+    mode: "chat" | "image" | "video" | "edit" = "chat",
+  ): Promise<void> => {
     const text = draft().trim();
     const attachments = pendingAttachments();
     if ((!text && attachments.length === 0) || running()) return;
@@ -799,6 +801,8 @@ export function App() {
       const inputText =
         mode === "image"
           ? `Use the generate_image tool to create: ${text}`
+          : mode === "edit"
+            ? `Use the edit_image tool to edit the latest image in this conversation: ${text}`
           : mode === "video"
             ? `Use the generate_video tool to create: ${text}`
             : text;
@@ -2147,6 +2151,9 @@ export function App() {
               }}
               onSendImage={() => {
                 void send("image");
+              }}
+              onSendEditImage={() => {
+                void send("edit");
               }}
               onSendVideo={() => {
                 void send("video");

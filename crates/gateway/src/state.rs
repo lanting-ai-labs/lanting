@@ -332,6 +332,27 @@ pub struct RunOptions {
     pub budget: Option<serde_json::Value>,
 }
 
+/// One generated media item in the space library.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MediaItemView {
+    /// Media identifier.
+    pub id: Uuid,
+    /// `image`, `video` or `audio`.
+    pub kind: String,
+    /// MIME type of the stored bytes.
+    pub mime: String,
+    /// Size of the stored bytes.
+    pub byte_size: i32,
+    /// Session that generated the media, when known.
+    pub session_id: Option<SessionId>,
+    /// Run that generated the media, when known.
+    pub run_id: Option<RunId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Fresh token-scoped URL (`/media/<token>`).
+    pub url: String,
+}
+
 /// A project as the client sees it (`GET /projects`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectView {
@@ -1182,6 +1203,15 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         input: AudioTranscriptionInput,
     ) -> Result<String, SpeechError>;
+
+    /// Lists generated media of one space, minting fresh library URLs.
+    async fn list_generated_media(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: Option<SessionId>,
+        limit: i64,
+    ) -> Result<Vec<MediaItemView>, StoreError>;
 
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
@@ -3027,6 +3057,36 @@ impl Backend for PgBackend {
             })
             .await
             .map_err(|err| SpeechError::Provider(err.to_string()))
+    }
+
+    async fn list_generated_media(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: Option<SessionId>,
+        limit: i64,
+    ) -> Result<Vec<MediaItemView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = media::list_for_space(&mut tx, space_id, session_id, limit).await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+            if media::mint_token(&mut tx, space_id, row.id, &token_hash).await? {
+                items.push(MediaItemView {
+                    id: row.id,
+                    kind: row.kind,
+                    mime: row.mime,
+                    byte_size: row.byte_size,
+                    session_id: row.session_id,
+                    run_id: row.run_id,
+                    created_at: row.created_at,
+                    url: format!("/media/{token}"),
+                });
+            }
+        }
+        tx.commit().await?;
+        Ok(items)
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
