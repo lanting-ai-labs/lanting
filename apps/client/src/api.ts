@@ -421,8 +421,8 @@ export interface CreateRunOptions extends ApiOptions {
   agentId?: string | null;
   /** How much reasoning effort a reasoning model should spend. */
   reasoningEffort?: ReasoningEffort | null;
-  /** `search` forces web search + citations; `study` enables Socratic tutoring. */
-  mode?: "chat" | "search" | "study" | null;
+  /** `search` forces web search; `study` tutors; `code` runs the coding agent prompt. */
+  mode?: "chat" | "search" | "study" | "code" | null;
 }
 
 export type RunAttachment =

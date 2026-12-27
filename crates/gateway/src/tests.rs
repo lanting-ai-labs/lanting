@@ -6858,6 +6858,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     );
 
     let study = app
+        .clone()
         .oneshot(request(
             "POST",
             &format!("/sessions/{}/runs", session_id()),
@@ -6872,6 +6873,22 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(study.status(), StatusCode::CREATED);
     let options = backend.last_run_options.lock().unwrap().clone().unwrap();
     assert_eq!(options.budget, Some(json!({"mode": "study"})));
+
+    let code = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "fix the failing test"},
+                "mode": "code",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(code.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, Some(json!({"mode": "code"})));
 }
 
 #[tokio::test]
@@ -6933,6 +6950,20 @@ async fn agent_templates_include_deep_research_with_its_own_budget() {
             .unwrap()
             .iter()
             .any(|tool| tool == "artifact")
+    );
+    let coding = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|template| template["id"] == json!("coding-agent"))
+        .expect("coding-agent template");
+    assert_eq!(coding["agents"][0]["name"], json!("Coding Agent"));
+    assert!(
+        coding["agents"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool == "computer_exec")
     );
 }
 

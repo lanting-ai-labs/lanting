@@ -35,6 +35,7 @@ export interface ChatPanelProps {
   onSend: () => void;
   onSendSearch?: () => void;
   onSendStudy?: () => void;
+  onSendCode?: () => void;
   onSendImage?: () => void;
   onSendEditImage?: () => void;
   onSendVideo?: () => void;
@@ -362,7 +363,7 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
-      <View class="flex-row items-end gap-2 border-t border-border p-3">
+      <View class="flex-row flex-wrap items-end gap-2 border-t border-border p-3">
         <Button
           testID="attach-file"
           onPress={props.onPickFiles}
@@ -404,6 +405,16 @@ export function ChatPanel(props: ChatPanelProps) {
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">学习</Text>
+          </Button>
+        </If>
+        <If when={Boolean(props.onSendCode)}>
+          <Button
+            testID="code-mode"
+            onPress={() => props.onSendCode?.()}
+            disabled={props.draft().trim().length === 0 || props.running()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">代码</Text>
           </Button>
         </If>
         <If when={Boolean(props.onSendImage)}>

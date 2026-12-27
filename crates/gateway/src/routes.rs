@@ -2695,10 +2695,10 @@ fn parse_run_budget(
     }
     if let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) {
         let mode = raw.to_ascii_lowercase();
-        if !matches!(mode.as_str(), "chat" | "search" | "study") {
+        if !matches!(mode.as_str(), "chat" | "search" | "study" | "code") {
             return Err(ApiError::bad_request(
                 "invalid_run_mode",
-                "mode must be chat, search or study",
+                "mode must be chat, search, study or code",
             ));
         }
         if mode != "chat" {
@@ -4624,6 +4624,32 @@ fn agent_templates() -> Vec<AgentTemplateView> {
                     "max_tool_calls": 20,
                     "max_tokens": 64000,
                     "max_wall_time_secs": 600,
+                })),
+            }],
+        },
+        AgentTemplateView {
+            id: "coding-agent",
+            name: "Coding Agent",
+            description: "Inspects the cloud workspace, makes scoped code changes, runs tests and reports verification.",
+            agents: vec![TemplateAgentView {
+                name: "Coding Agent",
+                role: "expert",
+                model: "gpt-5",
+                system_prompt: "You are a careful coding agent. Inspect the workspace and existing conventions before editing, make the smallest complete change, run focused tests and checks, and never fabricate command output. Summarize changed files and verification results, and save large design notes or patches as canvas artifacts when useful.",
+                tools: vec![
+                    "computer_exec",
+                    "computer_fs",
+                    "browser",
+                    "artifact",
+                    "search_knowledge",
+                    "spawn_agent",
+                    "skill_load",
+                ],
+                budget: Some(serde_json::json!({
+                    "max_steps": 24,
+                    "max_tool_calls": 40,
+                    "max_tokens": 120000,
+                    "max_wall_time_secs": 1200,
                 })),
             }],
         },

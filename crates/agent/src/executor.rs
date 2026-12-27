@@ -1052,6 +1052,12 @@ fn build_system_prompt(
                 .to_owned(),
         );
     }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("code") {
+        sections.push(
+            "Coding mode: inspect the workspace and existing conventions before editing, make the smallest complete change, run focused tests and checks, and never fabricate command output. Summarize changed files and verification results, and save large design notes or patches as canvas artifacts when useful."
+                .to_owned(),
+        );
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -2540,6 +2546,30 @@ mod tests {
         assert!(system.contains("one focused question at a time"));
         assert!(system.contains("active recall"));
         assert!(system.contains("canvas artifacts"));
+    }
+
+    #[tokio::test]
+    async fn coding_mode_requires_inspection_tests_and_verification() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "fix the failing test")
+            .with_budget(json!({"mode": "code"}));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Coding mode"));
+        assert!(system.contains("inspect the workspace"));
+        assert!(system.contains("run focused tests"));
+        assert!(system.contains("never fabricate command output"));
     }
 
     #[tokio::test]
