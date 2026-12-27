@@ -34,7 +34,7 @@ use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
     ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
-    documents, integrations, messages, provisioning, runs,
+    documents, integrations, messages, provisioning, runs, sessions,
 };
 use lanting_tools::{
     ApprovalPolicy, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
@@ -67,6 +67,8 @@ const ENV_GEMINI_BASE_URL: &str = "LANTING_GEMINI_BASE_URL";
 const ENV_OPENAI_COMPAT_API_KEY: &str = "LANTING_OPENAI_COMPAT_API_KEY";
 const ENV_OPENAI_COMPAT_BASE_URL: &str = "LANTING_OPENAI_COMPAT_BASE_URL";
 const TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
+const TEMPORARY_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+const TEMPORARY_CHAT_TTL_HOURS: i64 = 24;
 
 fn worker_tenant_ids(default: TenantId, raw: Option<&str>) -> Result<Vec<TenantId>, String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -220,12 +222,17 @@ async fn main() -> ExitCode {
     let permits = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
     let mut tasks = tokio::task::JoinSet::new();
     let mut next_tenant = 0usize;
+    let mut last_temporary_cleanup: Option<Instant> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
         while let Some(result) = tasks.try_join_next() {
             if let Err(err) = result {
                 tracing::error!(error = %err, "run task panicked");
             }
+        }
+        if last_temporary_cleanup.is_none_or(|last| last.elapsed() >= TEMPORARY_CLEANUP_INTERVAL) {
+            purge_temporary_sessions(&store, &tenant_ids).await;
+            last_temporary_cleanup = Some(Instant::now());
         }
         let permit = match permits.clone().acquire_owned().await {
             Ok(permit) => permit,
@@ -294,6 +301,28 @@ async fn main() -> ExitCode {
 
     tracing::info!("lanting worker stopped");
     ExitCode::SUCCESS
+}
+
+async fn purge_temporary_sessions(store: &Store, tenant_ids: &[TenantId]) {
+    let cutoff = chrono::Utc::now() - chrono::Duration::hours(TEMPORARY_CHAT_TTL_HOURS);
+    for tenant_id in tenant_ids {
+        let result = async {
+            let mut tx = store.begin_tenant(*tenant_id).await?;
+            let deleted = sessions::purge_temporary(&mut tx, cutoff).await?;
+            tx.commit().await?;
+            Ok::<_, lanting_store::StoreError>(deleted)
+        }
+        .await;
+        match result {
+            Ok(deleted) if deleted > 0 => {
+                tracing::info!(tenant_id = %tenant_id, deleted, "purged expired temporary chats");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(tenant_id = %tenant_id, error = %err, "temporary chat cleanup failed");
+            }
+        }
+    }
 }
 
 struct CachedTools {
@@ -408,7 +437,8 @@ async fn build_space_tool_executor(
     let local = ToolRegistry::new()
         .with_computer_tools(computerd_url)
         .with_team_tools(store.clone())
-        .with_knowledge_search(store.clone(), Some(embedder));
+        .with_knowledge_search(store.clone(), Some(embedder))
+        .with_web_tools_from_env();
     let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
         match skills.import_repository(directory.trim()) {
             Ok(count) => {
@@ -621,6 +651,14 @@ async fn refresh_summary(
             return;
         }
     };
+    match sessions::get(&mut tx, session_id).await {
+        Ok(session) if session.temporary => return,
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load session for summary");
+            return;
+        }
+    }
     let messages =
         match messages::list_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await {
             Ok(messages) => messages,
@@ -656,7 +694,8 @@ async fn refresh_summary(
                 .parts
                 .iter()
                 .filter_map(|part| match part {
-                    lanting_types::Part::Text { text } => Some(text.as_str()),
+                    lanting_types::Part::Text { text }
+                    | lanting_types::Part::Attachment { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

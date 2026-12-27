@@ -2,6 +2,7 @@ import {
   cleanup,
   Clipboard,
   keyboardFrame,
+  Picker,
   Scroll,
   signal,
   Storage,
@@ -9,13 +10,15 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { AlertDialog, Button, Dialog, TextView } from "nsh/base";
+import { AlertDialog, Button, Dialog, Editor, TextView } from "nsh/base";
 
 import {
   cancelRun,
+  createBranch,
   createProject,
   createRun,
   createSession,
+  createSessionShare,
   decideApproval,
   deleteProject,
   deleteSession,
@@ -24,7 +27,9 @@ import {
   getMe,
   getRunTree,
   getUsage,
+  listMessageFeedback,
   listRunApprovals,
+  listSessionShares,
   listMessages,
   listModels,
   listProjects,
@@ -33,17 +38,22 @@ import {
   readToken,
   SESSION_PAGE_SIZE,
   searchSessions,
+  revokeSessionShare,
+  setMessageFeedback,
   updateProject,
   updateSession,
   writeActiveSpace,
 } from "./api";
 import type {
   Approval,
+  FeedbackRating,
   Membership,
   ModelInfo,
   Project,
+  RunAttachment,
   RunTreeNode,
   Session,
+  SessionShare,
   UsageSummary,
 } from "./api";
 import {
@@ -52,9 +62,9 @@ import {
   subscribeAuthToken,
   watchOidcCallbacks,
 } from "./auth";
-import { MODEL_STORAGE_KEY } from "./config";
+import { API_BASE_URL, MODEL_STORAGE_KEY } from "./config";
 import { describeError, formatDetail, sortSessions } from "./format";
-import type { ChatMessage } from "./format";
+import type { ChatAttachment, ChatMessage } from "./format";
 import { storedMessagesToChat } from "./messages";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
@@ -66,6 +76,34 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
+
+async function fileToDataUrl(file: File, fallbackMime: string): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    const chunk = bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length));
+    for (const byte of chunk) binary += String.fromCharCode(byte);
+  }
+  const mime = file.type || fallbackMime || "image/jpeg";
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function toRunAttachment(attachment: ChatAttachment): RunAttachment {
+  if (attachment.type === "image") {
+    return {
+      type: "image",
+      name: attachment.name,
+      mime: attachment.mime,
+      url: attachment.url ?? "",
+    };
+  }
+  return {
+    type: "text",
+    name: attachment.name,
+    mime: attachment.mime,
+    text: attachment.text ?? "",
+  };
+}
 
 export function App() {
   const sessions = signal<Session[]>([]);
@@ -89,9 +127,19 @@ export function App() {
   const exportText = signal("");
   const exportMessage = signal<string | null>(null);
   const exportBusy = signal(false);
+  const shareOpen = signal(false);
+  const shares = signal<SessionShare[]>([]);
+  const shareMessage = signal<string | null>(null);
+  const shareBusy = signal(false);
+  const shareUrl = signal<string | null>(null);
+  const editMessage = signal<ChatMessage | null>(null);
+  const editDraft = signal("");
+  const editBusy = signal(false);
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
+  const pendingAttachments = signal<ChatAttachment[]>([]);
+  const feedback = signal<Record<string, FeedbackRating>>({});
   const errorText = signal<string | null>(null);
   const statusText = signal<string | null>(null);
   const running = signal(false);
@@ -104,6 +152,7 @@ export function App() {
   let activeAssistantId: string | null = null;
   let nextLocalId = 0;
   let listSeq = 0;
+  let sharesSeq = 0;
   let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
@@ -170,6 +219,18 @@ export function App() {
     loadedSessionId = null;
     messages.set([]);
     runTree.set([]);
+    feedback.set({});
+  };
+
+  const loadMessageFeedback = async (sessionId: string): Promise<void> => {
+    try {
+      const rows = await listMessageFeedback(sessionId);
+      const next: Record<string, FeedbackRating> = {};
+      for (const row of rows) next[row.message_id] = row.rating;
+      if (activeSessionId() === sessionId) feedback.set(next);
+    } catch {
+      // Feedback is optional UI state; a missing endpoint never blocks chat.
+    }
   };
 
   const loadSessionMessages = async (
@@ -188,6 +249,7 @@ export function App() {
       if (running() && !force) return;
       messages.set(storedMessagesToChat(rows));
       loadedSessionId = sessionId;
+      void loadMessageFeedback(sessionId);
       const lastRun = [...rows]
         .reverse()
         .find((message) => message.role === "assistant" && message.run_id)?.run_id;
@@ -399,18 +461,21 @@ export function App() {
 
   const send = async (): Promise<void> => {
     const text = draft().trim();
-    if (!text || running()) return;
+    const attachments = pendingAttachments();
+    if ((!text && attachments.length === 0) || running()) return;
     errorText.set(null);
     statusText.set(null);
     approvals.set([]);
     draft.set("");
+    pendingAttachments.set([]);
     running.set(true);
     try {
       const token = await readToken();
       if (!token) throw new Error("未登录：未找到访问令牌");
       let sessionId = activeSessionId();
       if (!sessionId) {
-        const created = await createSession(text.slice(0, 40), {
+        const title = text || attachments[0]?.name || "附件对话";
+        const created = await createSession(title.slice(0, 40), {
           projectId: activeProjectId(),
         });
         sessions.update((list) => sortSessions([created, ...list]));
@@ -420,18 +485,254 @@ export function App() {
       } else if (loadedSessionId !== sessionId) {
         await loadSessionMessages(sessionId, true);
       }
-      appendMessage({ id: localId("user"), role: "user", text, streaming: false });
-      const run = await createRun(sessionId, text, { model: selectedModel() });
+      appendMessage({
+        id: localId("user"),
+        role: "user",
+        text,
+        streaming: false,
+        attachments,
+      });
+      const run = await createRun(sessionId, text, {
+        model: selectedModel(),
+        attachments: attachments.map(toRunAttachment),
+      });
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
       appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
       currentRunId.set(run.id);
       startRun(run.id, assistantId, token);
     } catch (error) {
+      if (attachments.length > 0) pendingAttachments.set(attachments);
       running.set(false);
       currentRunId.set(null);
       activeAssistantId = null;
       errorText.set(describeError(error));
+    }
+  };
+
+  const branchAndRun = async (
+    beforeMessageId: string,
+    text: string,
+    attachments: ChatAttachment[] = [],
+  ): Promise<boolean> => {
+    const sessionId = activeSessionId();
+    const trimmed = text.trim();
+    if (!sessionId || !beforeMessageId || running()) return false;
+    errorText.set(null);
+    statusText.set(null);
+    approvals.set([]);
+    running.set(true);
+    try {
+      const token = await readToken();
+      if (!token) throw new Error("未登录：未找到访问令牌");
+      const branch = await createBranch(sessionId, beforeMessageId, trimmed, {
+        model: selectedModel(),
+        attachments: attachments.map(toRunAttachment),
+      });
+      sessions.update((list) =>
+        sortSessions([branch.session, ...list.filter((item) => item.id !== branch.session.id)]),
+      );
+      activeSessionId.set(branch.session.id);
+      loadedSessionId = null;
+      clearMessages();
+      await loadSessionMessages(branch.session.id, true);
+      const assistantId = localId("assistant");
+      activeAssistantId = assistantId;
+      appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
+      currentRunId.set(branch.run.id);
+      startRun(branch.run.id, assistantId, token);
+      return true;
+    } catch (error) {
+      running.set(false);
+      currentRunId.set(null);
+      activeAssistantId = null;
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
+  const saveEditedMessage = async (): Promise<void> => {
+    const message = editMessage();
+    const text = editDraft().trim();
+    if (!message?.messageId || !text) return;
+    editBusy.set(true);
+    const ok = await branchAndRun(message.messageId, text);
+    editBusy.set(false);
+    if (ok) editMessage.set(null);
+  };
+
+  const regenerateMessage = (message: ChatMessage): void => {
+    const list = messages();
+    const index = list.findIndex((item) => item.id === message.id);
+    if (index < 0) return;
+    const user = [...list.slice(0, index)]
+      .reverse()
+      .find((item) => item.role === "user" && item.messageId);
+    if (!user?.messageId) return;
+    void branchAndRun(user.messageId, user.text, user.attachments ?? []);
+  };
+
+  const copyMessage = async (message: ChatMessage): Promise<void> => {
+    if (!message.text) return;
+    try {
+      const result = await Clipboard.writeText(message.text);
+      statusText.set(result === "failed" ? "复制失败" : "消息已复制");
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const toggleMessageFeedback = async (
+    message: ChatMessage,
+    rating: FeedbackRating,
+  ): Promise<void> => {
+    const messageId = message.messageId;
+    if (!messageId) return;
+    const previous = feedback()[messageId];
+    const next = previous === rating ? null : rating;
+    const optimistic = { ...feedback() };
+    if (next) optimistic[messageId] = next;
+    else delete optimistic[messageId];
+    feedback.set(optimistic);
+    try {
+      await setMessageFeedback(messageId, next);
+    } catch (error) {
+      const reverted = { ...feedback() };
+      if (previous) reverted[messageId] = previous;
+      else delete reverted[messageId];
+      feedback.set(reverted);
+      errorText.set(describeError(error));
+    }
+  };
+
+  const pickTextFiles = async (): Promise<void> => {
+    errorText.set(null);
+    try {
+      const picked = await Picker.pickFiles({
+        multiple: true,
+        limit: 5,
+        maxSize: 256 * 1024,
+        filters: [
+          {
+            name: "Documents",
+            extensions: [
+              "txt", "md", "json", "csv", "yaml", "yml", "toml", "xml",
+              "rs", "ts", "tsx", "js", "py", "html", "css", "sql",
+            ],
+          },
+        ],
+      });
+      const additions: ChatAttachment[] = [];
+      for (const item of picked) {
+        if (!item.file || item.status === "tooLarge") {
+          errorText.set(`文件 ${item.name} 超过 256 KB，未添加`);
+          continue;
+        }
+        additions.push({
+          type: "text",
+          name: item.name,
+          mime: item.type || "text/plain",
+          text: await item.file.text(),
+        });
+      }
+      pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const pickImages = async (): Promise<void> => {
+    errorText.set(null);
+    try {
+      const picked = await Picker.pickImages({
+        multiple: true,
+        limit: 4,
+        maxDimension: 2048,
+        quality: 0.8,
+      });
+      const additions: ChatAttachment[] = [];
+      for (const item of picked) {
+        const mime = item.file.type || "image/jpeg";
+        additions.push({
+          type: "image",
+          name: item.file.name || "图片",
+          mime,
+          url: await fileToDataUrl(item.file, mime),
+        });
+      }
+      pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const removePendingAttachment = (index: number): void => {
+    pendingAttachments.update((list) => list.filter((_, itemIndex) => itemIndex !== index));
+  };
+
+  const refreshShares = async (sessionId: string): Promise<void> => {
+    const seq = ++sharesSeq;
+    try {
+      const rows = await listSessionShares(sessionId);
+      if (seq === sharesSeq && shareOpen()) shares.set(rows);
+    } catch (error) {
+      if (seq === sharesSeq) shareMessage.set(describeError(error));
+    }
+  };
+
+  const openShareDialog = (): void => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return;
+    const session = sessions().find((item) => item.id === sessionId);
+    if (session?.temporary) {
+      errorText.set("临时会话不能创建分享链接");
+      return;
+    }
+    shareOpen.set(true);
+    sharesSeq += 1;
+    shareMessage.set(null);
+    shareUrl.set(null);
+    shares.set([]);
+    void refreshShares(sessionId);
+  };
+
+  const createShareLink = async (): Promise<void> => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return;
+    shareBusy.set(true);
+    shareMessage.set(null);
+    try {
+      const created = await createSessionShare(sessionId);
+      shareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      await refreshShares(sessionId);
+    } catch (error) {
+      shareMessage.set(describeError(error));
+    } finally {
+      shareBusy.set(false);
+    }
+  };
+
+  const copyShareLink = async (): Promise<void> => {
+    const url = shareUrl();
+    if (!url) return;
+    try {
+      const result = await Clipboard.writeText(url);
+      shareMessage.set(result === "failed" ? "复制失败" : "分享链接已复制");
+    } catch (error) {
+      shareMessage.set(describeError(error));
+    }
+  };
+
+  const revokeShare = async (share: SessionShare): Promise<void> => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return;
+    try {
+      await revokeSessionShare(share.id);
+      shareUrl.set(null);
+      shareMessage.set("链接已撤销");
+      await refreshShares(sessionId);
+    } catch (error) {
+      shareMessage.set(describeError(error));
     }
   };
 
@@ -588,6 +889,8 @@ export function App() {
     void writeActiveSpace(spaceId).then(() => {
       activeSessionId.set(null);
       activeProjectId.set(null);
+      pendingAttachments.set([]);
+      editMessage.set(null);
       clearMessages();
       errorText.set(null);
       statusText.set(null);
@@ -610,6 +913,14 @@ export function App() {
     activeProjectId.set(null);
     settingsOpen.set(false);
     exportOpen.set(false);
+    shareOpen.set(false);
+    shareUrl.set(null);
+    shareMessage.set(null);
+    shares.set([]);
+    editMessage.set(null);
+    editDraft.set("");
+    pendingAttachments.set([]);
+    feedback.set({});
     hasMoreSessions.set(false);
     loadingMoreSessions.set(false);
     sessionOffset = 0;
@@ -721,8 +1032,28 @@ export function App() {
     if (running()) stop();
     errorText.set(null);
     try {
+      sessions.update((list) => list.filter((session) => !session.temporary));
       const created = await createSession(undefined, { projectId: activeProjectId() });
       sessions.update((list) => sortSessions([created, ...list]));
+      activeSessionId.set(created.id);
+      clearMessages();
+      loadedSessionId = created.id;
+      if (narrow()) section.set("chat");
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const newTemporarySession = async (): Promise<void> => {
+    if (running()) stop();
+    errorText.set(null);
+    try {
+      sessions.update((list) => list.filter((session) => !session.temporary));
+      const created = await createSession(undefined, {
+        projectId: activeProjectId(),
+        temporary: true,
+      });
+      sessions.update((list) => [created, ...list]);
       activeSessionId.set(created.id);
       clearMessages();
       loadedSessionId = created.id;
@@ -738,6 +1069,11 @@ export function App() {
       return;
     }
     if (running()) stop();
+    sessions.update((list) =>
+      list.filter((session) => !(session.temporary && session.id !== id)),
+    );
+    pendingAttachments.set([]);
+    editMessage.set(null);
     activeSessionId.set(id);
     clearMessages();
     errorText.set(null);
@@ -897,6 +1233,9 @@ export function App() {
             onNewSession={() => {
               void newSession();
             }}
+            onNewTemporarySession={() => {
+              void newTemporarySession();
+            }}
             onRenameSession={renameSession}
             onTogglePin={togglePin}
             onToggleArchive={toggleArchive}
@@ -935,6 +1274,8 @@ export function App() {
               running={running}
               approvals={approvals}
               runTree={runTree}
+              pendingAttachments={pendingAttachments}
+              feedback={feedback}
               narrow={narrow}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
@@ -946,6 +1287,26 @@ export function App() {
                 void decideRunApproval(id, decision);
               }}
               onExport={openExport}
+              onShare={openShareDialog}
+              onPickFiles={() => {
+                void pickTextFiles();
+              }}
+              onPickImages={() => {
+                void pickImages();
+              }}
+              onRemoveAttachment={removePendingAttachment}
+              onCopyMessage={(message) => {
+                void copyMessage(message);
+              }}
+              onEditMessage={(message) => {
+                if (!message.messageId) return;
+                editMessage.set(message);
+                editDraft.set(message.text);
+              }}
+              onRegenerate={regenerateMessage}
+              onFeedback={(message, rating) => {
+                void toggleMessageFeedback(message, rating);
+              }}
             />
           </View>
         </If>
@@ -1068,6 +1429,154 @@ export function App() {
               </Button>
             </View>
           </View>
+        </Dialog>
+      </If>
+
+      <If when={editMessage()}>
+        <Dialog
+          testID="edit-message-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) editMessage.set(null);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="编辑消息"
+          class="m-auto w-[640px] gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <Text class="text-base font-semibold text-foreground">编辑消息并创建分支</Text>
+          <Text class="text-xs text-muted-foreground">
+            原会话保持不变，新分支将从这条消息之前继续。
+          </Text>
+          <View style={{ height: 180 }}>
+            <Editor
+              testID="edit-message-input"
+              value={editDraft()}
+              onChange={({ value }) => editDraft.set(value)}
+              language="markdown"
+              lineNumbers={false}
+              softWrap
+              autoFocus
+              style={{ flex: 1 }}
+            />
+          </View>
+          <View class="flex-row items-center justify-end gap-2">
+            <Button
+              testID="edit-message-cancel"
+              onPress={() => editMessage.set(null)}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="edit-message-save"
+              disabled={editBusy() || editDraft().trim().length === 0}
+              onPress={() => {
+                void saveEditedMessage();
+              }}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {editBusy() ? "生成中…" : "保存并重新生成"}
+              </Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={shareOpen()}>
+        <Dialog
+          testID="share-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) shareOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="分享会话"
+          class="m-auto w-[560px] gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">分享只读链接</Text>
+            <Button
+              testID="share-close"
+              onPress={() => shareOpen.set(false)}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            公开页面只包含用户与助手文本，不包含工具调用、推理或账号信息。
+          </Text>
+          <Button
+            testID="share-create"
+            disabled={shareBusy()}
+            onPress={() => {
+              void createShareLink();
+            }}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">
+              {shareBusy() ? "正在生成…" : "生成新链接"}
+            </Text>
+          </Button>
+          <If when={shareUrl()}>
+            {(url) => (
+              <View class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-2">
+                <TextView
+                  markdown={url() ?? ""}
+                  selectable
+                  class="text-xs text-foreground"
+                />
+                <Button
+                  testID="share-copy"
+                  onPress={() => {
+                    void copyShareLink();
+                  }}
+                  class="self-start rounded-(--radius) border border-border bg-background px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">复制链接</Text>
+                </Button>
+              </View>
+            )}
+          </If>
+          <If when={shares().length > 0}>
+            <Scroll style={{ maxHeight: 180 }} contentStyle={{ gap: 6 }}>
+              <Each of={shares()} key={(share) => share.id}>
+                {(share) => (
+                  <View
+                    testID={`share-row-${share().id}`}
+                    class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-border px-2 py-1.5"
+                  >
+                    <View class="flex-1">
+                      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                        {share().revoked_at ? "已撤销" : "有效链接"} · {share().id}
+                      </Text>
+                    </View>
+                    <If when={!share().revoked_at}>
+                      <Button
+                        testID={`share-revoke-${share().id}`}
+                        onPress={() => {
+                          void revokeShare(share());
+                        }}
+                        class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                      >
+                        <Text class="text-xs text-destructive">撤销</Text>
+                      </Button>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </Scroll>
+          </If>
+          <If when={shareMessage()}>
+            {(message) => (
+              <Text testID="share-message" class="text-xs text-muted-foreground">
+                {message()}
+              </Text>
+            )}
+          </If>
         </Dialog>
       </If>
     </View>

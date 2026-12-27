@@ -31,6 +31,7 @@ export interface Session {
   title?: string | null;
   pinned?: boolean;
   archived?: boolean;
+  temporary?: boolean;
   project_id?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -44,7 +45,8 @@ export type MessagePart =
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; content: string; is_error: boolean }
   | { type: "image"; url: string }
-  | { type: "file"; name: string; url: string; mime: string };
+  | { type: "file"; name: string; url: string; mime: string }
+  | { type: "attachment"; name: string; mime: string; text: string };
 
 export interface Message {
   id: string;
@@ -339,6 +341,40 @@ export interface AgentTemplate {
 export interface CreateRunOptions extends ApiOptions {
   /** `provider:id` or plain model id; omitted uses the project/server default. */
   model?: string | null;
+  /** Text files and images attached to this turn. */
+  attachments?: RunAttachment[];
+}
+
+export type RunAttachment =
+  | { type: "text"; name: string; mime: string; text: string }
+  | { type: "image"; name: string; mime: string; url: string };
+
+export type FeedbackRating = "up" | "down";
+
+export interface MessageFeedback {
+  message_id: string;
+  rating: FeedbackRating;
+  reason: string;
+  updated_at?: string;
+}
+
+export interface SessionShare {
+  id: string;
+  session_id: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedSessionShare {
+  share: SessionShare;
+  token: string;
+  path: string;
+}
+
+export interface SessionBranch {
+  session: Session;
+  run: Run;
 }
 
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
@@ -413,6 +449,7 @@ export interface ListSessionsOptions extends ApiOptions {
 
 export interface CreateSessionOptions extends ApiOptions {
   projectId?: string | null;
+  temporary?: boolean;
 }
 
 export interface SearchSessionsOptions extends ApiOptions {
@@ -920,6 +957,7 @@ export function createSession(
   const body = definedFields({
     title: title && title.length > 0 ? title : undefined,
     project_id: options.projectId ?? undefined,
+    temporary: options.temporary ? true : undefined,
   });
   return request<Session>("POST", "/sessions", body, options);
 }
@@ -1144,11 +1182,101 @@ export function createRun(
   const body = definedFields({
     input: { type: "text", text },
     model: options.model ?? undefined,
+    attachments: options.attachments?.length ? options.attachments : undefined,
   });
   return request<Run>(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/runs`,
     body,
+    options,
+  );
+}
+
+/** Fork a session before a message and start a replacement run. */
+export function createBranch(
+  sessionId: string,
+  beforeMessageId: string | null,
+  text: string,
+  options: CreateRunOptions = {},
+): Promise<SessionBranch> {
+  const body = definedFields({
+    before_message_id: beforeMessageId ?? undefined,
+    input: { type: "text", text },
+    model: options.model ?? undefined,
+    attachments: options.attachments?.length ? options.attachments : undefined,
+  });
+  return request<SessionBranch>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/branches`,
+    body,
+    options,
+  );
+}
+
+/** Load the caller's thumbs up/down ratings for a session. */
+export function listMessageFeedback(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<MessageFeedback[]> {
+  return request<MessageFeedback[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/feedback`,
+    undefined,
+    options,
+  );
+}
+
+/** Set or clear one message's feedback rating. */
+export function setMessageFeedback(
+  messageId: string,
+  rating: FeedbackRating | null,
+  reason = "",
+  options: ApiOptions = {},
+): Promise<MessageFeedback | null> {
+  return request<MessageFeedback | null>(
+    "PUT",
+    `/messages/${encodeURIComponent(messageId)}/feedback`,
+    { rating, reason },
+    options,
+  );
+}
+
+/** List read-only share links for a session. */
+export function listSessionShares(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<SessionShare[]> {
+  return request<SessionShare[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/shares`,
+    undefined,
+    options,
+  );
+}
+
+/** Create a new read-only share link. */
+export function createSessionShare(
+  sessionId: string,
+  expiresInHours?: number,
+  options: ApiOptions = {},
+): Promise<CreatedSessionShare> {
+  return request<CreatedSessionShare>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/shares`,
+    definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** Revoke an existing share link. */
+export function revokeSessionShare(
+  shareId: string,
+  options: ApiOptions = {},
+): Promise<SessionShare> {
+  return request<SessionShare>(
+    "DELETE",
+    `/shares/${encodeURIComponent(shareId)}`,
+    undefined,
     options,
   );
 }

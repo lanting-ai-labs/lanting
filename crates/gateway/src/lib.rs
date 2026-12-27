@@ -26,13 +26,14 @@ pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
     AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, Backend, CitationView,
-    CollectionView, ComputerView, CreatedInvitationView, CredentialView, DEFAULT_MODEL,
-    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
-    MeView, MemberView, MembershipView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend,
-    PgPrincipalResolver, ProjectPatch, ProjectView, RunTreeNodeView, RunView, SearchHitView,
-    SessionExportData, SessionFilter, SessionPatch, SessionView, SkillView, SpaceSettingsView,
-    SpaceView, UsageView,
+    CollectionView, ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
+    DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageFeedbackView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
+    NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
+    ProjectView, PublicSessionShareView, PublicShareMessage, RunTreeNodeView, RunView,
+    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -41,6 +42,7 @@ pub use terminal::{
 
 use axum::Extension;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
 use axum::http::header::{CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::routing::{delete, get, patch, post, put};
@@ -48,6 +50,10 @@ use lanting_auth::AuthState;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
+
+/// Upper bound for JSON requests. Image attachments are bounded separately in
+/// the run handler; this leaves room for a few compressed images and text.
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Builds the gateway router.
 ///
@@ -64,7 +70,17 @@ use tower_http::set_header::SetResponseHeaderLayer;
 /// GET    /sessions/search?q=&project_id=&archived=
 /// PATCH  /sessions/{id}
 /// DELETE /sessions/{id}
+/// GET    /sessions/{id}/messages?limit=
+/// GET    /sessions/{id}/export?format=
 /// POST   /sessions/{id}/runs
+/// POST   /sessions/{id}/branches
+/// GET    /sessions/{id}/feedback
+/// PUT    /messages/{id}/feedback
+/// GET    /sessions/{id}/shares
+/// POST   /sessions/{id}/shares
+/// GET    /shares/{token}
+/// GET    /shares/{token}/json
+/// DELETE /shares/{id}
 /// POST   /runs/{id}/cancel
 /// GET    /runs/{id}/events?from_seq=N
 /// GET    /runs/{id}/approvals
@@ -159,6 +175,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/messages", get(routes::list_messages))
         .route("/sessions/{id}/export", get(routes::export_session))
         .route("/sessions/{id}/runs", post(routes::create_run))
+        .route("/sessions/{id}/branches", post(routes::create_branch))
+        .route(
+            "/sessions/{id}/feedback",
+            get(routes::list_message_feedback),
+        )
+        .route(
+            "/sessions/{id}/shares",
+            get(routes::list_session_shares).post(routes::create_session_share),
+        )
+        .route("/messages/{id}/feedback", put(routes::set_message_feedback))
+        .route(
+            "/shares/{id}",
+            get(routes::public_session_share).delete(routes::revoke_session_share),
+        )
+        .route(
+            "/shares/{token}/json",
+            get(routes::public_session_share_json),
+        )
         .route("/runs/{id}/cancel", post(routes::cancel_run))
         .route("/runs/{id}/tree", get(routes::run_tree))
         .route("/runs/{id}/events", get(routes::run_events))
@@ -253,6 +287,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let router = router
         .layer(Extension(auth))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         // The clients are native and web builds served from another origin.
         .layer(CorsLayer::permissive())
         .layer(SetResponseHeaderLayer::overriding(

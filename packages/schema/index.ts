@@ -19,7 +19,8 @@ export type Part =
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; content: string; is_error: boolean }
   | { type: "image"; url: string }
-  | { type: "file"; name: string; url: string; mime: string };
+  | { type: "file"; name: string; url: string; mime: string }
+  | { type: "attachment"; name: string; mime: string; text: string };
 
 export type RunStatus =
   | "queued"

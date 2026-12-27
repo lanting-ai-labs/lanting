@@ -1,6 +1,6 @@
 import type { Message } from "./api";
 import { formatDetail } from "./format";
-import type { ChatMessage } from "./format";
+import type { ChatAttachment, ChatMessage } from "./format";
 
 /** Convert persisted message parts into the client's chat transcript rows. */
 export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
@@ -10,6 +10,51 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
     if (message.role === "system") continue;
     const role: ChatMessage["role"] =
       message.role === "user" ? "user" : message.role === "assistant" ? "assistant" : "tool";
+    if (role === "user") {
+      let text = "";
+      const attachments: ChatAttachment[] = [];
+      for (const part of message.parts) {
+        switch (part.type) {
+          case "text":
+            text += part.text;
+            break;
+          case "attachment":
+            attachments.push({
+              type: "text",
+              name: part.name,
+              mime: part.mime,
+              text: part.text,
+            });
+            break;
+          case "image":
+            attachments.push({
+              type: "image",
+              name: "图片",
+              mime: "image/*",
+              url: part.url,
+            });
+            break;
+          case "file":
+            attachments.push({
+              type: "text",
+              name: part.name,
+              mime: part.mime,
+              url: part.url,
+            });
+            break;
+        }
+      }
+      out.push({
+        id: `${message.id}:user`,
+        role: "user",
+        text,
+        streaming: false,
+        messageId: message.id,
+        runId: message.run_id,
+        attachments,
+      });
+      continue;
+    }
     let text = "";
     let chunk = 0;
 
@@ -21,6 +66,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           role: "tool",
           text: "",
           streaming: false,
+          messageId: message.id,
+          runId: message.run_id,
           title: "tool",
           detail: text,
           collapsed: true,
@@ -31,6 +78,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           role,
           text,
           streaming: false,
+          messageId: message.id,
+          runId: message.run_id,
         });
       }
       text = "";
@@ -48,6 +97,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             role: "tool",
             text: "",
             streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
             title: "reasoning",
             detail: part.text,
             collapsed: true,
@@ -60,6 +111,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             role: "tool",
             text: "",
             streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
             title: `tool.call ${part.name} · ${part.id}`,
             detail: formatDetail(part.args),
             collapsed: true,
@@ -72,6 +125,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             role: "tool",
             text: "",
             streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
             title: `tool.result · ${part.id}${part.is_error ? " · 失败" : ""}`,
             detail: part.content,
             collapsed: true,
@@ -84,6 +139,8 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             role: "tool",
             text: "",
             streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
             title: "image",
             detail: part.url,
             collapsed: true,
@@ -96,8 +153,24 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             role: "tool",
             text: "",
             streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
             title: `file · ${part.name}`,
             detail: `${part.mime} · ${part.url}`,
+            collapsed: true,
+          });
+          break;
+        case "attachment":
+          flushText();
+          out.push({
+            id: `${message.id}:attachment:${chunk++}`,
+            role: "tool",
+            text: "",
+            streaming: false,
+            messageId: message.id,
+            runId: message.run_id,
+            title: `attachment · ${part.name}`,
+            detail: `${part.mime}\n\n${part.text}`,
             collapsed: true,
           });
           break;

@@ -123,3 +123,41 @@ pub async fn list_all_by_session(
     .await?;
     Ok(rows)
 }
+
+/// Lists messages strictly before `before_message_id`, or the whole transcript
+/// when no anchor is given. The anchor must belong to `session_id`.
+pub async fn list_before_message(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    before_message_id: Option<MessageId>,
+) -> Result<Vec<MessageRow>> {
+    let Some(before_message_id) = before_message_id else {
+        return list_all_by_session(tx, session_id).await;
+    };
+    let tenant_id = tx.tenant_id();
+    let anchor = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM messages
+          WHERE tenant_id = $1 AND session_id = $2 AND id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(before_message_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("message", before_message_id))?;
+
+    let rows = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM messages
+          WHERE tenant_id = $1
+            AND session_id = $2
+            AND (created_at, id) < ($3, $4)
+          ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(anchor.created_at)
+    .bind(anchor.id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}

@@ -1,9 +1,20 @@
 /** A message row in the chat transcript. */
+export interface ChatAttachment {
+  type: "text" | "image";
+  name: string;
+  mime: string;
+  text?: string;
+  url?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tool";
   text: string;
   streaming: boolean;
+  messageId?: string;
+  runId?: string | null;
+  attachments?: ChatAttachment[];
   title?: string;
   detail?: string;
   collapsed?: boolean;

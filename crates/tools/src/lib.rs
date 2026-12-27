@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
 use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
@@ -13,6 +15,15 @@ use lanting_store::{Store, agents, messages, runs};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
 use thiserror::Error;
+use url::Url;
+
+/// Environment variable containing a SearXNG base URL for `web_search`.
+pub const ENV_SEARXNG_URL: &str = "LANTING_SEARXNG_URL";
+/// Comma-separated host allowlist enabling `web_fetch`.
+pub const ENV_WEB_FETCH_HOSTS: &str = "LANTING_WEB_FETCH_HOSTS";
+const MAX_FETCH_BYTES: usize = 512 * 1024;
+const MAX_FETCH_CHARS: usize = 20_000;
+const MAX_REDIRECTS: usize = 3;
 
 /// Whether a tool may run automatically or needs human approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +202,358 @@ impl ToolRegistry {
         self = self.register(Arc::new(KnowledgeSearchTool::new(store, embedder)));
         self
     }
+
+    /// Registers web search/fetch tools when their open-source backends are
+    /// configured. `web_search` needs a SearXNG JSON endpoint; `web_fetch`
+    /// needs an explicit host allowlist.
+    pub fn with_web_tools(mut self, searxng_url: Option<String>, fetch_hosts: Vec<String>) -> Self {
+        if let Some(base_url) = searxng_url
+            .map(|value| value.trim().trim_end_matches('/').to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            self = self.register(Arc::new(WebSearchTool::new(base_url)));
+        }
+        let fetch_hosts = normalize_hosts(fetch_hosts);
+        if !fetch_hosts.is_empty() {
+            self = self.register(Arc::new(WebFetchTool::new(fetch_hosts)));
+        }
+        self
+    }
+
+    /// Registers web tools from [`ENV_SEARXNG_URL`] and
+    /// [`ENV_WEB_FETCH_HOSTS`].
+    pub fn with_web_tools_from_env(self) -> Self {
+        let searxng = std::env::var(ENV_SEARXNG_URL).ok();
+        let hosts = std::env::var(ENV_WEB_FETCH_HOSTS)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.with_web_tools(searxng, hosts)
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SearxResponse {
+    #[serde(default)]
+    results: Vec<SearxResult>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SearxResult {
+    title: String,
+    url: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    engine: String,
+}
+
+struct WebSearchTool {
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl WebSearchTool {
+    fn new(base_url: String) -> Self {
+        Self {
+            base_url,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for WebSearchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_search".to_owned(),
+            description: "Search the public web through the configured SearXNG instance and return titles, URLs and snippets".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 10) as usize;
+        let response = self
+            .client
+            .get(format!("{}/search", self.base_url))
+            .query(&[("q", query), ("format", "json")])
+            .send()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?
+            .error_for_status()
+            .map_err(|err| ToolError::Daemon(err.to_string()))?
+            .json::<SearxResponse>()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let results: Vec<Value> = response
+            .results
+            .into_iter()
+            .take(limit)
+            .map(|item| {
+                json!({
+                    "title": item.title,
+                    "url": item.url,
+                    "snippet": item.content,
+                    "engine": item.engine,
+                })
+            })
+            .collect();
+        Ok(ToolOutput {
+            content: serde_json::to_string(&results)
+                .map_err(|err| ToolError::Daemon(err.to_string()))?,
+            is_error: false,
+        })
+    }
+}
+
+struct WebFetchTool {
+    client: reqwest::Client,
+    hosts: Vec<String>,
+}
+
+impl WebFetchTool {
+    fn new(hosts: Vec<String>) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            hosts,
+        }
+    }
+
+    fn host_allowed(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.hosts.iter().any(|allowed| {
+            host == *allowed
+                || host
+                    .strip_suffix(allowed)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    async fn fetch(&self, raw_url: &str) -> Result<ToolOutput, ToolError> {
+        let mut url =
+            Url::parse(raw_url).map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        for redirect in 0..=MAX_REDIRECTS {
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(ToolError::InvalidArguments(
+                    "only http and https URLs are allowed".to_owned(),
+                ));
+            }
+            let host = url
+                .host_str()
+                .ok_or_else(|| ToolError::InvalidArguments("URL has no host".to_owned()))?;
+            if !self.host_allowed(host) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "host {host} is not in LANTING_WEB_FETCH_HOSTS"
+                )));
+            }
+            let response = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+            if response.status().is_redirection() {
+                if redirect == MAX_REDIRECTS {
+                    return Err(ToolError::Daemon("too many redirects".to_owned()));
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| ToolError::Daemon("redirect has no Location".to_owned()))?;
+                url = url
+                    .join(location)
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(ToolError::Daemon(format!(
+                    "upstream returned HTTP {}",
+                    response.status()
+                )));
+            }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("text/plain")
+                .to_ascii_lowercase();
+            let mut bytes = Vec::new();
+            let mut truncated = false;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|err| ToolError::Daemon(err.to_string()))?;
+                let remaining = MAX_FETCH_BYTES.saturating_sub(bytes.len());
+                if chunk.len() > remaining {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let raw = String::from_utf8_lossy(&bytes);
+            let text = if content_type.contains("html") {
+                html_to_text(&raw)
+            } else if content_type.starts_with("text/")
+                || content_type.contains("json")
+                || content_type.contains("xml")
+            {
+                raw.trim().to_owned()
+            } else {
+                return Err(ToolError::Daemon(format!(
+                    "unsupported content type {content_type}"
+                )));
+            };
+            let (text, char_truncated) = truncate_chars(&text, MAX_FETCH_CHARS);
+            return Ok(ToolOutput {
+                content: json!({
+                    "url": url.as_str(),
+                    "content_type": content_type,
+                    "text": text,
+                    "truncated": truncated || char_truncated,
+                })
+                .to_string(),
+                is_error: false,
+            });
+        }
+        Err(ToolError::Daemon("too many redirects".to_owned()))
+    }
+}
+
+#[async_trait]
+impl Tool for WebFetchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_fetch".to_owned(),
+            description:
+                "Fetch a public web page from an allowlisted host and return bounded plain text"
+                    .to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("url is required".to_owned()))?;
+        self.fetch(url).await
+    }
+}
+
+fn normalize_hosts(hosts: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = hosts
+        .into_iter()
+        .map(|host| {
+            host.trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|host| !host.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn truncate_chars(value: &str, max: usize) -> (String, bool) {
+    if value.chars().count() <= max {
+        return (value.to_owned(), false);
+    }
+    (value.chars().take(max).collect(), true)
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut text = strip_element(html, "script");
+    text = strip_element(&text, "style");
+    let mut without_tags = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                without_tags.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                without_tags.push(' ');
+            }
+            _ if !in_tag => without_tags.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = without_tags
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_element(input: &str, tag: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(relative_start) = lower[cursor..].find(&open) {
+        let start = cursor + relative_start;
+        out.push_str(&input[cursor..start]);
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            return out;
+        };
+        let body_start = start + open_end_rel + 1;
+        let Some(close_rel) = lower[body_start..].find(&close) else {
+            return out;
+        };
+        cursor = body_start + close_rel + close.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 struct KnowledgeSearchTool {
@@ -714,5 +1077,43 @@ mod tests {
             .await
             .unwrap();
         assert!(output.content.contains("Full body"));
+    }
+
+    #[test]
+    fn web_tools_register_only_when_configured() {
+        let disabled = ToolRegistry::new().with_web_tools(None, Vec::new());
+        assert!(disabled.specs().is_empty());
+
+        let enabled = ToolRegistry::new().with_web_tools(
+            Some("https://search.example".to_owned()),
+            vec!["docs.example".to_owned()],
+        );
+        let names: Vec<_> = enabled.specs().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(names, vec!["web_fetch", "web_search"]);
+        assert_eq!(enabled.approval("web_search"), ApprovalPolicy::Auto);
+        assert_eq!(enabled.approval("web_fetch"), ApprovalPolicy::Auto);
+    }
+
+    #[test]
+    fn web_fetch_allowlist_matches_exact_and_subdomain_hosts() {
+        let tool = WebFetchTool::new(normalize_hosts(vec![
+            "Docs.Example.".to_owned(),
+            ".example.org".to_owned(),
+        ]));
+        assert!(tool.host_allowed("docs.example"));
+        assert!(tool.host_allowed("api.docs.example"));
+        assert!(tool.host_allowed("example.org"));
+        assert!(tool.host_allowed("sub.example.org"));
+        assert!(!tool.host_allowed("evil-example.org"));
+        assert!(!tool.host_allowed("example.com"));
+    }
+
+    #[test]
+    fn html_to_text_removes_scripts_styles_and_decodes_entities() {
+        let text = html_to_text(
+            "<html><head><style>body{color:red}</style><script>alert('x')</script></head>\
+             <body><h1>Hello &amp; welcome</h1><p>Use &lt;Rust&gt;.</p></body></html>",
+        );
+        assert_eq!(text, "Hello & welcome Use <Rust>.");
     }
 }

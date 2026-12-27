@@ -1,11 +1,17 @@
-import { List, platform, Scroll, signal, Text, View } from "nsh";
+import { Image, List, platform, Scroll, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
 import { getCitation, searchKnowledge } from "../api";
-import type { Approval, Citation, RunTreeNode, SearchHit } from "../api";
+import type {
+  Approval,
+  Citation,
+  FeedbackRating,
+  RunTreeNode,
+  SearchHit,
+} from "../api";
 import { describeError, formatScore, truncateText } from "../format";
-import type { ChatMessage } from "../format";
+import type { ChatAttachment, ChatMessage } from "../format";
 
 export interface ChatPanelProps {
   title: Accessor<string | null>;
@@ -14,6 +20,8 @@ export interface ChatPanelProps {
   running: Accessor<boolean>;
   approvals: Accessor<Approval[]>;
   runTree: Accessor<RunTreeNode[]>;
+  pendingAttachments: Accessor<ChatAttachment[]>;
+  feedback: Accessor<Record<string, FeedbackRating>>;
   narrow: Accessor<boolean>;
   onDraftChange: (value: string) => void;
   onSend: () => void;
@@ -21,6 +29,14 @@ export interface ChatPanelProps {
   onToggleTool: (id: string) => void;
   onDecideApproval: (id: string, decision: "approved" | "denied") => void;
   onExport?: () => void;
+  onShare?: () => void;
+  onPickFiles: () => void;
+  onPickImages: () => void;
+  onRemoveAttachment: (index: number) => void;
+  onCopyMessage?: (message: ChatMessage) => void;
+  onEditMessage?: (message: ChatMessage) => void;
+  onRegenerate?: (message: ChatMessage) => void;
+  onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
 }
 
 const keyboardDismissMode =
@@ -67,15 +83,26 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           {props.title() ?? "新会话"}
         </Text>
-        <If when={Boolean(props.onExport && props.title())}>
-          <Button
-            testID="export-session"
-            onPress={() => props.onExport?.()}
-            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">导出</Text>
-          </Button>
-        </If>
+        <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onShare && props.title())}>
+            <Button
+              testID="share-session"
+              onPress={() => props.onShare?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">分享</Text>
+            </Button>
+          </If>
+          <If when={Boolean(props.onExport && props.title())}>
+            <Button
+              testID="export-session"
+              onPress={() => props.onExport?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">导出</Text>
+            </Button>
+          </If>
+        </View>
       </View>
 
       <List
@@ -93,7 +120,17 @@ export function ChatPanel(props: ChatPanelProps) {
           </View>
         }
       >
-        {(message) => <MessageRow message={message} onToggleTool={props.onToggleTool} />}
+        {(message) => (
+          <MessageRow
+            message={message}
+            feedback={props.feedback}
+            onToggleTool={props.onToggleTool}
+            onCopyMessage={props.onCopyMessage}
+            onEditMessage={props.onEditMessage}
+            onRegenerate={props.onRegenerate}
+            onFeedback={props.onFeedback}
+          />
+        )}
       </List>
 
       <If when={props.runTree().length > 1}>
@@ -198,7 +235,59 @@ export function ChatPanel(props: ChatPanelProps) {
         </Text>
       </View>
 
+      <If when={props.pendingAttachments().length > 0}>
+        <View class="flex-row flex-wrap gap-2 border-t border-border px-3 py-2">
+          <Each
+            of={props.pendingAttachments()}
+            key={(attachment, index) => `${attachment.name}-${index}`}
+          >
+            {(attachment, index) => (
+              <View
+                testID={`pending-attachment-${index()}`}
+                class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
+              >
+                <If when={attachment().type === "image" && Boolean(attachment().url)}>
+                  <Image
+                    src={attachment().url}
+                    style={{ width: 36, height: 36, borderRadius: 4 }}
+                  />
+                </If>
+                <View style={{ maxWidth: 180 }}>
+                  <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                    {attachment().name}
+                  </Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {attachment().type === "image" ? "图片" : "文本文件"}
+                  </Text>
+                </View>
+                <Button
+                  testID={`remove-attachment-${index()}`}
+                  onPress={() => props.onRemoveAttachment(index())}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-xs text-destructive">移除</Text>
+                </Button>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+
       <View class="flex-row items-end gap-2 border-t border-border p-3">
+        <Button
+          testID="attach-file"
+          onPress={props.onPickFiles}
+          class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
+        >
+          <Text class="text-xs text-foreground">文件</Text>
+        </Button>
+        <Button
+          testID="attach-image"
+          onPress={props.onPickImages}
+          class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
+        >
+          <Text class="text-xs text-foreground">图片</Text>
+        </Button>
         <Input
           testID="message-input"
           value={props.draft()}
@@ -222,7 +311,10 @@ export function ChatPanel(props: ChatPanelProps) {
             <Button
               testID="send-message"
               onPress={() => props.onSend()}
-              disabled={props.draft().trim().length === 0}
+              disabled={
+                props.draft().trim().length === 0 &&
+                props.pendingAttachments().length === 0
+              }
               class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
             >
               <Text class="text-sm text-primary-foreground">发送</Text>
@@ -256,7 +348,20 @@ function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {
   return depth;
 }
 
-function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: string) => void }) {
+function MessageRow(props: {
+  message: () => ChatMessage;
+  feedback: Accessor<Record<string, FeedbackRating>>;
+  onToggleTool: (id: string) => void;
+  onCopyMessage?: (message: ChatMessage) => void;
+  onEditMessage?: (message: ChatMessage) => void;
+  onRegenerate?: (message: ChatMessage) => void;
+  onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
+}) {
+  const currentRating = (): FeedbackRating | undefined => {
+    const messageId = props.message().messageId;
+    return messageId ? props.feedback()[messageId] : undefined;
+  };
+
   return (
     <If
       when={props.message().role === "tool"}
@@ -269,12 +374,106 @@ function MessageRow(props: { message: () => ChatMessage; onToggleTool: (id: stri
                 : "w-full"
             }
           >
+            <If when={(props.message().attachments?.length ?? 0) > 0}>
+              <View class="mb-2 flex-row flex-wrap gap-2">
+                <Each
+                  of={props.message().attachments ?? []}
+                  key={(attachment, index) => `${attachment.name}-${index}`}
+                >
+                  {(attachment) => (
+                    <View class="overflow-hidden rounded-(--radius) border border-border bg-background">
+                      <If
+                        when={
+                          attachment().type === "image" && Boolean(attachment().url)
+                        }
+                      >
+                        <Image
+                          src={attachment().url}
+                          style={{ width: 160, height: 120 }}
+                        />
+                      </If>
+                      <Text
+                        class="px-2 py-1 text-[11px] text-muted-foreground"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {attachment().name}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
             <TextView
               markdown={props.message().text}
               options={{ streaming: props.message().streaming }}
               selectable
               class={props.message().role === "user" ? "text-sm text-foreground" : "text-foreground"}
             />
+            <If when={Boolean(props.message().messageId && !props.message().streaming)}>
+              <View class="mt-1.5 flex-row flex-wrap items-center gap-1">
+                <If when={Boolean(props.message().text)}>
+                  <Button
+                    testID={`copy-message-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onCopyMessage?.(props.message())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-[11px] text-muted-foreground">复制</Text>
+                  </Button>
+                </If>
+                <If when={props.message().role === "user" && Boolean(props.onEditMessage)}>
+                  <Button
+                    testID={`edit-message-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onEditMessage?.(props.message())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-[11px] text-muted-foreground">编辑</Text>
+                  </Button>
+                </If>
+                <If
+                  when={
+                    props.message().role === "assistant" &&
+                    Boolean(props.onRegenerate)
+                  }
+                >
+                  <Button
+                    testID={`regenerate-message-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onRegenerate?.(props.message())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-[11px] text-muted-foreground">重新生成</Text>
+                  </Button>
+                </If>
+                <If
+                  when={
+                    props.message().role === "assistant" &&
+                    Boolean(props.onFeedback)
+                  }
+                >
+                  <Button
+                    testID={`feedback-up-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onFeedback?.(props.message(), "up")}
+                    class={
+                      currentRating() === "up"
+                        ? "rounded-(--radius) bg-primary/10 px-1.5 py-0.5 active:bg-primary/20"
+                        : "rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    }
+                  >
+                    <Text class="text-[11px] text-muted-foreground">赞</Text>
+                  </Button>
+                  <Button
+                    testID={`feedback-down-${props.message().messageId ?? props.message().id}`}
+                    onPress={() => props.onFeedback?.(props.message(), "down")}
+                    class={
+                      currentRating() === "down"
+                        ? "rounded-(--radius) bg-destructive/10 px-1.5 py-0.5 active:bg-destructive/20"
+                        : "rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    }
+                  >
+                    <Text class="text-[11px] text-muted-foreground">踩</Text>
+                  </Button>
+                </If>
+              </View>
+            </If>
           </View>
         </View>
       }

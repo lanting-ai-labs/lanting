@@ -186,7 +186,7 @@ fn join_text(parts: &[Part]) -> String {
     parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text { text } => Some(text.as_str()),
+            Part::Text { text } | Part::Attachment { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -206,6 +206,10 @@ fn encode_message(message: &ChatMessage) -> Vec<Value> {
             Part::File { name, url, mime } => blocks.push(json!({
                 "type": "text",
                 "text": format!("[file: {name} ({mime})] {url}"),
+            })),
+            Part::Attachment { name, mime, text } => blocks.push(json!({
+                "type": "text",
+                "text": format!("[attachment: {name} ({mime})]\n{text}"),
             })),
             Part::ToolCall { id, name, args } => blocks.push(json!({
                 "type": "tool_use",
@@ -1141,5 +1145,29 @@ mod tests {
             input: vec!["hi".to_owned()],
         }));
         assert!(matches!(result, Err(ProviderError::Unsupported(_))));
+    }
+
+    #[test]
+    fn attachment_parts_are_rendered_as_text_blocks() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4-5".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Attachment {
+                    name: "notes.md".to_owned(),
+                    mime: "text/markdown".to_owned(),
+                    text: "attached body".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+        let body = build_messages_body(&req);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!("[attachment: notes.md (text/markdown)]\nattached body")
+        );
     }
 }

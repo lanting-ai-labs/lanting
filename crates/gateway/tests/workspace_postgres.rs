@@ -47,6 +47,8 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             space_id: space.id,
             project_id: None,
             title: "History",
+            temporary: false,
+            created_by_user_id: None,
         },
     )
     .await

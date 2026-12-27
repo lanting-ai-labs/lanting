@@ -228,6 +228,11 @@ fn encode_message(message: &ChatMessage) -> Vec<Value> {
                     "text": format!("[file: {name} ({mime})] {url}"),
                 }));
             }
+            Part::Attachment { name, mime, text } => {
+                let rendered = format!("[attachment: {name} ({mime})]\n{text}");
+                texts.push(rendered.clone());
+                blocks.push(json!({ "type": "text", "text": rendered }));
+            }
         }
     }
 
@@ -1034,5 +1039,29 @@ mod tests {
         assert!(truncated.ends_with("..."));
         assert!(truncated.len() <= MAX_ERROR_BODY + 3);
         assert_eq!(truncate_body("short"), "short");
+    }
+
+    #[test]
+    fn attachment_parts_are_rendered_as_text_context() {
+        let req = ChatRequest {
+            model: "gpt-4o".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Attachment {
+                    name: "notes.md".to_owned(),
+                    mime: "text/markdown".to_owned(),
+                    text: "attached body".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+        let body = build_chat_body(&req);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!("[attachment: notes.md (text/markdown)]\nattached body")
+        );
     }
 }

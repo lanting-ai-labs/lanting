@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 use lanting_store::{
     ApprovalStatus, MessageRow, Store, StoreError, agents, approvals, integrations, memories,
-    messages, projects, runs, sessions,
+    messages, projects, runs, sessions, users,
 };
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -36,6 +36,10 @@ pub struct RunRecord {
     pub budget: Value,
     /// Instructions inherited from the session's project.
     pub project_instructions: String,
+    /// Per-user custom instructions stored in `users.preferences`.
+    pub custom_instructions: String,
+    /// Temporary sessions are excluded from long-term memory and summaries.
+    pub temporary: bool,
     /// Rolling summary of earlier turns in this session.
     pub summary: Option<String>,
     /// Attached agent definition, when this is a teammate run.
@@ -229,8 +233,20 @@ impl RunStorage for PgRunStorage {
             Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
             None => String::new(),
         };
+        let custom_instructions = match session.created_by_user_id {
+            Some(user_id) => users::get(&mut tx, user_id)
+                .await?
+                .preferences
+                .get("custom_instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            None => String::new(),
+        };
         let summary = integrations::get_summary(&mut tx, row.session_id)
             .await?
+            .filter(|_| !session.temporary)
             .map(|row| row.summary);
         let agent = match row.agent_id {
             Some(agent_id) => {
@@ -255,6 +271,8 @@ impl RunStorage for PgRunStorage {
             provider: None,
             budget: row.budget,
             project_instructions,
+            custom_instructions,
+            temporary: session.temporary,
             summary,
             agent,
         })

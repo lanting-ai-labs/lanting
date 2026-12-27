@@ -34,7 +34,8 @@ export type Part =
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; content: string; is_error: boolean }
   | { type: "image"; url: string }
-  | { type: "file"; name: string; url: string; mime: string };
+  | { type: "file"; name: string; url: string; mime: string }
+  | { type: "attachment"; name: string; mime: string; text: string };
 
 export type RunStatus =
   | "queued"
@@ -261,6 +262,15 @@ pub enum Part {
         url: String,
         /// MIME type of the file.
         mime: String,
+    },
+    /// Text extracted from a file attached directly to a chat turn.
+    Attachment {
+        /// Original file name.
+        name: String,
+        /// MIME type reported by the picker or client.
+        mime: String,
+        /// UTF-8 text content made available to the model.
+        text: String,
     },
 }
 

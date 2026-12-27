@@ -1620,6 +1620,7 @@ name = "lanting-tools"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "lanting-computerd",
  "lanting-knowledge",
  "lanting-provider",
@@ -1631,6 +1632,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
+ "url",
  "uuid",
 ]
 

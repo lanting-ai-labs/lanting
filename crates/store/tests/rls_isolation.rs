@@ -139,6 +139,8 @@ async fn seed_tenant(db: &TestDb) -> Seeded {
             space_id: space.id,
             project_id: None,
             title: "hello",
+            temporary: false,
+            created_by_user_id: None,
         },
     )
     .await
@@ -592,6 +594,8 @@ async fn quota_claim_skips_an_exhausted_space_and_claims_another_space() {
             space_id: other_space.id,
             project_id: None,
             title: "second space",
+            temporary: false,
+            created_by_user_id: None,
         },
     )
     .await

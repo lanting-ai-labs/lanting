@@ -194,7 +194,7 @@ fn join_text(parts: &[Part]) -> String {
     parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text { text } => Some(text.as_str()),
+            Part::Text { text } | Part::Attachment { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -212,6 +212,9 @@ fn encode_message(message: &ChatMessage, tool_names: &HashMap<String, String>) -
             })),
             Part::File { url, mime, .. } => parts.push(json!({
                 "fileData": { "mimeType": mime, "fileUri": url },
+            })),
+            Part::Attachment { name, mime, text } => parts.push(json!({
+                "text": format!("[attachment: {name} ({mime})]\n{text}"),
             })),
             Part::ToolCall { name, args, .. } => parts.push(json!({
                 "functionCall": { "name": name, "args": function_args(args) },
@@ -1053,5 +1056,29 @@ mod tests {
             input: vec!["hi".to_owned()],
         }));
         assert!(matches!(result, Err(ProviderError::Unsupported(_))));
+    }
+
+    #[test]
+    fn attachment_parts_are_rendered_as_text_parts() {
+        let req = ChatRequest {
+            model: "gemini-2.5-pro".to_owned(),
+            system: None,
+            messages: vec![ChatMessage::new(
+                Role::User,
+                vec![Part::Attachment {
+                    name: "notes.md".to_owned(),
+                    mime: "text/markdown".to_owned(),
+                    text: "attached body".to_owned(),
+                }],
+            )],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+        let body = build_generate_body(&req);
+        assert_eq!(
+            body["contents"][0]["parts"][0]["text"],
+            json!("[attachment: notes.md (text/markdown)]\nattached body")
+        );
     }
 }

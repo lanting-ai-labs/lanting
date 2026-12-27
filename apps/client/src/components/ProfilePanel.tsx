@@ -1,5 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { Button, Checkbox, Input } from "nsh/base";
+import { Button, Checkbox, Editor, Input } from "nsh/base";
 
 import { getMe, updateMe } from "../api";
 import { describeError } from "../format";
@@ -20,6 +20,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const email = signal("");
   const displayName = signal("");
   const defaultModel = signal("");
+  const customInstructions = signal("");
   const showArchived = signal(false);
   const basePreferences = signal<Record<string, unknown>>({});
   const message = signal<string | null>(null);
@@ -35,6 +36,11 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       basePreferences.set(preferences);
       defaultModel.set(
         typeof preferences.default_model === "string" ? preferences.default_model : "",
+      );
+      customInstructions.set(
+        typeof preferences.custom_instructions === "string"
+          ? preferences.custom_instructions
+          : "",
       );
       showArchived.set(Boolean(preferences.show_archived));
     } catch (error) {
@@ -58,6 +64,12 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         preferences.default_model = model;
       } else {
         delete preferences.default_model;
+      }
+      const instructions = customInstructions().trim();
+      if (instructions) {
+        preferences.custom_instructions = instructions;
+      } else {
+        delete preferences.custom_instructions;
       }
       preferences.show_archived = showArchived();
       const updated = await updateMe({
@@ -107,6 +119,24 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           autoCorrect={false}
           style={fieldStyle}
         />
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">自定义指令</Text>
+          <View
+            class="rounded-(--radius) border border-input"
+            style={{ height: 110 }}
+          >
+            <Editor
+              testID="profile-custom-instructions"
+              value={customInstructions()}
+              onChange={({ value }) => customInstructions.set(value)}
+              language="markdown"
+              lineNumbers={false}
+              softWrap
+              placeholder="例如：回答保持简洁，优先给出可执行步骤"
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
         <Checkbox
           testID="profile-show-archived"
           checked={showArchived()}

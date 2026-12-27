@@ -36,7 +36,13 @@
 //! let mut tx = store.begin_tenant(tenant).await?;
 //! let session = sessions::create(
 //!     &mut tx,
-//!     sessions::NewSession { space_id: space, project_id: None, title: "hello" },
+//!     sessions::NewSession {
+//!         space_id: space,
+//!         project_id: None,
+//!         title: "hello",
+//!         temporary: false,
+//!         created_by_user_id: None,
+//!     },
 //! )
 //! .await?;
 //! messages::insert(
@@ -73,6 +79,7 @@ pub mod crypto;
 pub mod documents;
 pub mod error;
 pub mod events;
+pub mod feedback;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
@@ -86,6 +93,7 @@ pub mod provisioning;
 pub mod run_steps;
 pub mod runs;
 pub mod sessions;
+pub mod shares;
 pub mod spaces;
 pub mod tenants;
 mod tx;
@@ -98,9 +106,9 @@ pub use models::{
     CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
     CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
     InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
-    MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow, SessionSummaryRow,
-    SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
-    UserRow,
+    MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScoredChunkRow,
+    SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow,
+    StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
 };
 pub use tx::TenantTx;
 

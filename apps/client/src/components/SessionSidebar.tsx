@@ -25,6 +25,7 @@ export interface SessionSidebarProps {
   narrow: Accessor<boolean>;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  onNewTemporarySession: () => void;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePin: (session: Session) => Promise<void>;
   onToggleArchive: (session: Session) => Promise<void>;
@@ -127,13 +128,22 @@ export function SessionSidebar(props: SessionSidebarProps) {
     <View class={props.narrow() ? "flex-1 bg-muted/30" : "w-64 border-r border-border bg-muted/30"}>
       <View class="flex-row items-center justify-between px-3 py-3">
         <Text class="text-base font-semibold text-foreground">会话</Text>
-        <Button
-          testID="new-session"
-          onPress={props.onNewSession}
-          class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
-        >
-          <Text class="text-sm text-primary-foreground">新会话</Text>
-        </Button>
+        <View class="flex-row items-center gap-1">
+          <Button
+            testID="new-temporary-session"
+            onPress={props.onNewTemporarySession}
+            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">临时</Text>
+          </Button>
+          <Button
+            testID="new-session"
+            onPress={props.onNewSession}
+            class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
+          >
+            <Text class="text-sm text-primary-foreground">新会话</Text>
+          </Button>
+        </View>
       </View>
 
       <View class="flex-row items-center gap-2 px-2 pb-1">
@@ -236,6 +246,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   class="px-1 py-1 active:bg-muted"
                 >
                   <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                    {session().temporary ? "临时 · " : ""}
                     {session().title || session().id}
                   </Text>
                 </View>

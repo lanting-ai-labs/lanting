@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合 | 已实现，带命名空间与调用桥接测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件与 exec 单测 |
-| `lanting-gateway` | lib | NSH 网关：50 条路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、审批、MCP、记忆与 Agent 管理 | 已实现：50 条路由 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、审批、MCP、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 |
 
@@ -95,6 +95,11 @@ flowchart LR
 | `0008_agents.sql` | `agents`（name、system_prompt、model、tools、skills、budget、enabled）；空间内名称唯一；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 | `0009_audit_events.sql` | `audit_events`（action、resource、metadata）；按 tenant/space/time 与 tenant/user 建索引；`ENABLE` + `FORCE ROW LEVEL SECURITY` |
 | `0010_pat_tokens.sql` | 全局 `pat_tokens`（token_hash 唯一、tenant/space/user、role、scopes、revoked_at），供外部 MCP 的 space 级机器身份查找 |
+| `0011_integrations_agent_runtime.sql` | MCP server、Skill、space 设置、会话摘要与 Agent 运行字段 |
+| `0012_memory_embeddings.sql` | 记忆向量列与 HNSW 索引 |
+| `0013_workspace_identity.sql` | OIDC identity 与邀请生命周期 |
+| `0014_user_preferences.sql` | `users.preferences jsonb`，保存默认模型与归档箱偏好 |
+| `0015_chatgpt_parity.sql` | `sessions.temporary` / `created_by_user_id`、全局 `session_shares`（只存 token hash）、按用户隔离的 `message_feedback` |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -112,6 +117,8 @@ flowchart LR
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
+| `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |
+| `LANTING_WEB_FETCH_HOSTS` | `lanting-tools`（worker 构造工具时） | 逗号分隔的 `web_fetch` 主机白名单，支持精确主机和子域；响应限制 512 KB / 20k 字符 |
 | `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
 | `LANTING_LOG_LEVEL` | `lanting-config` | 缺省 `info` |
 | `LANTING_DEV_TOKEN` | `lanting-auth` | 缺省 `dev-token` |
@@ -388,13 +395,19 @@ sequenceDiagram
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
 | `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
 | `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
-| `POST` | `/sessions` | `{title?, project_id?}` | `Session`（201） | `CreateSession` |
+| `POST` | `/sessions` | `{title?, project_id?, temporary?}` | `Session`（201） | `CreateSession` |
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |
 | `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/messages` | `?limit=` | 最近消息 `Message[]`（按时间正序） | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
-| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?}` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
+| `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?}` | `{session, run}`（201） | `CreateRun` |
+| `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |
+| `PUT` | `/messages/{id}/feedback` | `{rating:"up"\|"down"\|null, reason?}` | feedback / null | `WriteSession` |
+| `GET` / `POST` | `/sessions/{id}/shares` | `{expires_in_hours?}` | share metadata / 一次性 token | `ReadSession` / `WriteSession` |
+| `GET` / `DELETE` | `/shares/{id}` | — | 公开只读 HTML / 撤销结果 | public / `WriteSession` |
+| `GET` | `/shares/{token}/json` | — | 隐私过滤后的公开 JSON | public |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |
 | `GET` | `/runs/{id}/approvals` | — | `Approval[]` | `ReadSession` |
@@ -446,15 +459,17 @@ sequenceDiagram
 `cpu_limit` / `memory_mb` 非正；`503 computer_runtime_unavailable` 表示容器
 运行时不可用；终端路由在升级前完成鉴权与租户校验（401 / 403 / 404 先于
 WebSocket 升级）。鉴权失败为 `401 unauthorized`，OIDC/JWKS 暂时不可用为
-`503 auth_unavailable`，每用户令牌桶超限为 `429 rate_limited`。两个上限是应用层的
-显式约束，不依赖 axum 默认的 2 MiB 请求体限制：
+`503 auth_unavailable`，每用户令牌桶超限为 `429 rate_limited`。网关 JSON 请求体
+上限为 16 MiB（`MAX_REQUEST_BYTES`），足以承载压缩后的图片附件；业务字段仍在
+应用层做更严格的显式约束：
 `POST /documents` 的 `content` 上限 `MAX_CONTENT_BYTES` = 1 MiB（字节，超了回
 `400 content_too_large`），保证一次摄取的分块与嵌入量有界；`GET /knowledge/search`
 的 `q` 上限 `MAX_QUERY_CHARS` = 512（字符，trim 之后计数，超了回
 `400 query_too_long`），保证查询嵌入与 URL 长度有界。`POST /documents` 在 M2 只接受
 `text/plain`、`text/markdown`、`text/html`（`; charset=…` 之类的参数会被忽略，
 二进制格式需要先由客户端抽出纯文本）。`GET /documents` 的响应**不含 `content`**：
-正文只在服务端待摄取，不回传客户端。
+正文只在服务端待摄取，不回传客户端。对话附件每个 run 最多 8 个；文本附件单个
+200k 字符、合计 500k 字符，图片 data URL 单个 4M 字符。
 
 ## 6. 本地开发
 
@@ -482,7 +497,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 `0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
 `0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
 `0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、
-`0014_user_preferences.sql`，
+`0014_user_preferences.sql`、`0015_chatgpt_parity.sql`，
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

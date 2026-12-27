@@ -1,0 +1,47 @@
+# ChatGPT 功能对比与补齐状态
+
+本文按 ChatGPT 的核心产品面逐项对照 Lanting。状态以当前仓库代码为准，
+“本轮补齐”表示已有数据库迁移、Rust 网关/Agent 支持和 NSH 三端 UI。
+
+| 能力 | ChatGPT | Lanting | 状态 |
+|---|---|---|---|
+| 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
+| 会话历史、置顶、归档、项目、分页 | 支持 | `sessions` 全量字段、项目、归档箱、游标分页 | 已有 |
+| 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
+| 编辑用户消息、重新生成 | 在原会话中切换分支 | 从目标消息前 fork 新会话并立即启动新 run，原分支保留 | 本轮补齐 |
+| 复制消息 | 支持 | 每条用户/助手消息可复制到系统剪贴板 | 本轮补齐 |
+| 回答反馈 | 赞/踩与原因 | `message_feedback` 按用户持久化，支持赞、踩、取消 | 本轮补齐 |
+| 临时会话 | 不进历史、不用长期记忆 | `sessions.temporary`，隐藏于列表/搜索，跳过记忆与摘要，24 小时后清理 | 本轮补齐 |
+| 分享会话 | 只读公开链接、可撤销 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON，排除推理与工具，可撤销 | 本轮补齐 |
+| 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
+| 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
+| PDF/Office 附件 | 原生解析 | 通过知识库上传、解析、分块和 RRF 检索；尚未在对话输入框直接挂载二进制文件 | 部分 |
+| Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符 | 本轮补齐 |
+| 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
+| 长期记忆 | 自动记忆与可见管理 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶 | 已有 |
+| 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
+| GPTs / Agents | 自定义 Agent | Agent 编辑、工具/Skill/预算、团队模板、父子 run 树 | 已有 |
+| MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP、内置工具、SKILL.md 渐进披露、签名扩展包 | 已有 |
+| 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
+| 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
+| 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
+| 实时语音模式 | 语音输入/输出 | 需要独立 ASR/TTS provider 与录音权限，当前未接入 | 未实现 |
+| 图像/视频生成 | DALL·E / 视频模型 | 当前只支持图片输入，不包含媒体生成 provider | 未实现 |
+| Canvas / Artifacts / 实时协作 | 文档协同与实时多人编辑 | 当前有编辑器、导出和分享只读链接，尚无 CRDT 多人编辑 | 未实现 |
+| 定时任务 | Tasks | 当前有 worker 队列与 Agent，但没有用户创建的计划任务表与调度 UI | 未实现 |
+
+## 本轮新增接口
+
+- `POST /sessions/{id}/branches`：在指定消息前 fork 会话并创建 run。
+- `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback`：读取、提交、清除赞踩。
+- `POST /sessions/{id}/shares`、`GET /sessions/{id}/shares`、`DELETE /shares/{id}`：
+  创建、列出和撤销只读分享。
+- `GET /shares/{token}`、`GET /shares/{token}/json`：公开只读 HTML / JSON。
+- `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
+
+## 配置
+
+- `LANTING_SEARXNG_URL`：启用 `web_search` 的 SearXNG 实例地址。
+- `LANTING_WEB_FETCH_HOSTS`：逗号分隔的 `web_fetch` 主机白名单，支持子域。
+
+以上 Web 工具默认关闭；未配置时不会向模型暴露对应工具。

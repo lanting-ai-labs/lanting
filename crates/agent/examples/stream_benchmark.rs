@@ -85,6 +85,8 @@ impl RunStorage for BenchStorage {
             provider: None,
             budget: json!({}),
             project_instructions: String::new(),
+            custom_instructions: String::new(),
+            temporary: false,
             summary: None,
             agent: None,
         })

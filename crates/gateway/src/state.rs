@@ -28,11 +28,13 @@ use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
-    audit, collections, credentials, documents, events, identities, integrations, invitations,
-    memberships, memories, messages, projects, runs, sessions, spaces, usage, users,
+    audit, collections, credentials, documents, events, feedback, identities, integrations,
+    invitations, memberships, memories, messages, projects, runs, sessions, shares, spaces, usage,
+    users,
 };
 use lanting_types::{
-    Message, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId, UserId,
+    Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
+    UserId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,6 +66,8 @@ pub struct SessionView {
     pub pinned: bool,
     /// Whether the session is archived.
     pub archived: bool,
+    /// Whether this is a temporary chat hidden from history.
+    pub temporary: bool,
     /// Project the session belongs to, when it belongs to one.
     pub project_id: Option<ProjectId>,
     /// Creation timestamp (UTC).
@@ -79,6 +83,76 @@ pub struct SessionExportData {
     pub session: SessionView,
     /// Every message in chronological order.
     pub messages: Vec<Message>,
+}
+
+/// A newly forked conversation and the run started in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionBranchView {
+    /// Newly created session.
+    pub session: SessionView,
+    /// Queued run in the new session.
+    pub run: RunView,
+}
+
+/// One user's feedback for a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageFeedbackView {
+    /// Rated message.
+    pub message_id: MessageId,
+    /// `up` or `down`.
+    pub rating: String,
+    /// Optional explanation.
+    pub reason: String,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Metadata of a read-only session share.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Shared session.
+    pub session_id: SessionId,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A share plus the one-time plaintext token returned at creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedSessionShareView {
+    /// Share metadata.
+    pub share: SessionShareView,
+    /// Plaintext bearer token; only returned once.
+    pub token: String,
+    /// Relative public path.
+    pub path: String,
+}
+
+/// One message in a public read-only transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicShareMessage {
+    /// `user` or `assistant`.
+    pub role: String,
+    /// Visible text only; reasoning and tool traffic are excluded.
+    pub text: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Public, privacy-filtered transcript behind a share token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicSessionShareView {
+    /// Session title.
+    pub title: String,
+    /// Session creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Visible user/assistant messages.
+    pub messages: Vec<PublicShareMessage>,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -680,6 +754,8 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         title: &str,
         project_id: Option<ProjectId>,
+        temporary: bool,
+        created_by_user_id: UserId,
     ) -> Result<SessionView, StoreError>;
 
     /// Applies a partial update to a session.
@@ -736,9 +812,74 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         session_id: SessionId,
-        input: &str,
+        parts: &[Part],
         model: Option<&str>,
     ) -> Result<RunView, StoreError>;
+
+    /// Forks a session before `before_message_id` and starts a new run with
+    /// `parts` as the user's replacement message.
+    async fn create_branch(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        parts: &[Part],
+        model: Option<&str>,
+    ) -> Result<SessionBranchView, StoreError>;
+
+    /// Lists the caller's message feedback for one session.
+    async fn list_message_feedback(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<Vec<MessageFeedbackView>, StoreError>;
+
+    /// Creates, updates, or clears one user's feedback for a message.
+    async fn set_message_feedback(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        message_id: MessageId,
+        user_id: UserId,
+        rating: Option<i16>,
+        reason: &str,
+    ) -> Result<Option<MessageFeedbackView>, StoreError>;
+
+    /// Creates a read-only public share link for a session.
+    async fn create_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<SessionShareView, StoreError>;
+
+    /// Lists share metadata for a session.
+    async fn list_session_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionShareView>, StoreError>;
+
+    /// Revokes one share link.
+    async fn revoke_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<SessionShareView, StoreError>;
+
+    /// Resolves a public share by its token hash.
+    async fn public_session_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicSessionShareView>, StoreError>;
 
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
@@ -1411,9 +1552,33 @@ fn session_view(row: lanting_store::SessionRow) -> SessionView {
         title: row.title,
         pinned: row.pinned,
         archived: row.archived,
+        temporary: row.temporary,
         project_id: row.project_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn feedback_view(row: lanting_store::MessageFeedbackRow) -> MessageFeedbackView {
+    MessageFeedbackView {
+        message_id: row.message_id,
+        rating: if row.rating > 0 {
+            "up".to_owned()
+        } else {
+            "down".to_owned()
+        },
+        reason: row.reason,
+        updated_at: row.updated_at,
+    }
+}
+
+fn share_view(row: lanting_store::SessionShareRow) -> SessionShareView {
+    SessionShareView {
+        id: row.id,
+        session_id: row.session_id,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
+        created_at: row.created_at,
     }
 }
 
@@ -1704,6 +1869,8 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         title: &str,
         project_id: Option<ProjectId>,
+        temporary: bool,
+        created_by_user_id: UserId,
     ) -> Result<SessionView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = sessions::create(
@@ -1712,6 +1879,8 @@ impl Backend for PgBackend {
                 space_id,
                 project_id,
                 title,
+                temporary,
+                created_by_user_id: Some(created_by_user_id),
             },
         )
         .await?;
@@ -1819,7 +1988,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         session_id: SessionId,
-        input: &str,
+        parts: &[Part],
         requested_model: Option<&str>,
     ) -> Result<RunView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
@@ -1864,9 +2033,7 @@ impl Backend for PgBackend {
             messages::NewMessage {
                 session_id,
                 role: Role::User,
-                parts: &[Part::Text {
-                    text: input.to_owned(),
-                }],
+                parts,
                 run_id: Some(run.id),
             },
         )
@@ -1875,6 +2042,232 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(run_view(run))
+    }
+
+    async fn create_branch(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        parts: &[Part],
+        requested_model: Option<&str>,
+    ) -> Result<SessionBranchView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let source = sessions::get(&mut tx, session_id).await?;
+        if source.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let project_model = match source.project_id {
+            Some(project_id) => projects::get(&mut tx, project_id).await?.default_model,
+            None => None,
+        };
+        let selected_model = requested_model
+            .map(str::to_owned)
+            .or(project_model)
+            .unwrap_or_else(|| self.model.clone());
+        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
+        if !model_is_allowed(&settings.allowed_models, &selected_model) {
+            return Err(StoreError::Conflict(format!(
+                "model {selected_model} is not allowed in this space"
+            )));
+        }
+
+        let copied = messages::list_before_message(&mut tx, session_id, before_message_id).await?;
+        let branch = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id,
+                project_id: source.project_id,
+                title: &source.title,
+                temporary: false,
+                created_by_user_id: source.created_by_user_id,
+            },
+        )
+        .await?;
+        for message in copied {
+            messages::insert(
+                &mut tx,
+                messages::NewMessage {
+                    session_id: branch.id,
+                    role: message.role,
+                    parts: &message.parts,
+                    run_id: None,
+                },
+            )
+            .await?;
+        }
+        let run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: branch.id,
+                parent_run_id: None,
+                agent_id: None,
+                model: &selected_model,
+                budget: None,
+            },
+        )
+        .await?;
+        messages::insert(
+            &mut tx,
+            messages::NewMessage {
+                session_id: branch.id,
+                role: Role::User,
+                parts,
+                run_id: Some(run.id),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(SessionBranchView {
+            session: session_view(branch),
+            run: run_view(run),
+        })
+    }
+
+    async fn list_message_feedback(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<Vec<MessageFeedbackView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = feedback::list_for_session(&mut tx, session_id, user_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(feedback_view).collect())
+    }
+
+    async fn set_message_feedback(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        message_id: MessageId,
+        user_id: UserId,
+        rating: Option<i16>,
+        reason: &str,
+    ) -> Result<Option<MessageFeedbackView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let view = match rating {
+            Some(rating) => {
+                let row =
+                    feedback::set(&mut tx, space_id, message_id, user_id, rating, reason).await?;
+                Some(feedback_view(row))
+            }
+            None => {
+                feedback::clear(&mut tx, space_id, message_id, user_id).await?;
+                None
+            }
+        };
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn create_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<SessionShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = shares::create(
+            &mut tx,
+            shares::NewShare {
+                space_id,
+                session_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(share_view(row))
+    }
+
+    async fn list_session_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionShareView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = shares::list_for_session(&mut tx, space_id, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(share_view).collect())
+    }
+
+    async fn revoke_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<SessionShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = shares::revoke(&mut tx, space_id, share_id).await?;
+        tx.commit().await?;
+        Ok(share_view(row))
+    }
+
+    async fn public_session_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicSessionShareView>, StoreError> {
+        let Some(share) = self.store.lookup_session_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(share.tenant_id).await?;
+        let session = match sessions::get(&mut tx, share.session_id).await {
+            Ok(session) => session,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if session.space_id != share.space_id || session.temporary {
+            return Ok(None);
+        }
+        let rows = messages::list_all_by_session(&mut tx, session.id).await?;
+        tx.commit().await?;
+        let messages = rows
+            .into_iter()
+            .filter_map(|message| {
+                let role = match message.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    _ => return None,
+                };
+                let text = message
+                    .parts
+                    .into_iter()
+                    .filter_map(|part| match part {
+                        Part::Text { text } | Part::Attachment { text, .. } => Some(text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let text = text.trim().to_owned();
+                (!text.is_empty()).then_some(PublicShareMessage {
+                    role: role.to_owned(),
+                    text,
+                    created_at: message.created_at,
+                })
+            })
+            .collect();
+        Ok(Some(PublicSessionShareView {
+            title: if session.title.trim().is_empty() {
+                "Lanting conversation".to_owned()
+            } else {
+                session.title
+            },
+            created_at: session.created_at,
+            messages,
+        }))
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {

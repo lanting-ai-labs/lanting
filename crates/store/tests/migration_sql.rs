@@ -35,6 +35,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0013_workspace_identity.sql"),
     "\n",
     include_str!("../migrations/0014_user_preferences.sql"),
+    "\n",
+    include_str!("../migrations/0015_chatgpt_parity.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -65,10 +67,13 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "session_summaries",
     "oidc_identities",
     "invitations",
+    "message_feedback",
 ];
 
-/// Global tables: `tenants` is readable per tenant, `users` is shared.
-const GLOBAL_TABLES: &[&str] = &["tenants", "users", "pat_tokens"];
+/// Global tables: `tenants` is readable per tenant, `users` is shared, and
+/// share links / PATs are looked up by an unguessable token before any tenant
+/// is known.
+const GLOBAL_TABLES: &[&str] = &["tenants", "users", "pat_tokens", "session_shares"];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
 ///
@@ -237,7 +242,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 28, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 30, "unexpected extra table in the migration");
 }
 
 #[test]

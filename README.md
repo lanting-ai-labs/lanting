@@ -85,8 +85,8 @@ docker compose -f deploy/docker-compose.yml up -d
 `0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
 `0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
 `0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
-`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、`0014_user_preferences.sql`）→
-`99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
+`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、`0014_user_preferences.sql`、
+`0015_chatgpt_parity.sql`）→ `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
 2. 导出连接配置（`crates/config` 的默认值就是前两条，写出来是为了看清连的是谁）：
@@ -236,6 +236,8 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MCP_SERVERS` | worker | 兼容旧部署的环境变量 MCP 列表；持久化注册优先从 `mcp_servers` 加载 |
 | `LANTING_SKILLS_DIR` | worker | 额外本地 Skill 仓库；持久化 Skill 也会自动加载 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
+| `LANTING_SEARXNG_URL` | `crates/worker` / `crates/tools` | 配置后向模型暴露 `web_search`，通过 SearXNG JSON API 搜索公开网页 |
+| `LANTING_WEB_FETCH_HOSTS` | `crates/worker` / `crates/tools` | 逗号分隔的主机白名单；配置后暴露 `web_fetch`，支持精确主机与子域，响应限制 512 KB / 20k 字符 |
 
 ### BYOK 凭据与 `503 byok_disabled`
 
@@ -316,6 +318,13 @@ PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 s
 产品补齐：`PATCH /me` 支持显示名称与 `preferences`（默认模型、启动时打开归档箱），
 `GET /sessions?limit=&offset=` 支持分页，`GET /sessions/{id}/export?format=markdown|json`
 导出完整会话；知识库集合支持重命名，Agent 支持编辑提示、模型、工具、Skill、预算与启用状态。
+
+ChatGPT 对标补齐：会话搜索同时匹配标题与消息正文；用户消息可编辑并从该点 fork
+新分支重新生成，助手回答可赞/踩和复制；输入框支持文本文件与图片附件；会话可创建
+可撤销的只读公开链接；临时会话不进入历史、不参与长期记忆并在 24 小时后清理；配置
+SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`；个人设置支持全局
+`custom_instructions`，与项目指令一起注入每轮 system prompt。完整差异矩阵见
+[`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 
 当前仓库覆盖 M0–M7 的完整可运行骨架：多租户 RLS、OIDC/PAT、四类模型适配器、SSE
 run 事件、知识库与 RRF 检索、云电脑与审批、MCP/Skill 管理面、记忆与滚动摘要、

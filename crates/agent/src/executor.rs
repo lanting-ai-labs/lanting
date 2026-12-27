@@ -174,14 +174,18 @@ impl RunExecutor {
         let input_text = input
             .iter()
             .filter_map(|part| match part {
-                Part::Text { text } => Some(text.as_str()),
+                Part::Text { text } | Part::Attachment { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let recalled = storage
-            .load_memories(tenant_id, run.space_id, &input_text)
-            .await?;
+        let recalled = if run.temporary {
+            Vec::new()
+        } else {
+            storage
+                .load_memories(tenant_id, run.space_id, &input_text)
+                .await?
+        };
         let system = build_system_prompt(&run, &recalled);
 
         storage
@@ -476,7 +480,9 @@ impl RunExecutor {
                     .await?;
                 self.record_usage(storage, tenant_id, run_id, &run, usage)
                     .await?;
-                if let Some(memory) = memory_candidate(&input_text) {
+                if !run.temporary
+                    && let Some(memory) = memory_candidate(&input_text)
+                {
                     storage
                         .insert_memory(tenant_id, run.space_id, &memory)
                         .await?;
@@ -992,6 +998,12 @@ fn build_system_prompt(run: &RunRecord, memories: &[String]) -> Option<String> {
             run.project_instructions.trim()
         ));
     }
+    if !run.custom_instructions.trim().is_empty() {
+        sections.push(format!(
+            "User custom instructions:\n{}",
+            run.custom_instructions.trim()
+        ));
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -1304,6 +1316,8 @@ mod tests {
                     provider: None,
                     budget: json!({}),
                     project_instructions: String::new(),
+                    custom_instructions: String::new(),
+                    temporary: false,
                     summary: None,
                     agent: None,
                 }),
@@ -2192,6 +2206,67 @@ mod tests {
         assert_eq!(
             storage.memories(),
             vec!["I prefer concise answers".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_runs_skip_memory_recall_and_extraction() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "Remember that this is temporary");
+        storage.run.lock().unwrap().temporary = true;
+        storage
+            .memories
+            .lock()
+            .unwrap()
+            .push("existing private memory".to_owned());
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(
+            storage.memories(),
+            vec!["existing private memory".to_owned()]
+        );
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .system
+                .as_deref()
+                .is_none_or(|system| !system.contains("existing private memory"))
+        );
+    }
+
+    #[tokio::test]
+    async fn user_custom_instructions_are_injected_into_the_system_prompt() {
+        let run_id = run_id();
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hello");
+        storage.run.lock().unwrap().custom_instructions =
+            "Always answer in bullet points".to_owned();
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("Always answer in bullet points"))
         );
     }
 

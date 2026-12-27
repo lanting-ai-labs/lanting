@@ -63,10 +63,10 @@ use axum::Json;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use lanting_agent::Quota;
 use lanting_auth::{Auth, AuthError, IdentityAuth, Principal};
 use lanting_authz::{Action, Role};
@@ -79,20 +79,22 @@ use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
     ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
 };
-use lanting_types::{Message, Part, ProjectId, Role as MessageRole, RunId, SessionId};
+use lanting_types::{Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId};
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentPatch, AgentView, AppState, ApprovalView, AuditEventView, CitationView, CollectionView,
-    ComputerView, CreatedInvitationView, CredentialView, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, PatView, ProjectPatch, ProjectView, RunTreeNodeView, RunView,
-    SearchHitView, SessionExportData, SessionFilter, SessionPatch, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, UsageView,
+    ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView,
+    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, PatView, ProjectPatch,
+    ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFilter, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -742,6 +744,9 @@ pub struct CreateSessionRequest {
     /// Optional project the session belongs to.
     #[serde(default)]
     pub project_id: Option<ProjectId>,
+    /// Temporary chats are hidden from history and excluded from memory.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 /// `POST /sessions` — creates a session in the caller's space.
@@ -760,6 +765,8 @@ pub async fn create_session(
             principal.space_id,
             title.trim(),
             body.project_id,
+            body.temporary,
+            principal.user_id,
         )
         .await?;
 
@@ -971,7 +978,256 @@ fn render_session_markdown(data: &SessionExportData) -> String {
                 Part::File { name, url, mime } => {
                     out.push_str(&format!("[{name}]({url}) ({mime})\n\n"));
                 }
+                Part::Attachment { name, mime, text } => {
+                    out.push_str(&format!(
+                        "<details>\n<summary>Attachment: {name} ({mime})</summary>\n\n{text}\n\n</details>\n\n"
+                    ));
+                }
             }
+        }
+    }
+    out
+}
+
+/// `GET /sessions/{id}/feedback` — the caller's message ratings.
+pub async fn list_message_feedback(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<MessageFeedbackView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_message_feedback(
+                principal.tenant_id,
+                principal.space_id,
+                session_id,
+                principal.user_id,
+            )
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /messages/{id}/feedback`.
+#[derive(Debug, Default, Deserialize)]
+pub struct MessageFeedbackRequest {
+    /// `"up"`, `"down"`, or `null` to clear the rating.
+    #[serde(default, deserialize_with = "double_option")]
+    pub rating: Option<Option<String>>,
+    /// Optional explanation.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `PUT /messages/{id}/feedback` — create, replace, or clear a rating.
+pub async fn set_message_feedback(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(message_id): Path<MessageId>,
+    Json(body): Json<MessageFeedbackRequest>,
+) -> Result<Json<Option<MessageFeedbackView>>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let rating = match body.rating {
+        None => {
+            return Err(ApiError::bad_request(
+                "missing_rating",
+                "rating is required (up, down, or null)",
+            ));
+        }
+        Some(Some(value)) => match value.trim().to_ascii_lowercase().as_str() {
+            "up" => Some(1),
+            "down" => Some(-1),
+            other => {
+                return Err(ApiError::bad_request(
+                    "invalid_rating",
+                    format!("unsupported feedback rating {other:?}"),
+                ));
+            }
+        },
+        Some(None) => None,
+    };
+    let reason = body.reason.unwrap_or_default();
+    if reason.chars().count() > 500 {
+        return Err(ApiError::bad_request(
+            "feedback_reason_too_long",
+            "feedback reason must be at most 500 characters",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .set_message_feedback(
+                principal.tenant_id,
+                principal.space_id,
+                message_id,
+                principal.user_id,
+                rating,
+                reason.trim(),
+            )
+            .await?,
+    ))
+}
+
+/// Request body of `POST /sessions/{id}/shares`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateSessionShareRequest {
+    /// Optional lifetime in hours.
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+fn hash_share_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn valid_share_token(token: &str) -> bool {
+    (32..=128).contains(&token.len()) && token.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// `POST /sessions/{id}/shares` — create a read-only public link.
+pub async fn create_session_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<CreateSessionShareRequest>,
+) -> Result<(StatusCode, Json<CreatedSessionShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let expires_at = match body.expires_in_hours {
+        Some(0) => {
+            return Err(ApiError::bad_request(
+                "invalid_share_expiry",
+                "expires_in_hours must be positive",
+            ));
+        }
+        Some(hours) if hours > 24 * 365 => {
+            return Err(ApiError::bad_request(
+                "invalid_share_expiry",
+                "share links may last at most one year",
+            ));
+        }
+        Some(hours) => Some(Utc::now() + Duration::hours(i64::from(hours))),
+        None => None,
+    };
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = hash_share_token(&token);
+    let share = state
+        .backend
+        .create_session_share(
+            principal.tenant_id,
+            principal.space_id,
+            session_id,
+            principal.user_id,
+            &token_hash,
+            expires_at,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedSessionShareView {
+            share,
+            path: format!("/shares/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `GET /sessions/{id}/shares` — share metadata for one session.
+pub async fn list_session_shares(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<SessionShareView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_session_shares(principal.tenant_id, principal.space_id, session_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /shares/{id}` — revoke a share link.
+pub async fn revoke_session_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(share_id): Path<Uuid>,
+) -> Result<Json<SessionShareView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .revoke_session_share(principal.tenant_id, principal.space_id, share_id)
+            .await?,
+    ))
+}
+
+/// `GET /shares/{token}` — unauthenticated read-only HTML transcript.
+pub async fn public_session_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let view = resolve_public_share(&state, &token).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_share(&view)),
+    )
+        .into_response())
+}
+
+/// `GET /shares/{token}/json` — the same privacy-filtered transcript as JSON.
+pub async fn public_session_share_json(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let view = resolve_public_share(&state, &token).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+
+async fn resolve_public_share(
+    state: &AppState,
+    token: &str,
+) -> Result<PublicSessionShareView, ApiError> {
+    if !valid_share_token(token) {
+        return Err(ApiError::not_found("shared conversation not found"));
+    }
+    state
+        .backend
+        .public_session_share(&hash_share_token(token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("shared conversation not found"))
+}
+
+fn render_public_share(view: &PublicSessionShareView) -> String {
+    let title = escape_html(&view.title);
+    let mut body = String::new();
+    for message in &view.messages {
+        let role = if message.role == "user" {
+            "You"
+        } else {
+            "Lanting"
+        };
+        body.push_str(&format!(
+            "<article class=\"message {}\"><h2>{role}</h2><pre>{}</pre></article>",
+            escape_html(&message.role),
+            escape_html(&message.text)
+        ));
+    }
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>{title} · Lanting</title><style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}main{{max-width:860px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:28px;margin:0 0 28px}}article{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:14px 0}}article.user{{background:#eef4ff;border-color:#d6e4ff}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:0 0 10px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main><h1>{title}</h1>{body}<footer>Shared from Lanting. Tool calls, reasoning and account details are omitted.</footer></main></body></html>"
+    )
+}
+
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
         }
     }
     out
@@ -1028,12 +1284,30 @@ pub async fn search_sessions(
 /// The `input` of a run, as `apps/client/src/api.ts` sends it.
 #[derive(Debug, Deserialize)]
 pub struct RunInput {
-    /// Input kind; only `text` is understood in M0.
+    /// Input kind; only `text` is understood.
     #[serde(rename = "type")]
     pub kind: String,
     /// The user's text.
     #[serde(default)]
     pub text: String,
+}
+
+/// One file or image attached to a chat turn.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunAttachmentInput {
+    /// UTF-8 text read by the client picker.
+    Text {
+        name: String,
+        mime: String,
+        text: String,
+    },
+    /// An image URL or a bounded `data:image/...` URL.
+    Image {
+        name: String,
+        mime: String,
+        url: String,
+    },
 }
 
 /// Request body of `POST /sessions/{id}/runs`.
@@ -1044,6 +1318,147 @@ pub struct CreateRunRequest {
     /// Optional model selected from `GET /models` (`provider:id` or plain id).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional text/image attachments.
+    #[serde(default)]
+    pub attachments: Vec<RunAttachmentInput>,
+}
+
+/// Request body of `POST /sessions/{id}/branches`.
+#[derive(Debug, Deserialize)]
+pub struct CreateBranchRequest {
+    /// Messages strictly before this id are copied into the new session.
+    #[serde(default)]
+    pub before_message_id: Option<MessageId>,
+    /// Replacement user input.
+    pub input: RunInput,
+    /// Optional model override.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional attachments on the replacement turn.
+    #[serde(default)]
+    pub attachments: Vec<RunAttachmentInput>,
+}
+
+const MAX_RUN_ATTACHMENTS: usize = 8;
+const MAX_TEXT_ATTACHMENT_CHARS: usize = 200_000;
+const MAX_TEXT_ATTACHMENTS_TOTAL_CHARS: usize = 500_000;
+const MAX_DATA_IMAGE_URL_CHARS: usize = 4_000_000;
+
+fn build_run_parts(
+    text: &str,
+    attachments: Vec<RunAttachmentInput>,
+) -> Result<Vec<Part>, ApiError> {
+    if attachments.len() > MAX_RUN_ATTACHMENTS {
+        return Err(ApiError::bad_request(
+            "too_many_attachments",
+            format!("at most {MAX_RUN_ATTACHMENTS} attachments are allowed"),
+        ));
+    }
+    let mut parts = Vec::new();
+    if !text.trim().is_empty() {
+        parts.push(Part::Text {
+            text: text.to_owned(),
+        });
+    }
+    let mut total_text = 0usize;
+    for attachment in attachments {
+        match attachment {
+            RunAttachmentInput::Text { name, mime, text } => {
+                let name = name.trim();
+                let mime = mime.trim().to_ascii_lowercase();
+                if name.is_empty() || name.chars().count() > 200 {
+                    return Err(ApiError::bad_request(
+                        "invalid_attachment_name",
+                        "attachment name must be 1..=200 characters",
+                    ));
+                }
+                if !is_text_mime(&mime) {
+                    return Err(ApiError::bad_request(
+                        "unsupported_attachment_type",
+                        format!("unsupported text attachment MIME type {mime:?}"),
+                    ));
+                }
+                if text.chars().count() > MAX_TEXT_ATTACHMENT_CHARS {
+                    return Err(ApiError::bad_request(
+                        "attachment_too_large",
+                        format!("text attachment exceeds {MAX_TEXT_ATTACHMENT_CHARS} characters"),
+                    ));
+                }
+                total_text += text.chars().count();
+                if total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+                    return Err(ApiError::bad_request(
+                        "attachments_too_large",
+                        format!(
+                            "combined text attachments exceed {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+                        ),
+                    ));
+                }
+                parts.push(Part::Attachment {
+                    name: name.to_owned(),
+                    mime,
+                    text,
+                });
+            }
+            RunAttachmentInput::Image { name, mime, url } => {
+                let name = name.trim();
+                let mime = mime.trim().to_ascii_lowercase();
+                if name.is_empty() || name.chars().count() > 200 {
+                    return Err(ApiError::bad_request(
+                        "invalid_attachment_name",
+                        "image name must be 1..=200 characters",
+                    ));
+                }
+                if !mime.starts_with("image/") {
+                    return Err(ApiError::bad_request(
+                        "unsupported_attachment_type",
+                        "image attachment must use an image/* MIME type",
+                    ));
+                }
+                if !valid_image_url(&url) {
+                    return Err(ApiError::bad_request(
+                        "invalid_image_url",
+                        "image must be an https URL or a bounded PNG/JPEG/WebP/GIF data URL",
+                    ));
+                }
+                parts.push(Part::Image { url });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(ApiError::bad_request("empty_input", "input text is empty"));
+    }
+    Ok(parts)
+}
+
+fn is_text_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/toml"
+        )
+}
+
+fn valid_image_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.starts_with("https://") {
+        return url.len() <= 2_048;
+    }
+    if url.len() > MAX_DATA_IMAGE_URL_CHARS {
+        return false;
+    }
+    [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ]
+    .iter()
+    .any(|prefix| url.starts_with(prefix))
 }
 
 /// `POST /sessions/{id}/runs` — queues a run and stores its user message.
@@ -1066,9 +1481,7 @@ pub async fn create_run(
             format!("unsupported input type {:?}", body.input.kind),
         ));
     }
-    if body.input.text.trim().is_empty() {
-        return Err(ApiError::bad_request("empty_input", "input text is empty"));
-    }
+    let parts = build_run_parts(&body.input.text, body.attachments)?;
 
     enforce_quota(&state, principal).await?;
 
@@ -1079,12 +1492,43 @@ pub async fn create_run(
             principal.tenant_id,
             principal.space_id,
             session_id,
-            &body.input.text,
+            &parts,
             selected_model.as_deref(),
         )
         .await?;
 
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+/// `POST /sessions/{id}/branches` — forks before a message and starts a run.
+pub async fn create_branch(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<CreateBranchRequest>,
+) -> Result<(StatusCode, Json<SessionBranchView>), ApiError> {
+    authorize(&state, principal, Action::CreateRun)?;
+    if body.input.kind != "text" {
+        return Err(ApiError::bad_request(
+            "unsupported_input",
+            format!("unsupported input type {:?}", body.input.kind),
+        ));
+    }
+    let parts = build_run_parts(&body.input.text, body.attachments)?;
+    enforce_quota(&state, principal).await?;
+    let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
+    let branch = state
+        .backend
+        .create_branch(
+            principal.tenant_id,
+            principal.space_id,
+            session_id,
+            body.before_message_id,
+            &parts,
+            selected_model.as_deref(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(branch)))
 }
 
 async fn resolve_run_model(

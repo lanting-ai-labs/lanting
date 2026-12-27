@@ -586,6 +586,10 @@ pub struct SessionRow {
     pub pinned: bool,
     /// Whether the session is archived.
     pub archived: bool,
+    /// Whether the session is temporary and hidden from history.
+    pub temporary: bool,
+    /// User who created the session, used for per-user custom instructions.
+    pub created_by_user_id: Option<UserId>,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
@@ -600,6 +604,79 @@ pg_row!(SessionRow, |row| {
     title: row.try_get("title")?,
     pinned: row.try_get("pinned")?,
     archived: row.try_get("archived")?,
+    temporary: row.try_get("temporary")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `session_shares`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionShareRow {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the shared session.
+    pub space_id: SpaceId,
+    /// Shared session.
+    pub session_id: SessionId,
+    /// User who created the link, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// SHA-256 hash of the public token.
+    pub token_hash: String,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(SessionShareRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    token_hash: row.try_get("token_hash")?,
+    expires_at: row.try_get("expires_at")?,
+    revoked_at: row.try_get("revoked_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A row of `message_feedback`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageFeedbackRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the rated message.
+    pub space_id: SpaceId,
+    /// Rated message.
+    pub message_id: MessageId,
+    /// User who submitted the rating.
+    pub user_id: UserId,
+    /// `1` for thumbs up and `-1` for thumbs down.
+    pub rating: i16,
+    /// Optional free-form reason.
+    pub reason: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(MessageFeedbackRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    message_id: MessageId::new(row.try_get("message_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    rating: row.try_get("rating")?,
+    reason: row.try_get("reason")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });

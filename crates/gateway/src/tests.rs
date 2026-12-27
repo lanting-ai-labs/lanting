@@ -115,6 +115,8 @@ struct MockBackend {
     documents: Mutex<Vec<DocumentView>>,
     computers: Mutex<Vec<ComputerView>>,
     approvals: Mutex<Vec<ApprovalView>>,
+    feedback: Mutex<Vec<MessageFeedbackView>>,
+    shares: Mutex<Vec<(SessionShareView, String)>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -156,6 +158,8 @@ impl Default for MockBackend {
             documents: Mutex::new(Vec::new()),
             computers: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
+            feedback: Mutex::new(Vec::new()),
+            shares: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -198,6 +202,7 @@ impl MockBackend {
             title: "seeded".to_owned(),
             pinned: false,
             archived: false,
+            temporary: false,
             project_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -362,6 +367,7 @@ impl Backend for MockBackend {
         let sessions = self.sessions.lock().unwrap();
         Ok(sessions
             .iter()
+            .filter(|session| !session.temporary)
             .filter(|session| session.archived == want_archived)
             .filter(|session| {
                 filter
@@ -380,12 +386,15 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         title: &str,
         project_id: Option<ProjectId>,
+        temporary: bool,
+        _created_by_user_id: UserId,
     ) -> Result<SessionView, StoreError> {
         let view = SessionView {
             id: session_id(),
             title: title.to_owned(),
             pinned: false,
             archived: false,
+            temporary,
             project_id,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -493,15 +502,34 @@ impl Backend for MockBackend {
         let limit = filter.limit.clamp(1, 200) as usize;
         let offset = filter.offset.max(0) as usize;
         let sessions = self.sessions.lock().unwrap();
+        let message_sessions: Vec<SessionId> = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message.parts.iter().any(|part| match part {
+                    Part::Text { text } | Part::Attachment { text, .. } => {
+                        text.to_lowercase().contains(&needle)
+                    }
+                    _ => false,
+                })
+            })
+            .map(|message| message.session_id)
+            .collect();
         Ok(sessions
             .iter()
+            .filter(|session| !session.temporary)
             .filter(|session| session.archived == want_archived)
             .filter(|session| {
                 filter
                     .project_id
                     .is_none_or(|project| session.project_id == Some(project))
             })
-            .filter(|session| session.title.to_lowercase().contains(&needle))
+            .filter(|session| {
+                session.title.to_lowercase().contains(&needle)
+                    || message_sessions.contains(&session.id)
+            })
             .skip(offset)
             .take(limit)
             .cloned()
@@ -513,7 +541,7 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         session_id: SessionId,
-        _input: &str,
+        parts: &[Part],
         _model: Option<&str>,
     ) -> Result<RunView, StoreError> {
         let view = RunView {
@@ -523,7 +551,292 @@ impl Backend for MockBackend {
             created_at: timestamp(),
         };
         self.runs.lock().unwrap().push(view.clone());
+        self.messages.lock().unwrap().push(Message {
+            id: MessageId::new(Uuid::new_v4()),
+            session_id,
+            role: lanting_types::Role::User,
+            parts: parts.to_vec(),
+            run_id: Some(view.id),
+            created_at: timestamp(),
+        });
         Ok(view)
+    }
+
+    async fn create_branch(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        parts: &[Part],
+        _model: Option<&str>,
+    ) -> Result<SessionBranchView, StoreError> {
+        let source = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        let anchor_index = before_message_id.map(|id| {
+            self.messages
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|message| message.session_id == session_id && message.id == id)
+        });
+        let copied: Vec<Message> = match anchor_index {
+            Some(Some(index)) => self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message.session_id == session_id)
+                .take(index)
+                .cloned()
+                .collect(),
+            Some(None) => return Err(StoreError::not_found("message", before_message_id.unwrap())),
+            None => self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message.session_id == session_id)
+                .cloned()
+                .collect(),
+        };
+        let branch = SessionView {
+            id: SessionId::new(Uuid::new_v4()),
+            title: source.title,
+            pinned: false,
+            archived: false,
+            temporary: false,
+            project_id: source.project_id,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.sessions.lock().unwrap().push(branch.clone());
+        let run = RunView {
+            id: RunId::new(Uuid::new_v4()),
+            session_id: branch.id,
+            status: RunStatus::Queued,
+            created_at: timestamp(),
+        };
+        self.runs.lock().unwrap().push(run.clone());
+        {
+            let mut messages = self.messages.lock().unwrap();
+            for message in copied {
+                messages.push(Message {
+                    id: MessageId::new(Uuid::new_v4()),
+                    session_id: branch.id,
+                    role: message.role,
+                    parts: message.parts,
+                    run_id: None,
+                    created_at: message.created_at,
+                });
+            }
+            messages.push(Message {
+                id: MessageId::new(Uuid::new_v4()),
+                session_id: branch.id,
+                role: lanting_types::Role::User,
+                parts: parts.to_vec(),
+                run_id: Some(run.id),
+                created_at: timestamp(),
+            });
+        }
+        Ok(SessionBranchView {
+            session: branch,
+            run,
+        })
+    }
+
+    async fn list_message_feedback(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        _user_id: UserId,
+    ) -> Result<Vec<MessageFeedbackView>, StoreError> {
+        let message_ids: Vec<MessageId> = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .map(|message| message.id)
+            .collect();
+        Ok(self
+            .feedback
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|feedback| message_ids.contains(&feedback.message_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn set_message_feedback(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        message_id: MessageId,
+        _user_id: UserId,
+        rating: Option<i16>,
+        reason: &str,
+    ) -> Result<Option<MessageFeedbackView>, StoreError> {
+        if !self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.id == message_id)
+        {
+            return Err(StoreError::not_found("message", message_id));
+        }
+        let mut feedback = self.feedback.lock().unwrap();
+        feedback.retain(|item| item.message_id != message_id);
+        let Some(rating) = rating else {
+            return Ok(None);
+        };
+        let view = MessageFeedbackView {
+            message_id,
+            rating: if rating > 0 { "up" } else { "down" }.to_owned(),
+            reason: reason.to_owned(),
+            updated_at: timestamp(),
+        };
+        feedback.push(view.clone());
+        Ok(Some(view))
+    }
+
+    async fn create_session_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        _user_id: UserId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<SessionShareView, StoreError> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        if session.temporary {
+            return Err(StoreError::Conflict(
+                "temporary chats cannot be shared".to_owned(),
+            ));
+        }
+        let view = SessionShareView {
+            id: Uuid::new_v4(),
+            session_id,
+            expires_at,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.shares
+            .lock()
+            .unwrap()
+            .push((view.clone(), token_hash.to_owned()));
+        Ok(view)
+    }
+
+    async fn list_session_shares(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionShareView>, StoreError> {
+        Ok(self
+            .shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(share, _)| share.session_id == session_id)
+            .map(|(share, _)| share.clone())
+            .collect())
+    }
+
+    async fn revoke_session_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<SessionShareView, StoreError> {
+        let mut shares = self.shares.lock().unwrap();
+        let (share, _) = shares
+            .iter_mut()
+            .find(|(share, _)| share.id == share_id)
+            .ok_or_else(|| StoreError::not_found("session_share", share_id))?;
+        share.revoked_at = Some(timestamp());
+        Ok(share.clone())
+    }
+
+    async fn public_session_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicSessionShareView>, StoreError> {
+        let Some((share, _)) = self
+            .shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(share, hash)| {
+                hash == token_hash
+                    && share.revoked_at.is_none()
+                    && share.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == share.session_id && !session.temporary)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let messages = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.session_id == session.id)
+            .filter_map(|message| {
+                let role = match message.role {
+                    lanting_types::Role::User => "user",
+                    lanting_types::Role::Assistant => "assistant",
+                    _ => return None,
+                };
+                let text = message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text { text } | Part::Attachment { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                (!text.trim().is_empty()).then(|| PublicShareMessage {
+                    role: role.to_owned(),
+                    text,
+                    created_at: message.created_at,
+                })
+            })
+            .collect();
+        Ok(Some(PublicSessionShareView {
+            title: session.title,
+            created_at: session.created_at,
+            messages,
+        }))
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
@@ -2457,6 +2770,7 @@ async fn the_session_list_honours_the_project_and_archived_filters() {
         title: "in project".to_owned(),
         pinned: false,
         archived: false,
+        temporary: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -2466,6 +2780,7 @@ async fn the_session_list_honours_the_project_and_archived_filters() {
         title: "archived".to_owned(),
         pinned: false,
         archived: true,
+        temporary: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -2618,6 +2933,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         title: "report in project".to_owned(),
         pinned: false,
         archived: false,
+        temporary: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -2627,6 +2943,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         title: "report elsewhere".to_owned(),
         pinned: false,
         archived: false,
+        temporary: false,
         project_id: None,
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -2636,6 +2953,7 @@ async fn the_session_search_honours_the_project_and_archived_filters() {
         title: "report archived".to_owned(),
         pinned: false,
         archived: true,
+        temporary: false,
         project_id: Some(project_id()),
         created_at: timestamp(),
         updated_at: timestamp(),
@@ -3266,6 +3584,7 @@ async fn session_pages_honour_limit_and_offset() {
             title: format!("session-{index}"),
             pinned: false,
             archived: false,
+            temporary: false,
             project_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -4569,4 +4888,313 @@ fn experimental_feature_flag_defaults_on_and_parses_false_values() {
     assert!(!parse_feature_flag(Some("false")));
     assert!(!parse_feature_flag(Some("0")));
     assert!(!parse_feature_flag(Some(" off ")));
+}
+
+#[tokio::test]
+async fn temporary_chats_are_hidden_and_cannot_be_shared() {
+    let app = router(Role::Owner, MockBackend::default());
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions",
+            Some(TOKEN),
+            Some(json!({"title": "scratch", "temporary": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    assert_eq!(created["temporary"], json!(true));
+    let id = created["id"].as_str().unwrap();
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert_eq!(body_json(listed).await, json!([]));
+
+    let share = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/shares"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(share.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn session_search_matches_persisted_message_text() {
+    let message_id = MessageId::new(Uuid::from_u128(0x411));
+    let backend = MockBackend::default()
+        .with_session(session_id())
+        .with_messages(vec![Message {
+            id: message_id,
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "the hidden needle is in this message".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        }]);
+    let response = router(Role::Viewer, backend)
+        .oneshot(request(
+            "GET",
+            "/sessions/search?q=needle",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["id"], json!(session_id().to_string()));
+}
+
+#[tokio::test]
+async fn run_attachments_accept_text_and_images_and_validate_types() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let accepted = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": ""},
+                "attachments": [
+                    {"type": "text", "name": "notes.md", "mime": "text/markdown", "text": "hello"},
+                    {"type": "image", "name": "photo.png", "mime": "image/png", "url": "data:image/png;base64,AAAA"}
+                ]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+
+    let rejected = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "read this"},
+                "attachments": [
+                    {"type": "text", "name": "binary.bin", "mime": "application/octet-stream", "text": "x"}
+                ]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(rejected).await["code"],
+        json!("unsupported_attachment_type")
+    );
+
+    let too_many = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "many"},
+                "attachments": (0..9).map(|index| json!({
+                    "type": "text",
+                    "name": format!("{index}.txt"),
+                    "mime": "text/plain",
+                    "text": "x"
+                })).collect::<Vec<_>>()
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(too_many).await["code"],
+        json!("too_many_attachments")
+    );
+}
+
+#[tokio::test]
+async fn branches_and_message_feedback_roundtrip() {
+    let user_message = MessageId::new(Uuid::from_u128(0x501));
+    let assistant_message = MessageId::new(Uuid::from_u128(0x502));
+    let backend = MockBackend::default()
+        .with_session(session_id())
+        .with_messages(vec![
+            Message {
+                id: user_message,
+                session_id: session_id(),
+                role: lanting_types::Role::User,
+                parts: vec![Part::Text {
+                    text: "original".to_owned(),
+                }],
+                run_id: None,
+                created_at: timestamp(),
+            },
+            Message {
+                id: assistant_message,
+                session_id: session_id(),
+                role: lanting_types::Role::Assistant,
+                parts: vec![Part::Text {
+                    text: "answer".to_owned(),
+                }],
+                run_id: None,
+                created_at: timestamp(),
+            },
+        ]);
+    let app = router(Role::Owner, backend);
+    let branched = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/branches", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "before_message_id": user_message,
+                "input": {"type": "text", "text": "edited prompt"}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(branched.status(), StatusCode::CREATED);
+    let branch = body_json(branched).await;
+    assert_ne!(branch["session"]["id"], json!(session_id().to_string()));
+    assert_eq!(branch["run"]["status"], json!("queued"));
+
+    let rated = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/messages/{assistant_message}/feedback"),
+            Some(TOKEN),
+            Some(json!({"rating": "up", "reason": "useful"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rated.status(), StatusCode::OK);
+    assert_eq!(body_json(rated).await["rating"], json!("up"));
+
+    let listed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/feedback", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let cleared = app
+        .oneshot(request(
+            "PUT",
+            &format!("/messages/{assistant_message}/feedback"),
+            Some(TOKEN),
+            Some(json!({"rating": null})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert_eq!(body_json(cleared).await, Value::Null);
+}
+
+#[tokio::test]
+async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
+    let backend = MockBackend::default()
+        .with_session(session_id())
+        .with_messages(vec![
+            Message {
+                id: MessageId::new(Uuid::from_u128(0x601)),
+                session_id: session_id(),
+                role: lanting_types::Role::User,
+                parts: vec![Part::Text {
+                    text: "<script>alert(1)</script>".to_owned(),
+                }],
+                run_id: None,
+                created_at: timestamp(),
+            },
+            Message {
+                id: MessageId::new(Uuid::from_u128(0x602)),
+                session_id: session_id(),
+                role: lanting_types::Role::Assistant,
+                parts: vec![
+                    Part::Reasoning {
+                        text: "private reasoning".to_owned(),
+                    },
+                    Part::Text {
+                        text: "public answer".to_owned(),
+                    },
+                ],
+                run_id: None,
+                created_at: timestamp(),
+            },
+        ]);
+    let app = router(Role::Owner, backend);
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/shares", session_id()),
+            Some(TOKEN),
+            Some(json!({"expires_in_hours": 24})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let path = created["path"].as_str().unwrap().to_owned();
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    let page = app
+        .clone()
+        .oneshot(request("GET", &path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_text(page).await;
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.contains("public answer"));
+    assert!(!html.contains("private reasoning"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+
+    let json_response = app
+        .clone()
+        .oneshot(request("GET", &format!("{path}/json"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(json_response.status(), StatusCode::OK);
+    let json_body = body_json(json_response).await;
+    assert_eq!(json_body["messages"].as_array().unwrap().len(), 2);
+
+    let revoked = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/shares/{share_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+
+    let gone = app
+        .oneshot(request("GET", &path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }

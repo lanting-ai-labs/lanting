@@ -3,7 +3,7 @@
 //! Every statement filters on `tenant_id` as well as relying on row level
 //! security, so a missing tenant context can never widen the result set.
 
-use lanting_types::{ProjectId, SessionId, SpaceId};
+use lanting_types::{ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -24,6 +24,10 @@ pub struct NewSession<'a> {
     pub project_id: Option<ProjectId>,
     /// Title shown in the sidebar.
     pub title: &'a str,
+    /// Temporary sessions are hidden from history and excluded from memory.
+    pub temporary: bool,
+    /// User who created the session.
+    pub created_by_user_id: Option<UserId>,
 }
 
 /// Filters of a session list query.
@@ -73,8 +77,9 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<Sessio
     }
 
     let row = sqlx::query_as::<_, SessionRow>(
-        "INSERT INTO sessions (id, tenant_id, space_id, project_id, title)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO sessions
+             (id, tenant_id, space_id, project_id, title, temporary, created_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -82,6 +87,8 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<Sessio
     .bind(new.space_id.into_inner())
     .bind(new.project_id.map(ProjectId::into_inner))
     .bind(new.title)
+    .bind(new.temporary)
+    .bind(new.created_by_user_id.map(UserId::into_inner))
     .fetch_one(tx.conn())
     .await?;
 
@@ -120,6 +127,7 @@ pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<Se
             AND ($2::uuid IS NULL OR space_id = $2)
             AND ($3::uuid IS NULL OR project_id = $3)
             AND archived = $4
+            AND NOT temporary
           ORDER BY updated_at DESC, id
           LIMIT $5 OFFSET $6",
     )
@@ -145,11 +153,24 @@ const SEARCH_SQL: &str = r"SELECT * FROM sessions
              AND ($2::uuid IS NULL OR space_id = $2)
              AND ($3::uuid IS NULL OR project_id = $3)
              AND archived = $4
-             AND title ILIKE $5 ESCAPE '\'
+             AND NOT temporary
+             AND (
+                 title ILIKE $5 ESCAPE '\'
+                 OR EXISTS (
+                     SELECT 1
+                       FROM messages AS m,
+                            LATERAL jsonb_array_elements(m.parts) AS part
+                      WHERE m.tenant_id = sessions.tenant_id
+                        AND m.session_id = sessions.id
+                        AND part->>'type' = 'text'
+                        AND part->>'text' ILIKE $5 ESCAPE '\'
+                 )
+             )
            ORDER BY updated_at DESC, id
            LIMIT $6 OFFSET $7";
 
-/// Searches the sessions of the tenant by title, case insensitive.
+/// Searches the sessions of the tenant by title or message text, case
+/// insensitive.
 ///
 /// `query` is matched with `ILIKE '%query%'`; `%`, `_` and `\` are escaped so
 /// the caller's text is matched literally. An empty query matches nothing.
@@ -258,6 +279,28 @@ pub async fn delete(tx: &mut TenantTx<'_>, id: SessionId) -> Result<()> {
     Ok(())
 }
 
+/// Deletes temporary sessions that have not been updated since `before`.
+///
+/// Returns the number of deleted sessions. Normal chats are never touched.
+pub async fn purge_temporary(
+    tx: &mut TenantTx<'_>,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    let tenant_id = tx.tenant_id();
+    let deleted = sqlx::query(
+        "DELETE FROM sessions
+          WHERE tenant_id = $1
+            AND temporary
+            AND updated_at < $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(before)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(deleted)
+}
+
 /// Sets the title of a session and bumps `updated_at`.
 pub async fn rename(tx: &mut TenantTx<'_>, id: SessionId, title: &str) -> Result<SessionRow> {
     let tenant_id = tx.tenant_id();
@@ -354,8 +397,16 @@ mod tests {
             "search must filter on archived"
         );
         assert!(
-            SEARCH_SQL.contains(r"AND title ILIKE $5 ESCAPE '\'"),
+            SEARCH_SQL.contains(r"title ILIKE $5 ESCAPE '\'"),
             "search must still match the title literally"
+        );
+        assert!(
+            SEARCH_SQL.contains("LATERAL jsonb_array_elements(m.parts)"),
+            "search must also inspect persisted message parts"
+        );
+        assert!(
+            SEARCH_SQL.contains("AND NOT temporary"),
+            "search must hide temporary chats"
         );
     }
 }
