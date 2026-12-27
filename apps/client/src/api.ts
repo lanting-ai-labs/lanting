@@ -37,6 +37,16 @@ export interface Session {
   updated_at?: string;
 }
 
+export interface SessionFamilyMember {
+  id: string;
+  title?: string | null;
+  parent_session_id?: string | null;
+  branch_point_message_id?: string | null;
+  branch_point_index?: number | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type MessagePart =
@@ -1030,6 +1040,19 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
   );
   if (Array.isArray(data)) return data;
   return data?.sessions ?? [];
+}
+
+/** The root conversation and every hidden branch of it, root first. */
+export function getSessionFamily(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<SessionFamilyMember[]> {
+  return request<SessionFamilyMember[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/family`,
+    undefined,
+    options,
+  );
 }
 
 /** Create a session (`POST /sessions`). */

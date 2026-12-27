@@ -247,6 +247,107 @@ test("重新生成会创建分支会话并复用上一条用户消息", async ()
   });
 });
 
+test("同一会话内通过分支切换器在 1/2 之间切换且不新增侧栏会话", async () => {
+  const branchId = "00000000-0000-0000-0000-0000000007a3";
+  const family = [
+    {
+      id: SESSION_ALPHA_ID,
+      title: SESSION_ALPHA.title,
+      parent_session_id: null,
+      branch_point_message_id: null,
+      branch_point_index: null,
+    },
+    {
+      id: branchId,
+      title: SESSION_ALPHA.title,
+      parent_session_id: SESSION_ALPHA_ID,
+      branch_point_message_id: USER_MESSAGE_ID,
+      branch_point_index: 1,
+    },
+  ];
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: {
+        body: [
+          {
+            id: USER_MESSAGE_ID,
+            session_id: SESSION_ALPHA_ID,
+            role: "user",
+            parts: [{ type: "text", text: "original question" }],
+          },
+          {
+            id: ASSISTANT_MESSAGE_ID,
+            session_id: SESSION_ALPHA_ID,
+            role: "assistant",
+            parts: [{ type: "text", text: "old answer" }],
+          },
+        ],
+      },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/family`]: { body: family },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/branches`]: {
+        status: 201,
+        body: {
+          session: {
+            id: branchId,
+            title: SESSION_ALPHA.title,
+            pinned: false,
+            archived: false,
+            temporary: false,
+            project_id: null,
+          },
+          run: { id: RUN_ID, session_id: branchId, status: "queued" },
+        },
+      },
+      [`GET ${BASE}/sessions/${branchId}/family`]: { body: family },
+      [`GET ${BASE}/sessions/${branchId}/messages?limit=200`]: {
+        body: [
+          {
+            id: USER_MESSAGE_ID,
+            session_id: branchId,
+            role: "user",
+            parts: [{ type: "text", text: "original question" }],
+          },
+          {
+            id: ASSISTANT_MESSAGE_ID,
+            session_id: branchId,
+            role: "assistant",
+            parts: [{ type: "text", text: "new answer" }],
+          },
+        ],
+      },
+      [`GET ${BASE}/sessions/${branchId}/feedback`]: { body: [] },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
+      },
+    }),
+  });
+
+  await app.waitFor("text:old answer");
+  await app.press(`id:regenerate-message-${ASSISTANT_MESSAGE_ID}`);
+  await app.waitFor("id:branch-indicator");
+  await app.waitUntil(() => app.texts().includes("分支 2/2"));
+  expect(app.shows(`id:session-row-${branchId}`)).toBe(false);
+  expect(app.shows(`id:session-row-${SESSION_ALPHA_ID}`)).toBe(true);
+
+  await app.press("id:branch-prev");
+  await app.waitFor("text:old answer");
+  await app.waitUntil(() => app.texts().includes("分支 1/2"));
+
+  await app.press("id:branch-next");
+  await app.waitFor("text:new answer");
+  await app.waitUntil(() => app.texts().includes("分支 2/2"));
+});
+
 test("分享对话框生成、复制并撤销只读链接", async () => {
   const shareId = "00000000-0000-0000-0000-0000000007c1";
   let revoked = false;

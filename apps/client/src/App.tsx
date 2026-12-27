@@ -29,6 +29,7 @@ import {
   getAuthConfig,
   getMe,
   getRunTree,
+  getSessionFamily,
   getUsage,
   listAgents,
   listArtifacts,
@@ -62,6 +63,7 @@ import type {
   RunAttachment,
   RunTreeNode,
   Session,
+  SessionFamilyMember,
   SessionShare,
   UsageSummary,
 } from "./api";
@@ -236,6 +238,8 @@ function artifactDefaults(text: string): {
 export function App() {
   const sessions = signal<Session[]>([]);
   const activeSessionId = signal<string | null>(null);
+  const branchRootId = signal<string | null>(null);
+  const branchFamily = signal<SessionFamilyMember[]>([]);
   const projects = signal<Project[]>([]);
   const activeProjectId = signal<string | null>(null);
   const showArchived = signal(false);
@@ -324,6 +328,7 @@ export function App() {
   let listSeq = 0;
   let sharesSeq = 0;
   let artifactsSeq = 0;
+  let branchSeq = 0;
   let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
@@ -335,10 +340,12 @@ export function App() {
   };
 
   const currentSessionTitle = (): string | null => {
-    const id = activeSessionId();
+    const id = branchRootId() ?? activeSessionId();
     if (!id) return null;
     const found = sessions().find((session) => session.id === id);
-    return found ? found.title || found.id : null;
+    if (found) return found.title || found.id;
+    const member = branchFamily().find((item) => item.id === id) ?? branchFamily()[0];
+    return member ? member.title || member.id : id;
   };
 
   const localId = (prefix: string): string => {
@@ -429,6 +436,66 @@ export function App() {
       if (seq === messagesSeq) loadedSessionId = null;
       console.warn("load messages failed:", describeError(error));
     }
+  };
+
+  const activeRootId = (): string | null => branchRootId() ?? activeSessionId();
+
+  const branchPosition = (): number => {
+    const id = activeSessionId();
+    const index = branchFamily().findIndex((member) => member.id === id);
+    return index >= 0 ? index : 0;
+  };
+
+  const refreshBranchFamily = async (
+    sessionId: string,
+  ): Promise<SessionFamilyMember[]> => {
+    const seq = ++branchSeq;
+    try {
+      const family = await getSessionFamily(sessionId);
+      if (seq !== branchSeq) return family;
+      const current = activeSessionId();
+      if (current !== sessionId && !family.some((member) => member.id === current)) {
+        return family;
+      }
+      branchFamily.set(family);
+      branchRootId.set(family[0]?.id ?? sessionId);
+      return family;
+    } catch {
+      if (seq === branchSeq) {
+        branchRootId.set(branchRootId() ?? sessionId);
+      }
+      return [];
+    }
+  };
+
+  const openSession = async (id: string, preferLatestBranch = false): Promise<void> => {
+    clearMessages();
+    activeSessionId.set(id);
+    branchRootId.set(id);
+    branchFamily.set([]);
+    await loadSessionMessages(id, true);
+    const family = await refreshBranchFamily(id);
+    if (!preferLatestBranch || family.length <= 1 || running()) return;
+    const latest = family[family.length - 1];
+    if (latest.id !== id) {
+      activeSessionId.set(latest.id);
+      clearMessages();
+      await loadSessionMessages(latest.id, true);
+    }
+  };
+
+  const switchBranch = (delta: number): void => {
+    const family = branchFamily();
+    if (family.length <= 1) return;
+    if (running()) stop();
+    const index = branchPosition();
+    const next = family[(index + delta + family.length) % family.length];
+    if (!next || next.id === activeSessionId()) return;
+    activeSessionId.set(next.id);
+    clearMessages();
+    errorText.set(null);
+    statusText.set(null);
+    void loadSessionMessages(next.id, true);
   };
 
   const loadExport = async (format: "markdown" | "json"): Promise<void> => {
@@ -787,6 +854,8 @@ export function App() {
         sessions.update((list) => sortSessions([created, ...list]));
         sessionId = created.id;
         activeSessionId.set(created.id);
+        branchRootId.set(created.id);
+        branchFamily.set([]);
         loadedSessionId = created.id;
       } else if (loadedSessionId !== sessionId) {
         await loadSessionMessages(sessionId, true);
@@ -847,13 +916,12 @@ export function App() {
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
       });
-      sessions.update((list) =>
-        sortSessions([branch.session, ...list.filter((item) => item.id !== branch.session.id)]),
-      );
+      branchRootId.set(branchRootId() ?? sessionId);
       activeSessionId.set(branch.session.id);
       loadedSessionId = null;
       clearMessages();
       await loadSessionMessages(branch.session.id, true);
+      void refreshBranchFamily(branch.session.id);
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
       appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
@@ -1513,11 +1581,16 @@ export function App() {
     sessions.set(sorted);
     if (opts.append) return;
     const active = activeSessionId();
+    const root = branchRootId() ?? active;
+    if (root && sorted.some((session) => session.id === root)) return;
     if (active && sorted.some((session) => session.id === active)) return;
     if (opts.keepActive && active) return;
     const next = sorted.length > 0 ? sorted[0].id : null;
     activeSessionId.set(next);
+    branchRootId.set(next);
+    branchFamily.set([]);
     void loadSessionMessages(next);
+    if (next) void refreshBranchFamily(next);
   };
 
   const loadSessions = async (): Promise<void> => {
@@ -1693,6 +1766,8 @@ export function App() {
     activeSpace.set(spaceId);
     void writeActiveSpace(spaceId).then(() => {
       activeSessionId.set(null);
+      branchRootId.set(null);
+      branchFamily.set([]);
       activeProjectId.set(null);
       pendingAttachments.set([]);
       editMessage.set(null);
@@ -1716,6 +1791,8 @@ export function App() {
     usage.set(null);
     clearMessages();
     activeSessionId.set(null);
+    branchRootId.set(null);
+    branchFamily.set([]);
     activeProjectId.set(null);
     settingsOpen.set(false);
     exportOpen.set(false);
@@ -1805,9 +1882,11 @@ export function App() {
         sessions().filter((session) => session.id !== updated.id),
       );
       sessions.set(remaining);
-      if (activeSessionId() === updated.id) {
+      if (activeSessionId() === updated.id || activeRootId() === updated.id) {
         const next = remaining.length > 0 ? remaining[0].id : null;
         activeSessionId.set(next);
+        branchRootId.set(next);
+        branchFamily.set([]);
         clearMessages();
         void loadSessionMessages(next);
       }
@@ -1874,9 +1953,11 @@ export function App() {
         sessions().filter((item) => item.id !== session.id),
       );
       sessions.set(remaining);
-      if (activeSessionId() === session.id) {
+      if (activeSessionId() === session.id || activeRootId() === session.id) {
         const next = remaining.length > 0 ? remaining[0].id : null;
         activeSessionId.set(next);
+        branchRootId.set(next);
+        branchFamily.set([]);
         clearMessages();
         void loadSessionMessages(next);
       }
@@ -1893,6 +1974,8 @@ export function App() {
       const created = await createSession(undefined, { projectId: activeProjectId() });
       sessions.update((list) => sortSessions([created, ...list]));
       activeSessionId.set(created.id);
+      branchRootId.set(created.id);
+      branchFamily.set([]);
       clearMessages();
       loadedSessionId = created.id;
       if (narrow()) section.set("chat");
@@ -1912,6 +1995,8 @@ export function App() {
       });
       sessions.update((list) => [created, ...list]);
       activeSessionId.set(created.id);
+      branchRootId.set(created.id);
+      branchFamily.set([]);
       clearMessages();
       loadedSessionId = created.id;
       if (narrow()) section.set("chat");
@@ -1921,7 +2006,7 @@ export function App() {
   };
 
   const selectSession = (id: string): void => {
-    if (id === activeSessionId()) {
+    if (id === activeSessionId() && branchFamily().length <= 1) {
       if (narrow()) section.set("chat");
       return;
     }
@@ -1931,11 +2016,9 @@ export function App() {
     );
     pendingAttachments.set([]);
     editMessage.set(null);
-    activeSessionId.set(id);
-    clearMessages();
     errorText.set(null);
     statusText.set(null);
-    void loadSessionMessages(id);
+    void openSession(id, true);
     if (narrow()) section.set("chat");
   };
 
@@ -2086,7 +2169,7 @@ export function App() {
         <If when={showSidebar()}>
           <SessionSidebar
             sessions={sessions}
-            activeSessionId={activeSessionId}
+            activeSessionId={activeRootId}
             projects={projects}
             activeProjectId={activeProjectId}
             showArchived={showArchived}
@@ -2146,6 +2229,10 @@ export function App() {
               feedback={feedback}
               narrow={narrow}
               activeProjectId={activeProjectId()}
+              branchCount={branchFamily().length}
+              branchIndex={branchPosition()}
+              onBranchPrev={() => switchBranch(-1)}
+              onBranchNext={() => switchBranch(1)}
               onDraftChange={(value) => draft.set(value)}
               onSend={() => {
                 void send("chat");

@@ -106,6 +106,7 @@ flowchart LR
 | `0019_artifact_collab.sql` | `artifact_versions`：画布每次修订的标题/语言/内容/编辑者，带 RLS；回填现有画布的当前版本，供并发编辑三方合并 |
 | `0020_media_library.sql` | `generated_media_tokens`：媒体库逐次签发的访问令牌 hash → media_id，保留 `generated_media.token_hash` 原消息 URL 有效 |
 | `0021_project_knowledge.sql` | `collections.project_id` 绑定项目；空间级/项目级集合名称分别唯一；删除项目级联集合并清理其文档 |
+| `0022_session_branches.sql` | `sessions.parent_session_id` / `branch_point_message_id` / `branch_point_index`：隐藏分支挂在根会话下，列表与搜索排除分支 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -409,6 +410,7 @@ sequenceDiagram
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
 | `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}`；attachments 支持 `text` / `image` / `document` / `audio` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?}` | `{session, run}`（201） | `CreateRun` |
+| `GET` | `/sessions/{id}/family` | — | 根会话与全部隐藏分支（`SessionFamilyView[]`，根在前） | `ReadSession` |
 | `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |
 | `PUT` | `/messages/{id}/feedback` | `{rating:"up"\|"down"\|null, reason?}` | feedback / null | `WriteSession` |
 | `GET` / `POST` | `/sessions/{id}/shares` | `{expires_in_hours?}` | share metadata / 一次性 token | `ReadSession` / `WriteSession` |

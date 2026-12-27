@@ -38,8 +38,8 @@ pub use state::{
     NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend,
     PgPrincipalResolver, ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage,
     RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFilter, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -182,6 +182,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/sessions/{id}/messages", get(routes::list_messages))
         .route("/sessions/{id}/export", get(routes::export_session))
+        .route("/sessions/{id}/family", get(routes::session_family))
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/sessions/{id}/branches", post(routes::create_branch))
         .route(

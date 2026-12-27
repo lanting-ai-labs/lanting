@@ -590,6 +590,12 @@ pub struct SessionRow {
     pub temporary: bool,
     /// User who created the session, used for per-user custom instructions.
     pub created_by_user_id: Option<UserId>,
+    /// Root conversation this session branches from, when it is a branch.
+    pub parent_session_id: Option<SessionId>,
+    /// Message replaced at the branch point, when known.
+    pub branch_point_message_id: Option<MessageId>,
+    /// Number of copied messages before the branch point.
+    pub branch_point_index: Option<i32>,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
@@ -608,6 +614,13 @@ pg_row!(SessionRow, |row| {
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
+    parent_session_id: row
+        .try_get::<Option<Uuid>, _>("parent_session_id")?
+        .map(SessionId::new),
+    branch_point_message_id: row
+        .try_get::<Option<Uuid>, _>("branch_point_message_id")?
+        .map(MessageId::new),
+    branch_point_index: row.try_get("branch_point_index")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });

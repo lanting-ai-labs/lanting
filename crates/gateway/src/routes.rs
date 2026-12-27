@@ -99,8 +99,8 @@ use crate::state::{
     NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
     NewTaskInput, PatView, ProjectPatch, ProjectView, PublicSessionShareView, RunOptions,
     RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFilter, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -745,6 +745,21 @@ pub async fn list_sessions(
         .await?;
 
     Ok(Json(sessions))
+}
+
+/// `GET /sessions/{id}/family` — the root conversation and its hidden branches.
+pub async fn session_family(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<SessionFamilyView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .session_family(principal.tenant_id, principal.space_id, session_id)
+            .await?,
+    ))
 }
 
 /// Request body of `POST /sessions`.

@@ -3,7 +3,7 @@
 //! Every statement filters on `tenant_id` as well as relying on row level
 //! security, so a missing tenant context can never widen the result set.
 
-use lanting_types::{ProjectId, SessionId, SpaceId, UserId};
+use lanting_types::{MessageId, ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -45,6 +45,27 @@ pub struct SessionFilter {
     pub limit: i64,
     /// Number of rows to skip, clamped to non-negative.
     pub offset: i64,
+}
+
+/// Fields required to create a hidden branch session of a root conversation.
+#[derive(Clone, Debug)]
+pub struct NewBranchSession<'a> {
+    /// Space the session lives in.
+    pub space_id: SpaceId,
+    /// Optional project the session belongs to.
+    pub project_id: Option<ProjectId>,
+    /// Title shown in the sidebar (inherited from the root).
+    pub title: &'a str,
+    /// Temporary sessions are hidden from history and excluded from memory.
+    pub temporary: bool,
+    /// User who created the session.
+    pub created_by_user_id: Option<UserId>,
+    /// Root conversation this branch belongs to.
+    pub parent_session_id: SessionId,
+    /// Message that was replaced at the branch point.
+    pub branch_point_message_id: Option<MessageId>,
+    /// Number of copied messages before the replacement.
+    pub branch_point_index: Option<i32>,
 }
 
 /// A partial update of a session.
@@ -95,6 +116,53 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewSession<'_>) -> Result<Sessio
     Ok(row)
 }
 
+/// Creates a hidden branch session of a root conversation.
+pub async fn create_branch(tx: &mut TenantTx<'_>, new: NewBranchSession<'_>) -> Result<SessionRow> {
+    let id = SessionId::new(Uuid::new_v4());
+    let tenant_id = tx.tenant_id();
+    if let Some(project_id) = new.project_id {
+        ensure_project_in_space(tx, project_id, new.space_id).await?;
+    }
+    let row = sqlx::query_as::<_, SessionRow>(
+        "INSERT INTO sessions
+             (id, tenant_id, space_id, project_id, title, temporary, created_by_user_id,
+              parent_session_id, branch_point_message_id, branch_point_index)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING *",
+    )
+    .bind(id.into_inner())
+    .bind(tenant_id.into_inner())
+    .bind(new.space_id.into_inner())
+    .bind(new.project_id.map(ProjectId::into_inner))
+    .bind(new.title)
+    .bind(new.temporary)
+    .bind(new.created_by_user_id.map(UserId::into_inner))
+    .bind(new.parent_session_id.into_inner())
+    .bind(new.branch_point_message_id.map(MessageId::into_inner))
+    .bind(new.branch_point_index)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Returns the root conversation and every branch of `session_id`, root first.
+pub async fn family(tx: &mut TenantTx<'_>, session_id: SessionId) -> Result<Vec<SessionRow>> {
+    let tenant_id = tx.tenant_id();
+    let session = get(tx, session_id).await?;
+    let root_id = session.parent_session_id.unwrap_or(session.id);
+    let rows = sqlx::query_as::<_, SessionRow>(
+        "SELECT * FROM sessions
+          WHERE tenant_id = $1
+            AND (id = $2 OR parent_session_id = $2)
+          ORDER BY (id = $2) DESC, created_at ASC, id ASC",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(root_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
 /// Loads a session by id, or [`StoreError::NotFound`] when it does not exist
 /// in this tenant.
 pub async fn get(tx: &mut TenantTx<'_>, id: SessionId) -> Result<SessionRow> {
@@ -128,6 +196,7 @@ pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<Se
             AND ($3::uuid IS NULL OR project_id = $3)
             AND archived = $4
             AND NOT temporary
+            AND parent_session_id IS NULL
           ORDER BY updated_at DESC, id
           LIMIT $5 OFFSET $6",
     )
@@ -154,6 +223,7 @@ const SEARCH_SQL: &str = r"SELECT * FROM sessions
              AND ($3::uuid IS NULL OR project_id = $3)
              AND archived = $4
              AND NOT temporary
+             AND parent_session_id IS NULL
              AND (
                  title ILIKE $5 ESCAPE '\'
                  OR EXISTS (

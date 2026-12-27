@@ -642,7 +642,7 @@ impl Backend for MockBackend {
             title: source.title,
             pinned: false,
             archived: false,
-            temporary: false,
+            temporary: source.temporary,
             project_id: source.project_id,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -680,6 +680,29 @@ impl Backend for MockBackend {
             session: branch,
             run,
         })
+    }
+
+    async fn session_family(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionFamilyView>, StoreError> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        Ok(vec![SessionFamilyView {
+            id: session.id,
+            title: session.title,
+            parent_session_id: None,
+            branch_point_message_id: None,
+            branch_point_index: None,
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+        }])
     }
 
     async fn list_message_feedback(
@@ -5760,6 +5783,26 @@ async fn project_collections_are_created_and_filtered() {
         .await
         .unwrap();
     assert_eq!(body_json(all).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn session_family_returns_the_root_conversation() {
+    let backend = MockBackend::default().with_session(session_id());
+    let app = router(Role::Member, backend);
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/family", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let rows = body_json(response).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], json!(session_id()));
+    assert_eq!(rows[0]["parent_session_id"], Value::Null);
 }
 
 #[tokio::test]

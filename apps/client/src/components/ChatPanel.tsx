@@ -24,6 +24,10 @@ export interface ChatPanelProps {
   feedback: Accessor<Record<string, FeedbackRating>>;
   narrow: Accessor<boolean>;
   activeProjectId?: string | null;
+  branchCount?: number;
+  branchIndex?: number;
+  onBranchPrev?: () => void;
+  onBranchNext?: () => void;
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onSendImage?: () => void;
@@ -136,6 +140,28 @@ export function ChatPanel(props: ChatPanelProps) {
           </If>
         </View>
       </View>
+
+      <If when={(props.branchCount ?? 0) > 1}>
+        <View class="flex-row items-center gap-2 border-b border-border bg-muted/20 px-3 py-1">
+          <Button
+            testID="branch-prev"
+            onPress={() => props.onBranchPrev?.()}
+            class="rounded-(--radius) px-2 py-0.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">‹</Text>
+          </Button>
+          <Text testID="branch-indicator" class="text-xs text-muted-foreground">
+            分支 {(props.branchIndex ?? 0) + 1}/{(props.branchCount ?? 0)}
+          </Text>
+          <Button
+            testID="branch-next"
+            onPress={() => props.onBranchNext?.()}
+            class="rounded-(--radius) px-2 py-0.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">›</Text>
+          </Button>
+        </View>
+      </If>
 
       <List
         testID="messages"

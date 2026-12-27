@@ -83,6 +83,25 @@ pub struct SessionView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One session of a branch family (the root or a hidden branch).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionFamilyView {
+    /// Session identifier.
+    pub id: SessionId,
+    /// Title shown in the sidebar.
+    pub title: String,
+    /// Root conversation this branch belongs to; `None` for the root itself.
+    pub parent_session_id: Option<SessionId>,
+    /// Message that was replaced at the branch point.
+    pub branch_point_message_id: Option<MessageId>,
+    /// Number of copied messages before the replacement.
+    pub branch_point_index: Option<i32>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+    /// Last modification timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
 /// One session and its full transcript, used by the export endpoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionExportData {
@@ -1029,6 +1048,14 @@ pub trait Backend: Send + Sync {
         parts: &[Part],
         options: RunOptions,
     ) -> Result<SessionBranchView, StoreError>;
+
+    /// Returns the root conversation and every branch of a session, root first.
+    async fn session_family(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionFamilyView>, StoreError>;
 
     /// Lists the caller's message feedback for one session.
     async fn list_message_feedback(
@@ -1981,6 +2008,18 @@ fn session_view(row: lanting_store::SessionRow) -> SessionView {
     }
 }
 
+fn session_family_view(row: lanting_store::SessionRow) -> SessionFamilyView {
+    SessionFamilyView {
+        id: row.id,
+        title: row.title,
+        parent_session_id: row.parent_session_id,
+        branch_point_message_id: row.branch_point_message_id,
+        branch_point_index: row.branch_point_index,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
 fn feedback_view(row: lanting_store::MessageFeedbackRow) -> MessageFeedbackView {
     MessageFeedbackView {
         message_id: row.message_id,
@@ -2535,14 +2574,19 @@ impl Backend for PgBackend {
             .await?;
 
         let copied = messages::list_before_message(&mut tx, session_id, before_message_id).await?;
-        let branch = sessions::create(
+        let branch_point_index = i32::try_from(copied.len()).ok();
+        let root_id = source.parent_session_id.unwrap_or(source.id);
+        let branch = sessions::create_branch(
             &mut tx,
-            sessions::NewSession {
+            sessions::NewBranchSession {
                 space_id,
                 project_id: source.project_id,
                 title: &source.title,
-                temporary: false,
+                temporary: source.temporary,
                 created_by_user_id: source.created_by_user_id,
+                parent_session_id: root_id,
+                branch_point_message_id: before_message_id,
+                branch_point_index,
             },
         )
         .await?;
@@ -2584,6 +2628,22 @@ impl Backend for PgBackend {
             session: session_view(branch),
             run: run_view(run),
         })
+    }
+
+    async fn session_family(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionFamilyView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = sessions::family(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(session_family_view).collect())
     }
 
     async fn list_message_feedback(
