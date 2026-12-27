@@ -86,7 +86,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentView, AppState, ApprovalView, CitationView, CollectionView, ComputerView,
+    AgentView, AppState, ApprovalView, AuditEventView, CitationView, CollectionView, ComputerView,
     CreatedInvitationView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
     McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView, MemoryPatch,
     MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
@@ -455,6 +455,32 @@ pub async fn accept_invitation(
 ) -> Result<Json<MeView>, ApiError> {
     Ok(Json(
         state.backend.accept_invitation(&identity, &token).await?,
+    ))
+}
+
+/// Query parameters of `GET /audit-events`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /audit-events` — newest audit events of the active space.
+pub async fn list_audit_events(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Vec<AuditEventView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAudit)?;
+    Ok(Json(
+        state
+            .backend
+            .list_audit_events(
+                principal.tenant_id,
+                principal.space_id,
+                query.limit.unwrap_or(100),
+            )
+            .await?,
     ))
 }
 

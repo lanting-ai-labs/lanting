@@ -145,11 +145,13 @@ pub enum Action {
     WriteMember,
     /// Create and revoke invitations.
     InviteMember,
+    /// Read the space audit trail.
+    ReadAudit,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Action; 25] = [
+    pub const ALL: [Action; 26] = [
         Action::ReadProject,
         Action::WriteProject,
         Action::ReadSession,
@@ -175,6 +177,7 @@ impl Action {
         Action::ReadMember,
         Action::WriteMember,
         Action::InviteMember,
+        Action::ReadAudit,
     ];
 
     /// Stable snake_case name used in error messages.
@@ -205,6 +208,7 @@ impl Action {
             Self::ReadMember => "read_member",
             Self::WriteMember => "write_member",
             Self::InviteMember => "invite_member",
+            Self::ReadAudit => "read_audit",
         }
     }
 }
@@ -269,23 +273,23 @@ mod tests {
     /// write_credential, read_knowledge, write_knowledge, read_computer,
     /// write_computer, read_memory, write_memory, read_agent, write_agent,
     /// read_tooling, write_tooling, read_workspace, write_workspace,
-    /// read_member, write_member, invite_member.
-    const EXPECTED: [[bool; 25]; 4] = [
+    /// read_member, write_member, invite_member, read_audit.
+    const EXPECTED: [[bool; 26]; 4] = [
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true, true, true, true, true,
         ],
         [
             true, true, true, true, true, true, false, true, false, false, true, true, true, true,
-            true, true, true, true, true, false, true, false, true, false, false,
+            true, true, true, true, true, false, true, false, true, false, false, false,
         ],
         [
             true, false, true, false, false, false, false, true, false, false, true, false, true,
-            false, true, false, true, false, true, false, true, false, true, false, false,
+            false, true, false, true, false, true, false, true, false, true, false, false, false,
         ],
     ];
 
@@ -375,6 +379,7 @@ mod tests {
                 "read_member",
                 "write_member",
                 "invite_member",
+                "read_audit",
             ]
         );
     }

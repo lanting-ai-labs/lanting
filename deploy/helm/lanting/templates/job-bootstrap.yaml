@@ -1,0 +1,47 @@
+{{- if .Values.bootstrap.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "lanting.fullname" . }}-bootstrap
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "lanting.name" . }}
+        app.kubernetes.io/component: bootstrap
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bootstrap
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["lanting-bootstrap"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "lanting.fullname" . }}-config
+            - secretRef:
+                name: {{ include "lanting.fullname" . }}-secret
+          env:
+            - name: LANTING_BOOTSTRAP_TENANT_ID
+              value: {{ required "bootstrap.tenantId is required when bootstrap.enabled=true" .Values.bootstrap.tenantId | quote }}
+            - name: LANTING_BOOTSTRAP_TENANT_NAME
+              value: {{ .Values.bootstrap.tenantName | quote }}
+            - name: LANTING_BOOTSTRAP_TENANT_SLUG
+              value: {{ .Values.bootstrap.tenantSlug | quote }}
+            - name: LANTING_BOOTSTRAP_SPACE_NAME
+              value: {{ .Values.bootstrap.spaceName | quote }}
+            - name: LANTING_BOOTSTRAP_OWNER_EMAIL
+              value: {{ required "bootstrap.ownerEmail is required when bootstrap.enabled=true" .Values.bootstrap.ownerEmail | quote }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+{{- end }}

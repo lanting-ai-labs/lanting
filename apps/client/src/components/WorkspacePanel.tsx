@@ -7,12 +7,14 @@ import {
   createInvitation,
   createSpace,
   deleteMember,
+  deleteSpace,
   getMe,
   listInvitations,
   listMembers,
   readActiveSpace,
   revokeInvitation,
   updateMember,
+  updateSpace,
   writeActiveSpace,
 } from "../api";
 import type { Invitation, Me, Member, Membership } from "../api";
@@ -40,6 +42,7 @@ export interface WorkspacePanelProps {
 export function WorkspacePanel(props: WorkspacePanelProps = {}) {
   const me = signal<Me | null>(null);
   const activeSpace = signal<string | null>(null);
+  const spaceName = signal("");
   const members = signal<Member[]>([]);
   const invitations = signal<Invitation[]>([]);
   const email = signal("");
@@ -63,6 +66,9 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
         await writeActiveSpace(selected);
       }
       activeSpace.set(selected);
+      spaceName.set(
+        current.memberships.find((item) => item.space_id === selected)?.space_name ?? "",
+      );
       if (selected) {
         const [memberList, invitationList] = await Promise.all([
           listMembers(),
@@ -134,6 +140,53 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
     }
   };
 
+  const renameCurrentSpace = async (): Promise<void> => {
+    const id = activeSpace();
+    const name = spaceName().trim();
+    if (!id || !name) return;
+    message.set(null);
+    try {
+      await updateSpace(id, name);
+      me.update((current) =>
+        current
+          ? {
+              ...current,
+              memberships: current.memberships.map((item) =>
+                item.space_id === id ? { ...item, space_name: name } : item,
+              ),
+            }
+          : current,
+      );
+      message.set("空间已重命名");
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const removeCurrentSpace = async (): Promise<void> => {
+    const id = activeSpace();
+    if (!id) return;
+    const result = await AlertDialog.show({
+      title: "删除当前空间？",
+      description: "空间内的会话、知识库和成员关系都会被永久删除。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    try {
+      await deleteSpace(id);
+      const remaining = me()?.memberships.filter((item) => item.space_id !== id) ?? [];
+      const next = remaining[0]?.space_id ?? null;
+      await writeActiveSpace(next);
+      message.set("空间已删除，请重新加载会话");
+      await load();
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
   const changeRole = async (member: Member, next: Membership["role"]): Promise<void> => {
     message.set(null);
     try {
@@ -193,11 +246,46 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-semibold text-foreground">当前空间</Text>
-        <Text class="text-xs text-muted-foreground">
-          {currentMembership()?.space_name ?? "尚未加入任何空间"}
-          {" · "}
-          {currentMembership()?.role ?? "—"}
-        </Text>
+        <If
+          when={canManage()}
+          else={
+            <Text class="text-sm text-foreground">
+              {currentMembership()?.space_name ?? "尚未加入任何空间"}
+            </Text>
+          }
+        >
+          <View class="flex-row items-center gap-2">
+            <Input
+              testID="current-space-name"
+              value={spaceName()}
+              onChange={({ value }) => spaceName.set(value)}
+              placeholder="空间名称"
+              style={{ ...fieldStyle, flex: 1 }}
+            />
+            <Button
+              testID="rename-space"
+              disabled={!activeSpace() || !spaceName().trim()}
+              onPress={() => {
+                void renameCurrentSpace();
+              }}
+              class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">重命名</Text>
+            </Button>
+          </View>
+          <If when={activeSpace()}>
+            <Button
+              testID="delete-space"
+              onPress={() => {
+                void removeCurrentSpace();
+              }}
+              class="self-start rounded-(--radius) border border-destructive/40 px-3 py-1.5 active:bg-destructive/10"
+            >
+              <Text class="text-sm text-destructive">删除空间</Text>
+            </Button>
+          </If>
+        </If>
+        <Text class="text-xs text-muted-foreground">{currentMembership()?.role ?? "—"}</Text>
         <If when={props.onLogout}>
           <Button
             testID="logout-button"
@@ -351,7 +439,7 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
                       ? "已接受"
                       : invitation().revoked_at
                         ? "已撤销"
-                        : "待接受"}
+                        : `待接受 · 到期 ${invitation().expires_at}`}
                   </Text>
                 </View>
                 <If when={!invitation().accepted_at && !invitation().revoked_at}>

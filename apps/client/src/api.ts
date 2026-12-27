@@ -100,6 +100,15 @@ export interface CreatedInvitation {
   token: string;
 }
 
+export interface AuditEvent {
+  id: number;
+  user_id?: string | null;
+  action: string;
+  resource: string;
+  metadata: unknown;
+  created_at?: string;
+}
+
 export interface ModelCapabilities {
   tools: boolean;
   vision: boolean;
@@ -774,6 +783,16 @@ export function acceptInvitation(token: string, options: ApiOptions = {}): Promi
     "POST",
     `/invitations/${encodeURIComponent(token)}/accept`,
     {},
+    options,
+  );
+}
+
+/** List the newest audit events of the selected space. */
+export function listAuditEvents(limit = 100, options: ApiOptions = {}): Promise<AuditEvent[]> {
+  return request<AuditEvent[]>(
+    "GET",
+    withQuery("/audit-events", [["limit", limit]]),
+    undefined,
     options,
   );
 }

@@ -12,12 +12,20 @@ helm upgrade --install lanting deploy/helm/lanting \
   --set config.databaseUrl="$LANTING_DATABASE_URL" \
   --set secrets.masterKey="$LANTING_MASTER_KEY" \
   --set config.oidcIssuer="$LANTING_OIDC_ISSUER" \
-  --set config.workerTenantIds="tenant-a-uuid,tenant-b-uuid"
+  --set config.workerTenantIds="tenant-a-uuid,tenant-b-uuid" \
+  --set migrations.enabled=true \
+  --set migrations.databaseUrl="$LANTING_MIGRATION_DATABASE_URL" \
+  --set bootstrap.enabled=true \
+  --set bootstrap.tenantId="tenant-a-uuid" \
+  --set bootstrap.ownerEmail="owner@example.invalid"
 ```
 
 Run PostgreSQL with pgvector, Redis and S3-compatible storage as managed
-services. Apply all SQL migrations in filename order with a dedicated
-`lanting_owner` migration job; application pods connect as `lanting_app`.
+services. `migrations.enabled` installs a Helm pre-install/pre-upgrade Job that
+runs `lanting-migrate` with the privileged migration URL; application pods
+connect as `lanting_app`. `bootstrap.enabled` runs `lanting-bootstrap` once
+after install and prints the owner invitation token in its Pod log. Disable the
+bootstrap value after the first install.
 
 Because the application role is subject to row level security, the worker
 cannot discover tenants by scanning global tables. Set

@@ -15,6 +15,21 @@ ingress:
   enabled: false
   host: api.lanting.example
 
+migrations:
+  # Enable with a login role that can apply DDL, normally a dedicated
+  # migration user or the cluster owner connection.
+  enabled: false
+  databaseUrl: ""
+
+bootstrap:
+  # Optional first-install job; read its token from `kubectl logs job/...`.
+  enabled: false
+  tenantId: ""
+  tenantName: lanting
+  tenantSlug: ""
+  spaceName: General
+  ownerEmail: ""
+
 config:
   bindAddr: 0.0.0.0:8080
   databaseUrl: postgres://lanting_app:change-me@postgres:5432/lanting

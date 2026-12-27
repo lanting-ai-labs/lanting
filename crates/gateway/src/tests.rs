@@ -121,6 +121,7 @@ struct MockBackend {
     spaces: Mutex<Vec<MembershipView>>,
     members: Mutex<Vec<MemberView>>,
     invitations: Mutex<Vec<(InvitationView, String)>>,
+    audit_events: Mutex<Vec<AuditEventView>>,
     /// When set, `create_computer` reports the space quota as exhausted.
     computer_quota_reached: bool,
     hits: Mutex<Vec<SearchHitView>>,
@@ -172,6 +173,7 @@ impl Default for MockBackend {
                 created_at: timestamp(),
             }]),
             invitations: Mutex::new(Vec::new()),
+            audit_events: Mutex::new(Vec::new()),
             computer_quota_reached: false,
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
@@ -1163,9 +1165,19 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
-        _user_id: UserId,
-        _action: &str,
+        user_id: UserId,
+        action: &str,
     ) -> Result<(), StoreError> {
+        let mut events = self.audit_events.lock().unwrap();
+        let id = events.len() as i64 + 1;
+        events.push(AuditEventView {
+            id,
+            user_id: Some(user_id),
+            action: action.to_owned(),
+            resource: String::new(),
+            metadata: json!({}),
+            created_at: timestamp(),
+        });
         Ok(())
     }
 
@@ -1444,6 +1456,21 @@ impl Backend for MockBackend {
 
     async fn ready(&self) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    async fn list_audit_events(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError> {
+        let events = self.audit_events.lock().unwrap();
+        Ok(events
+            .iter()
+            .rev()
+            .take(limit.clamp(1, 500) as usize)
+            .cloned()
+            .collect())
     }
 }
 
@@ -3988,6 +4015,13 @@ async fn workspace_and_invitation_routes_cover_the_team_lifecycle() {
             .len(),
         3
     );
+
+    let response = app
+        .oneshot(request("GET", "/audit-events", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!body_json(response).await.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4012,6 +4046,13 @@ async fn members_and_viewers_cannot_manage_workspace_members() {
             Some(TOKEN),
             Some(json!({"email": "owner@example.invalid", "role": "owner"})),
         ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let viewer = router(Role::Viewer, MockBackend::default());
+    let response = viewer
+        .oneshot(request("GET", "/audit-events", Some(TOKEN), None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);

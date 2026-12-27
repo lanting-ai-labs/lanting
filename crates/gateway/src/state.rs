@@ -600,6 +600,23 @@ pub struct CreatedInvitationView {
     pub token: String,
 }
 
+/// One audit event returned to space administrators.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuditEventView {
+    /// Monotonic event identifier.
+    pub id: i64,
+    /// Acting user, when known.
+    pub user_id: Option<UserId>,
+    /// Stable action name.
+    pub action: String,
+    /// Resource identifier or type.
+    pub resource: String,
+    /// Non-secret metadata.
+    pub metadata: serde_json::Value,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
 /// The storage operations the gateway needs.
 #[async_trait]
 pub trait Backend: Send + Sync {
@@ -1113,6 +1130,14 @@ pub trait Backend: Send + Sync {
         token: &str,
     ) -> Result<MeView, StoreError>;
 
+    /// Lists recent audit events of one space.
+    async fn list_audit_events(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError>;
+
     /// Readiness probe for backing storage.
     async fn ready(&self) -> Result<(), StoreError>;
 }
@@ -1503,6 +1528,17 @@ fn invitation_view(row: InvitationRow) -> InvitationView {
         expires_at: row.expires_at,
         accepted_at: row.accepted_at,
         revoked_at: row.revoked_at,
+        created_at: row.created_at,
+    }
+}
+
+fn audit_event_view(row: lanting_store::AuditEventRow) -> AuditEventView {
+    AuditEventView {
+        id: row.id,
+        user_id: row.user_id,
+        action: row.action,
+        resource: row.resource,
+        metadata: row.metadata,
         created_at: row.created_at,
     }
 }
@@ -2737,6 +2773,18 @@ impl Backend for PgBackend {
 
     async fn ready(&self) -> Result<(), StoreError> {
         self.store.ping().await
+    }
+
+    async fn list_audit_events(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = audit::list(&mut tx, space_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(audit_event_view).collect())
     }
 }
 

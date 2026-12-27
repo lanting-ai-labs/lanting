@@ -25,13 +25,13 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use rate_limit::RateLimiter;
 pub use state::{
-    AgentView, AppState, ApprovalView, Backend, CitationView, CollectionView, ComputerView,
-    CreatedInvitationView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
-    ProjectView, RunTreeNodeView, RunView, SearchHitView, SessionFilter, SessionPatch, SessionView,
-    SkillView, SpaceSettingsView, SpaceView, UsageView,
+    AgentView, AppState, ApprovalView, AuditEventView, Backend, CitationView, CollectionView,
+    ComputerView, CreatedInvitationView, CredentialView, DEFAULT_MODEL, DocumentView,
+    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, NewAgentInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver,
+    ProjectPatch, ProjectView, RunTreeNodeView, RunView, SearchHitView, SessionFilter,
+    SessionPatch, SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -136,6 +136,7 @@ pub fn build_router(state: AppState) -> Router {
             "/invitations/{token}/accept",
             post(routes::accept_invitation),
         )
+        .route("/audit-events", get(routes::list_audit_events))
         .route("/mcp", post(routes::mcp_rpc))
         .route(
             "/projects",

@@ -37,6 +37,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart
+        run: helm lint deploy/helm/lanting
+
+      - name: Render Helm chart with migration and bootstrap jobs
+        run: |
+          set -euo pipefail
+          helm template lanting deploy/helm/lanting \
+            --set migrations.enabled=true \
+            --set migrations.databaseUrl="postgres://migrator:test@postgres:5432/lanting" \
+            --set bootstrap.enabled=true \
+            --set bootstrap.tenantId="00000000-0000-0000-0000-000000000101" \
+            --set bootstrap.ownerEmail="owner@example.invalid" \
+            > /tmp/lanting-chart.yaml
+          test "$(grep -c '^kind: Job$' /tmp/lanting-chart.yaml)" -eq 2
+          grep -q 'lanting-migrate' /tmp/lanting-chart.yaml
+          grep -q 'lanting-bootstrap' /tmp/lanting-chart.yaml
+
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -94,12 +94,13 @@ pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, ChunkId, CitationRow, CollectionId,
-    CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
-    DocumentStatus, DocumentWithContent, EventRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageRow, OidcIdentityRow, ProjectRow,
-    RunRow, ScoredChunkRow, SessionRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
-    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
+    AgentId, AgentRow, ApprovalId, ApprovalRow, ApprovalStatus, AuditEventRow, ChunkId,
+    CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
+    CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
+    InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
+    MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScoredChunkRow, SessionRow, SessionSummaryRow,
+    SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
+    UserRow,
 };
 pub use tx::TenantTx;
 

@@ -29,6 +29,9 @@ access tokens. Access tokens must include `sub` and `email`; `space_id` and
 `role` are deliberately ignored and resolved from the database membership on
 every request.
 
+For a local Zitadel development instance and its client/claim setup, see
+[`deploy/zitadel/README.md`](../deploy/zitadel/README.md).
+
 Configure these redirect URIs on the OIDC client:
 
 - Web: `https://lanting.example.com/auth/callback`

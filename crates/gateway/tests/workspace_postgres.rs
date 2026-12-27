@@ -33,6 +33,9 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let space = spaces::create(&mut tx, "General")
         .await
         .expect("create space");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create second space");
     let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
         .await
         .expect("create owner");
@@ -49,6 +52,30 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("create owner membership");
     tx.commit().await.expect("commit tenant");
+
+    let other_tenant = TenantId::new(Uuid::new_v4());
+    let mut other_tx = store
+        .begin_tenant(other_tenant)
+        .await
+        .expect("begin other tenant");
+    tenants::create(
+        &mut other_tx,
+        &format!("other-workspace-{}", other_tenant),
+        "Other Workspace",
+    )
+    .await
+    .expect("create other tenant");
+    let foreign_space = spaces::create(&mut other_tx, "Foreign")
+        .await
+        .expect("create foreign space");
+    let foreign_user = users::upsert_by_email(
+        &mut other_tx,
+        &format!("foreign-{}@example.invalid", Uuid::new_v4()),
+        "Foreign",
+    )
+    .await
+    .expect("create foreign user");
+    other_tx.commit().await.expect("commit other tenant");
 
     let owner_identity = AuthenticatedIdentity {
         tenant_id: tenant,
@@ -104,4 +131,57 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect_err("an invitation is single use");
     assert!(reused.is_conflict());
+
+    backend
+        .record_audit(tenant, space.id, owner.id, "space.update")
+        .await
+        .expect("record space update");
+    backend
+        .record_audit(tenant, space.id, owner.id, "invitation.create")
+        .await
+        .expect("record invitation create");
+    backend
+        .record_audit(tenant, other_space.id, owner.id, "space.create")
+        .await
+        .expect("record other space event");
+    backend
+        .record_audit(
+            other_tenant,
+            foreign_space.id,
+            foreign_user.id,
+            "foreign.event",
+        )
+        .await
+        .expect("record foreign tenant event");
+
+    let events = backend
+        .list_audit_events(tenant, space.id, 100)
+        .await
+        .expect("list audit events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action, "invitation.create");
+    assert_eq!(events[1].action, "space.update");
+    assert!(events.iter().all(|event| event.user_id == Some(owner.id)));
+
+    let limited = backend
+        .list_audit_events(tenant, space.id, 1)
+        .await
+        .expect("list limited audit events");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].action, "invitation.create");
+
+    let other_space_events = backend
+        .list_audit_events(tenant, other_space.id, 100)
+        .await
+        .expect("list other space audit events");
+    assert_eq!(other_space_events.len(), 1);
+    assert_eq!(other_space_events[0].action, "space.create");
+
+    let foreign_events = backend
+        .list_audit_events(other_tenant, foreign_space.id, 100)
+        .await
+        .expect("list foreign audit events");
+    assert_eq!(foreign_events.len(), 1);
+    assert_eq!(foreign_events[0].action, "foreign.event");
+    assert_eq!(foreign_events[0].user_id, Some(foreign_user.id));
 }

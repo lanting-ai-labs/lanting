@@ -534,6 +534,38 @@ pg_row!(InvitationRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// One append-only audit event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEventRow {
+    /// Monotonic event identifier.
+    pub id: i64,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space where the action happened.
+    pub space_id: SpaceId,
+    /// Acting user, when known.
+    pub user_id: Option<UserId>,
+    /// Stable action name.
+    pub action: String,
+    /// Resource identifier or type.
+    pub resource: String,
+    /// Non-secret structured metadata.
+    pub metadata: Value,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(AuditEventRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
+    action: row.try_get("action")?,
+    resource: row.try_get("resource")?,
+    metadata: row.try_get("metadata")?,
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `sessions`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRow {

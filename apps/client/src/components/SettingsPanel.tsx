@@ -11,6 +11,7 @@ import { beginOidcLogin, getOidcConfig, saveOidcConfig } from "../auth";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
 import { AgentsPanel } from "./AgentsPanel";
+import { AuditPanel } from "./AuditPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
@@ -25,10 +26,12 @@ type SettingsTab =
   | "agents"
   | "integrations"
   | "policy"
-  | "workspace";
+  | "workspace"
+  | "audit";
 
 export interface SettingsPanelProps {
   experimental?: boolean;
+  canReadAudit?: boolean;
   onLogout?: () => void;
   onClose?: () => void;
 }
@@ -256,6 +259,19 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">策略</Text>
         </Button>
+        <If when={props.canReadAudit}>
+          <Button
+            testID="settings-tab-audit"
+            onPress={() => tab.set("audit")}
+            class={
+              tab() === "audit"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-sm text-foreground">审计</Text>
+          </Button>
+        </If>
       </Scroll>
 
       <If when={tab() === "knowledge"}>
@@ -278,6 +294,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "workspace"}>
         <WorkspacePanel onLogout={props.onLogout} />
+      </If>
+      <If when={props.canReadAudit && tab() === "audit"}>
+        <AuditPanel />
       </If>
 
       <If when={tab() === "credentials"}>

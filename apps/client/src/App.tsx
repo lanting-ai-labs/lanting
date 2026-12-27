@@ -83,6 +83,10 @@ export function App() {
   let listSeq = 0;
 
   const narrow = (): boolean => windowSize().width < NARROW_BREAKPOINT;
+  const canReadAudit = (): boolean => {
+    const role = spaces().find((space) => space.space_id === activeSpace())?.role;
+    return role === "owner" || role === "admin";
+  };
 
   const currentSessionTitle = (): string | null => {
     const id = activeSessionId();
@@ -736,7 +740,11 @@ export function App() {
 
         <If when={showMobileSettings()}>
           <View class="flex-1">
-            <SettingsPanel experimental={experimental()} onLogout={() => void logout()} />
+            <SettingsPanel
+              experimental={experimental()}
+              canReadAudit={canReadAudit()}
+              onLogout={() => void logout()}
+            />
           </View>
         </If>
       </View>
@@ -760,6 +768,7 @@ export function App() {
           <View style={{ height: 420 }}>
             <SettingsPanel
               experimental={experimental()}
+              canReadAudit={canReadAudit()}
               onLogout={() => {
                 void logout();
               }}

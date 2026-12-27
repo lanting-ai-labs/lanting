@@ -382,6 +382,7 @@ sequenceDiagram
 | `GET` / `POST` | `/invitations` | `{email,role}` | invitation list / one-time token | `InviteMember` |
 | `DELETE` | `/invitations/{id}` | — | 204 | `InviteMember` |
 | `POST` | `/invitations/{token}/accept` | — | `Me` | authenticated identity |
+| `GET` | `/audit-events` | `?limit=` | `AuditEvent[]` | `ReadAudit`（owner/admin） |
 | `GET` | `/projects` | — | `Project[]` | `ReadProject` |
 | `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
