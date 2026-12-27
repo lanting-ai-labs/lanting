@@ -304,3 +304,62 @@ test("分享对话框生成、复制并撤销只读链接", async () => {
   await app.waitFor("text:链接已撤销");
   await app.waitFor("text:/已撤销/");
 });
+
+test("PDF 附件以 base64 文档发送", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
+        status: 201,
+        body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
+      },
+    }),
+  });
+
+  app.onPick(() => [
+    {
+      name: "report.pdf",
+      type: "application/pdf",
+      data: new Uint8Array([1, 2, 3]),
+    },
+  ]);
+  await app.press("id:attach-file");
+  await app.waitFor("id:pending-attachment-0");
+  expect(app.texts()).toContain("PDF / Office");
+  await app.type("id:message-input", "extract this");
+  await app.press("id:send-message");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`,
+      ),
+  );
+  const run = app
+    .requests()
+    .find((request) => request.url.endsWith("/runs"));
+  const body = JSON.parse(run?.body ?? "{}");
+  expect(body.attachments).toEqual([
+    {
+      type: "document",
+      name: "report.pdf",
+      mime: "application/pdf",
+      data_base64: "AQID",
+    },
+  ]);
+});

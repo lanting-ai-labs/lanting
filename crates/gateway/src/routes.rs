@@ -66,6 +66,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
+use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use lanting_agent::Quota;
 use lanting_auth::{Auth, AuthError, IdentityAuth, Principal};
@@ -91,10 +92,10 @@ use crate::state::{
     ComputerView, CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView,
     InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MemberView,
     MembershipView, MemoryPatch, MemoryView, MessageFeedbackView, NewAgentInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, PatView, ProjectPatch,
-    ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFilter, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, PatView,
+    ProjectPatch, ProjectView, PublicSessionShareView, RunTreeNodeView, RunView, ScheduledTaskView,
+    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1233,6 +1234,191 @@ fn escape_html(value: &str) -> String {
     out
 }
 
+/// `GET /tasks` — scheduled tasks of the active space.
+pub async fn list_tasks(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ScheduledTaskView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_tasks(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /tasks`.
+#[derive(Debug, Deserialize)]
+pub struct CreateTaskRequest {
+    /// Human-readable name.
+    pub name: String,
+    /// Prompt sent on each execution.
+    pub prompt: String,
+    /// Recurrence interval in minutes.
+    pub interval_minutes: i32,
+    /// Optional model override.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional project for generated sessions.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// Optional existing session to append runs to.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// Whether the task starts enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn validate_task_fields(
+    name: Option<&str>,
+    prompt: Option<&str>,
+    interval_minutes: Option<i32>,
+) -> Result<(), ApiError> {
+    if let Some(name) = name {
+        let length = name.trim().chars().count();
+        if length == 0 || length > 120 {
+            return Err(ApiError::bad_request(
+                "invalid_task_name",
+                "task name must be 1..=120 characters",
+            ));
+        }
+    }
+    if let Some(prompt) = prompt {
+        let length = prompt.trim().chars().count();
+        if length == 0 || length > 8_000 {
+            return Err(ApiError::bad_request(
+                "invalid_task_prompt",
+                "task prompt must be 1..=8000 characters",
+            ));
+        }
+    }
+    if let Some(minutes) = interval_minutes
+        && !(5..=525_600).contains(&minutes)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_task_interval",
+            "interval_minutes must be between 5 and 525600",
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /tasks` — create a recurring prompt.
+pub async fn create_task(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<ScheduledTaskView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    validate_task_fields(
+        Some(&body.name),
+        Some(&body.prompt),
+        Some(body.interval_minutes),
+    )?;
+    let model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
+    let task = state
+        .backend
+        .create_task(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            NewTaskInput {
+                name: body.name.trim().to_owned(),
+                prompt: body.prompt.trim().to_owned(),
+                model,
+                project_id: body.project_id,
+                session_id: body.session_id,
+                interval_minutes: body.interval_minutes,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+/// Request body of `PATCH /tasks/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateTaskRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub model: Option<Option<String>>,
+    #[serde(default)]
+    pub interval_minutes: Option<i32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /tasks/{id}` — edit, pause, or resume a scheduled task.
+pub async fn update_task(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<UpdateTaskRequest>,
+) -> Result<Json<ScheduledTaskView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    validate_task_fields(
+        body.name.as_deref(),
+        body.prompt.as_deref(),
+        body.interval_minutes,
+    )?;
+    let model = match body.model {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => Some(resolve_run_model(&state, principal, Some(&raw)).await?),
+    };
+    let task = state
+        .backend
+        .update_task(
+            principal.tenant_id,
+            principal.space_id,
+            task_id,
+            TaskPatch {
+                name: body.name.map(|value| value.trim().to_owned()),
+                prompt: body.prompt.map(|value| value.trim().to_owned()),
+                model,
+                interval_minutes: body.interval_minutes,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(task))
+}
+
+/// `DELETE /tasks/{id}` — delete a scheduled task.
+pub async fn delete_task(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    state
+        .backend
+        .delete_task(principal.tenant_id, principal.space_id, task_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /tasks/{id}/run-now` — make the task due for the next worker scan.
+pub async fn trigger_task(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<ScheduledTaskView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .trigger_task(principal.tenant_id, principal.space_id, task_id)
+            .await?,
+    ))
+}
+
 /// Query parameters of `GET /sessions/search`.
 #[derive(Debug, Default, Deserialize)]
 pub struct SearchQuery {
@@ -1308,6 +1494,12 @@ pub enum RunAttachmentInput {
         mime: String,
         url: String,
     },
+    /// A base64 encoded PDF or Office document extracted before the run.
+    Document {
+        name: String,
+        mime: String,
+        data_base64: String,
+    },
 }
 
 /// Request body of `POST /sessions/{id}/runs`.
@@ -1343,8 +1535,9 @@ const MAX_RUN_ATTACHMENTS: usize = 8;
 const MAX_TEXT_ATTACHMENT_CHARS: usize = 200_000;
 const MAX_TEXT_ATTACHMENTS_TOTAL_CHARS: usize = 500_000;
 const MAX_DATA_IMAGE_URL_CHARS: usize = 4_000_000;
+const MAX_DOCUMENT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
-fn build_run_parts(
+async fn build_run_parts(
     text: &str,
     attachments: Vec<RunAttachmentInput>,
 ) -> Result<Vec<Part>, ApiError> {
@@ -1422,6 +1615,66 @@ fn build_run_parts(
                 }
                 parts.push(Part::Image { url });
             }
+            RunAttachmentInput::Document {
+                name,
+                mime,
+                data_base64,
+            } => {
+                let name = name.trim();
+                let mime = mime.trim().to_ascii_lowercase();
+                if name.is_empty() || name.chars().count() > 200 {
+                    return Err(ApiError::bad_request(
+                        "invalid_attachment_name",
+                        "document name must be 1..=200 characters",
+                    ));
+                }
+                if !is_extractable_document_mime(&mime) {
+                    return Err(ApiError::bad_request(
+                        "unsupported_attachment_type",
+                        format!("unsupported document attachment MIME type {mime:?}"),
+                    ));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64.trim())
+                    .map_err(|err| {
+                        ApiError::bad_request(
+                            "invalid_attachment_data",
+                            format!("document is not valid base64: {err}"),
+                        )
+                    })?;
+                if bytes.len() > MAX_DOCUMENT_ATTACHMENT_BYTES {
+                    return Err(ApiError::bad_request(
+                        "attachment_too_large",
+                        format!(
+                            "document attachment exceeds {MAX_DOCUMENT_ATTACHMENT_BYTES} bytes"
+                        ),
+                    ));
+                }
+                let extract_mime = mime.clone();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    lanting_knowledge::extract_text(&extract_mime, &bytes)
+                })
+                .await
+                .map_err(|err| ApiError::internal(format!("attachment extraction failed: {err}")))?
+                .map_err(|err| {
+                    ApiError::bad_request("attachment_extract_failed", err.to_string())
+                })?;
+                let text = bounded_attachment_text(extracted);
+                total_text += text.chars().count();
+                if total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+                    return Err(ApiError::bad_request(
+                        "attachments_too_large",
+                        format!(
+                            "combined attachment text exceeds {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+                        ),
+                    ));
+                }
+                parts.push(Part::Attachment {
+                    name: name.to_owned(),
+                    mime,
+                    text,
+                });
+            }
         }
     }
     if parts.is_empty() {
@@ -1441,6 +1694,26 @@ fn is_text_mime(mime: &str) -> bool {
                 | "application/yaml"
                 | "application/toml"
         )
+}
+
+fn is_extractable_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/pdf"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "text/html"
+    )
+}
+
+fn bounded_attachment_text(text: String) -> String {
+    if text.chars().count() <= MAX_TEXT_ATTACHMENT_CHARS {
+        return text;
+    }
+    let mut bounded: String = text.chars().take(MAX_TEXT_ATTACHMENT_CHARS).collect();
+    bounded.push_str("\n\n[attachment text truncated]");
+    bounded
 }
 
 fn valid_image_url(url: &str) -> bool {
@@ -1481,7 +1754,7 @@ pub async fn create_run(
             format!("unsupported input type {:?}", body.input.kind),
         ));
     }
-    let parts = build_run_parts(&body.input.text, body.attachments)?;
+    let parts = build_run_parts(&body.input.text, body.attachments).await?;
 
     enforce_quota(&state, principal).await?;
 
@@ -1514,7 +1787,7 @@ pub async fn create_branch(
             format!("unsupported input type {:?}", body.input.kind),
         ));
     }
-    let parts = build_run_parts(&body.input.text, body.attachments)?;
+    let parts = build_run_parts(&body.input.text, body.attachments).await?;
     enforce_quota(&state, principal).await?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let branch = state
@@ -3891,4 +4164,44 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn document_attachments_are_extracted_into_model_context() {
+        let data = base64::engine::general_purpose::STANDARD.encode("<h1>Hello PDF</h1>");
+        let parts = build_run_parts(
+            "summarize",
+            vec![RunAttachmentInput::Document {
+                name: "report.html".to_owned(),
+                mime: "text/html".to_owned(),
+                data_base64: data,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &parts[1],
+            Part::Attachment { name, mime, text }
+                if name == "report.html" && mime == "text/html" && text.contains("Hello PDF")
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_document_base64_is_rejected() {
+        let error = build_run_parts(
+            "summarize",
+            vec![RunAttachmentInput::Document {
+                name: "report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data_base64: "not base64".to_owned(),
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_attachment_data");
+    }
 }

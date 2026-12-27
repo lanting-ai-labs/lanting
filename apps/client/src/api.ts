@@ -347,7 +347,8 @@ export interface CreateRunOptions extends ApiOptions {
 
 export type RunAttachment =
   | { type: "text"; name: string; mime: string; text: string }
-  | { type: "image"; name: string; mime: string; url: string };
+  | { type: "image"; name: string; mime: string; url: string }
+  | { type: "document"; name: string; mime: string; data_base64: string };
 
 export type FeedbackRating = "up" | "down";
 
@@ -375,6 +376,40 @@ export interface CreatedSessionShare {
 export interface SessionBranch {
   session: Session;
   run: Run;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  model?: string | null;
+  project_id?: string | null;
+  session_id?: string | null;
+  interval_minutes: number;
+  enabled: boolean;
+  last_run_at?: string | null;
+  next_run_at: string;
+  last_run_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateScheduledTaskInput {
+  name: string;
+  prompt: string;
+  interval_minutes: number;
+  model?: string | null;
+  project_id?: string | null;
+  session_id?: string | null;
+  enabled?: boolean;
+}
+
+export interface UpdateScheduledTaskInput {
+  name?: string;
+  prompt?: string;
+  interval_minutes?: number;
+  model?: string | null;
+  enabled?: boolean;
 }
 
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
@@ -1209,6 +1244,75 @@ export function createBranch(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/branches`,
     body,
+    options,
+  );
+}
+
+/** List scheduled tasks in the active space. */
+export async function listTasks(options: ApiOptions = {}): Promise<ScheduledTask[]> {
+  const data = await request<ScheduledTask[] | { tasks?: ScheduledTask[] }>(
+    "GET",
+    "/tasks",
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.tasks ?? []);
+}
+
+/** Create a recurring prompt. */
+export function createTask(
+  input: CreateScheduledTaskInput,
+  options: ApiOptions = {},
+): Promise<ScheduledTask> {
+  const body = definedFields({
+    name: input.name,
+    prompt: input.prompt,
+    interval_minutes: input.interval_minutes,
+    model: input.model ?? undefined,
+    project_id: input.project_id ?? undefined,
+    session_id: input.session_id ?? undefined,
+    enabled: input.enabled,
+  });
+  return request<ScheduledTask>("POST", "/tasks", body, options);
+}
+
+/** Update, pause, or resume a scheduled task. */
+export function updateTask(
+  taskId: string,
+  patch: UpdateScheduledTaskInput,
+  options: ApiOptions = {},
+): Promise<ScheduledTask> {
+  const body = definedFields({
+    name: patch.name,
+    prompt: patch.prompt,
+    interval_minutes: patch.interval_minutes,
+    model: patch.model,
+    enabled: patch.enabled,
+  });
+  return request<ScheduledTask>(
+    "PATCH",
+    `/tasks/${encodeURIComponent(taskId)}`,
+    body,
+    options,
+  );
+}
+
+/** Delete a scheduled task. */
+export function deleteTask(taskId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/tasks/${encodeURIComponent(taskId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Make a scheduled task due for the next worker scan. */
+export function triggerTask(taskId: string, options: ApiOptions = {}): Promise<ScheduledTask> {
+  return request<ScheduledTask>(
+    "POST",
+    `/tasks/${encodeURIComponent(taskId)}/run-now`,
+    {},
     options,
   );
 }

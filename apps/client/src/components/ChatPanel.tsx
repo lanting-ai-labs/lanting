@@ -257,7 +257,11 @@ export function ChatPanel(props: ChatPanelProps) {
                     {attachment().name}
                   </Text>
                   <Text class="text-[11px] text-muted-foreground">
-                    {attachment().type === "image" ? "图片" : "文本文件"}
+                    {attachment().type === "image"
+                      ? "图片"
+                      : attachment().type === "document"
+                        ? "PDF / Office"
+                        : "文本文件"}
                   </Text>
                 </View>
                 <Button

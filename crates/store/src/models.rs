@@ -681,6 +681,64 @@ pg_row!(MessageFeedbackRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `scheduled_tasks`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledTaskRow {
+    /// Task identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the task.
+    pub space_id: SpaceId,
+    /// Optional project inherited by created sessions/runs.
+    pub project_id: Option<ProjectId>,
+    /// Optional existing session to append runs to.
+    pub session_id: Option<SessionId>,
+    /// User who created the task and whose custom instructions apply.
+    pub user_id: Option<UserId>,
+    /// Human-readable task name.
+    pub name: String,
+    /// Prompt sent on every execution.
+    pub prompt: String,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Recurrence interval in minutes.
+    pub interval_minutes: i32,
+    /// Whether the task is active.
+    pub enabled: bool,
+    /// Last execution time.
+    pub last_run_at: Option<DateTime<Utc>>,
+    /// Next due time.
+    pub next_run_at: DateTime<Utc>,
+    /// Run created by the latest execution.
+    pub last_run_id: Option<RunId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ScheduledTaskRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    project_id: row.try_get::<Option<Uuid>, _>("project_id")?.map(ProjectId::new),
+    session_id: row
+        .try_get::<Option<Uuid>, _>("session_id")?
+        .map(SessionId::new),
+    user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
+    name: row.try_get("name")?,
+    prompt: row.try_get("prompt")?,
+    model: row.try_get("model")?,
+    interval_minutes: row.try_get("interval_minutes")?,
+    enabled: row.try_get("enabled")?,
+    last_run_at: row.try_get("last_run_at")?,
+    next_run_at: row.try_get("next_run_at")?,
+    last_run_id: row.try_get::<Option<Uuid>, _>("last_run_id")?.map(RunId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `projects`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectRow {

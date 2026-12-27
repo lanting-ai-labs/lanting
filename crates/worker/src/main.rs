@@ -34,7 +34,7 @@ use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
     ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
-    documents, integrations, messages, provisioning, runs, sessions,
+    documents, integrations, messages, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
@@ -69,6 +69,8 @@ const ENV_OPENAI_COMPAT_BASE_URL: &str = "LANTING_OPENAI_COMPAT_BASE_URL";
 const TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPORARY_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const TEMPORARY_CHAT_TTL_HOURS: i64 = 24;
+const TASK_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const TASK_BATCH_LIMIT: i64 = 8;
 
 fn worker_tenant_ids(default: TenantId, raw: Option<&str>) -> Result<Vec<TenantId>, String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -223,6 +225,11 @@ async fn main() -> ExitCode {
     let mut tasks = tokio::task::JoinSet::new();
     let mut next_tenant = 0usize;
     let mut last_temporary_cleanup: Option<Instant> = None;
+    let mut last_task_scan: Option<Instant> = None;
+    let default_run_model = std::env::var("LANTING_DEFAULT_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "mock-model".to_owned());
 
     while !shutdown.load(Ordering::SeqCst) {
         while let Some(result) = tasks.try_join_next() {
@@ -233,6 +240,10 @@ async fn main() -> ExitCode {
         if last_temporary_cleanup.is_none_or(|last| last.elapsed() >= TEMPORARY_CLEANUP_INTERVAL) {
             purge_temporary_sessions(&store, &tenant_ids).await;
             last_temporary_cleanup = Some(Instant::now());
+        }
+        if last_task_scan.is_none_or(|last| last.elapsed() >= TASK_SCAN_INTERVAL) {
+            enqueue_due_tasks(&store, &tenant_ids, &default_run_model).await;
+            last_task_scan = Some(Instant::now());
         }
         let permit = match permits.clone().acquire_owned().await {
             Ok(permit) => permit,
@@ -320,6 +331,119 @@ async fn purge_temporary_sessions(store: &Store, tenant_ids: &[TenantId]) {
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(tenant_id = %tenant_id, error = %err, "temporary chat cleanup failed");
+            }
+        }
+    }
+}
+
+async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model: &str) {
+    let now = chrono::Utc::now();
+    for tenant_id in tenant_ids {
+        let result = async {
+            let mut tx = store.begin_tenant(*tenant_id).await?;
+            let due = tasks::claim_due(&mut tx, now, TASK_BATCH_LIMIT).await?;
+            let mut enqueued = 0usize;
+            for task in due {
+                let model = match task.model.clone() {
+                    Some(model) if !model.trim().is_empty() => model,
+                    _ => match task.project_id {
+                        Some(project_id) => projects::get(&mut tx, project_id)
+                            .await
+                            .ok()
+                            .and_then(|project| project.default_model)
+                            .unwrap_or_else(|| default_model.to_owned()),
+                        None => default_model.to_owned(),
+                    },
+                };
+                let settings = integrations::get_space_settings(&mut tx, task.space_id).await?;
+                if !settings.allowed_models.is_empty()
+                    && !settings.allowed_models.iter().any(|allowed| {
+                        allowed == &model || lanting_provider::upstream_model_id(allowed) == model
+                    })
+                {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        model = %model,
+                        "scheduled task model is no longer allowed in this space; skipping this run"
+                    );
+                    continue;
+                }
+                let session_id = match task.session_id {
+                    Some(session_id) => match sessions::get(&mut tx, session_id).await {
+                        Ok(session)
+                            if session.space_id == task.space_id
+                                && !session.temporary
+                                && !session.archived =>
+                        {
+                            session_id
+                        }
+                        _ => {
+                            sessions::create(
+                                &mut tx,
+                                sessions::NewSession {
+                                    space_id: task.space_id,
+                                    project_id: task.project_id,
+                                    title: &task.name,
+                                    temporary: false,
+                                    created_by_user_id: task.user_id,
+                                },
+                            )
+                            .await?
+                            .id
+                        }
+                    },
+                    None => {
+                        sessions::create(
+                            &mut tx,
+                            sessions::NewSession {
+                                space_id: task.space_id,
+                                project_id: task.project_id,
+                                title: &task.name,
+                                temporary: false,
+                                created_by_user_id: task.user_id,
+                            },
+                        )
+                        .await?
+                        .id
+                    }
+                };
+                let run = runs::create(
+                    &mut tx,
+                    runs::NewRun {
+                        session_id,
+                        parent_run_id: None,
+                        agent_id: None,
+                        model: &model,
+                        budget: None,
+                    },
+                )
+                .await?;
+                messages::insert(
+                    &mut tx,
+                    messages::NewMessage {
+                        session_id,
+                        role: Role::User,
+                        parts: &[lanting_types::Part::Text {
+                            text: task.prompt.clone(),
+                        }],
+                        run_id: Some(run.id),
+                    },
+                )
+                .await?;
+                tasks::record_run(&mut tx, task.id, run.id, now).await?;
+                enqueued += 1;
+            }
+            tx.commit().await?;
+            Ok::<_, lanting_store::StoreError>(enqueued)
+        }
+        .await;
+        match result {
+            Ok(count) if count > 0 => {
+                tracing::info!(tenant_id = %tenant_id, count, "enqueued scheduled task runs");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(tenant_id = %tenant_id, error = %err, "scheduled task scan failed");
             }
         }
     }

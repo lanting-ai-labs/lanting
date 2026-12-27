@@ -78,14 +78,18 @@ import { TopBar } from "./components/TopBar";
 const NARROW_BREAKPOINT = 720;
 
 async function fileToDataUrl(file: File, fallbackMime: string): Promise<string> {
+  const mime = file.type || fallbackMime || "image/jpeg";
+  return `data:${mime};base64,${await fileToBase64(file)}`;
+}
+
+async function fileToBase64(file: File): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
   for (let offset = 0; offset < bytes.length; offset += 0x8000) {
     const chunk = bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length));
     for (const byte of chunk) binary += String.fromCharCode(byte);
   }
-  const mime = file.type || fallbackMime || "image/jpeg";
-  return `data:${mime};base64,${btoa(binary)}`;
+  return btoa(binary);
 }
 
 function toRunAttachment(attachment: ChatAttachment): RunAttachment {
@@ -97,12 +101,56 @@ function toRunAttachment(attachment: ChatAttachment): RunAttachment {
       url: attachment.url ?? "",
     };
   }
+  if (attachment.type === "document") {
+    return {
+      type: "document",
+      name: attachment.name,
+      mime: attachment.mime,
+      data_base64: attachment.dataBase64 ?? "",
+    };
+  }
   return {
     type: "text",
     name: attachment.name,
     mime: attachment.mime,
     text: attachment.text ?? "",
   };
+}
+
+function isDocumentMime(mime: string, name: string): boolean {
+  const normalized = mime.toLowerCase();
+  if (
+    [
+      "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ].includes(normalized)
+  ) {
+    return true;
+  }
+  return /\.(pdf|docx|pptx|xlsx)$/i.test(name);
+}
+
+function documentMime(mime: string, name: string): string {
+  const normalized = mime.toLowerCase();
+  if (normalized && normalized !== "application/octet-stream") return normalized;
+  const extension = name.toLowerCase().split(".").pop() ?? "";
+  switch (extension) {
+    case "pdf":
+      return "application/pdf";
+    case "docx":
+      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    case "pptx":
+      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    case "xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    case "html":
+    case "htm":
+      return "text/html";
+    default:
+      return normalized || "text/plain";
+  }
 }
 
 export function App() {
@@ -611,13 +659,14 @@ export function App() {
       const picked = await Picker.pickFiles({
         multiple: true,
         limit: 5,
-        maxSize: 256 * 1024,
+        maxSize: 8 * 1024 * 1024,
         filters: [
           {
             name: "Documents",
             extensions: [
               "txt", "md", "json", "csv", "yaml", "yml", "toml", "xml",
               "rs", "ts", "tsx", "js", "py", "html", "css", "sql",
+              "pdf", "docx", "pptx", "xlsx", "htm",
             ],
           },
         ],
@@ -625,15 +674,25 @@ export function App() {
       const additions: ChatAttachment[] = [];
       for (const item of picked) {
         if (!item.file || item.status === "tooLarge") {
-          errorText.set(`文件 ${item.name} 超过 256 KB，未添加`);
+          errorText.set(`文件 ${item.name} 超过 8 MB，未添加`);
           continue;
         }
-        additions.push({
-          type: "text",
-          name: item.name,
-          mime: item.type || "text/plain",
-          text: await item.file.text(),
-        });
+        const mime = documentMime(item.type || "", item.name);
+        if (isDocumentMime(mime, item.name)) {
+          additions.push({
+            type: "document",
+            name: item.name,
+            mime,
+            dataBase64: await fileToBase64(item.file),
+          });
+        } else {
+          additions.push({
+            type: "text",
+            name: item.name,
+            mime,
+            text: await item.file.text(),
+          });
+        }
       }
       pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
     } catch (error) {

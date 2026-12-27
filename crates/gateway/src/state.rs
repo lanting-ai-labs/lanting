@@ -29,8 +29,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, agents, approvals,
     audit, collections, credentials, documents, events, feedback, identities, integrations,
-    invitations, memberships, memories, messages, projects, runs, sessions, shares, spaces, usage,
-    users,
+    invitations, memberships, memories, messages, projects, runs, sessions, shares, spaces, tasks,
+    usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -153,6 +153,71 @@ pub struct PublicSessionShareView {
     pub created_at: DateTime<Utc>,
     /// Visible user/assistant messages.
     pub messages: Vec<PublicShareMessage>,
+}
+
+/// A user-created scheduled prompt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledTaskView {
+    /// Task identifier.
+    pub id: Uuid,
+    /// Human-readable name.
+    pub name: String,
+    /// Prompt sent on each execution.
+    pub prompt: String,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional project for new sessions.
+    pub project_id: Option<ProjectId>,
+    /// Optional existing session to append runs to.
+    pub session_id: Option<SessionId>,
+    /// Recurrence interval in minutes.
+    pub interval_minutes: i32,
+    /// Whether the task is active.
+    pub enabled: bool,
+    /// Last execution time.
+    pub last_run_at: Option<DateTime<Utc>>,
+    /// Next due time.
+    pub next_run_at: DateTime<Utc>,
+    /// Run created by the latest execution.
+    pub last_run_id: Option<RunId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create a scheduled task.
+#[derive(Clone, Debug)]
+pub struct NewTaskInput {
+    /// Human-readable name.
+    pub name: String,
+    /// Prompt sent on each execution.
+    pub prompt: String,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional project.
+    pub project_id: Option<ProjectId>,
+    /// Optional existing session.
+    pub session_id: Option<SessionId>,
+    /// Recurrence interval in minutes.
+    pub interval_minutes: i32,
+    /// Whether the task is active.
+    pub enabled: bool,
+}
+
+/// Partial update of a scheduled task.
+#[derive(Clone, Debug, Default)]
+pub struct TaskPatch {
+    /// New name.
+    pub name: Option<String>,
+    /// New prompt.
+    pub prompt: Option<String>,
+    /// New model; `Some(None)` clears it.
+    pub model: Option<Option<String>>,
+    /// New interval.
+    pub interval_minutes: Option<i32>,
+    /// New enabled flag.
+    pub enabled: Option<bool>,
 }
 
 /// A project as the client sees it (`GET /projects`).
@@ -881,6 +946,47 @@ pub trait Backend: Send + Sync {
         token_hash: &str,
     ) -> Result<Option<PublicSessionShareView>, StoreError>;
 
+    /// Lists scheduled tasks in one space.
+    async fn list_tasks(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ScheduledTaskView>, StoreError>;
+
+    /// Creates a scheduled task owned by the caller.
+    async fn create_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewTaskInput,
+    ) -> Result<ScheduledTaskView, StoreError>;
+
+    /// Applies a partial update to a scheduled task.
+    async fn update_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        patch: TaskPatch,
+    ) -> Result<ScheduledTaskView, StoreError>;
+
+    /// Deletes a scheduled task.
+    async fn delete_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// Makes a task due on the next worker scan.
+    async fn trigger_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<ScheduledTaskView, StoreError>;
+
     /// Loads one run, hiding runs of other tenants and spaces.
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError>;
 
@@ -1582,6 +1688,24 @@ fn share_view(row: lanting_store::SessionShareRow) -> SessionShareView {
     }
 }
 
+fn task_view(row: lanting_store::ScheduledTaskRow) -> ScheduledTaskView {
+    ScheduledTaskView {
+        id: row.id,
+        name: row.name,
+        prompt: row.prompt,
+        model: row.model,
+        project_id: row.project_id,
+        session_id: row.session_id,
+        interval_minutes: row.interval_minutes,
+        enabled: row.enabled,
+        last_run_at: row.last_run_at,
+        next_run_at: row.next_run_at,
+        last_run_id: row.last_run_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
 fn message_view(row: lanting_store::MessageRow) -> Message {
     Message {
         id: row.id,
@@ -2268,6 +2392,117 @@ impl Backend for PgBackend {
             created_at: session.created_at,
             messages,
         }))
+    }
+
+    async fn list_tasks(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ScheduledTaskView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = tasks::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(task_view).collect())
+    }
+
+    async fn create_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewTaskInput,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        if let Some(project_id) = input.project_id {
+            let project = projects::get(&mut tx, project_id).await?;
+            if project.space_id != space_id {
+                return Err(StoreError::not_found("project", project_id));
+            }
+        }
+        if let Some(session_id) = input.session_id {
+            let session = sessions::get(&mut tx, session_id).await?;
+            if session.space_id != space_id {
+                return Err(StoreError::not_found("session", session_id));
+            }
+        }
+        let row = tasks::create(
+            &mut tx,
+            tasks::NewTask {
+                space_id,
+                project_id: input.project_id,
+                session_id: input.session_id,
+                user_id: Some(user_id),
+                name: &input.name,
+                prompt: &input.prompt,
+                model: input.model.as_deref(),
+                interval_minutes: input.interval_minutes,
+                enabled: input.enabled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task_view(row))
+    }
+
+    async fn update_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        patch: TaskPatch,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = tasks::get(&mut tx, task_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        let row = tasks::update(
+            &mut tx,
+            task_id,
+            tasks::TaskPatch {
+                name: patch.name.as_deref(),
+                prompt: patch.prompt.as_deref(),
+                model: patch.model.as_ref().map(|value| value.as_deref()),
+                interval_minutes: patch.interval_minutes,
+                enabled: patch.enabled,
+                next_run_at: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task_view(row))
+    }
+
+    async fn delete_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = tasks::get(&mut tx, task_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        tasks::delete(&mut tx, task_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn trigger_task(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let existing = tasks::get(&mut tx, task_id).await?;
+        if existing.space_id != space_id {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        let row = tasks::trigger_now(&mut tx, task_id).await?;
+        tx.commit().await?;
+        Ok(task_view(row))
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {

@@ -15,7 +15,7 @@
 | 分享会话 | 只读公开链接、可撤销 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON，排除推理与工具，可撤销 | 本轮补齐 |
 | 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
 | 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
-| PDF/Office 附件 | 原生解析 | 通过知识库上传、解析、分块和 RRF 检索；尚未在对话输入框直接挂载二进制文件 | 部分 |
+| PDF/Office 附件 | 原生解析 | 输入框直接选择 PDF/DOCX/PPTX/XLSX（≤8 MB），服务端用 `lanting-knowledge::extract_text` 同步提取并作为附件上下文；知识库仍提供持久化索引与引用 | 本轮补齐 |
 | Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 长期记忆 | 自动记忆与可见管理 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶 | 已有 |
@@ -28,7 +28,7 @@
 | 实时语音模式 | 语音输入/输出 | 需要独立 ASR/TTS provider 与录音权限，当前未接入 | 未实现 |
 | 图像/视频生成 | DALL·E / 视频模型 | 当前只支持图片输入，不包含媒体生成 provider | 未实现 |
 | Canvas / Artifacts / 实时协作 | 文档协同与实时多人编辑 | 当前有编辑器、导出和分享只读链接，尚无 CRDT 多人编辑 | 未实现 |
-| 定时任务 | Tasks | 当前有 worker 队列与 Agent，但没有用户创建的计划任务表与调度 UI | 未实现 |
+| 定时任务 | Tasks | `scheduled_tasks` 表、CRUD/立即运行 API、worker 原子领取到期任务并创建普通 run，设置页支持创建/编辑/暂停/删除 | 本轮补齐 |
 
 ## 本轮新增接口
 
@@ -38,6 +38,8 @@
   创建、列出和撤销只读分享。
 - `GET /shares/{token}`、`GET /shares/{token}/json`：公开只读 HTML / JSON。
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
+- `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now`：
+  定时提示词管理与立即执行。
 
 ## 配置
 

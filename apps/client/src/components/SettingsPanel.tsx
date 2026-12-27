@@ -18,6 +18,7 @@ import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { ProfilePanel } from "./ProfilePanel";
+import { TasksPanel } from "./TasksPanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 
 type SettingsTab =
@@ -27,6 +28,7 @@ type SettingsTab =
   | "computers"
   | "memories"
   | "agents"
+  | "tasks"
   | "integrations"
   | "policy"
   | "workspace"
@@ -167,12 +169,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </If>
       </View>
 
-      <Scroll
-        horizontal
-        scrollbar={false}
-        style={{ flexGrow: 0 }}
-        contentStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 4 }}
-      >
+      <View class="flex-row flex-wrap items-center gap-1 border-b border-border px-3 py-2">
         <Button
           testID="settings-tab-profile"
           onPress={() => tab.set("profile")}
@@ -254,6 +251,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">记忆</Text>
         </Button>
+        <Button
+          testID="settings-tab-tasks"
+          onPress={() => tab.set("tasks")}
+          class={
+            tab() === "tasks"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">定时任务</Text>
+        </Button>
         <If when={props.experimental ?? true}>
           <Button
             testID="settings-tab-agents"
@@ -302,7 +310,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
             <Text class="text-sm text-foreground">审计</Text>
           </Button>
         </If>
-      </Scroll>
+      </View>
 
       <If when={tab() === "profile"}>
         <ProfilePanel onUpdated={props.onProfileUpdated} />
@@ -315,6 +323,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "memories"}>
         <MemoryPanel />
+      </If>
+      <If when={tab() === "tasks"}>
+        <TasksPanel />
       </If>
       <If when={(props.experimental ?? true) && tab() === "agents"}>
         <AgentsPanel />

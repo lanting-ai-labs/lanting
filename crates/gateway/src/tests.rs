@@ -117,6 +117,7 @@ struct MockBackend {
     approvals: Mutex<Vec<ApprovalView>>,
     feedback: Mutex<Vec<MessageFeedbackView>>,
     shares: Mutex<Vec<(SessionShareView, String)>>,
+    tasks: Mutex<Vec<ScheduledTaskView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -160,6 +161,7 @@ impl Default for MockBackend {
             approvals: Mutex::new(Vec::new()),
             feedback: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
+            tasks: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -837,6 +839,102 @@ impl Backend for MockBackend {
             created_at: session.created_at,
             messages,
         }))
+    }
+
+    async fn list_tasks(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<ScheduledTaskView>, StoreError> {
+        Ok(self.tasks.lock().unwrap().clone())
+    }
+
+    async fn create_task(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        input: NewTaskInput,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let view = ScheduledTaskView {
+            id: Uuid::new_v4(),
+            name: input.name,
+            prompt: input.prompt,
+            model: input.model,
+            project_id: input.project_id,
+            session_id: input.session_id,
+            interval_minutes: input.interval_minutes,
+            enabled: input.enabled,
+            last_run_at: None,
+            next_run_at: timestamp() + chrono::Duration::minutes(i64::from(input.interval_minutes)),
+            last_run_id: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.tasks.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_task(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+        patch: TaskPatch,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| StoreError::not_found("scheduled_task", task_id))?;
+        if let Some(name) = patch.name {
+            task.name = name;
+        }
+        if let Some(prompt) = patch.prompt {
+            task.prompt = prompt;
+        }
+        if let Some(model) = patch.model {
+            task.model = model;
+        }
+        if let Some(interval) = patch.interval_minutes {
+            task.interval_minutes = interval;
+        }
+        if let Some(enabled) = patch.enabled {
+            task.enabled = enabled;
+        }
+        task.updated_at = timestamp();
+        Ok(task.clone())
+    }
+
+    async fn delete_task(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let before = tasks.len();
+        tasks.retain(|task| task.id != task_id);
+        if tasks.len() == before {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        Ok(())
+    }
+
+    async fn trigger_task(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| StoreError::not_found("scheduled_task", task_id))?;
+        task.next_run_at = timestamp();
+        task.updated_at = timestamp();
+        Ok(task.clone())
     }
 
     async fn get_run(&self, _tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
@@ -5197,4 +5295,80 @@ async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
         .await
         .unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn scheduled_tasks_crud_and_run_now_roundtrip() {
+    let app = router(Role::Owner, MockBackend::default());
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Daily brief",
+                "prompt": "Summarize the workspace",
+                "interval_minutes": 60
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let task_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["enabled"], json!(true));
+    assert_eq!(created["interval_minutes"], json!(60));
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/tasks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/tasks/{task_id}"),
+            Some(TOKEN),
+            Some(json!({"enabled": false, "interval_minutes": 15})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated = body_json(updated).await;
+    assert_eq!(updated["enabled"], json!(false));
+    assert_eq!(updated["interval_minutes"], json!(15));
+
+    let triggered = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/tasks/{task_id}/run-now"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(triggered.status(), StatusCode::OK);
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/tasks/{task_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let empty = app
+        .oneshot(request("GET", "/tasks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(empty).await, json!([]));
 }

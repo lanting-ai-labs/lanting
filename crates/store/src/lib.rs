@@ -95,6 +95,7 @@ pub mod runs;
 pub mod sessions;
 pub mod shares;
 pub mod spaces;
+pub mod tasks;
 pub mod tenants;
 mod tx;
 pub mod usage;
@@ -106,9 +107,9 @@ pub use models::{
     CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
     CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
     InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
-    MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScoredChunkRow,
-    SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow,
-    StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
+    MessageFeedbackRow, MessageRow, OidcIdentityRow, ProjectRow, RunRow, ScheduledTaskRow,
+    ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
+    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
 };
 pub use tx::TenantTx;
 

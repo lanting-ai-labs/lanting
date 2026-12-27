@@ -1,10 +1,11 @@
 /** A message row in the chat transcript. */
 export interface ChatAttachment {
-  type: "text" | "image";
+  type: "text" | "image" | "document";
   name: string;
   mime: string;
   text?: string;
   url?: string;
+  dataBase64?: string;
 }
 
 export interface ChatMessage {

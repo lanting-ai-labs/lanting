@@ -30,10 +30,11 @@ pub use state::{
     DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
     McpServerView, MeView, MemberView, MembershipView, MemoryPatch, MemoryView,
     MessageFeedbackView, NewAgentInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
-    ProjectView, PublicSessionShareView, PublicShareMessage, RunTreeNodeView, RunView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFilter, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, UsageView,
+    NewProjectInput, NewSkillInput, NewTaskInput, PatView, PgBackend, PgPrincipalResolver,
+    ProjectPatch, ProjectView, PublicSessionShareView, PublicShareMessage, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFilter,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -184,6 +185,12 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}/shares",
             get(routes::list_session_shares).post(routes::create_session_share),
         )
+        .route("/tasks", get(routes::list_tasks).post(routes::create_task))
+        .route(
+            "/tasks/{id}",
+            patch(routes::update_task).delete(routes::delete_task),
+        )
+        .route("/tasks/{id}/run-now", post(routes::trigger_task))
         .route("/messages/{id}/feedback", put(routes::set_message_feedback))
         .route(
             "/shares/{id}",
