@@ -131,6 +131,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
   - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}` → 持久化画布
   - `GET /artifacts/{id}/versions`、`POST /artifacts/{id}/versions/{version}/restore` → 版本历史与非破坏性恢复
+  - `POST /artifacts/{id}/exports`、`GET /artifact-exports/{token}` → 画布短期下载票据与附件下载
   - `GET/POST /artifacts/{id}/shares`、`GET /artifact-shares/{token}`、`POST /artifact-shares/{token}/import`、`DELETE /artifact-shares/{id}` → 画布分享与导入
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
@@ -167,7 +168,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - TopBar “通知”显示未读数量并打开通知面板：群聊新消息与定时任务运行提醒支持单条已读、全部已读和跳转对应会话。
 - `nsh.json` 声明 `notifications` 能力：客户端每 20 秒轮询新通知，使用 NSH `Notifications.show` 显示系统通知、`setBadge` 更新角标，点击通知（`on("press")`）打开对应会话；通知面板显示系统权限状态并可请求授权，登出时关闭全部系统通知。
 - 设置 → 定时任务支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
-- 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
+- 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、下载、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；下载会为已保存画布申请短期票据并通过系统浏览器打开附件，文件名按语言推导扩展名；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。
 - 生成视频的上游任务标识会随媒体入库；在同一会话中可让模型调用 `remix_video` 重混最新视频（或指定 `video_id`），也可用 `video_storyboard` 按顺序生成 2–4 个分镜片段。

@@ -19,9 +19,10 @@
 use chrono::{Duration, Utc};
 use lanting_authz::Role as AuthzRole;
 use lanting_store::{
-    Store, agent_actions, agent_store, agents, builder_profiles, compliance, credentials, events,
-    identities, integrations, invitations, memberships, memories, messages, runs, scim_users,
-    session_drafts, sessions, spaces, tenants, usage, user_files, users,
+    Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
+    compliance, credentials, events, identities, integrations, invitations, memberships, memories,
+    messages, runs, scim_users, session_drafts, sessions, spaces, tenants, usage, user_files,
+    users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1695,6 +1696,115 @@ async fn session_draft_rls_hides_other_users_drafts() {
     .expect("Alice reads her own draft");
     assert_eq!(text, "Alice private draft");
     tx.commit().await.expect("commit Alice read");
+}
+
+#[tokio::test]
+async fn artifact_export_tickets_resolve_before_expiry_and_are_purged_after() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let suffix = Uuid::new_v4();
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("export-{suffix}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create Alice");
+    memberships::upsert(&mut tx, seeded.space, alice.id, AuthzRole::Member)
+        .await
+        .expect("add Alice");
+    let artifact = artifacts::create(
+        &mut tx,
+        artifacts::NewArtifact {
+            space_id: seeded.space,
+            session_id: seeded.session,
+            run_id: None,
+            message_id: None,
+            user_id: Some(alice.id),
+            title: "Export test",
+            kind: "code",
+            language: "rust",
+            content: "fn main() {}",
+        },
+    )
+    .await
+    .expect("create artifact");
+    tx.commit().await.expect("commit seed");
+
+    let active_hash = "a".repeat(64);
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice");
+    artifact_exports::create(
+        &mut tx,
+        artifact_exports::NewArtifactExport {
+            space_id: seeded.space,
+            artifact_id: artifact.id,
+            created_by_user_id: Some(alice.id),
+            token_hash: &active_hash,
+            format: "original",
+            expires_at: Utc::now() + Duration::minutes(5),
+        },
+    )
+    .await
+    .expect("mint active ticket");
+    tx.commit().await.expect("commit active ticket");
+
+    let resolved = db
+        .store
+        .lookup_artifact_export(&active_hash)
+        .await
+        .expect("lookup ticket")
+        .expect("active ticket resolves");
+    assert_eq!(resolved.artifact_id, artifact.id);
+    assert_eq!(resolved.format, "original");
+
+    let expired_hash = "b".repeat(64);
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice again");
+    artifact_exports::create(
+        &mut tx,
+        artifact_exports::NewArtifactExport {
+            space_id: seeded.space,
+            artifact_id: artifact.id,
+            created_by_user_id: Some(alice.id),
+            token_hash: &expired_hash,
+            format: "json",
+            expires_at: Utc::now() - Duration::minutes(1),
+        },
+    )
+    .await
+    .expect("mint expired ticket");
+    tx.commit().await.expect("commit expired ticket");
+
+    assert!(
+        db.store
+            .lookup_artifact_export(&expired_hash)
+            .await
+            .expect("lookup expired ticket")
+            .is_none(),
+        "expired download tickets must not resolve"
+    );
+    assert!(
+        db.store
+            .purge_expired_artifact_exports()
+            .await
+            .expect("purge expired tickets")
+            >= 1
+    );
 }
 
 #[tokio::test]

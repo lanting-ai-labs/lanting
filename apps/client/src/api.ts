@@ -847,6 +847,15 @@ export interface CreatedArtifactShare {
   path: string;
 }
 
+export interface ArtifactExport {
+  artifact_id: string;
+  format: "original" | "json";
+  filename: string;
+  mime: string;
+  path: string;
+  expires_at: string;
+}
+
 export interface PublicArtifactShare {
   id: string;
   title: string;
@@ -2279,6 +2288,24 @@ export function createArtifactShare(
     "POST",
     `/artifacts/${encodeURIComponent(artifactId)}/shares`,
     definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** Mint a short-lived bearer download link for a Canvas artifact. */
+export function createArtifactExport(
+  artifactId: string,
+  format: ArtifactExport["format"] = "original",
+  expiresInSeconds?: number,
+  options: ApiOptions = {},
+): Promise<ArtifactExport> {
+  return request<ArtifactExport>(
+    "POST",
+    `/artifacts/${encodeURIComponent(artifactId)}/exports`,
+    definedFields({
+      format,
+      expires_in_seconds: expiresInSeconds,
+    }),
     options,
   );
 }

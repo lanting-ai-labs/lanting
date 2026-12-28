@@ -100,21 +100,22 @@ use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
     AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
-    AuditEventView, BuilderProfileView, CitationView, CollectionView, ComplianceExportView,
-    ComplianceSearchFilter, ComputerView, CreatedAgentShareView, CreatedArtifactShareView,
-    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CredentialView,
-    DocumentView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
-    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
-    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PulseDigestView,
-    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageView, UserFileView,
+    ApprovalView, ArtifactExportView, ArtifactPatch, ArtifactShareView, ArtifactVersionView,
+    ArtifactView, AuditEventView, BuilderProfileView, CitationView, CollectionView,
+    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
+    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
+    CreatedSessionShareView, CredentialView, DocumentView, ImportedArtifactShareView,
+    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
+    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    UserFileView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -2980,6 +2981,269 @@ pub async fn delete_artifact(
         .delete_artifact(principal.tenant_id, principal.space_id, artifact_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Default lifetime of a Canvas download ticket in seconds.
+const ARTIFACT_EXPORT_DEFAULT_SECONDS: u32 = 300;
+/// Minimum lifetime of a Canvas download ticket in seconds.
+const ARTIFACT_EXPORT_MIN_SECONDS: u32 = 30;
+/// Maximum lifetime of a Canvas download ticket in seconds.
+const ARTIFACT_EXPORT_MAX_SECONDS: u32 = 600;
+
+/// Request body of `POST /artifacts/{id}/exports`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateArtifactExportRequest {
+    /// `original` (default) or `json`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Ticket lifetime in seconds, 30..=600.
+    #[serde(default)]
+    pub expires_in_seconds: Option<u32>,
+}
+
+fn normalize_artifact_export_format(raw: Option<&str>) -> Result<String, ApiError> {
+    let format = raw.unwrap_or("original").trim().to_ascii_lowercase();
+    match format.as_str() {
+        "original" | "json" => Ok(format),
+        _ => Err(ApiError::bad_request(
+            "invalid_artifact_export_format",
+            "artifact export format must be original or json",
+        )),
+    }
+}
+
+fn artifact_export_expiry(seconds: Option<u32>) -> Result<DateTime<Utc>, ApiError> {
+    let seconds = seconds.unwrap_or(ARTIFACT_EXPORT_DEFAULT_SECONDS);
+    if !(ARTIFACT_EXPORT_MIN_SECONDS..=ARTIFACT_EXPORT_MAX_SECONDS).contains(&seconds) {
+        return Err(ApiError::bad_request(
+            "invalid_artifact_export_expiry",
+            format!(
+                "expires_in_seconds must be between {ARTIFACT_EXPORT_MIN_SECONDS} and {ARTIFACT_EXPORT_MAX_SECONDS}"
+            ),
+        ));
+    }
+    Ok(Utc::now() + Duration::seconds(i64::from(seconds)))
+}
+
+fn artifact_language_extension(language: &str) -> Option<&'static str> {
+    let normalized = language.trim().to_ascii_lowercase();
+    match normalized.split_whitespace().next().unwrap_or_default() {
+        "markdown" | "md" | "mdx" => Some("md"),
+        "rust" | "rs" => Some("rs"),
+        "typescript" | "ts" => Some("ts"),
+        "typescriptreact" | "tsx" => Some("tsx"),
+        "javascript" | "js" => Some("js"),
+        "javascriptreact" | "jsx" => Some("jsx"),
+        "python" | "py" => Some("py"),
+        "json" => Some("json"),
+        "yaml" | "yml" => Some("yaml"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "sql" => Some("sql"),
+        "go" | "golang" => Some("go"),
+        "java" => Some("java"),
+        "kotlin" | "kt" => Some("kt"),
+        "swift" => Some("swift"),
+        "c" => Some("c"),
+        "cpp" | "c++" => Some("cpp"),
+        "csharp" | "c#" => Some("cs"),
+        "shell" | "sh" | "bash" | "zsh" => Some("sh"),
+        "toml" => Some("toml"),
+        "xml" => Some("xml"),
+        "ruby" | "rb" => Some("rb"),
+        "php" => Some("php"),
+        "r" => Some("r"),
+        "dart" => Some("dart"),
+        "scala" => Some("scala"),
+        "vue" => Some("vue"),
+        "svelte" => Some("svelte"),
+        "csv" => Some("csv"),
+        "text" | "txt" | "plaintext" => Some("txt"),
+        _ => None,
+    }
+}
+
+fn artifact_export_extension(artifact: &ArtifactView) -> &'static str {
+    artifact_language_extension(&artifact.language).unwrap_or_else(|| {
+        if artifact.kind == "document" {
+            "md"
+        } else {
+            "txt"
+        }
+    })
+}
+
+fn artifact_export_mime(extension: &str) -> &'static str {
+    match extension {
+        "md" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "css" | "scss" => "text/css; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+fn sanitize_artifact_export_basename(title: &str) -> String {
+    let mut cleaned = String::new();
+    for character in title.trim().chars() {
+        let safe = !character.is_control()
+            && !matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            );
+        let next = if safe { character } else { '_' };
+        if next.is_whitespace() {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        } else {
+            cleaned.push(next);
+        }
+    }
+    let mut cleaned = cleaned
+        .trim_matches(|character: char| character == '.' || character.is_whitespace())
+        .chars()
+        .take(80)
+        .collect::<String>();
+    while cleaned.ends_with('.') || cleaned.chars().last().is_some_and(char::is_whitespace) {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        "artifact".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn artifact_export_metadata(
+    artifact: &ArtifactView,
+    format: &str,
+) -> (String, &'static str, String) {
+    let base = sanitize_artifact_export_basename(&artifact.title);
+    match format {
+        "json" => (
+            format!("{base}.json"),
+            "application/json; charset=utf-8",
+            serde_json::to_string_pretty(artifact).unwrap_or_else(|_| "{}".to_owned()),
+        ),
+        _ => {
+            let extension = artifact_export_extension(artifact);
+            (
+                format!("{base}.{extension}"),
+                artifact_export_mime(extension),
+                artifact.content.clone(),
+            )
+        }
+    }
+}
+
+fn ascii_export_filename(filename: &str) -> String {
+    filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn rfc5987_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// `POST /artifacts/{id}/exports` — mints a short-lived download ticket.
+pub async fn create_artifact_export(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+    Json(body): Json<CreateArtifactExportRequest>,
+) -> Result<(StatusCode, Json<ArtifactExportView>), ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let format = normalize_artifact_export_format(body.format.as_deref())?;
+    let expires_at = artifact_export_expiry(body.expires_in_seconds)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = hash_share_token(&token);
+    let artifact = state
+        .backend
+        .create_artifact_export(
+            principal.tenant_id,
+            principal.space_id,
+            crate::state::ArtifactExportInput {
+                user_id: principal.user_id,
+                artifact_id,
+                token_hash: &token_hash,
+                format: &format,
+                expires_at,
+            },
+        )
+        .await?;
+    let (filename, mime, _) = artifact_export_metadata(&artifact, &format);
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "artifact.export.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(ArtifactExportView {
+            artifact_id,
+            format,
+            filename,
+            mime: mime.to_owned(),
+            path: format!("/artifact-exports/{token}"),
+            expires_at,
+        }),
+    ))
+}
+
+/// `GET /artifact-exports/{token}` — downloads a Canvas artifact using a
+/// short-lived bearer ticket.
+pub async fn public_artifact_export(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Artifact export not found"));
+    }
+    let download = state
+        .backend
+        .public_artifact_export(&hash_share_token(&token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Artifact export not found"))?;
+    let (filename, content_type, body) =
+        artifact_export_metadata(&download.artifact, &download.format);
+    let disposition = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_export_filename(&filename),
+        rfc5987_encode(&filename)
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, content_type.to_owned()),
+            (CONTENT_DISPOSITION, disposition),
+            (CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 /// Request body of `POST /artifacts/{id}/shares`.

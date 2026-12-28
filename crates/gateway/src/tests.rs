@@ -175,6 +175,9 @@ struct StoredCredential {
 /// A private draft as the mock stores it: text plus its last-save timestamp.
 type StoredSessionDraft = (String, DateTime<Utc>);
 
+/// A Canvas download ticket as the mock stores it.
+type StoredArtifactExport = (ArtifactView, String, DateTime<Utc>);
+
 /// In-memory [`Backend`] recording what the handlers asked for.
 pub(crate) struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
@@ -207,6 +210,7 @@ pub(crate) struct MockBackend {
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<(Uuid, ArtifactVersionView)>>,
     artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
+    artifact_exports: Mutex<HashMap<String, StoredArtifactExport>>,
     memories: Mutex<Vec<MemoryView>>,
     user_files: Mutex<Vec<UserFileView>>,
     agents: Mutex<Vec<AgentView>>,
@@ -288,6 +292,7 @@ impl Default for MockBackend {
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
             artifact_shares: Mutex::new(Vec::new()),
+            artifact_exports: Mutex::new(HashMap::new()),
             memories: Mutex::new(Vec::new()),
             user_files: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
@@ -1980,6 +1985,53 @@ impl Backend for MockBackend {
             .unwrap()
             .push((view.clone(), token_hash.to_owned()));
         Ok(view)
+    }
+
+    async fn create_artifact_export(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        input: ArtifactExportInput<'_>,
+    ) -> Result<ArtifactView, StoreError> {
+        let artifact = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact.id == input.artifact_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("artifact", input.artifact_id))?;
+        self.artifact_exports.lock().unwrap().insert(
+            input.token_hash.to_owned(),
+            (artifact.clone(), input.format.to_owned(), input.expires_at),
+        );
+        Ok(artifact)
+    }
+
+    async fn public_artifact_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ArtifactExportDownloadView>, StoreError> {
+        let stored = self
+            .artifact_exports
+            .lock()
+            .unwrap()
+            .get(token_hash)
+            .cloned();
+        let Some((artifact, format, expires_at)) = stored else {
+            return Ok(None);
+        };
+        if expires_at <= Utc::now()
+            || !self
+                .artifacts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.id == artifact.id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(ArtifactExportDownloadView { artifact, format }))
     }
 
     async fn list_artifact_shares(
@@ -12224,6 +12276,154 @@ async fn artifacts_can_be_saved_versioned_and_deleted() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn artifacts_can_be_exported_with_short_lived_download_tickets() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Release plan",
+                "kind": "code",
+                "language": "rust",
+                "content": "fn main() {\n    println!(\"hello\");\n}\n"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let artifact = body_json(response).await;
+    let artifact_id = artifact["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/exports"),
+            Some(TOKEN),
+            Some(json!({ "format": "original", "expires_in_seconds": 120 })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let ticket = body_json(response).await;
+    assert_eq!(ticket["artifact_id"], json!(artifact_id));
+    assert_eq!(ticket["format"], json!("original"));
+    assert_eq!(ticket["filename"], json!("Release plan.rs"));
+    assert_eq!(ticket["mime"], json!("text/plain; charset=utf-8"));
+    assert!(ticket["expires_at"].is_string());
+    let path = ticket["path"].as_str().unwrap().to_owned();
+    assert!(path.starts_with("/artifact-exports/"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    let disposition = response
+        .headers()
+        .get(axum::http::header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(disposition.contains("filename=\"Release_plan.rs\""));
+    assert!(disposition.contains("filename*=UTF-8''Release%20plan.rs"));
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .unwrap(),
+        "private, no-store"
+    );
+    assert_eq!(
+        body_text(response).await,
+        "fn main() {\n    println!(\"hello\");\n}\n"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/exports"),
+            Some(TOKEN),
+            Some(json!({ "format": "json" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let ticket = body_json(response).await;
+    assert_eq!(ticket["filename"], json!("Release plan.json"));
+    assert_eq!(ticket["mime"], json!("application/json; charset=utf-8"));
+    let response = app
+        .clone()
+        .oneshot(request("GET", ticket["path"].as_str().unwrap(), None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported = body_json(response).await;
+    assert_eq!(exported["id"], json!(artifact_id));
+    assert_eq!(exported["title"], json!("Release plan"));
+    assert_eq!(exported["content"], artifact["content"]);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/exports"),
+            Some(TOKEN),
+            Some(json!({ "format": "pdf" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_artifact_export_format")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/exports"),
+            Some(TOKEN),
+            Some(json!({ "expires_in_seconds": 1 })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_artifact_export_expiry")
+    );
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/artifact-exports/{}", "0".repeat(64)),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

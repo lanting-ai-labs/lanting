@@ -1282,6 +1282,43 @@ pub struct ArtifactVersionRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// One short-lived bearer ticket for downloading a Canvas artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactExportTokenRow {
+    /// Ticket identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the artifact.
+    pub space_id: SpaceId,
+    /// Artifact being exported.
+    pub artifact_id: Uuid,
+    /// User who requested the download.
+    pub created_by_user_id: Option<UserId>,
+    /// SHA-256 hex digest of the bearer token.
+    pub token_hash: String,
+    /// `original` or `json`.
+    pub format: String,
+    /// Ticket expiration.
+    pub expires_at: DateTime<Utc>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(ArtifactExportTokenRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    artifact_id: row.try_get("artifact_id")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    token_hash: row.try_get("token_hash")?,
+    format: row.try_get("export_format")?,
+    expires_at: row.try_get("expires_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `artifact_shares`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArtifactShareRow {

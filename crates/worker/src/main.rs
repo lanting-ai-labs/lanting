@@ -248,6 +248,15 @@ async fn main() -> ExitCode {
         if last_temporary_cleanup.is_none_or(|last| last.elapsed() >= TEMPORARY_CLEANUP_INTERVAL) {
             purge_temporary_sessions(&store, &tenant_ids).await;
             purge_retained_sessions(&store, &tenant_ids).await;
+            match store.purge_expired_artifact_exports().await {
+                Ok(deleted) if deleted > 0 => {
+                    tracing::info!(deleted, "purged expired artifact export tickets");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "artifact export ticket cleanup failed");
+                }
+            }
             last_temporary_cleanup = Some(Instant::now());
         }
         if last_task_scan.is_none_or(|last| last.elapsed() >= TASK_SCAN_INTERVAL) {

@@ -55,7 +55,7 @@
 | 图片编辑与变体 | 改图 / 局部编辑 / 遮罩 | Agent 工具 `edit_image`：默认编辑会话中最新图片（或传入 data URL），支持 `mask`、`size`、`quality`、`count`；OpenAI `/images/edits` multipart 适配；客户端“改图”入口 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media` 并记录 provider/provider_id/model，消息只保存 `/media/{token}` 引用；`remix_video` 可基于会话内最新视频（或指定 video_id）重混，`video_storyboard` 按顺序生成 2–4 个分镜片段 | 本轮补齐 |
 | 媒体库 | Library | `GET /media?session_id=&limit=` 列出空间生成的图片/视频/音频并为每项签发新令牌 URL；设置 → 媒体库网格展示，支持图片/视频预览、音频播放、打开与复制链接；`generated_media_tokens` 让原消息 URL 继续有效 | 本轮补齐 |
-| Canvas / Artifacts | 独立可编辑文档/代码画布、版本历史与分享 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新；客户端可查看全部历史版本并恢复旧内容为新版本，不覆盖已有历史；画布可生成带可选过期时间的可撤销公开链接，公开 HTML 会转义内容，JSON 返回标题/类型/语言/版本/内容；登录用户粘贴 `/artifact-shares/` 链接后，在当前空间创建新会话和可继续编辑的画布副本，不复制原会话、协作者或账号信息 | 本轮补齐 |
+| Canvas / Artifacts | 独立可编辑文档/代码画布、版本历史、下载与分享 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/下载/删除，Agent 可通过 `artifact` 工具创建或更新；客户端可查看全部历史版本并恢复旧内容为新版本，不覆盖已有历史；画布可生成带可选过期时间的可撤销公开链接，公开 HTML 会转义内容，JSON 返回标题/类型/语言/版本/内容；下载使用 30–600 秒有效、仅存 SHA-256 摘要的随机票据，按语言推导 `.md`/`.rs`/`.tsx`/`.py` 等文件名并支持 JSON 备份，客户端通过系统浏览器/下载能力打开附件链接；登录用户粘贴 `/artifact-shares/` 链接后，在当前空间创建新会话和可继续编辑的画布副本，不复制原会话、协作者或账号信息 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
 | 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可通过 `schedule_task` 创建、`list_tasks` 查询、`manage_task` 修改/暂停/恢复/立即运行/删除本人任务（写操作经审批、创建继承当前项目、触发时新建会话） | 本轮补齐 |
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
@@ -186,6 +186,12 @@
 - `GET/POST /artifacts/{id}/shares`、`DELETE /artifact-shares/{id}`：创建、列出与撤销画布分享；
   token 只保存 SHA-256 摘要。`GET /artifact-shares/{token}` 与 `/json` 返回公开画布；
   `POST /artifact-shares/{token}/import` 在当前空间创建新会话与版本 1 的可编辑副本。
+- `POST /artifacts/{id}/exports`：为当前用户可读的画布签发短期下载票据，支持
+  `format: "original" | "json"` 与 `expires_in_seconds`（30–600，默认 300）；响应包含
+  `filename`、`mime`、`path` 与 `expires_at`，票据仅保存 SHA-256 摘要并记录
+  `artifact.export.create` 审计。`GET /artifact-exports/{token}` 无需登录即可在到期前下载
+  `Content-Disposition: attachment` 文件；原始格式按 kind/language 推导扩展名，JSON 返回完整
+  画布元数据与内容。worker 定期清理过期票据，画布删除时票据随外键级联删除。
 - `GET /artifacts/{id}/collab`（WebSocket，`?token=` 或 Bearer）：协作房间，支持
   `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /
   `update` / `error`；`ReadSession` 可旁观，`WriteSession` 才能编辑。

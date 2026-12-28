@@ -20,6 +20,8 @@ Use this list before exposing a lanting deployment to untrusted users.
 - BYOK keys and MCP bearer tokens are AEAD ciphertext in Postgres. The master key
   comes from the environment/secret manager and never enters the database.
 - PAT plaintext is returned once and only its SHA-256 hash is stored.
+- Canvas download tickets are random bearer tokens stored only as SHA-256 hashes,
+  expire after 30–600 seconds, and are purged by the worker.
 - Release private keys stay outside the repository; CI writes them only to
   `$RUNNER_TEMP` with mode `0600`.
 

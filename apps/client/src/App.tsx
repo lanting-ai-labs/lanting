@@ -5,6 +5,7 @@ import {
   effect,
   keyboardFrame,
   Notifications,
+  openUrl,
   Picker,
   Scroll,
   signal,
@@ -19,6 +20,7 @@ import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "ns
 import {
   cancelRun,
   createArtifact,
+  createArtifactExport,
   createArtifactShare,
   createBranch,
   createProject,
@@ -311,6 +313,7 @@ export function App() {
   const artifactContent = signal("");
   const artifactMessage = signal<string | null>(null);
   const artifactBusy = signal(false);
+  const artifactDownloadBusy = signal(false);
   const artifactShareOpen = signal(false);
   const artifactShareTargetId = signal<string | null>(null);
   const artifactShares = signal<ArtifactShare[]>([]);
@@ -2299,6 +2302,7 @@ export function App() {
     closeArtifactShareDialog();
     closeArtifactHistory();
     resetCollab();
+    artifactDownloadBusy.set(false);
     canvasOpen.set(false);
   };
 
@@ -2361,6 +2365,25 @@ export function App() {
       artifactMessage.set(result === "failed" ? "复制失败" : "画布内容已复制");
     } catch (error) {
       artifactMessage.set(describeError(error));
+    }
+  };
+
+  const downloadArtifact = async (): Promise<void> => {
+    const artifactId = activeArtifactId();
+    if (!artifactId) return;
+    artifactDownloadBusy.set(true);
+    artifactMessage.set("正在准备下载…");
+    try {
+      const ticket = await createArtifactExport(artifactId);
+      const url = `${API_BASE_URL.replace(/\/+$/, "")}${ticket.path}`;
+      const result = await openUrl(url);
+      artifactMessage.set(
+        result.opened ? `已打开下载：${ticket.filename}` : "无法打开下载链接",
+      );
+    } catch (error) {
+      artifactMessage.set(describeError(error));
+    } finally {
+      artifactDownloadBusy.set(false);
     }
   };
 
@@ -2793,6 +2816,7 @@ export function App() {
     artifactLanguage.set("markdown");
     artifactContent.set("");
     artifactMessage.set(null);
+    artifactDownloadBusy.set(false);
     pendingAttachments.set([]);
     feedback.set({});
     hasMoreSessions.set(false);
@@ -4137,6 +4161,18 @@ export function App() {
                 <Text class="text-sm text-foreground">复制</Text>
               </Button>
               <If when={Boolean(activeArtifactId())}>
+                <Button
+                  testID="artifact-download"
+                  disabled={artifactDownloadBusy()}
+                  onPress={() => {
+                    void downloadArtifact();
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+                >
+                  <Text class="text-sm text-foreground">
+                    {artifactDownloadBusy() ? "准备中…" : "下载"}
+                  </Text>
+                </Button>
                 <Button
                   testID="artifact-history"
                   onPress={() => {

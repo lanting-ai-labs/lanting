@@ -476,6 +476,8 @@ sequenceDiagram
 | `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
 | `GET` | `/artifacts/{id}/versions` | — | `ArtifactVersionView[]`（版本倒序） | `ReadSession` |
 | `POST` | `/artifacts/{id}/versions/{version}/restore` | — | 恢复后的新 `Artifact` 版本 | `WriteSession` |
+| `POST` | `/artifacts/{id}/exports` | `{format?, expires_in_seconds?}`（`original`/`json`，30–600 秒） | `ArtifactExport`（201，含文件名、MIME、下载路径与到期时间） | `ReadSession` |
+| `GET` | `/artifact-exports/{token}` | — | `Content-Disposition: attachment` 画布文件或 JSON 备份 | 无（短期 bearer token） |
 | `GET` / `POST` | `/artifacts/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadSession` / `WriteSession` |
 | `GET` | `/artifact-shares/{token}`、`/json` | — | 公开画布 HTML / JSON | 无（token） |
 | `POST` | `/artifact-shares/{token}/import` | — | 新会话与可编辑画布副本（201） | `WriteSession` |

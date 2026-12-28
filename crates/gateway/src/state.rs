@@ -43,11 +43,11 @@ use lanting_store::{
     },
     agent_shares,
     agent_store::{self, AgentListingFilter, AgentListingSort},
-    agents, approvals, artifact_shares, artifacts, audit, builder_profiles, collections,
-    compliance, credentials, documents, events, feedback, identities, integrations, invitations,
-    media, memberships, memories, messages, notifications, pats, project_members, project_shares,
-    projects, prompts, pulse, runs, schedule, scim_users, session_drafts, sessions, shares, spaces,
-    tasks, usage, user_files, users,
+    agents, approvals, artifact_exports, artifact_shares, artifacts, audit, builder_profiles,
+    collections, compliance, credentials, documents, events, feedback, identities, integrations,
+    invitations, media, memberships, memories, messages, notifications, pats, project_members,
+    project_shares, projects, prompts, pulse, runs, schedule, scim_users, session_drafts, sessions,
+    shares, spaces, tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -596,6 +596,21 @@ pub struct ArtifactPatch {
     pub user_id: Option<UserId>,
 }
 
+/// Input for minting one short-lived Canvas download ticket.
+#[derive(Clone, Debug)]
+pub struct ArtifactExportInput<'a> {
+    /// User requesting the download.
+    pub user_id: UserId,
+    /// Artifact being exported.
+    pub artifact_id: Uuid,
+    /// SHA-256 hex digest of the bearer token.
+    pub token_hash: &'a str,
+    /// `original` or `json`.
+    pub format: &'a str,
+    /// Ticket expiration.
+    pub expires_at: DateTime<Utc>,
+}
+
 /// One stored revision of an artifact.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactVersionView {
@@ -637,6 +652,32 @@ pub struct CreatedArtifactShareView {
     pub token: String,
     /// Relative public path.
     pub path: String,
+}
+
+/// A short-lived download ticket for a Canvas artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactExportView {
+    /// Artifact being downloaded.
+    pub artifact_id: Uuid,
+    /// `original` or `json`.
+    pub format: String,
+    /// Suggested download filename.
+    pub filename: String,
+    /// Response content type.
+    pub mime: String,
+    /// Relative bearer download path.
+    pub path: String,
+    /// Ticket expiration.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Resolved public artifact download payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtifactExportDownloadView {
+    /// Artifact snapshot at download time.
+    pub artifact: ArtifactView,
+    /// `original` or `json`.
+    pub format: String,
 }
 
 /// Public, read-only representation of a shared Canvas artifact.
@@ -2263,6 +2304,20 @@ pub trait Backend: Send + Sync {
         token_hash: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<ArtifactShareView, StoreError>;
+
+    /// Mints a short-lived bearer download ticket for an artifact.
+    async fn create_artifact_export(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: ArtifactExportInput<'_>,
+    ) -> Result<ArtifactView, StoreError>;
+
+    /// Resolves an unexpired artifact download ticket.
+    async fn public_artifact_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ArtifactExportDownloadView>, StoreError>;
 
     /// Lists share links for one artifact.
     async fn list_artifact_shares(
@@ -5927,6 +5982,56 @@ impl Backend for PgBackend {
         .await?;
         tx.commit().await?;
         Ok(artifact_share_view(row))
+    }
+
+    async fn create_artifact_export(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: ArtifactExportInput<'_>,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let artifact = artifacts::get(&mut tx, input.artifact_id).await?;
+        if artifact.space_id != space_id {
+            return Err(StoreError::not_found("artifact", input.artifact_id));
+        }
+        artifact_exports::create(
+            &mut tx,
+            artifact_exports::NewArtifactExport {
+                space_id,
+                artifact_id: input.artifact_id,
+                created_by_user_id: Some(input.user_id),
+                token_hash: input.token_hash,
+                format: input.format,
+                expires_at: input.expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(artifact_view(artifact))
+    }
+
+    async fn public_artifact_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ArtifactExportDownloadView>, StoreError> {
+        let Some(ticket) = self.store.lookup_artifact_export(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(ticket.tenant_id).await?;
+        let artifact = match artifacts::get(&mut tx, ticket.artifact_id).await {
+            Ok(artifact) => artifact,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        tx.commit().await?;
+        if artifact.space_id != ticket.space_id {
+            return Ok(None);
+        }
+        Ok(Some(ArtifactExportDownloadView {
+            artifact: artifact_view(artifact),
+            format: ticket.format,
+        }))
     }
 
     async fn list_artifact_shares(

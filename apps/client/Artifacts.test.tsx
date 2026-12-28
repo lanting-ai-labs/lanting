@@ -19,6 +19,7 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
   let current: Artifact | null = null;
   const shareId = "00000000-0000-0000-0000-0000000009c1";
   const shareToken = "e".repeat(64);
+  const exportToken = "d".repeat(64);
   let shares: Array<{
     id: string;
     artifact_id: string;
@@ -143,6 +144,17 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
           },
         };
       },
+      [`POST ${BASE}/artifacts/${ARTIFACT_ID}/exports`]: () => ({
+        status: 201,
+        body: {
+          artifact_id: ARTIFACT_ID,
+          format: "original",
+          filename: "Edited release plan.md",
+          mime: "text/markdown; charset=utf-8",
+          path: `/artifact-exports/${exportToken}`,
+          expires_at: "2023-11-14T22:18:20Z",
+        },
+      }),
       [`DELETE ${BASE}/artifact-shares/${shareId}`]: () => {
         shares = shares.map((share) => ({
           ...share,
@@ -172,6 +184,20 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
   await app.press("id:artifact-copy");
   await app.waitFor("text:画布内容已复制");
   expect(app.clipboardItem()?.text).toContain("First draft");
+
+  await app.press("id:artifact-download");
+  await app.waitUntil(() =>
+    app.openedUrls().includes(`${BASE}/artifact-exports/${exportToken}`),
+  );
+  expect(app.texts()).toContain("已打开下载：Edited release plan.md");
+  const exportRequest = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" &&
+        request.url === `${BASE}/artifacts/${ARTIFACT_ID}/exports`,
+    );
+  expect(JSON.parse(exportRequest?.body ?? "{}")).toEqual({ format: "original" });
 
   await app.press("id:artifact-history");
   await app.waitFor("id:artifact-history-dialog");
