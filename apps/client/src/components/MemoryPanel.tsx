@@ -24,7 +24,11 @@ function scopeLabel(scope: MemoryScope): string {
   }
 }
 
-export function MemoryPanel() {
+export interface MemoryPanelProps {
+  onOpenSession?: (sessionId: string) => void;
+}
+
+export function MemoryPanel(props: MemoryPanelProps = {}) {
   const memories = signal<Memory[]>([]);
   const content = signal("");
   const scope = signal<MemoryScope>("user");
@@ -141,6 +145,18 @@ export function MemoryPanel() {
               {scopeLabel(memory().scope)} · {memory().pinned ? "已置顶" : "普通"}
             </Text>
             <View class="flex-row items-center gap-2">
+              <If when={Boolean(memory().source_session_id)}>
+                <Button
+                  testID={`memory-source-${memory().id}`}
+                  onPress={() => {
+                    const sessionId = memory().source_session_id;
+                    if (sessionId) props.onOpenSession?.(sessionId);
+                  }}
+                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">来源会话</Text>
+                </Button>
+              </If>
               <Button
                 testID={`memory-pin-${memory().id}`}
                 onPress={() => {

@@ -1397,6 +1397,8 @@ async fn user_scoped_memories_are_private_to_their_owner() {
             scope: lanting_store::MemoryScope::User,
             content: "Alice prefers concise answers".to_owned(),
             pinned: false,
+            source_session_id: None,
+            source_message_id: None,
         },
     )
     .await
@@ -1410,6 +1412,8 @@ async fn user_scoped_memories_are_private_to_their_owner() {
             scope: lanting_store::MemoryScope::User,
             content: "Bob prefers detailed answers".to_owned(),
             pinned: false,
+            source_session_id: None,
+            source_message_id: None,
         },
     )
     .await
@@ -1423,6 +1427,8 @@ async fn user_scoped_memories_are_private_to_their_owner() {
             scope: lanting_store::MemoryScope::Space,
             content: "Shared workspace preference".to_owned(),
             pinned: false,
+            source_session_id: None,
+            source_message_id: None,
         },
     )
     .await
@@ -1455,6 +1461,8 @@ async fn user_scoped_memories_are_private_to_their_owner() {
         &mut tx,
         a.space,
         Some(alice.id),
+        None,
+        None,
         "Alice works in Rust",
         None,
     )
@@ -1468,6 +1476,8 @@ async fn user_scoped_memories_are_private_to_their_owner() {
             &mut tx,
             a.space,
             Some(alice.id),
+            None,
+            None,
             "Alice works in Rust",
             None,
         )

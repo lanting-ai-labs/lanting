@@ -942,6 +942,10 @@ pub struct MemoryView {
     pub project_id: Option<ProjectId>,
     /// User scope.
     pub user_id: Option<UserId>,
+    /// Conversation that produced this memory, when known.
+    pub source_session_id: Option<SessionId>,
+    /// Message that produced this memory, when known.
+    pub source_message_id: Option<MessageId>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
@@ -4071,6 +4075,8 @@ fn memory_view(row: lanting_store::MemoryRow) -> MemoryView {
         pinned: row.pinned,
         project_id: row.project_id,
         user_id: row.user_id,
+        source_session_id: row.source_session_id,
+        source_message_id: row.source_message_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -6986,6 +6992,8 @@ impl Backend for PgBackend {
                 scope: input.scope,
                 content,
                 pinned: input.pinned,
+                source_session_id: None,
+                source_message_id: None,
             },
             embedding.as_deref(),
         )

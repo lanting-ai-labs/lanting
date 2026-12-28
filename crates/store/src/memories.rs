@@ -1,6 +1,6 @@
 //! Repository for user-visible long-term memories.
 
-use lanting_types::{ProjectId, SpaceId, UserId};
+use lanting_types::{MessageId, ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::chunks::vector_literal;
@@ -23,6 +23,10 @@ pub struct NewMemory {
     pub content: String,
     /// Pinned flag.
     pub pinned: bool,
+    /// Conversation that produced the memory.
+    pub source_session_id: Option<SessionId>,
+    /// Message that produced the memory.
+    pub source_message_id: Option<MessageId>,
 }
 
 /// Creates one memory.
@@ -41,8 +45,9 @@ pub async fn create_with_embedding(
     let vector = embedding.map(vector_literal);
     let row = sqlx::query_as::<_, MemoryRow>(
         "INSERT INTO memories
-             (id, tenant_id, space_id, project_id, user_id, scope, content, pinned, embedding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::vector)
+             (id, tenant_id, space_id, project_id, user_id, scope, content, pinned,
+              source_session_id, source_message_id, embedding)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::vector)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -53,6 +58,8 @@ pub async fn create_with_embedding(
     .bind(new.scope.as_db())
     .bind(new.content)
     .bind(new.pinned)
+    .bind(new.source_session_id.map(SessionId::into_inner))
+    .bind(new.source_message_id.map(MessageId::into_inner))
     .bind(vector)
     .fetch_one(tx.conn())
     .await?;
@@ -67,6 +74,8 @@ pub async fn create_extracted(
     tx: &mut TenantTx<'_>,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    source_session_id: Option<SessionId>,
+    source_message_id: Option<MessageId>,
     content: &str,
     embedding: Option<&[f32]>,
 ) -> Result<Option<MemoryRow>> {
@@ -76,8 +85,9 @@ pub async fn create_extracted(
     let scope = if user_id.is_some() { "user" } else { "space" };
     let row = sqlx::query_as::<_, MemoryRow>(
         "INSERT INTO memories
-             (id, tenant_id, space_id, user_id, scope, content, embedding)
-         SELECT $1, $2, $3, $4::uuid, $5, $6, $7::vector
+             (id, tenant_id, space_id, user_id, scope, content,
+              source_session_id, source_message_id, embedding)
+         SELECT $1, $2, $3, $4::uuid, $5, $6, $7, $8, $9::vector
           WHERE NOT EXISTS (
                 SELECT 1 FROM memories
                  WHERE tenant_id = $2
@@ -94,6 +104,8 @@ pub async fn create_extracted(
     .bind(user_id.map(UserId::into_inner))
     .bind(scope)
     .bind(content)
+    .bind(source_session_id.map(SessionId::into_inner))
+    .bind(source_message_id.map(MessageId::into_inner))
     .bind(vector)
     .fetch_optional(tx.conn())
     .await?;

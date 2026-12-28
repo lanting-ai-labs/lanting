@@ -1582,6 +1582,10 @@ pub struct MemoryRow {
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
+    /// Conversation that produced this memory, when known.
+    pub source_session_id: Option<SessionId>,
+    /// Message that produced this memory, when known.
+    pub source_message_id: Option<MessageId>,
 }
 
 pg_row!(MemoryRow, |row| {
@@ -1596,6 +1600,12 @@ pg_row!(MemoryRow, |row| {
     pinned: row.try_get("pinned")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
+    source_session_id: row
+        .try_get::<Option<Uuid>, _>("source_session_id")?
+        .map(SessionId::new),
+    source_message_id: row
+        .try_get::<Option<Uuid>, _>("source_message_id")?
+        .map(MessageId::new),
 });
 
 /// A row of `agents`.

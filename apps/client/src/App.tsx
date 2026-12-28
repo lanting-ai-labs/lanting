@@ -3181,6 +3181,10 @@ export function App() {
               canManageCredentials={isAdmin()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onOpenSession={(sessionId) => {
+                settingsOpen.set(false);
+                selectSession(sessionId);
+              }}
               onLogout={() => void logout()}
             />
           </View>
@@ -3210,6 +3214,10 @@ export function App() {
               canManageCredentials={isAdmin()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onOpenSession={(sessionId) => {
+                settingsOpen.set(false);
+                selectSession(sessionId);
+              }}
               onLogout={() => {
                 void logout();
               }}

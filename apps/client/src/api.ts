@@ -393,6 +393,8 @@ export interface Memory {
   pinned: boolean;
   project_id?: string | null;
   user_id?: string | null;
+  source_session_id?: string | null;
+  source_message_id?: string | null;
   created_at?: string;
   updated_at?: string;
 }

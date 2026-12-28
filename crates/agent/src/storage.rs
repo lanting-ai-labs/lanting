@@ -239,6 +239,7 @@ pub trait RunStorage: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        session_id: SessionId,
         user_id: Option<UserId>,
         content: &str,
     ) -> Result<(), StoreError>;
@@ -519,13 +520,22 @@ impl RunStorage for PgRunStorage {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        session_id: SessionId,
         user_id: Option<UserId>,
         content: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let embedding = query_embedding(content).await;
-        memories::create_extracted(&mut tx, space_id, user_id, content, embedding.as_deref())
-            .await?;
+        memories::create_extracted(
+            &mut tx,
+            space_id,
+            user_id,
+            Some(session_id),
+            None,
+            content,
+            embedding.as_deref(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }

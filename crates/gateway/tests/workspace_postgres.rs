@@ -10,8 +10,8 @@ use lanting_gateway::{
     PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
-    Store, agents, collections, crypto::Cipher, identities, memberships, messages, schedule,
-    sessions, spaces, tasks, tenants, users,
+    Store, agents, collections, crypto::Cipher, identities, memberships, memories, messages,
+    schedule, sessions, spaces, tasks, tenants, users,
 };
 use lanting_types::{Part, TenantId, UserId};
 use serde_json::json;
@@ -350,11 +350,38 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(principal.space_id, space.id);
     assert_eq!(principal.role, Role::Owner);
 
+    let mut memory_tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin memory transaction");
+    let extracted_memory = memories::create_extracted(
+        &mut memory_tx,
+        space.id,
+        Some(owner.id),
+        Some(session.id),
+        None,
+        "Owner prefers concise answers",
+        None,
+    )
+    .await
+    .expect("save sourced memory")
+    .expect("new sourced memory");
+    assert_eq!(extracted_memory.source_session_id, Some(session.id));
+    memory_tx.commit().await.expect("commit sourced memory");
+
     let backend = PgBackend::new(store);
     let me = backend.me(&owner_identity).await.expect("load me");
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
     assert_eq!(me.preferences, json!({}));
+    let listed_memories = backend
+        .list_memories(tenant, space.id, owner.id)
+        .await
+        .expect("list memories with sources");
+    assert!(listed_memories.iter().any(|memory| {
+        memory.content == "Owner prefers concise answers"
+            && memory.source_session_id == Some(session.id)
+    }));
 
     let held = backend
         .update_space_settings(

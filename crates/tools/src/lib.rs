@@ -2060,6 +2060,8 @@ impl Tool for SaveMemoryTool {
             &mut tx,
             ctx.space_id,
             Some(user_id),
+            Some(ctx.session_id),
+            None,
             content,
             embedding.as_deref(),
         )

@@ -47,6 +47,7 @@ export interface SettingsPanelProps {
   canManageCredentials?: boolean;
   activeProjectId?: string | null;
   onProfileUpdated?: () => void;
+  onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
   onClose?: () => void;
 }
@@ -376,7 +377,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <ComputerPanel />
       </If>
       <If when={tab() === "memories"}>
-        <MemoryPanel />
+        <MemoryPanel onOpenSession={props.onOpenSession} />
       </If>
       <If when={tab() === "tasks"}>
         <TasksPanel />

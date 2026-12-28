@@ -3198,6 +3198,8 @@ impl Backend for MockBackend {
             pinned: input.pinned,
             project_id: input.project_id,
             user_id: (input.scope == lanting_store::MemoryScope::User).then_some(user_id),
+            source_session_id: None,
+            source_message_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
@@ -5528,6 +5530,8 @@ async fn memories_can_be_created_pinned_and_deleted() {
         pinned: false,
         project_id: None,
         user_id: Some(UserId::new(Uuid::from_u128(0xdead))),
+        source_session_id: None,
+        source_message_id: None,
         created_at: timestamp(),
         updated_at: timestamp(),
     });

@@ -77,6 +77,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0046_artifact_shares.sql"),
     "\n",
     include_str!("../migrations/0047_project_collaboration.sql"),
+    "\n",
+    include_str!("../migrations/0048_memory_sources.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

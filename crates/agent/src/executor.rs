@@ -510,7 +510,13 @@ impl RunExecutor {
                     && let Some(memory) = memory_candidate(&input_text)
                 {
                     storage
-                        .insert_memory(tenant_id, run.space_id, run.user_id, &memory)
+                        .insert_memory(
+                            tenant_id,
+                            run.space_id,
+                            run.session_id,
+                            run.user_id,
+                            &memory,
+                        )
                         .await?;
                 }
                 self.emit_subrun_finished(storage, tenant_id, &run, run_id, RunStatus::Completed)
@@ -1729,6 +1735,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _session_id: SessionId,
             user_id: Option<UserId>,
             content: &str,
         ) -> Result<(), StoreError> {

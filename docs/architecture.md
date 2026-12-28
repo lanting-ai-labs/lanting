@@ -132,6 +132,7 @@ flowchart LR
 | `0045_project_shares.sql` | 全局 `project_shares`：只存 256-bit 项目分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开项目快照和跨空间模板导入 |
 | `0046_artifact_shares.sql` | 全局 `artifact_shares`：只存 256-bit 画布分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开画布快照和跨空间导入 |
 | `0047_project_collaboration.sql` | `projects.visibility` / `created_by_user_id` 与 `project_members`；限制性 RLS 将 `space` / `private` 权限传播到会话、运行、文件、记忆和画布 |
+| `0048_memory_sources.sql` | `memories.source_session_id` / `source_message_id`：自动记忆可追溯来源对话，来源删除时 `SET NULL` |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。

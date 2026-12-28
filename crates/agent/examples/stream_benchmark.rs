@@ -213,6 +213,7 @@ impl RunStorage for BenchStorage {
         &self,
         _tenant: TenantId,
         _space: SpaceId,
+        _session: SessionId,
         _user: Option<UserId>,
         _content: &str,
     ) -> Result<(), StoreError> {
