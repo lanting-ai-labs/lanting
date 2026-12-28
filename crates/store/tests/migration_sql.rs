@@ -89,6 +89,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0052_user_file_video.sql"),
     "\n",
     include_str!("../migrations/0053_artifact_comments.sql"),
+    "\n",
+    include_str!("../migrations/0054_artifact_presentations.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

@@ -559,7 +559,7 @@ pub struct ArtifactView {
     pub message_id: Option<MessageId>,
     /// Display title.
     pub title: String,
-    /// `document` or `code`.
+    /// `document`, `code` or `presentation`.
     pub kind: String,
     /// Language or syntax hint.
     pub language: String,
@@ -603,7 +603,7 @@ pub struct ArtifactCommentView {
 pub struct NewArtifactInput {
     /// Display title.
     pub title: String,
-    /// `document` or `code`.
+    /// `document`, `code` or `presentation`.
     pub kind: String,
     /// Language or syntax hint.
     pub language: String,

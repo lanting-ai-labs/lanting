@@ -138,6 +138,7 @@ flowchart LR
 | `0051_saml_sso.sql` | `saml_assertions` / `saml_auth_requests` / `saml_auth_codes`：SAML 断言重放缓存、一次性 RelayState 与 60 秒授权码 |
 | `0052_user_file_video.sql` | 扩展 `user_files.kind` 约束以支持 `video`，供文件库跨会话复用视频理解附件 |
 | `0053_artifact_comments.sql` | `artifact_comments`：按 tenant/space/artifact 保存画布评论、解决状态与作者，带 RLS 与私有项目 ACL 传播 |
+| `0054_artifact_presentations.sql` | 扩展 `artifacts.kind` 约束以支持 `presentation`，幻灯片内容以结构化 JSON 保存并复用版本、分享、导出与协作 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。

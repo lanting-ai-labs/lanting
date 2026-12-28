@@ -13134,6 +13134,54 @@ async fn space_artifact_list_returns_pages_and_honours_limit() {
 }
 
 #[tokio::test]
+async fn presentation_artifacts_store_slides_and_export_as_json() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let content = json!({
+        "slides": [
+            {"title": "Intro", "body": "Hello"},
+            {"title": "Details", "body": "World"}
+        ]
+    })
+    .to_string();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Deck",
+                "kind": "presentation",
+                "language": "slides",
+                "content": content
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let artifact = body_json(response).await;
+    assert_eq!(artifact["kind"], json!("presentation"));
+    let artifact_id = artifact["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/exports"),
+            Some(TOKEN),
+            Some(json!({"format": "original"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let ticket = body_json(response).await;
+    assert_eq!(ticket["filename"], json!("Deck.json"));
+    assert_eq!(ticket["mime"], json!("application/json; charset=utf-8"));
+}
+
+#[tokio::test]
 async fn artifact_comments_roundtrip_and_mention_triggers_a_run() {
     let app = router(
         Role::Owner,

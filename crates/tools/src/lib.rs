@@ -2283,7 +2283,7 @@ impl Tool for ArtifactTool {
                     "action": {"enum": ["create", "update", "get"]},
                     "id": {"type": "string"},
                     "title": {"type": "string"},
-                    "kind": {"enum": ["document", "code"]},
+                    "kind": {"enum": ["document", "code", "presentation"]},
                     "language": {"type": "string"},
                     "content": {"type": "string"}
                 },
@@ -2322,9 +2322,9 @@ impl Tool for ArtifactTool {
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or("document");
-                if !matches!(kind, "document" | "code") {
+                if !matches!(kind, "document" | "code" | "presentation") {
                     return Err(ToolError::InvalidArguments(
-                        "kind must be document or code".to_owned(),
+                        "kind must be document, code or presentation".to_owned(),
                     ));
                 }
                 let language = args.get("language").and_then(Value::as_str).unwrap_or("");

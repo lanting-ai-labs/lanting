@@ -18,7 +18,9 @@ export interface SpacePanelProps {
 }
 
 function kindLabel(kind: Artifact["kind"]): string {
-  return kind === "code" ? "代码" : "文档";
+  if (kind === "code") return "代码";
+  if (kind === "presentation") return "演示文稿";
+  return "文档";
 }
 
 function formatDate(raw?: string): string {

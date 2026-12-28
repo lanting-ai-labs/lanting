@@ -815,7 +815,7 @@ export interface Artifact {
   run_id?: string | null;
   message_id?: string | null;
   title: string;
-  kind: "document" | "code";
+  kind: "document" | "code" | "presentation";
   language: string;
   content: string;
   version: number;
@@ -825,7 +825,7 @@ export interface Artifact {
 
 export interface CreateArtifactInput {
   title: string;
-  kind?: "document" | "code";
+  kind?: "document" | "code" | "presentation";
   language?: string;
   content: string;
   message_id?: string | null;
@@ -890,7 +890,7 @@ export interface ArtifactExport {
 export interface PublicArtifactShare {
   id: string;
   title: string;
-  kind: "document" | "code";
+  kind: "document" | "code" | "presentation";
   language: string;
   content: string;
   version: number;

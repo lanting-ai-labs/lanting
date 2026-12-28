@@ -273,6 +273,48 @@ function artifactDefaults(text: string): {
   return { title: first || "Document artifact", kind: "document", language: "markdown" };
 }
 
+interface ArtifactSlide {
+  title: string;
+  body: string;
+}
+
+function parseArtifactSlides(content: string): ArtifactSlide[] {
+  try {
+    const parsed = JSON.parse(content) as { slides?: unknown };
+    if (!parsed || !Array.isArray(parsed.slides)) {
+      return [{ title: "", body: "" }];
+    }
+    const slides = parsed.slides.map((item) => {
+      const slide =
+        item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+      return {
+        title: typeof slide.title === "string" ? slide.title : "",
+        body: typeof slide.body === "string" ? slide.body : "",
+      };
+    });
+    return slides.length > 0 ? slides : [{ title: "", body: "" }];
+  } catch {
+    return [{ title: "", body: "" }];
+  }
+}
+
+function serializeArtifactSlides(slides: ArtifactSlide[]): string {
+  return JSON.stringify({ slides }, null, 2);
+}
+
+function artifactKindLabel(kind: "auto" | Artifact["kind"]): string {
+  switch (kind) {
+    case "code":
+      return "代码";
+    case "presentation":
+      return "演示文稿";
+    case "document":
+      return "文档";
+    default:
+      return "自动";
+  }
+}
+
 export function App() {
   const sessions = signal<Session[]>([]);
   const activeSessionId = signal<string | null>(null);
@@ -325,8 +367,10 @@ export function App() {
   const artifacts = signal<Artifact[]>([]);
   const activeArtifactId = signal<string | null>(null);
   const artifactTitle = signal("");
+  const artifactKind = signal<"auto" | Artifact["kind"]>("auto");
   const artifactLanguage = signal("markdown");
   const artifactContent = signal("");
+  const selectedSlideIndex = signal(0);
   const artifactMessage = signal<string | null>(null);
   const artifactBusy = signal(false);
   const artifactDownloadBusy = signal(false);
@@ -2312,6 +2356,45 @@ export function App() {
     });
   };
 
+  const slides = (): ArtifactSlide[] => parseArtifactSlides(artifactContent());
+
+  const slideIndex = (): number =>
+    Math.min(selectedSlideIndex(), Math.max(0, slides().length - 1));
+
+  const currentSlide = (): ArtifactSlide =>
+    slides()[slideIndex()] ?? { title: "", body: "" };
+
+  const updateSlide = (field: "title" | "body", value: string): void => {
+    const list = slides();
+    const index = slideIndex();
+    const next = list.map((slide, itemIndex) =>
+      itemIndex === index ? { ...slide, [field]: value } : slide,
+    );
+    artifactContent.set(serializeArtifactSlides(next));
+    queueCollabEdit();
+  };
+
+  const addSlide = (): void => {
+    const next = [...slides(), { title: "", body: "" }];
+    artifactContent.set(serializeArtifactSlides(next));
+    selectedSlideIndex.set(next.length - 1);
+    queueCollabEdit();
+  };
+
+  const removeSlide = (): void => {
+    const list = slides();
+    if (list.length <= 1) {
+      artifactContent.set(serializeArtifactSlides([{ title: "", body: "" }]));
+      selectedSlideIndex.set(0);
+    } else {
+      const index = slideIndex();
+      const next = list.filter((_, itemIndex) => itemIndex !== index);
+      artifactContent.set(serializeArtifactSlides(next));
+      selectedSlideIndex.set(Math.min(index, next.length - 1));
+    }
+    queueCollabEdit();
+  };
+
   const loadArtifactComments = async (artifactId: string): Promise<void> => {
     try {
       const rows = await listArtifactComments(artifactId);
@@ -2376,8 +2459,10 @@ export function App() {
   const selectArtifact = (artifact: Artifact | null): void => {
     activeArtifactId.set(artifact?.id ?? null);
     artifactTitle.set(artifact?.title ?? "");
+    artifactKind.set(artifact?.kind ?? "auto");
     artifactLanguage.set(artifact?.language ?? "markdown");
     artifactContent.set(artifact?.content ?? "");
+    selectedSlideIndex.set(0);
     artifactMessage.set(null);
     artifactComments.set([]);
     artifactCommentBody.set("");
@@ -2555,8 +2640,10 @@ export function App() {
     artifactMessage.set(null);
     activeArtifactId.set(null);
     artifactTitle.set("");
+    artifactKind.set("auto");
     artifactLanguage.set("markdown");
     artifactContent.set("");
+    selectedSlideIndex.set(0);
     artifacts.set([]);
     void refreshArtifacts(sessionId, true);
   };
@@ -2600,6 +2687,13 @@ export function App() {
     artifactBusy.set(true);
     artifactMessage.set(null);
     try {
+      const kindChoice = artifactKind();
+      const createKind: Artifact["kind"] =
+        kindChoice === "auto"
+          ? artifactDefaults(artifactContent()).kind
+          : kindChoice;
+      const createLanguage =
+        createKind === "presentation" ? "slides" : artifactLanguage().trim();
       const saved = activeId
         ? await updateArtifact(activeId, {
             title,
@@ -2608,8 +2702,8 @@ export function App() {
           })
         : await createArtifact(sessionId, {
             title,
-            kind: artifactDefaults(artifactContent()).kind,
-            language: artifactLanguage().trim(),
+            kind: createKind,
+            language: createLanguage,
             content: artifactContent(),
           });
       artifacts.update((list) => [
@@ -3083,8 +3177,10 @@ export function App() {
     artifacts.set([]);
     activeArtifactId.set(null);
     artifactTitle.set("");
+    artifactKind.set("auto");
     artifactLanguage.set("markdown");
     artifactContent.set("");
+    selectedSlideIndex.set(0);
     artifactMessage.set(null);
     artifactDownloadBusy.set(false);
     pendingAttachments.set([]);
@@ -4393,6 +4489,55 @@ export function App() {
                 borderRadius: 8,
               }}
             />
+            <If
+              when={!activeArtifactId()}
+              else={
+                <View class="rounded-(--radius) border border-border px-2 py-2">
+                  <Text testID="artifact-kind-label" class="text-xs text-muted-foreground">
+                    {artifactKindLabel(artifactKind())}
+                  </Text>
+                </View>
+              }
+            >
+              <View class="w-36">
+                <Select
+                  testID="artifact-kind-select"
+                  items={[
+                    { value: "auto", title: "自动" },
+                    { value: "document", title: "文档" },
+                    { value: "code", title: "代码" },
+                    { value: "presentation", title: "演示文稿" },
+                  ]}
+                  value={artifactKind()}
+                  onChange={({ value }) => {
+                    if (
+                      value === "auto" ||
+                      value === "document" ||
+                      value === "code" ||
+                      value === "presentation"
+                    ) {
+                      artifactKind.set(value);
+                      if (value === "presentation") artifactLanguage.set("slides");
+                      else if (artifactLanguage() === "slides") {
+                        artifactLanguage.set(value === "code" ? "rust" : "markdown");
+                      }
+                    }
+                  }}
+                  accessibilityLabel="画布类型"
+                  popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                  backdropClass="bg-black/30"
+                  itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                  trigger={
+                    <View class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent">
+                      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                        {artifactKindLabel(artifactKind())}
+                      </Text>
+                      <Text class="text-xs text-muted-foreground">▾</Text>
+                    </View>
+                  }
+                />
+              </View>
+            </If>
             <Input
               testID="artifact-language-input"
               value={artifactLanguage()}
@@ -4414,29 +4559,112 @@ export function App() {
             />
           </View>
 
-          <View
-            class="overflow-hidden rounded-(--radius) border border-border"
-            style={{ height: artifactCommentsOpen() ? 240 : 320 }}
+          <If
+            when={artifactKind() === "presentation"}
+            else={
+              <View
+                class="overflow-hidden rounded-(--radius) border border-border"
+                style={{ height: artifactCommentsOpen() ? 240 : 320 }}
+              >
+                <Editor
+                  testID="artifact-editor"
+                  value={artifactContent()}
+                  onChange={({ value }) => {
+                    artifactContent.set(value);
+                    queueCollabEdit();
+                  }}
+                  onSelectionChange={({ selections }) => {
+                    const head = selections[selections.length - 1]?.head;
+                    if (head) sendCollabPresence({ line: head.line, column: head.column });
+                  }}
+                  decorations={collabDecorations()}
+                  readOnly={collabConnected() && !collabCanWrite()}
+                  language={artifactLanguage() || "markdown"}
+                  softWrap
+                  lineNumbers={false}
+                  style={{ flex: 1 }}
+                />
+              </View>
+            }
           >
-            <Editor
-              testID="artifact-editor"
-              value={artifactContent()}
-              onChange={({ value }) => {
-                artifactContent.set(value);
-                queueCollabEdit();
-              }}
-              onSelectionChange={({ selections }) => {
-                const head = selections[selections.length - 1]?.head;
-                if (head) sendCollabPresence({ line: head.line, column: head.column });
-              }}
-              decorations={collabDecorations()}
-              readOnly={collabConnected() && !collabCanWrite()}
-              language={artifactLanguage() || "markdown"}
-              softWrap
-              lineNumbers={false}
-              style={{ flex: 1 }}
-            />
-          </View>
+            <View
+              testID="presentation-editor"
+              class="gap-2 rounded-(--radius) border border-border p-2"
+              style={{ height: artifactCommentsOpen() ? 240 : 320 }}
+            >
+              <View class="flex-row items-center justify-between gap-2">
+                <Text testID="slide-counter" class="text-xs font-medium text-foreground">
+                  幻灯片 {slideIndex() + 1}/{slides().length}
+                </Text>
+                <View class="flex-row items-center gap-1">
+                  <Button
+                    testID="slide-prev"
+                    disabled={slideIndex() <= 0}
+                    onPress={() => selectedSlideIndex.set(Math.max(0, slideIndex() - 1))}
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-foreground">‹</Text>
+                  </Button>
+                  <Button
+                    testID="slide-next"
+                    disabled={slideIndex() >= slides().length - 1}
+                    onPress={() =>
+                      selectedSlideIndex.set(
+                        Math.min(slides().length - 1, slideIndex() + 1),
+                      )
+                    }
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-foreground">›</Text>
+                  </Button>
+                  <Button
+                    testID="slide-add"
+                    onPress={addSlide}
+                    class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                  >
+                    <Text class="text-xs text-primary">添加幻灯片</Text>
+                  </Button>
+                  <Button
+                    testID="slide-remove"
+                    onPress={removeSlide}
+                    class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                  >
+                    <Text class="text-xs text-destructive">删除</Text>
+                  </Button>
+                </View>
+              </View>
+              <View class="flex-1 gap-2 rounded-(--radius) bg-background p-3">
+                <Input
+                  testID="slide-title-input"
+                  value={currentSlide().title}
+                  onChange={({ value }) => updateSlide("title", value)}
+                  placeholder="幻灯片标题"
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderWidth: 1,
+                    borderColor: "#d0d7de",
+                    borderRadius: 8,
+                  }}
+                />
+                <Input
+                  testID="slide-body-input"
+                  value={currentSlide().body}
+                  onChange={({ value }) => updateSlide("body", value)}
+                  placeholder="幻灯片正文"
+                  multiline
+                  style={{
+                    flex: 1,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderWidth: 1,
+                    borderColor: "#d0d7de",
+                    borderRadius: 8,
+                  }}
+                />
+              </View>
+            </View>
+          </If>
 
           <If when={artifactCommentsOpen() && Boolean(activeArtifactId())}>
             <View

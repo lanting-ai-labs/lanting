@@ -59,7 +59,8 @@
 | 图片编辑与变体 | 改图 / 局部编辑 / 遮罩 | Agent 工具 `edit_image`：默认编辑会话中最新图片（或传入 data URL），支持 `mask`、`size`、`quality`、`count`；OpenAI `/images/edits` multipart 适配；客户端“改图”入口 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media` 并记录 provider/provider_id/model，消息只保存 `/media/{token}` 引用；`remix_video` 可基于会话内最新视频（或指定 video_id）重混，`video_storyboard` 按顺序生成 2–4 个分镜片段 | 本轮补齐 |
 | 媒体库 | Library | `GET /media?session_id=&limit=` 列出空间生成的图片/视频/音频并为每项签发新令牌 URL；设置 → 媒体库网格展示，支持图片/视频预览、音频播放、打开与复制链接；`generated_media_tokens` 让原消息 URL 继续有效 | 本轮补齐 |
-| Space 统一内容中心 | Space / Library | 侧栏新增 Space 入口，聚合当前空间的页面、媒体与文件：页面页签通过 `GET /artifacts?limit=` 跨会话列出最近画布页面，可直接在 Canvas 打开或基于当前会话新建页面；媒体页签复用媒体库，文件页签复用个人文件库；对话框支持页面/媒体/文件三页签切换 | 本轮补齐 |
+| Space 统一内容中心 | Space / Library | 侧栏新增 Space 入口，聚合当前空间的页面、媒体与文件：页面页签通过 `GET /artifacts?limit=` 跨会话列出最近画布页面（含文档、代码与演示文稿），可直接在 Canvas 打开或基于当前会话新建页面；媒体页签复用媒体库，文件页签复用个人文件库；对话框支持页面/媒体/文件三页签切换 | 本轮补齐 |
+| 演示文稿 / Slides | Space pages & slides | 画布新增 `presentation` 类型，幻灯片以结构化 JSON `{slides:[{title,body}]}` 保存，复用版本历史、协作、评论、分享、下载与 Space 列表；Canvas 新建时可选择“演示文稿”，提供幻灯片计数器、上一页/下一页、添加/删除幻灯片与标题/正文编辑；演示文稿默认 `language=slides`，原始导出为 `.json` | 本轮补齐 |
 | 画布评论与 AI 修改 | Space comments / @ChatGPT | `artifact_comments` 按租户/空间/画布隔离并继承私有项目 ACL；`GET/POST /artifacts/{id}/comments` 与 `PATCH/DELETE /artifacts/{id}/comments/{comment_id}` 支持评论、解决/重开与删除；评论包含 `@ChatGPT` 时自动在该画布所属会话创建 run，提示 Agent 先调用 `artifact` 工具的 `get` 动作读取当前内容，再用 `update` 写入完整修订；Canvas 对话框提供评论面板、评论输入与 `@ChatGPT 可请求修改` 提示 | 本轮补齐 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布、版本历史、下载与分享 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/下载/删除，Agent 可通过 `artifact` 工具创建或更新；客户端可查看全部历史版本并恢复旧内容为新版本，不覆盖已有历史；画布可生成带可选过期时间的可撤销公开链接，公开 HTML 会转义内容，JSON 返回标题/类型/语言/版本/内容；下载使用 30–600 秒有效、仅存 SHA-256 摘要的随机票据，按语言推导 `.md`/`.rs`/`.tsx`/`.py` 等文件名并支持 JSON 备份，客户端通过系统浏览器/下载能力打开附件链接；登录用户粘贴 `/artifact-shares/` 链接后，在当前空间创建新会话和可继续编辑的画布副本，不复制原会话、协作者或账号信息 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
@@ -203,6 +204,8 @@
 - `GET/POST /artifacts/{id}/comments`：列出/创建画布评论；`PATCH/DELETE /artifacts/{id}/comments/{comment_id}`
   解决、重开或删除评论。评论正文 1–4,000 字符；包含 `@ChatGPT` 时创建 run，返回
   `triggered_run_id`，Agent 通过 `artifact` 工具的 `get` / `update` 动作应用修改。
+- `POST /sessions/{id}/artifacts` 的 `kind` 新增 `presentation`；幻灯片内容使用
+  `{slides:[{title,body}]}` JSON，原始下载按 `.json` 输出，复用现有版本、分享、评论与协作能力。
 - `POST /artifacts/{id}/versions/{version}/restore`：锁定画布并将旧修订恢复为新版本，
   返回新 `Artifact` 并写入 `artifact.version.restore` 审计。
 - `GET/POST /artifacts/{id}/shares`、`DELETE /artifact-shares/{id}`：创建、列出与撤销画布分享；

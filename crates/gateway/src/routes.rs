@@ -3051,7 +3051,7 @@ pub async fn list_space_artifacts(
 pub struct CreateArtifactRequest {
     /// Display title.
     pub title: String,
-    /// `document` or `code`.
+    /// `document`, `code` or `presentation`.
     #[serde(default)]
     pub kind: Option<String>,
     /// Language or syntax hint.
@@ -3073,10 +3073,10 @@ pub async fn create_artifact(
 ) -> Result<(StatusCode, Json<ArtifactView>), ApiError> {
     authorize(&state, principal, Action::WriteSession)?;
     let kind = body.kind.unwrap_or_else(|| "document".to_owned());
-    if !matches!(kind.as_str(), "document" | "code") {
+    if !matches!(kind.as_str(), "document" | "code" | "presentation") {
         return Err(ApiError::bad_request(
             "invalid_artifact_kind",
-            "artifact kind must be document or code",
+            "artifact kind must be document, code or presentation",
         ));
     }
     let language = body.language.unwrap_or_default();
@@ -3534,7 +3534,9 @@ fn artifact_language_extension(language: &str) -> Option<&'static str> {
 
 fn artifact_export_extension(artifact: &ArtifactView) -> &'static str {
     artifact_language_extension(&artifact.language).unwrap_or_else(|| {
-        if artifact.kind == "document" {
+        if artifact.kind == "presentation" {
+            "json"
+        } else if artifact.kind == "document" {
             "md"
         } else {
             "txt"
