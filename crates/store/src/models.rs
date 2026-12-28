@@ -1383,6 +1383,8 @@ pub struct SpaceSettingsRow {
     pub space_id: SpaceId,
     /// Allowed model keys; empty means every advertised model is allowed.
     pub allowed_models: Vec<String>,
+    /// Conversation retention in days; `None` keeps conversations forever.
+    pub retention_days: Option<i32>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
@@ -1391,6 +1393,7 @@ pg_row!(SpaceSettingsRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     allowed_models: row.try_get("allowed_models")?,
+    retention_days: row.try_get("retention_days")?,
     updated_at: row.try_get("updated_at")?,
 });
 

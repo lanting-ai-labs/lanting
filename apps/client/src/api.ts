@@ -416,6 +416,7 @@ export interface Skill {
 
 export interface SpaceSettings {
   allowed_models: string[];
+  retention_days?: number | null;
   updated_at?: string;
 }
 
@@ -2332,12 +2333,16 @@ export function getSpaceSettings(options: ApiOptions = {}): Promise<SpaceSetting
 /** Replace the space model allowlist. */
 export function updateSpaceSettings(
   allowedModels: string[],
+  retentionDays?: number | null,
   options: ApiOptions = {},
 ): Promise<SpaceSettings> {
   return request<SpaceSettings>(
     "PATCH",
     "/space/settings",
-    { allowed_models: allowedModels },
+    {
+      allowed_models: allowedModels,
+      ...(retentionDays !== undefined ? { retention_days: retentionDays } : {}),
+    },
     options,
   );
 }

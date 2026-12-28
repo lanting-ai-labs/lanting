@@ -392,6 +392,30 @@ pub async fn purge_temporary(
     Ok(deleted)
 }
 
+/// Deletes non-temporary sessions of one space whose last update is older
+/// than `before`.
+pub async fn purge_older_than(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<u64> {
+    let tenant_id = tx.tenant_id();
+    let deleted = sqlx::query(
+        "DELETE FROM sessions
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND NOT temporary
+            AND updated_at < $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(before)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(deleted)
+}
+
 /// Sets the title of a session and bumps `updated_at`.
 pub async fn rename(tx: &mut TenantTx<'_>, id: SessionId, title: &str) -> Result<SessionRow> {
     let tenant_id = tx.tenant_id();

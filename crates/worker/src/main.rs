@@ -245,6 +245,7 @@ async fn main() -> ExitCode {
         }
         if last_temporary_cleanup.is_none_or(|last| last.elapsed() >= TEMPORARY_CLEANUP_INTERVAL) {
             purge_temporary_sessions(&store, &tenant_ids).await;
+            purge_retained_sessions(&store, &tenant_ids).await;
             last_temporary_cleanup = Some(Instant::now());
         }
         if last_task_scan.is_none_or(|last| last.elapsed() >= TASK_SCAN_INTERVAL) {
@@ -337,6 +338,33 @@ async fn purge_temporary_sessions(store: &Store, tenant_ids: &[TenantId]) {
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(tenant_id = %tenant_id, error = %err, "temporary chat cleanup failed");
+            }
+        }
+    }
+}
+
+async fn purge_retained_sessions(store: &Store, tenant_ids: &[TenantId]) {
+    for tenant_id in tenant_ids {
+        let result = async {
+            let mut tx = store.begin_tenant(*tenant_id).await?;
+            let policies = integrations::retention_policies(&mut tx).await?;
+            let now = chrono::Utc::now();
+            let mut deleted = 0u64;
+            for (space_id, days) in policies {
+                let cutoff = now - chrono::Duration::days(i64::from(days));
+                deleted += sessions::purge_older_than(&mut tx, space_id, cutoff).await?;
+            }
+            tx.commit().await?;
+            Ok::<_, lanting_store::StoreError>(deleted)
+        }
+        .await;
+        match result {
+            Ok(deleted) if deleted > 0 => {
+                tracing::info!(tenant_id = %tenant_id, deleted, "purged sessions past retention policy");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(tenant_id = %tenant_id, error = %err, "retention cleanup failed");
             }
         }
     }

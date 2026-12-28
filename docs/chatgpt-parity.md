@@ -27,6 +27,7 @@
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
 | 长期记忆 | 自动记忆、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶；用户偏好 `reference_saved_memories` 控制是否召回已保存记忆，`reference_chat_history` 控制是否检索同空间其他会话（排除当前会话与临时会话）并注入相关历史片段 | 本轮补齐 |
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse 与通知，不包含凭据、PAT、MCP 密钥或 OAuth 令牌；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
+| 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
@@ -90,6 +91,8 @@
   默认窗口为最近 30 天，非法时间或倒置窗口返回 400。
 - `GET /audit-events/export?format=json|csv&from=&to=&action=&limit=`：导出过滤后的审计事件，
   返回附件下载响应；CSV 对逗号、引号与换行做 RFC 4180 转义。
+- `PATCH /space/settings` 新增 `retention_days`（1–3650 或 `null`）：设置/清空空间会话保留策略，
+  worker 每 10 分钟清理一次过期非临时会话。
 - `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 新增 `agent_id` 与
   `reasoning_effort`；`POST /sessions/{id}/runs` 与 `/branches` 还接受
   `mode: "chat" | "search" | "study" | "code" | "shopping"`，非 `chat` 模式写入 run 预算并启用对应系统提示；

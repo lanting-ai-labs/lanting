@@ -766,6 +766,7 @@ pub struct NewSkillInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceSettingsView {
     pub allowed_models: Vec<String>,
+    pub retention_days: Option<i32>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -1897,6 +1898,7 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         allowed_models: Vec<String>,
+        retention_days: Option<Option<i32>>,
     ) -> Result<SpaceSettingsView, StoreError>;
 
     /// Records one authorized action in the audit trail.
@@ -2725,6 +2727,7 @@ fn skill_view(row: SkillRow) -> SkillView {
 fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
     SpaceSettingsView {
         allowed_models: row.allowed_models,
+        retention_days: row.retention_days,
         updated_at: row.updated_at,
     }
 }
@@ -4924,9 +4927,16 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         allowed_models: Vec<String>,
+        retention_days: Option<Option<i32>>,
     ) -> Result<SpaceSettingsView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
+        let row = match retention_days {
+            Some(retention_days) => {
+                integrations::update_retention_days(&mut tx, space_id, retention_days).await?
+            }
+            None => row,
+        };
         tx.commit().await?;
         Ok(space_settings_view(row))
     }

@@ -1,5 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { Button, Checkbox } from "nsh/base";
+import { Button, Checkbox, Input } from "nsh/base";
 import { promptForUpdate, shellInfo } from "nsh/updater";
 
 import {
@@ -13,6 +13,7 @@ import { describeError, modelKey } from "../format";
 export function PolicyPanel() {
   const models = signal<ModelInfo[]>([]);
   const selected = signal<string[]>([]);
+  const retentionDays = signal("");
   const message = signal<string | null>(null);
   const saved = signal(false);
   const busy = signal(false);
@@ -23,6 +24,9 @@ export function PolicyPanel() {
       const [catalogue, settings] = await Promise.all([listModels(), getSpaceSettings()]);
       models.set(catalogue);
       selected.set(settings.allowed_models);
+      retentionDays.set(
+        settings.retention_days ? String(settings.retention_days) : "",
+      );
     } catch (error) {
       message.set(describeError(error));
     }
@@ -42,10 +46,22 @@ export function PolicyPanel() {
   const save = async (): Promise<void> => {
     message.set(null);
     saved.set(false);
+    const rawRetention = retentionDays().trim();
+    const retention = rawRetention ? Number(rawRetention) : null;
+    if (
+      retention !== null &&
+      (!Number.isInteger(retention) || retention < 1 || retention > 3650)
+    ) {
+      message.set("保留天数需为 1–3650 的整数，留空表示永久保留");
+      return;
+    }
     busy.set(true);
     try {
-      const settings = await updateSpaceSettings(selected());
+      const settings = await updateSpaceSettings(selected(), retention);
       selected.set(settings.allowed_models);
+      retentionDays.set(
+        settings.retention_days ? String(settings.retention_days) : "",
+      );
       saved.set(true);
     } catch (error) {
       message.set(describeError(error));
@@ -106,13 +122,34 @@ export function PolicyPanel() {
           disabled={busy()}
           class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
         >
-          <Text class="text-sm text-primary-foreground">保存白名单</Text>
+          <Text class="text-sm text-primary-foreground">保存策略</Text>
         </Button>
         <If when={saved()}>
           <Text testID="policy-saved" class="text-xs text-primary">
             已保存
           </Text>
         </If>
+      </View>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">会话保留策略</Text>
+        <Text class="text-xs text-muted-foreground">
+          设置后 worker 会定期清理超过保留期的非临时会话；留空表示永久保留。
+        </Text>
+        <Input
+          testID="policy-retention-days"
+          value={retentionDays()}
+          onChange={({ value }) => retentionDays.set(value)}
+          placeholder="保留天数（1–3650，留空永久保留）"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderWidth: 1,
+            borderColor: "#d0d7de",
+            borderRadius: 8,
+          }}
+        />
       </View>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">应用更新</Text>

@@ -190,6 +190,7 @@ impl Default for MockBackend {
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
+                retention_days: None,
                 updated_at: timestamp(),
             }),
             pats: Mutex::new(Vec::new()),
@@ -2446,9 +2447,15 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         allowed_models: Vec<String>,
+        retention_days: Option<Option<i32>>,
     ) -> Result<SpaceSettingsView, StoreError> {
+        let previous_retention = self.space_settings.lock().unwrap().retention_days;
         let view = SpaceSettingsView {
             allowed_models,
+            retention_days: match retention_days {
+                Some(value) => value,
+                None => previous_retention,
+            },
             updated_at: timestamp(),
         };
         *self.space_settings.lock().unwrap() = view.clone();
@@ -5859,6 +5866,58 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn space_retention_policy_can_be_set_and_cleared() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": [], "retention_days": 30})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["retention_days"], json!(30));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/settings", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["retention_days"], json!(30));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": [], "retention_days": null})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["retention_days"].is_null());
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": [], "retention_days": 0})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_retention_days")
+    );
 }
 
 #[tokio::test]

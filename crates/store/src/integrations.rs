@@ -498,7 +498,7 @@ pub async fn get_space_settings(
          VALUES ($1, $2)
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET tenant_id = EXCLUDED.tenant_id
-         RETURNING tenant_id, space_id, allowed_models, updated_at",
+         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -519,7 +519,7 @@ pub async fn update_allowed_models(
          VALUES ($1, $2, $3, now())
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET allowed_models = EXCLUDED.allowed_models, updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, updated_at",
+         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -527,6 +527,46 @@ pub async fn update_allowed_models(
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
+}
+
+/// Sets or clears the conversation retention days of a space.
+pub async fn update_retention_days(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    retention_days: Option<i32>,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings (tenant_id, space_id, retention_days, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET retention_days = EXCLUDED.retention_days, updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(retention_days)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Lists spaces that have a retention policy, with their retention days.
+pub async fn retention_policies(tx: &mut TenantTx<'_>) -> Result<Vec<(SpaceId, i32)>> {
+    let tenant_id = tx.tenant_id();
+    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT space_id, retention_days
+           FROM space_settings
+          WHERE tenant_id = $1 AND retention_days IS NOT NULL
+          ORDER BY space_id",
+    )
+    .bind(tenant_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(space_id, days)| (SpaceId::new(space_id), days))
+        .collect())
 }
 
 /// Loads the rolling summary of a session.

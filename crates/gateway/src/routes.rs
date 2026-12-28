@@ -4638,6 +4638,9 @@ pub async fn get_space_settings(
 #[derive(Debug, Deserialize)]
 pub struct UpdateSpaceSettingsRequest {
     pub allowed_models: Vec<String>,
+    /// Retention days; `null` clears the policy, omitting keeps it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub retention_days: Option<Option<i32>>,
 }
 
 /// `PATCH /space/settings`.
@@ -4658,9 +4661,22 @@ pub async fn update_space_settings(
             ));
         }
     }
+    if let Some(Some(days)) = body.retention_days
+        && !(1..=3650).contains(&days)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_retention_days",
+            "retention_days must be between 1 and 3650, or null",
+        ));
+    }
     let view = state
         .backend
-        .update_space_settings(principal.tenant_id, principal.space_id, allowed)
+        .update_space_settings(
+            principal.tenant_id,
+            principal.space_id,
+            allowed,
+            body.retention_days,
+        )
         .await?;
     Ok(Json(view))
 }
