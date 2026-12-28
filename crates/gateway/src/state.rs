@@ -33,11 +33,12 @@ use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agent_shares,
-    agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
-    feedback, identities, integrations, invitations, media, memberships, memories, messages,
-    notifications, pats, projects, prompts, pulse, runs, schedule, scim_users, sessions, shares,
-    spaces, tasks, usage, users,
+    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx,
+    agent_actions::{AgentActionAuthType, AgentActionParameter, StoredAgentAction},
+    agent_shares, agents, approvals, artifacts, audit, collections, compliance, credentials,
+    documents, events, feedback, identities, integrations, invitations, media, memberships,
+    memories, messages, notifications, pats, projects, prompts, pulse, runs, schedule, scim_users,
+    sessions, shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -818,6 +819,8 @@ pub struct AgentView {
     pub conversation_starters: Vec<String>,
     /// Knowledge collections this agent may search.
     pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Custom HTTP Actions with secrets redacted.
+    pub actions: Vec<AgentActionView>,
     /// Current immutable revision number.
     pub version: i32,
     /// Enabled flag.
@@ -853,10 +856,77 @@ pub struct AgentVersionView {
     pub conversation_starters: Vec<String>,
     /// Attached knowledge collections at this revision.
     pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Custom HTTP Actions at this revision, with secrets redacted.
+    pub actions: Vec<AgentActionView>,
     /// User who produced this revision, when known.
     pub created_by_user_id: Option<UserId>,
     /// Revision timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+/// Input definition of one custom HTTP Action.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentActionInput {
+    /// Stable operation name.
+    pub name: String,
+    /// Description shown to the model.
+    #[serde(default)]
+    pub description: String,
+    /// HTTP method.
+    pub method: String,
+    /// Absolute URL template.
+    pub url: String,
+    /// Path/query/header parameters.
+    #[serde(default)]
+    pub parameters: Vec<AgentActionParameter>,
+    /// Optional JSON Schema for the request body.
+    #[serde(default)]
+    pub request_body: Option<serde_json::Value>,
+    /// Whether the request body is required.
+    #[serde(default)]
+    pub request_body_required: bool,
+    /// Authentication mode.
+    #[serde(default)]
+    pub auth_type: AgentActionAuthType,
+    /// API-key header or query parameter name.
+    #[serde(default)]
+    pub auth_name: Option<String>,
+    /// `header` or `query` for API-key authentication.
+    #[serde(default)]
+    pub auth_location: Option<String>,
+    /// New plaintext secret; omitted to preserve an existing secret on update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+    /// Explicitly remove an existing secret.
+    #[serde(default)]
+    pub clear_auth_secret: bool,
+}
+
+/// Redacted view of one custom HTTP Action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentActionView {
+    /// Stable operation name.
+    pub name: String,
+    /// Description shown to the model.
+    pub description: String,
+    /// HTTP method.
+    pub method: String,
+    /// Absolute URL template.
+    pub url: String,
+    /// Path/query/header parameters.
+    pub parameters: Vec<AgentActionParameter>,
+    /// Optional JSON Schema for the request body.
+    pub request_body: Option<serde_json::Value>,
+    /// Whether the request body is required.
+    pub request_body_required: bool,
+    /// Authentication mode.
+    pub auth_type: AgentActionAuthType,
+    /// API-key header or query parameter name.
+    pub auth_name: Option<String>,
+    /// `header` or `query` for API-key authentication.
+    pub auth_location: Option<String>,
+    /// Whether an encrypted secret is stored.
+    pub has_auth_secret: bool,
 }
 
 /// Metadata of a revocable Agent share link.
@@ -902,6 +972,8 @@ pub struct PublicAgentShareView {
     pub tools: Vec<String>,
     /// Skill names.
     pub skills: Vec<String>,
+    /// Action names exposed as capabilities, without URLs or credentials.
+    pub actions: Vec<String>,
     /// Published Agent revision.
     pub version: i32,
     /// Optional link expiry.
@@ -1079,6 +1151,8 @@ pub struct NewAgentInput {
     pub conversation_starters: Vec<String>,
     /// Attached knowledge collections.
     pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Custom HTTP Actions.
+    pub actions: Vec<AgentActionInput>,
 }
 
 /// Partial update of an agent definition.
@@ -1102,6 +1176,8 @@ pub struct AgentPatch {
     pub conversation_starters: Option<Vec<String>>,
     /// New attached knowledge collections.
     pub knowledge_collection_ids: Option<Vec<CollectionId>>,
+    /// New custom HTTP Actions.
+    pub actions: Option<Vec<AgentActionInput>>,
     /// New enabled flag.
     pub enabled: Option<bool>,
 }
@@ -3039,6 +3115,7 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
             .into_iter()
             .map(CollectionId::new)
             .collect(),
+        actions: agent_action_views(&row.actions),
         version: row.version,
         enabled: row.enabled,
         created_at: row.created_at,
@@ -3063,9 +3140,109 @@ fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
             .into_iter()
             .map(CollectionId::new)
             .collect(),
+        actions: agent_action_views(&row.actions),
         created_by_user_id: row.created_by_user_id,
         created_at: row.created_at,
     }
+}
+
+fn agent_action_views(value: &serde_json::Value) -> Vec<AgentActionView> {
+    StoredAgentAction::parse_list(value)
+        .into_iter()
+        .map(|action| {
+            let has_auth_secret = action.has_secret();
+            AgentActionView {
+                name: action.name,
+                description: action.description,
+                method: action.method,
+                url: action.url,
+                parameters: action.parameters,
+                request_body: action.request_body,
+                request_body_required: action.request_body_required,
+                auth_type: action.auth_type,
+                auth_name: action.auth_name,
+                auth_location: action.auth_location,
+                has_auth_secret,
+            }
+        })
+        .collect()
+}
+
+fn agent_action_names(value: &serde_json::Value) -> Vec<String> {
+    StoredAgentAction::parse_list(value)
+        .into_iter()
+        .map(|action| action.name)
+        .collect()
+}
+
+fn seal_agent_actions(
+    cipher: Option<&Cipher>,
+    inputs: Vec<AgentActionInput>,
+    existing_value: &serde_json::Value,
+) -> Result<serde_json::Value, StoreError> {
+    let existing = StoredAgentAction::parse_list(existing_value);
+    let mut stored = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let previous = existing.iter().find(|action| action.name == input.name);
+        let mut secret_ciphertext = None;
+        let mut secret_nonce = None;
+        if input.auth_type != AgentActionAuthType::None && !input.clear_auth_secret {
+            if let Some(secret) = input
+                .auth_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let cipher = cipher.ok_or_else(|| {
+                    StoreError::Conflict(
+                        "LANTING_MASTER_KEY is required to store Agent Action credentials"
+                            .to_owned(),
+                    )
+                })?;
+                let (ciphertext, nonce) = cipher
+                    .encrypt(secret.as_bytes())
+                    .map_err(|err| StoreError::Conflict(err.to_string()))?;
+                secret_ciphertext = Some(URL_SAFE_NO_PAD.encode(ciphertext));
+                secret_nonce = Some(URL_SAFE_NO_PAD.encode(nonce));
+            } else if let Some(previous) = previous
+                && previous.has_secret()
+            {
+                secret_ciphertext.clone_from(&previous.secret_ciphertext);
+                secret_nonce.clone_from(&previous.secret_nonce);
+            }
+        }
+        let (auth_name, auth_location) = match input.auth_type {
+            AgentActionAuthType::ApiKey => (
+                input
+                    .auth_name
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+                Some(
+                    input
+                        .auth_location
+                        .unwrap_or_else(|| "header".to_owned())
+                        .trim()
+                        .to_ascii_lowercase(),
+                ),
+            ),
+            AgentActionAuthType::None | AgentActionAuthType::Bearer => (None, None),
+        };
+        stored.push(StoredAgentAction {
+            name: input.name.trim().to_owned(),
+            description: input.description.trim().to_owned(),
+            method: input.method.trim().to_ascii_uppercase(),
+            url: input.url.trim().to_owned(),
+            parameters: input.parameters,
+            request_body: input.request_body,
+            request_body_required: input.request_body_required,
+            auth_type: input.auth_type,
+            auth_name,
+            auth_location,
+            secret_ciphertext,
+            secret_nonce,
+        });
+    }
+    Ok(StoredAgentAction::list_to_value(&stored))
 }
 
 fn agent_share_view(row: lanting_store::AgentShareRow) -> AgentShareView {
@@ -5243,6 +5420,8 @@ impl Backend for PgBackend {
             .iter()
             .map(|id| id.into_inner())
             .collect::<Vec<_>>();
+        let actions =
+            seal_agent_actions(self.cipher.as_ref(), input.actions, &serde_json::json!([]))?;
         let row = agents::create(
             &mut tx,
             agents::NewAgent {
@@ -5256,6 +5435,7 @@ impl Backend for PgBackend {
                 budget: input.budget,
                 conversation_starters: &input.conversation_starters,
                 knowledge_collection_ids: &knowledge_collection_ids,
+                actions: &actions,
                 created_by_user_id: user_id,
             },
         )
@@ -5280,6 +5460,20 @@ impl Backend for PgBackend {
             .knowledge_collection_ids
             .as_ref()
             .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
+        let actions = match patch.actions {
+            Some(inputs) => {
+                let current = agents::get(&mut tx, agent_id).await?;
+                if current.space_id != space_id {
+                    return Err(StoreError::not_found("agent", agent_id));
+                }
+                Some(seal_agent_actions(
+                    self.cipher.as_ref(),
+                    inputs,
+                    &current.actions,
+                )?)
+            }
+            None => None,
+        };
         let row = agents::update(
             &mut tx,
             space_id,
@@ -5294,6 +5488,7 @@ impl Backend for PgBackend {
                 budget: patch.budget,
                 conversation_starters: patch.conversation_starters.as_deref(),
                 knowledge_collection_ids: knowledge_collection_ids.as_deref(),
+                actions,
                 enabled: patch.enabled,
             },
             user_id,
@@ -5365,6 +5560,7 @@ impl Backend for PgBackend {
                 budget: Some(snapshot.budget.clone()),
                 conversation_starters: Some(&snapshot.conversation_starters),
                 knowledge_collection_ids: Some(&valid_collection_ids),
+                actions: Some(snapshot.actions.clone()),
                 enabled: None,
             },
             user_id,
@@ -5452,6 +5648,7 @@ impl Backend for PgBackend {
             model: agent.model,
             tools: agent.tools,
             skills: agent.skills,
+            actions: agent_action_names(&agent.actions),
             version: agent.version,
             expires_at: share.expires_at,
             created_at: share.created_at,
@@ -5486,6 +5683,12 @@ impl Backend for PgBackend {
             name = format!("{base_name} ({suffix})");
             suffix += 1;
         }
+        let actions = StoredAgentAction::list_to_value(
+            &StoredAgentAction::parse_list(&source_agent.actions)
+                .into_iter()
+                .map(StoredAgentAction::without_secret)
+                .collect::<Vec<_>>(),
+        );
         let row = agents::create(
             &mut target,
             agents::NewAgent {
@@ -5499,6 +5702,7 @@ impl Backend for PgBackend {
                 budget: Some(source_agent.budget.clone()),
                 conversation_starters: &source_agent.conversation_starters,
                 knowledge_collection_ids: &[],
+                actions: &actions,
                 created_by_user_id: user_id,
             },
         )
@@ -6675,7 +6879,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::model_is_allowed;
+    use super::*;
 
     #[test]
     fn model_allowlist_handles_provider_prefixes_and_model_tags() {
@@ -6688,5 +6892,93 @@ mod tests {
         assert!(!model_is_allowed(&allowed, "8b"));
         assert!(!model_is_allowed(&allowed, "gpt-4.1"));
         assert!(model_is_allowed(&[], "anything"));
+    }
+
+    #[test]
+    fn agent_action_secrets_are_sealed_preserved_and_cleared() {
+        let cipher = Cipher::from_bytes(&[0x11; 32]).unwrap();
+        let input = AgentActionInput {
+            name: "lookup".to_owned(),
+            description: "Lookup".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://api.example.invalid/users".to_owned(),
+            parameters: Vec::new(),
+            request_body: None,
+            request_body_required: false,
+            auth_type: AgentActionAuthType::Bearer,
+            auth_name: None,
+            auth_location: None,
+            auth_secret: Some("placeholder-secret".to_owned()),
+            clear_auth_secret: false,
+        };
+        let sealed = seal_agent_actions(Some(&cipher), vec![input], &serde_json::json!([]))
+            .expect("seal action");
+        let stored = StoredAgentAction::parse_list(&sealed);
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].has_secret());
+        assert_ne!(
+            stored[0].secret_ciphertext.as_deref(),
+            Some("placeholder-secret")
+        );
+        let ciphertext = URL_SAFE_NO_PAD
+            .decode(stored[0].secret_ciphertext.as_deref().unwrap())
+            .unwrap();
+        let nonce = URL_SAFE_NO_PAD
+            .decode(stored[0].secret_nonce.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            cipher.decrypt(&ciphertext, &nonce).unwrap(),
+            b"placeholder-secret"
+        );
+
+        let preserved = seal_agent_actions(
+            Some(&cipher),
+            vec![AgentActionInput {
+                auth_secret: None,
+                ..AgentActionInput {
+                    name: "lookup".to_owned(),
+                    description: "Lookup".to_owned(),
+                    method: "GET".to_owned(),
+                    url: "https://api.example.invalid/users".to_owned(),
+                    parameters: Vec::new(),
+                    request_body: None,
+                    request_body_required: false,
+                    auth_type: AgentActionAuthType::Bearer,
+                    auth_name: None,
+                    auth_location: None,
+                    auth_secret: None,
+                    clear_auth_secret: false,
+                }
+            }],
+            &sealed,
+        )
+        .unwrap();
+        assert_eq!(
+            StoredAgentAction::parse_list(&preserved)[0]
+                .secret_ciphertext
+                .as_deref(),
+            stored[0].secret_ciphertext.as_deref()
+        );
+
+        let cleared = seal_agent_actions(
+            Some(&cipher),
+            vec![AgentActionInput {
+                name: "lookup".to_owned(),
+                description: "Lookup".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://api.example.invalid/users".to_owned(),
+                parameters: Vec::new(),
+                request_body: None,
+                request_body_required: false,
+                auth_type: AgentActionAuthType::None,
+                auth_name: None,
+                auth_location: None,
+                auth_secret: None,
+                clear_auth_secret: true,
+            }],
+            &preserved,
+        )
+        .unwrap();
+        assert!(!StoredAgentAction::parse_list(&cleared)[0].has_secret());
     }
 }

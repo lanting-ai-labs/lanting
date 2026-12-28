@@ -31,6 +31,8 @@ pub struct NewAgent<'a> {
     pub conversation_starters: &'a [String],
     /// Knowledge collections the agent may search.
     pub knowledge_collection_ids: &'a [Uuid],
+    /// Sealed HTTP Action definitions.
+    pub actions: &'a Value,
     /// User creating the agent.
     pub created_by_user_id: UserId,
 }
@@ -56,6 +58,8 @@ pub struct AgentUpdate<'a> {
     pub conversation_starters: Option<&'a [String]>,
     /// New attached knowledge collections.
     pub knowledge_collection_ids: Option<&'a [Uuid]>,
+    /// New sealed HTTP Action definitions.
+    pub actions: Option<Value>,
     /// New enabled flag.
     pub enabled: Option<bool>,
 }
@@ -67,8 +71,9 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewAgent<'_>) -> Result<AgentRow
     let row = sqlx::query_as::<_, AgentRow>(
         "INSERT INTO agents
              (id, tenant_id, space_id, name, description, system_prompt, model,
-              tools, skills, budget, conversation_starters, knowledge_collection_ids)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, '{}'::jsonb), $11, $12)
+              tools, skills, budget, conversation_starters, knowledge_collection_ids, actions)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, '{}'::jsonb),
+                 $11, $12, $13)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -83,6 +88,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewAgent<'_>) -> Result<AgentRow
     .bind(new.budget)
     .bind(new.conversation_starters)
     .bind(new.knowledge_collection_ids)
+    .bind(new.actions)
     .fetch_one(tx.conn())
     .await?;
     insert_version(tx, row.id, Some(new.created_by_user_id)).await?;
@@ -155,10 +161,11 @@ pub async fn update(
                 budget = COALESCE($9, budget),
                 conversation_starters = COALESCE($10, conversation_starters),
                 knowledge_collection_ids = COALESCE($11, knowledge_collection_ids),
-                enabled = COALESCE($12, enabled),
+                actions = COALESCE($12, actions),
+                enabled = COALESCE($13, enabled),
                 version = version + 1,
                 updated_at = now()
-          WHERE tenant_id = $1 AND space_id = $2 AND id = $13
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $14
          RETURNING *",
     )
     .bind(tenant_id.into_inner())
@@ -172,6 +179,7 @@ pub async fn update(
     .bind(patch.budget)
     .bind(patch.conversation_starters)
     .bind(patch.knowledge_collection_ids)
+    .bind(patch.actions)
     .bind(patch.enabled)
     .bind(id.into_inner())
     .fetch_optional(tx.conn())
@@ -232,10 +240,10 @@ async fn insert_version(
         "INSERT INTO agent_versions
              (tenant_id, space_id, agent_id, version, name, description,
               system_prompt, model, tools, skills, budget, conversation_starters,
-              knowledge_collection_ids, created_by_user_id, created_at)
+              knowledge_collection_ids, actions, created_by_user_id, created_at)
          SELECT tenant_id, space_id, id, version, name, description,
                 system_prompt, model, tools, skills, budget, conversation_starters,
-                knowledge_collection_ids, $3, updated_at
+                knowledge_collection_ids, actions, $3, updated_at
            FROM agents
           WHERE tenant_id = $1 AND id = $2",
     )

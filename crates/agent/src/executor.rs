@@ -243,6 +243,7 @@ impl RunExecutor {
                 session_id: run.session_id,
                 run_id,
                 user_id: run.user_id,
+                agent_id: run.agent_id,
                 computer_id: self.computer_id,
             })
             .await;
@@ -1465,6 +1466,7 @@ mod tests {
                     temporary: false,
                     summary: None,
                     agent: None,
+                    agent_id: None,
                 }),
                 messages: Mutex::new(Vec::new()),
                 statuses: Mutex::new(Vec::new()),
@@ -2303,6 +2305,7 @@ mod tests {
     struct ContextualTools {
         expected_space: SpaceId,
         expected_user_id: Option<UserId>,
+        expected_agent_id: Option<lanting_store::AgentId>,
         computer_id: ComputerId,
     }
 
@@ -2322,7 +2325,10 @@ mod tests {
         }
 
         async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
-            if ctx.space_id != self.expected_space || ctx.user_id != self.expected_user_id {
+            if ctx.space_id != self.expected_space
+                || ctx.user_id != self.expected_user_id
+                || ctx.agent_id != self.expected_agent_id
+            {
                 return Vec::new();
             }
             vec![ToolSpec {
@@ -2335,6 +2341,7 @@ mod tests {
         async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
             if ctx.space_id == self.expected_space
                 && ctx.user_id == self.expected_user_id
+                && ctx.agent_id == self.expected_agent_id
                 && name == "computer_exec"
             {
                 ApprovalPolicy::Auto
@@ -2352,6 +2359,7 @@ mod tests {
             if name != "computer_exec"
                 || ctx.space_id != self.expected_space
                 || ctx.user_id != self.expected_user_id
+                || ctx.agent_id != self.expected_agent_id
             {
                 return Err(lanting_tools::ToolError::Unknown(name.to_owned()));
             }
@@ -2415,7 +2423,9 @@ mod tests {
         let run_id = run_id();
         let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
         let user_id = UserId::new(Uuid::from_u128(0x77));
+        let agent_id = lanting_store::AgentId::new(Uuid::from_u128(0x88));
         storage.run.lock().unwrap().user_id = Some(user_id);
+        storage.run.lock().unwrap().agent_id = Some(agent_id);
         let provider = Arc::new(MockProvider::new(vec![
             ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})),
             ScriptedTurn::text("done"),
@@ -2430,6 +2440,7 @@ mod tests {
         .with_tools(Arc::new(ContextualTools {
             expected_space: space_id,
             expected_user_id: Some(user_id),
+            expected_agent_id: Some(agent_id),
             computer_id,
         }));
 

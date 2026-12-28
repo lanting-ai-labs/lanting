@@ -78,7 +78,9 @@ use lanting_computer::{
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
-    AgentId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId, SkillId,
+    AgentId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId,
+    SkillId,
+    agent_actions::{AgentActionAuthType, AgentActionParameter},
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId,
@@ -91,18 +93,19 @@ use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentPatch, AgentShareView, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactPatch,
-    ArtifactVersionView, ArtifactView, AuditEventView, CitationView, CollectionView,
-    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
-    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    AgentActionInput, AgentPatch, AgentShareView, AgentVersionView, AgentView, AppState,
+    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView,
+    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
+    CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
+    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
+    MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NotificationView, PatView,
+    ProjectPatch, ProjectView, PromptView, PublicAgentShareView, PublicSessionShareView,
+    PulseDigestView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -4407,12 +4410,17 @@ pub struct CreateAgentRequest {
     pub conversation_starters: Vec<String>,
     #[serde(default)]
     pub knowledge_collection_ids: Vec<CollectionId>,
+    #[serde(default)]
+    pub actions: Vec<AgentActionInput>,
 }
 
 const MAX_AGENT_DESCRIPTION_CHARS: usize = 2000;
 const MAX_AGENT_STARTERS: usize = 6;
 const MAX_AGENT_STARTER_CHARS: usize = 200;
 const MAX_AGENT_KNOWLEDGE_COLLECTIONS: usize = 20;
+const MAX_AGENT_ACTIONS: usize = 20;
+const MAX_AGENT_ACTION_PARAMETERS: usize = 30;
+const MAX_AGENT_ACTION_DESCRIPTION_CHARS: usize = 1000;
 
 fn normalize_agent_description(raw: String) -> Result<String, ApiError> {
     let description = raw.trim().to_owned();
@@ -4471,6 +4479,256 @@ fn normalize_agent_collections(raw: Vec<CollectionId>) -> Result<Vec<CollectionI
     Ok(collections)
 }
 
+fn normalize_agent_actions(raw: Vec<AgentActionInput>) -> Result<Vec<AgentActionInput>, ApiError> {
+    if raw.len() > MAX_AGENT_ACTIONS {
+        return Err(ApiError::bad_request(
+            "too_many_agent_actions",
+            format!("an agent may define at most {MAX_AGENT_ACTIONS} actions"),
+        ));
+    }
+    let mut actions: Vec<AgentActionInput> = Vec::with_capacity(raw.len());
+    for mut action in raw {
+        action.name = action.name.trim().to_owned();
+        if action.name.is_empty()
+            || action.name.len() > 64
+            || !action
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(ApiError::bad_request(
+                "invalid_action_name",
+                "action name must be 1-64 letters, digits, underscores or hyphens",
+            ));
+        }
+        if actions.iter().any(|existing| existing.name == action.name) {
+            return Err(ApiError::bad_request(
+                "duplicate_action_name",
+                format!("duplicate action name {}", action.name),
+            ));
+        }
+        action.description = action.description.trim().to_owned();
+        if action.description.chars().count() > MAX_AGENT_ACTION_DESCRIPTION_CHARS {
+            return Err(ApiError::bad_request(
+                "invalid_action_description",
+                format!(
+                    "action description must be at most {MAX_AGENT_ACTION_DESCRIPTION_CHARS} characters"
+                ),
+            ));
+        }
+        action.method = action.method.trim().to_ascii_uppercase();
+        if !matches!(
+            action.method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+        ) {
+            return Err(ApiError::bad_request(
+                "invalid_action_method",
+                "action method must be GET, POST, PUT, PATCH, DELETE or HEAD",
+            ));
+        }
+        action.url = action.url.trim().to_owned();
+        validate_agent_action_url(&action.url)?;
+        if action.parameters.len() > MAX_AGENT_ACTION_PARAMETERS {
+            return Err(ApiError::bad_request(
+                "too_many_action_parameters",
+                format!("an action may have at most {MAX_AGENT_ACTION_PARAMETERS} parameters"),
+            ));
+        }
+        let mut parameter_names = Vec::new();
+        for parameter in &mut action.parameters {
+            parameter.name = parameter.name.trim().to_owned();
+            if parameter.name.is_empty()
+                || !parameter
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_action_parameter",
+                    "action parameter names must contain only letters, digits, underscores or hyphens",
+                ));
+            }
+            if parameter_names.iter().any(|name| name == &parameter.name) {
+                return Err(ApiError::bad_request(
+                    "duplicate_action_parameter",
+                    format!("duplicate action parameter {}", parameter.name),
+                ));
+            }
+            parameter_names.push(parameter.name.clone());
+            parameter.location = parameter.location.trim().to_ascii_lowercase();
+            if !matches!(parameter.location.as_str(), "path" | "query" | "header") {
+                return Err(ApiError::bad_request(
+                    "invalid_action_parameter_location",
+                    "action parameter location must be path, query or header",
+                ));
+            }
+            if parameter.location == "header" && !valid_header_name(&parameter.name) {
+                return Err(ApiError::bad_request(
+                    "invalid_action_header",
+                    format!("{} is not a valid HTTP header name", parameter.name),
+                ));
+            }
+            if parameter.location == "path" {
+                parameter.required = true;
+                if !action.url.contains(&format!("{{{}}}", parameter.name)) {
+                    return Err(ApiError::bad_request(
+                        "missing_action_path_parameter",
+                        format!(
+                            "URL does not contain path placeholder {{{}}}",
+                            parameter.name
+                        ),
+                    ));
+                }
+            }
+            if !parameter.schema.is_object() {
+                return Err(ApiError::bad_request(
+                    "invalid_action_schema",
+                    "action parameter schema must be a JSON object",
+                ));
+            }
+        }
+        if action
+            .request_body
+            .as_ref()
+            .is_some_and(|schema| !schema.is_object())
+        {
+            return Err(ApiError::bad_request(
+                "invalid_action_schema",
+                "action request body schema must be a JSON object",
+            ));
+        }
+        if action
+            .auth_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() > 4096)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_action_secret",
+                "action secret must be at most 4096 bytes",
+            ));
+        }
+        match action.auth_type {
+            AgentActionAuthType::None | AgentActionAuthType::Bearer => {
+                action.auth_name = None;
+                action.auth_location = None;
+            }
+            AgentActionAuthType::ApiKey => {
+                let name = action
+                    .auth_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_action_auth_name",
+                            "API-key actions require auth_name",
+                        )
+                    })?
+                    .to_owned();
+                let location = action
+                    .auth_location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("header")
+                    .to_ascii_lowercase();
+                if !matches!(location.as_str(), "header" | "query") {
+                    return Err(ApiError::bad_request(
+                        "invalid_action_auth_location",
+                        "API-key auth_location must be header or query",
+                    ));
+                }
+                if location == "header" && !valid_header_name(&name) {
+                    return Err(ApiError::bad_request(
+                        "invalid_action_auth_name",
+                        "API-key auth_name is not a valid HTTP header name",
+                    ));
+                }
+                action.auth_name = Some(name);
+                action.auth_location = Some(location);
+            }
+        }
+        if action.clear_auth_secret {
+            action.auth_secret = None;
+        }
+        actions.push(action);
+    }
+    Ok(actions)
+}
+
+fn valid_header_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn validate_agent_action_url(raw: &str) -> Result<(), ApiError> {
+    let parsed = reqwest::Url::parse(raw).map_err(|_| {
+        ApiError::bad_request("invalid_action_url", "action URL is not a valid URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_action_url",
+            "action URL must be http(s) without embedded credentials",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request("invalid_action_url", "action URL has no host"))?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err(ApiError::bad_request(
+            "invalid_action_url",
+            "action URL must not target localhost",
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(ip) => {
+                ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+            }
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+            }
+        };
+        if blocked {
+            return Err(ApiError::bad_request(
+                "invalid_action_url",
+                "action URL must not target a private or loopback address",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /agents`.
 pub async fn create_agent(
     State(state): State<AppState>,
@@ -4489,6 +4747,7 @@ pub async fn create_agent(
     let description = normalize_agent_description(body.description)?;
     let conversation_starters = normalize_agent_starters(body.conversation_starters)?;
     let knowledge_collection_ids = normalize_agent_collections(body.knowledge_collection_ids)?;
+    let actions = normalize_agent_actions(body.actions)?;
     let agent = state
         .backend
         .create_agent(
@@ -4505,6 +4764,7 @@ pub async fn create_agent(
                 budget: body.budget,
                 conversation_starters,
                 knowledge_collection_ids,
+                actions,
             },
         )
         .await?;
@@ -4532,6 +4792,8 @@ pub struct UpdateAgentRequest {
     pub conversation_starters: Option<Vec<String>>,
     #[serde(default)]
     pub knowledge_collection_ids: Option<Vec<CollectionId>>,
+    #[serde(default)]
+    pub actions: Option<Vec<AgentActionInput>>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -4564,6 +4826,7 @@ pub async fn update_agent(
         .knowledge_collection_ids
         .map(normalize_agent_collections)
         .transpose()?;
+    let actions = body.actions.map(normalize_agent_actions).transpose()?;
     Ok(Json(
         state
             .backend
@@ -4582,11 +4845,252 @@ pub async fn update_agent(
                     budget: body.budget,
                     conversation_starters,
                     knowledge_collection_ids,
+                    actions,
                     enabled: body.enabled,
                 },
             )
             .await?,
     ))
+}
+
+/// Request body of `POST /agent-actions/openapi`.
+#[derive(Debug, Deserialize)]
+pub struct ImportAgentActionsRequest {
+    /// OpenAPI 3 document as a JSON object or JSON-encoded string.
+    pub openapi: serde_json::Value,
+    /// Optional base URL overriding `servers[0].url`.
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+/// `POST /agent-actions/openapi` — converts OpenAPI 3 operations into Agent
+/// Action definitions for the builder preview.
+pub async fn import_agent_actions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ImportAgentActionsRequest>,
+) -> Result<Json<Vec<AgentActionInput>>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    Ok(Json(parse_openapi_actions(body.openapi, body.base_url)?))
+}
+
+fn parse_openapi_actions(
+    raw: serde_json::Value,
+    base_override: Option<String>,
+) -> Result<Vec<AgentActionInput>, ApiError> {
+    let document = match raw {
+        serde_json::Value::String(raw) => {
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
+                ApiError::bad_request("invalid_openapi", "OpenAPI document is not valid JSON")
+            })?
+        }
+        value => value,
+    };
+    let root = document.as_object().ok_or_else(|| {
+        ApiError::bad_request("invalid_openapi", "OpenAPI document must be an object")
+    })?;
+    let version = root
+        .get("openapi")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if !version.starts_with("3.") {
+        return Err(ApiError::bad_request(
+            "unsupported_openapi",
+            "only OpenAPI 3.x JSON documents are supported",
+        ));
+    }
+    let base = base_override
+        .or_else(|| {
+            root.get("servers")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|servers| servers.first())
+                .and_then(|server| server.get("url"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_openapi_server",
+                "OpenAPI servers[0].url or base_url is required",
+            )
+        })?;
+    let base = base.trim().trim_end_matches('/').to_owned();
+    validate_agent_action_url(&base)?;
+    let paths = root
+        .get("paths")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_openapi", "OpenAPI paths object is required")
+        })?;
+    let mut actions = Vec::new();
+    let mut names = Vec::new();
+    for (path, item) in paths {
+        let Some(path_item) = item.as_object() else {
+            continue;
+        };
+        let shared_parameters = path_item
+            .get("parameters")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for method in ["get", "post", "put", "patch", "delete", "head"] {
+            let Some(operation) = path_item.get(method).and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            if actions.len() >= MAX_AGENT_ACTIONS {
+                return Err(ApiError::bad_request(
+                    "too_many_agent_actions",
+                    format!("OpenAPI document has more than {MAX_AGENT_ACTIONS} operations"),
+                ));
+            }
+            let fallback = format!("{}_{}", method, path.trim_matches('/'));
+            let mut name = sanitize_action_name(
+                operation
+                    .get("operationId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&fallback),
+            );
+            let base_name = name.clone();
+            let mut suffix = 2usize;
+            while names.iter().any(|existing| existing == &name) {
+                let suffix_text = format!("_{suffix}");
+                let mut shortened: String = base_name
+                    .chars()
+                    .take(64usize.saturating_sub(suffix_text.len()))
+                    .collect();
+                shortened.push_str(&suffix_text);
+                name = shortened;
+                suffix += 1;
+            }
+            names.push(name.clone());
+            let description = operation
+                .get("description")
+                .or_else(|| operation.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} {}", method.to_ascii_uppercase(), path));
+            let mut parameters: Vec<AgentActionParameter> = Vec::new();
+            let operation_parameters = operation
+                .get("parameters")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for parameter in shared_parameters.iter().chain(operation_parameters.iter()) {
+                let Some(object) = parameter.as_object() else {
+                    continue;
+                };
+                let Some(parameter_name) = object.get("name").and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(location) = object.get("in").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if !matches!(location, "path" | "query" | "header") {
+                    continue;
+                }
+                let parsed = AgentActionParameter {
+                    name: parameter_name.trim().to_owned(),
+                    location: location.to_owned(),
+                    description: object
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    required: location == "path"
+                        || object
+                            .get("required")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    schema: object
+                        .get("schema")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({"type": "string"})),
+                };
+                if let Some(existing) = parameters.iter_mut().find(|item| item.name == parsed.name)
+                {
+                    *existing = parsed;
+                } else {
+                    parameters.push(parsed);
+                }
+            }
+            let request_body = operation
+                .get("requestBody")
+                .and_then(serde_json::Value::as_object);
+            let request_body_required = request_body
+                .and_then(|body| body.get("required"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let request_body_schema = request_body
+                .and_then(|body| body.get("content"))
+                .and_then(serde_json::Value::as_object)
+                .and_then(|content| {
+                    content
+                        .get("application/json")
+                        .or_else(|| content.values().next())
+                })
+                .and_then(|media| media.get("schema"))
+                .cloned();
+            actions.push(AgentActionInput {
+                name,
+                description,
+                method: method.to_ascii_uppercase(),
+                url: format!(
+                    "{base}{}",
+                    if path.starts_with('/') {
+                        path.clone()
+                    } else {
+                        format!("/{path}")
+                    }
+                ),
+                parameters,
+                request_body: request_body_schema,
+                request_body_required,
+                auth_type: AgentActionAuthType::None,
+                auth_name: None,
+                auth_location: None,
+                auth_secret: None,
+                clear_auth_secret: false,
+            });
+        }
+    }
+    if actions.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_openapi",
+            "OpenAPI document contains no supported operations",
+        ));
+    }
+    normalize_agent_actions(actions)
+}
+
+fn sanitize_action_name(raw: &str) -> String {
+    let mut name = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    while name.starts_with('_') {
+        name.remove(0);
+    }
+    while name.ends_with('_') {
+        name.pop();
+    }
+    if name.len() > 64 {
+        name.truncate(64);
+    }
+    if name.is_empty() {
+        "action".to_owned()
+    } else {
+        name
+    }
 }
 
 /// `GET /agents/{id}/versions` — immutable revisions of an agent, newest first.
@@ -4822,15 +5326,27 @@ fn render_public_agent_share(profile: &PublicAgentShareView, token: &str) -> Str
                 .join("")
         )
     };
-    let capabilities = if profile.tools.is_empty() {
+    let capabilities = profile
+        .tools
+        .iter()
+        .map(|tool| escape_html(tool))
+        .chain(
+            profile
+                .skills
+                .iter()
+                .map(|skill| format!("skill:{}", escape_html(skill))),
+        )
+        .chain(
+            profile
+                .actions
+                .iter()
+                .map(|action| format!("action:{}", escape_html(action))),
+        )
+        .collect::<Vec<_>>();
+    let capabilities = if capabilities.is_empty() {
         "Standard chat".to_owned()
     } else {
-        profile
-            .tools
-            .iter()
-            .map(|tool| escape_html(tool))
-            .collect::<Vec<_>>()
-            .join(" · ")
+        capabilities.join(" · ")
     };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -5801,6 +6317,7 @@ pub async fn install_agent_template(
                     budget: Some(budget),
                     conversation_starters: Vec::new(),
                     knowledge_collection_ids: Vec::new(),
+                    actions: Vec::new(),
                 },
             )
             .await?;

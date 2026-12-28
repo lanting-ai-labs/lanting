@@ -349,6 +349,7 @@ export interface Agent {
   budget: unknown;
   conversation_starters: string[];
   knowledge_collection_ids: string[];
+  actions: AgentAction[];
   version: number;
   enabled: boolean;
   created_at?: string;
@@ -367,8 +368,48 @@ export interface AgentVersion {
   budget: unknown;
   conversation_starters: string[];
   knowledge_collection_ids: string[];
+  actions: AgentAction[];
   created_by_user_id?: string | null;
   created_at?: string;
+}
+
+export type AgentActionAuthType = "none" | "bearer" | "api_key";
+
+export interface AgentActionParameter {
+  name: string;
+  location: "path" | "query" | "header";
+  description?: string | null;
+  required?: boolean;
+  schema?: unknown;
+}
+
+export interface AgentAction {
+  name: string;
+  description: string;
+  method: string;
+  url: string;
+  parameters: AgentActionParameter[];
+  request_body?: unknown;
+  request_body_required?: boolean;
+  auth_type: AgentActionAuthType;
+  auth_name?: string | null;
+  auth_location?: "header" | "query" | null;
+  has_auth_secret: boolean;
+}
+
+export interface AgentActionInput {
+  name: string;
+  description?: string;
+  method: string;
+  url: string;
+  parameters?: AgentActionParameter[];
+  request_body?: unknown;
+  request_body_required?: boolean;
+  auth_type?: AgentActionAuthType;
+  auth_name?: string;
+  auth_location?: "header" | "query";
+  auth_secret?: string;
+  clear_auth_secret?: boolean;
 }
 
 export interface AgentShare {
@@ -393,6 +434,7 @@ export interface PublicAgentShare {
   model: string;
   tools: string[];
   skills: string[];
+  actions: string[];
   version: number;
   expires_at?: string | null;
   created_at?: string;
@@ -2334,6 +2376,7 @@ export function createAgent(
     budget?: unknown;
     conversation_starters?: string[];
     knowledge_collection_ids?: string[];
+    actions?: AgentActionInput[];
   },
   options: ApiOptions = {},
 ): Promise<Agent> {
@@ -2353,6 +2396,7 @@ export function updateAgent(
     budget?: unknown;
     conversation_starters?: string[];
     knowledge_collection_ids?: string[];
+    actions?: AgentActionInput[];
     enabled?: boolean;
   },
   options: ApiOptions = {},
@@ -2361,6 +2405,20 @@ export function updateAgent(
     "PATCH",
     `/agents/${encodeURIComponent(agentId)}`,
     definedFields(patch),
+    options,
+  );
+}
+
+/** Parse OpenAPI 3 JSON into Agent Action definitions for builder preview. */
+export function importAgentActions(
+  openapi: unknown,
+  baseUrl?: string,
+  options: ApiOptions = {},
+): Promise<AgentActionInput[]> {
+  return request<AgentActionInput[]>(
+    "POST",
+    "/agent-actions/openapi",
+    definedFields({ openapi, base_url: baseUrl }),
     options,
   );
 }

@@ -1346,6 +1346,8 @@ pub struct AgentRow {
     pub conversation_starters: Vec<String>,
     /// Knowledge collections this agent may search.
     pub knowledge_collection_ids: Vec<Uuid>,
+    /// Sealed HTTP Action definitions.
+    pub actions: Value,
     /// Current immutable revision number.
     pub version: i32,
     /// Whether the agent can be spawned.
@@ -1369,6 +1371,7 @@ pg_row!(AgentRow, |row| {
     budget: row.try_get("budget")?,
     conversation_starters: row.try_get("conversation_starters")?,
     knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
+    actions: row.try_get("actions")?,
     version: row.try_get("version")?,
     enabled: row.try_get("enabled")?,
     created_at: row.try_get("created_at")?,
@@ -1404,6 +1407,8 @@ pub struct AgentVersionRow {
     pub conversation_starters: Vec<String>,
     /// Attached knowledge collection ids at this revision.
     pub knowledge_collection_ids: Vec<Uuid>,
+    /// Sealed HTTP Action definitions at this revision.
+    pub actions: Value,
     /// User who produced the revision, when known.
     pub created_by_user_id: Option<UserId>,
     /// Revision timestamp.
@@ -1424,6 +1429,7 @@ pg_row!(AgentVersionRow, |row| {
     budget: row.try_get("budget")?,
     conversation_starters: row.try_get("conversation_starters")?,
     knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
+    actions: row.try_get("actions")?,
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),

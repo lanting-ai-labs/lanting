@@ -11,7 +11,8 @@ use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
 use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
-use lanting_store::ComputerId;
+use lanting_store::agent_actions::{AgentActionAuthType, StoredAgentAction};
+use lanting_store::{AgentId, ComputerId};
 use lanting_store::{CollectionId, Store, agents, artifacts, memories, messages, runs, sessions};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId, UserId};
 use serde_json::{Value, json};
@@ -50,6 +51,8 @@ pub struct ToolContext {
     pub run_id: RunId,
     /// User on whose behalf the run executes, when known.
     pub user_id: Option<UserId>,
+    /// Custom Agent selected for the run, when any.
+    pub agent_id: Option<AgentId>,
     /// Optional cloud computer attached to the run.
     pub computer_id: Option<ComputerId>,
 }
@@ -808,6 +811,336 @@ struct SaveMemoryTool {
 
 struct ChatTitleTool {
     store: Store,
+}
+
+enum HttpActionAuth {
+    None,
+    Bearer(String),
+    ApiKey {
+        name: String,
+        location: String,
+        value: String,
+    },
+}
+
+/// One custom HTTP Action attached to an Agent.
+pub struct HttpActionTool {
+    action: StoredAgentAction,
+    auth: HttpActionAuth,
+    client: reqwest::Client,
+}
+
+impl HttpActionTool {
+    /// Builds an executable tool from a stored Action and decrypted secret.
+    pub fn new(action: StoredAgentAction, secret: Option<String>) -> Result<Self, String> {
+        let method = action.method.trim().to_ascii_uppercase();
+        if !matches!(
+            method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+        ) {
+            return Err(format!("unsupported action HTTP method {method}"));
+        }
+        validate_action_url(&action.url)?;
+        let auth = match action.auth_type {
+            AgentActionAuthType::None => HttpActionAuth::None,
+            AgentActionAuthType::Bearer => HttpActionAuth::Bearer(
+                secret
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "bearer action secret is missing".to_owned())?,
+            ),
+            AgentActionAuthType::ApiKey => {
+                let name = action
+                    .auth_name
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| "API-key action name is missing".to_owned())?;
+                let location = action
+                    .auth_location
+                    .clone()
+                    .unwrap_or_else(|| "header".to_owned());
+                if !matches!(location.as_str(), "header" | "query") {
+                    return Err("API-key action location must be header or query".to_owned());
+                }
+                if location == "header" {
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|err| err.to_string())?;
+                }
+                HttpActionAuth::ApiKey {
+                    name,
+                    location,
+                    value: secret
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "API-key action secret is missing".to_owned())?,
+                }
+            }
+        };
+        for parameter in &action.parameters {
+            if parameter.location == "header" {
+                reqwest::header::HeaderName::from_bytes(parameter.name.as_bytes())
+                    .map_err(|err| format!("invalid action header {}: {err}", parameter.name))?;
+            }
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            action: StoredAgentAction { method, ..action },
+            auth,
+            client,
+        })
+    }
+
+    fn schema(&self) -> Value {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for parameter in &self.action.parameters {
+            let mut schema = parameter.schema.clone();
+            if let Some(object) = schema.as_object_mut()
+                && let Some(description) = &parameter.description
+            {
+                object
+                    .entry("description")
+                    .or_insert_with(|| json!(description));
+            }
+            properties.insert(parameter.name.clone(), schema);
+            if parameter.required {
+                required.push(json!(parameter.name));
+            }
+        }
+        if let Some(body) = &self.action.request_body {
+            properties.insert("body".to_owned(), body.clone());
+            if self.action.request_body_required {
+                required.push(json!("body"));
+            }
+        }
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required
+        })
+    }
+
+    fn render_url(&self, args: &Value) -> Result<url::Url, ToolError> {
+        let mut rendered = self.action.url.clone();
+        for parameter in &self.action.parameters {
+            let Some(value) = args.get(&parameter.name) else {
+                if parameter.required {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "{} is required",
+                        parameter.name
+                    )));
+                }
+                continue;
+            };
+            if parameter.location == "path" {
+                let value = argument_string(value);
+                let encoded = url::form_urlencoded::byte_serialize(value.as_bytes())
+                    .collect::<String>()
+                    .replace('+', "%20");
+                rendered = rendered.replace(&format!("{{{}}}", parameter.name), &encoded);
+            }
+        }
+        if rendered.contains('{') || rendered.contains('}') {
+            return Err(ToolError::InvalidArguments(
+                "an action URL path parameter is missing".to_owned(),
+            ));
+        }
+        let mut url = validate_action_url(&rendered)
+            .map_err(|message| ToolError::InvalidArguments(message.to_owned()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            for parameter in &self.action.parameters {
+                if parameter.location != "query" {
+                    continue;
+                }
+                if let Some(value) = args.get(&parameter.name) {
+                    query.append_pair(&parameter.name, &argument_string(value));
+                }
+            }
+            if let HttpActionAuth::ApiKey {
+                name,
+                location,
+                value,
+            } = &self.auth
+                && location == "query"
+            {
+                query.append_pair(name, value);
+            }
+        }
+        Ok(url)
+    }
+}
+
+#[async_trait]
+impl Tool for HttpActionTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: format!("action:{}", self.action.name),
+            description: self.action.description.clone(),
+            schema: self.schema(),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        if matches!(self.action.method.as_str(), "GET" | "HEAD") {
+            ApprovalPolicy::Auto
+        } else {
+            ApprovalPolicy::Ask
+        }
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        if !args.is_object() {
+            return Err(ToolError::InvalidArguments(
+                "action arguments must be an object".to_owned(),
+            ));
+        }
+        let url = self.render_url(&args)?;
+        validate_action_destination(&url).await?;
+        let method = reqwest::Method::from_bytes(self.action.method.as_bytes())
+            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        let mut request = self.client.request(method.clone(), url);
+        for parameter in &self.action.parameters {
+            if parameter.location != "header" {
+                continue;
+            }
+            if let Some(value) = args.get(&parameter.name) {
+                let name = reqwest::header::HeaderName::from_bytes(parameter.name.as_bytes())
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                let value = reqwest::header::HeaderValue::from_str(&argument_string(value))
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                request = request.header(name, value);
+            }
+        }
+        match &self.auth {
+            HttpActionAuth::None => {}
+            HttpActionAuth::Bearer(secret) => {
+                let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                request = request.header(reqwest::header::AUTHORIZATION, value);
+            }
+            HttpActionAuth::ApiKey {
+                name,
+                location,
+                value,
+            } if location == "header" => {
+                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                let value = reqwest::header::HeaderValue::from_str(value)
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                request = request.header(name, value);
+            }
+            HttpActionAuth::ApiKey { .. } => {}
+        }
+        if !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+            && let Some(body) = args.get("body")
+        {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(1024 * 1024)]).into_owned();
+        let body = if content_type.contains("json") {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!(text))
+        } else {
+            json!(text)
+        };
+        Ok(ToolOutput {
+            content: json!({
+                "status": status.as_u16(),
+                "ok": status.is_success(),
+                "body": body
+            })
+            .to_string(),
+            is_error: !status.is_success(),
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+fn argument_string(value: &Value) -> String {
+    match value {
+        Value::String(value) => value.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn validate_action_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|err| err.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("action URL must be http(s) without embedded credentials".to_owned());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "action URL has no host".to_owned())?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err("action URL must not target localhost".to_owned());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && action_ip_blocked(ip)
+    {
+        return Err("action URL must not target a private or loopback address".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn action_ip_blocked(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        }
+    }
+}
+
+async fn validate_action_destination(url: &url::Url) -> Result<(), ToolError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ToolError::InvalidArguments("action URL has no host".to_owned()))?;
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+    for address in addresses {
+        if action_ip_blocked(address.ip()) {
+            return Err(ToolError::InvalidArguments(
+                "action URL resolves to a private or loopback address".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl ChatTitleTool {
@@ -1788,6 +2121,7 @@ mod tests {
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 "browser",
@@ -1832,6 +2166,7 @@ mod tests {
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: Some(ComputerId::new(uuid::Uuid::from_u128(0x55))),
                 },
                 "browser",
@@ -1906,6 +2241,7 @@ mod tests {
                 budget: None,
                 conversation_starters: &empty_strings,
                 knowledge_collection_ids: &[attached.id.into_inner()],
+                actions: &serde_json::json!([]),
                 created_by_user_id: user.id,
             },
         )
@@ -1948,6 +2284,7 @@ mod tests {
                     session_id: session.id,
                     run_id: run.id,
                     user_id: Some(user.id),
+                    agent_id: Some(agent.id),
                     computer_id: None,
                 },
                 "search_knowledge",
@@ -1985,6 +2322,7 @@ mod tests {
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 "skill_load",
@@ -2099,6 +2437,7 @@ mod tests {
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 json!({"query": "rust async", "depth": 2, "max_sources": 3}),
@@ -2128,5 +2467,94 @@ mod tests {
              <body><h1>Hello &amp; welcome</h1><p>Use &lt;Rust&gt;.</p></body></html>",
         );
         assert_eq!(text, "Hello & welcome Use <Rust>.");
+    }
+
+    #[test]
+    fn http_action_builds_schema_url_query_and_auth_policy() {
+        let tool = HttpActionTool::new(
+            StoredAgentAction {
+                name: "lookupUser".to_owned(),
+                description: "Look up a user".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://api.example.invalid/users/{id}".to_owned(),
+                parameters: vec![
+                    lanting_store::agent_actions::AgentActionParameter {
+                        name: "id".to_owned(),
+                        location: "path".to_owned(),
+                        description: Some("User id".to_owned()),
+                        required: true,
+                        schema: json!({"type": "string"}),
+                    },
+                    lanting_store::agent_actions::AgentActionParameter {
+                        name: "verbose".to_owned(),
+                        location: "query".to_owned(),
+                        description: None,
+                        required: false,
+                        schema: json!({"type": "boolean"}),
+                    },
+                ],
+                request_body: None,
+                request_body_required: false,
+                auth_type: AgentActionAuthType::ApiKey,
+                auth_name: Some("X-API-Key".to_owned()),
+                auth_location: Some("header".to_owned()),
+                secret_ciphertext: None,
+                secret_nonce: None,
+            },
+            Some("secret".to_owned()),
+        )
+        .unwrap();
+        let spec = tool.spec();
+        assert_eq!(spec.name, "action:lookupUser");
+        assert_eq!(spec.schema["required"], json!(["id"]));
+        assert_eq!(tool.approval(), ApprovalPolicy::Auto);
+        let url = tool
+            .render_url(&json!({"id": "a b", "verbose": true}))
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://api.example.invalid/users/a%20b?verbose=true"
+        );
+
+        let write = HttpActionTool::new(
+            StoredAgentAction {
+                name: "createUser".to_owned(),
+                description: "Create a user".to_owned(),
+                method: "POST".to_owned(),
+                url: "https://api.example.invalid/users".to_owned(),
+                parameters: Vec::new(),
+                request_body: Some(json!({"type": "object"})),
+                request_body_required: true,
+                auth_type: AgentActionAuthType::Bearer,
+                auth_name: None,
+                auth_location: None,
+                secret_ciphertext: None,
+                secret_nonce: None,
+            },
+            Some("token".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(write.approval(), ApprovalPolicy::Ask);
+        assert_eq!(write.spec().schema["required"], json!(["body"]));
+        assert!(
+            HttpActionTool::new(
+                StoredAgentAction {
+                    name: "bad".to_owned(),
+                    description: String::new(),
+                    method: "GET".to_owned(),
+                    url: "http://127.0.0.1/private".to_owned(),
+                    parameters: Vec::new(),
+                    request_body: None,
+                    request_body_required: false,
+                    auth_type: AgentActionAuthType::None,
+                    auth_name: None,
+                    auth_location: None,
+                    secret_ciphertext: None,
+                    secret_nonce: None,
+                },
+                None,
+            )
+            .is_err()
+        );
     }
 }

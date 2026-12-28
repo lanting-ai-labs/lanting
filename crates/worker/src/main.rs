@@ -36,12 +36,13 @@ use lanting_provider::{
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
-    ComputerId, ComputerState, DocumentWithContent, RunRow, Store, computers, credentials,
-    documents, integrations, media, messages, notifications, projects, provisioning, runs,
-    sessions, tasks,
+    AgentId, ComputerId, ComputerState, DocumentWithContent, RunRow, Store,
+    agent_actions::StoredAgentAction, agents, computers, credentials, documents, integrations,
+    media, messages, notifications, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
-    ApprovalPolicy, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
+    ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
+    ToolRegistry,
 };
 use lanting_types::{Role, SpaceId, TenantId, UserId};
 use serde::Deserialize;
@@ -1350,6 +1351,7 @@ struct ToolScopeKey {
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    agent_id: Option<AgentId>,
 }
 
 /// Resolves tools and the ready computer from each run's own space.
@@ -1388,11 +1390,13 @@ impl SpaceScopedTools {
         tenant_id: TenantId,
         space_id: SpaceId,
         user_id: Option<UserId>,
+        agent_id: Option<AgentId>,
     ) -> Arc<dyn ToolExecutor> {
         let key = ToolScopeKey {
             tenant_id,
             space_id,
             user_id,
+            agent_id,
         };
         let cached = {
             let cache = self.cache.read().await;
@@ -1410,9 +1414,7 @@ impl SpaceScopedTools {
             self.embedder.clone(),
             &self.computerd_url,
             self.provider_resolver.clone(),
-            tenant_id,
-            space_id,
-            user_id,
+            key,
         )
         .await;
         let mut cache = self.cache.write().await;
@@ -1446,13 +1448,13 @@ impl ToolExecutor for SpaceScopedTools {
     }
 
     async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
             .await
             .specs()
     }
 
     async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
             .await
             .approval(name)
     }
@@ -1463,7 +1465,7 @@ impl ToolExecutor for SpaceScopedTools {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
             .await
             .execute(ctx, name, args)
             .await
@@ -1475,12 +1477,16 @@ async fn build_space_tool_executor(
     embedder: Arc<dyn ModelProvider>,
     computerd_url: &str,
     provider_resolver: Arc<dyn ModelProviderResolver>,
-    tenant_id: TenantId,
-    space_id: SpaceId,
-    user_id: Option<UserId>,
+    scope: ToolScopeKey,
 ) -> Arc<dyn ToolExecutor> {
+    let ToolScopeKey {
+        tenant_id,
+        space_id,
+        user_id,
+        agent_id,
+    } = scope;
     let mut skills = load_persisted_skills(store, tenant_id, space_id).await;
-    let local = ToolRegistry::new()
+    let mut local = ToolRegistry::new()
         .with_computer_tools(computerd_url)
         .with_team_tools(store.clone())
         .with_artifacts(store.clone())
@@ -1505,6 +1511,56 @@ async fn build_space_tool_executor(
             provider_resolver,
             store.clone(),
         )));
+    if let Some(agent_id) = agent_id {
+        let agent = match store.begin_tenant(tenant_id).await {
+            Ok(mut tx) => {
+                let agent = match agents::get(&mut tx, agent_id).await {
+                    Ok(agent) if agent.space_id == space_id => Some(agent),
+                    Ok(_) => None,
+                    Err(err) => {
+                        tracing::warn!(agent_id = %agent_id, error = %err, "could not load Agent actions");
+                        None
+                    }
+                };
+                let _ = tx.commit().await;
+                agent
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "could not open a transaction for Agent actions");
+                None
+            }
+        };
+        if let Some(agent) = agent {
+            let cipher = Cipher::from_env().ok();
+            for action in StoredAgentAction::parse_list(&agent.actions) {
+                let secret = match decrypt_agent_action_secret(cipher.as_ref(), &action) {
+                    Ok(secret) => secret,
+                    Err(err) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            action = %action.name,
+                            error = %err,
+                            "skipping Agent action with unreadable credentials"
+                        );
+                        continue;
+                    }
+                };
+                match HttpActionTool::new(action.clone(), secret) {
+                    Ok(tool) => {
+                        local = local.register(Arc::new(tool));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            action = %action.name,
+                            error = %err,
+                            "skipping invalid Agent action"
+                        );
+                    }
+                }
+            }
+        }
+    }
     let local = if let Ok(directory) = std::env::var("LANTING_SKILLS_DIR") {
         match skills.import_repository(directory.trim()) {
             Ok(count) => {
@@ -1522,6 +1578,36 @@ async fn build_space_tool_executor(
         local.with_skills(Arc::new(skills))
     };
     build_tool_executor(Arc::new(local), store, tenant_id, space_id, user_id).await
+}
+
+fn decrypt_agent_action_secret(
+    cipher: Option<&Cipher>,
+    action: &StoredAgentAction,
+) -> Result<Option<String>, String> {
+    match (
+        action.secret_ciphertext.as_deref(),
+        action.secret_nonce.as_deref(),
+    ) {
+        (None, None) => Ok(None),
+        (Some(ciphertext), Some(nonce)) => {
+            let cipher = cipher.ok_or_else(|| {
+                "LANTING_MASTER_KEY is required to decrypt Agent Action credentials".to_owned()
+            })?;
+            let ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(ciphertext)
+                .map_err(|err| err.to_string())?;
+            let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(nonce)
+                .map_err(|err| err.to_string())?;
+            let plaintext = cipher
+                .decrypt(&ciphertext, &nonce)
+                .map_err(|err| err.to_string())?;
+            String::from_utf8(plaintext)
+                .map(Some)
+                .map_err(|err| err.to_string())
+        }
+        _ => Err("Agent Action secret ciphertext and nonce are incomplete".to_owned()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2587,6 +2673,33 @@ mod tests {
         assert!(provider_aliases("openai-compat").contains(&"openai_compat"));
     }
 
+    #[test]
+    fn agent_action_secrets_are_decrypted_from_the_agent_payload() {
+        let cipher = Cipher::from_bytes(&[0x22; 32]).unwrap();
+        let (ciphertext, nonce) = cipher.encrypt(b"placeholder-secret").unwrap();
+        let action = StoredAgentAction {
+            name: "lookup".to_owned(),
+            description: String::new(),
+            method: "GET".to_owned(),
+            url: "https://api.example.invalid/users".to_owned(),
+            parameters: Vec::new(),
+            request_body: None,
+            request_body_required: false,
+            auth_type: lanting_store::agent_actions::AgentActionAuthType::Bearer,
+            auth_name: None,
+            auth_location: None,
+            secret_ciphertext: Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext),
+            ),
+            secret_nonce: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)),
+        };
+        assert_eq!(
+            decrypt_agent_action_secret(Some(&cipher), &action).unwrap(),
+            Some("placeholder-secret".to_owned())
+        );
+        assert!(decrypt_agent_action_secret(None, &action).is_err());
+    }
+
     struct ImageProvider;
 
     #[async_trait::async_trait]
@@ -2661,6 +2774,7 @@ mod tests {
                     session_id: session,
                     run_id: run,
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({"prompt": "a fox"}),
@@ -2799,6 +2913,7 @@ mod tests {
                     session_id: session,
                     run_id: run,
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({"prompt": "a fox running through snow"}),
@@ -2830,6 +2945,7 @@ mod tests {
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({
@@ -2861,6 +2977,7 @@ mod tests {
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({
@@ -2951,6 +3068,7 @@ mod tests {
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({

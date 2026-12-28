@@ -963,6 +963,7 @@ mod tests {
                     session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 "mcp:docs:search",
@@ -1106,6 +1107,7 @@ mod tests {
             session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
             run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
             user_id: None,
+            agent_id: None,
             computer_id: None,
         };
 
@@ -1194,6 +1196,7 @@ mod tests {
                     session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
                     user_id: None,
+                    agent_id: None,
                     computer_id: None,
                 },
                 "mcp:weather:forecast",

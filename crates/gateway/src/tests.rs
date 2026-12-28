@@ -38,6 +38,38 @@ fn timestamp() -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000, 0).unwrap()
 }
 
+fn mock_agent_actions(
+    inputs: Vec<AgentActionInput>,
+    existing: &[AgentActionView],
+) -> Vec<AgentActionView> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            let has_existing_secret = existing
+                .iter()
+                .find(|action| action.name == input.name)
+                .is_some_and(|action| action.has_auth_secret);
+            let has_auth_secret = input.auth_type
+                != lanting_store::agent_actions::AgentActionAuthType::None
+                && !input.clear_auth_secret
+                && (input.auth_secret.is_some() || has_existing_secret);
+            AgentActionView {
+                name: input.name,
+                description: input.description,
+                method: input.method.to_ascii_uppercase(),
+                url: input.url,
+                parameters: input.parameters,
+                request_body: input.request_body,
+                request_body_required: input.request_body_required,
+                auth_type: input.auth_type,
+                auth_name: input.auth_name,
+                auth_location: input.auth_location,
+                has_auth_secret,
+            }
+        })
+        .collect()
+}
+
 fn tenant_id() -> TenantId {
     TenantId::new(Uuid::from_u128(0x0a))
 }
@@ -262,6 +294,7 @@ impl MockBackend {
             budget: agent.budget.clone(),
             conversation_starters: agent.conversation_starters.clone(),
             knowledge_collection_ids: agent.knowledge_collection_ids.clone(),
+            actions: agent.actions.clone(),
             created_by_user_id: user_id,
             created_at: agent.updated_at,
         });
@@ -2421,6 +2454,7 @@ impl Backend for MockBackend {
         user_id: UserId,
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError> {
+        let actions = mock_agent_actions(input.actions, &[]);
         let view = AgentView {
             id: lanting_store::AgentId::new(Uuid::from_u128(0xa6e17)),
             name: input.name,
@@ -2432,6 +2466,7 @@ impl Backend for MockBackend {
             budget: input.budget.unwrap_or_else(|| json!({})),
             conversation_starters: input.conversation_starters,
             knowledge_collection_ids: input.knowledge_collection_ids,
+            actions,
             version: 1,
             enabled: true,
             created_at: timestamp(),
@@ -2481,6 +2516,9 @@ impl Backend for MockBackend {
         }
         if let Some(collections) = patch.knowledge_collection_ids {
             agent.knowledge_collection_ids = collections;
+        }
+        if let Some(actions) = patch.actions {
+            agent.actions = mock_agent_actions(actions, &agent.actions);
         }
         if let Some(enabled) = patch.enabled {
             agent.enabled = enabled;
@@ -2541,6 +2579,7 @@ impl Backend for MockBackend {
         agent.budget = snapshot.budget;
         agent.conversation_starters = snapshot.conversation_starters;
         agent.knowledge_collection_ids = snapshot.knowledge_collection_ids;
+        agent.actions = snapshot.actions;
         agent.version += 1;
         agent.updated_at = timestamp();
         let restored = agent.clone();
@@ -2648,6 +2687,11 @@ impl Backend for MockBackend {
             model: agent.model,
             tools: agent.tools,
             skills: agent.skills,
+            actions: agent
+                .actions
+                .iter()
+                .map(|action| action.name.clone())
+                .collect(),
             version: agent.version,
             expires_at: share.expires_at,
             created_at: share.created_at,
@@ -2690,6 +2734,14 @@ impl Backend for MockBackend {
             name = format!("{} ({suffix})", source.name);
             suffix += 1;
         }
+        let actions = source
+            .actions
+            .into_iter()
+            .map(|mut action| {
+                action.has_auth_secret = false;
+                action
+            })
+            .collect();
         let installed = AgentView {
             id: lanting_store::AgentId::new(Uuid::new_v4()),
             name,
@@ -2701,6 +2753,7 @@ impl Backend for MockBackend {
             budget: source.budget,
             conversation_starters: source.conversation_starters,
             knowledge_collection_ids: Vec::new(),
+            actions,
             version: 1,
             enabled: true,
             created_at: timestamp(),
@@ -5612,7 +5665,21 @@ async fn agents_can_be_created_updated_and_deleted() {
                 "model": "mock-model",
                 "system_prompt": "be concise",
                 "tools": ["search_knowledge"],
-                "conversation_starters": ["Summarize the latest report"]
+                "conversation_starters": ["Summarize the latest report"],
+                "actions": [{
+                    "name": "lookupUser",
+                    "description": "Look up a user",
+                    "method": "get",
+                    "url": "https://api.example.invalid/users/{id}",
+                    "parameters": [{
+                        "name": "id",
+                        "location": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }],
+                    "auth_type": "bearer",
+                    "auth_secret": "placeholder-secret"
+                }]
             })),
         ))
         .await
@@ -5626,6 +5693,9 @@ async fn agents_can_be_created_updated_and_deleted() {
         created["conversation_starters"][0],
         "Summarize the latest report"
     );
+    assert_eq!(created["actions"][0]["method"], json!("GET"));
+    assert_eq!(created["actions"][0]["has_auth_secret"], json!(true));
+    assert!(created["actions"][0].get("auth_secret").is_none());
 
     let response = app
         .clone()
@@ -5670,6 +5740,7 @@ async fn agents_can_be_created_updated_and_deleted() {
     let history = body_json(response).await;
     assert_eq!(history.as_array().unwrap().len(), 2);
     assert_eq!(history[0]["version"], 2);
+    assert_eq!(history[0]["actions"][0]["name"], json!("lookupUser"));
 
     let response = app
         .clone()
@@ -5685,6 +5756,7 @@ async fn agents_can_be_created_updated_and_deleted() {
     assert_eq!(restored["name"], "researcher");
     assert_eq!(restored["description"], "Research helper");
     assert_eq!(restored["version"], 3);
+    assert_eq!(restored["actions"][0]["has_auth_secret"], json!(true));
 
     let response = app
         .clone()
@@ -5710,6 +5782,54 @@ async fn agents_can_be_created_updated_and_deleted() {
         .await
         .unwrap();
     assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn openapi_import_builds_agent_actions_without_exposing_secrets() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/agent-actions/openapi",
+            Some(TOKEN),
+            Some(json!({
+                "openapi": {
+                    "openapi": "3.0.3",
+                    "servers": [{"url": "https://api.example.invalid/v1"}],
+                    "paths": {
+                        "/users/{id}": {
+                            "get": {
+                                "operationId": "lookupUser",
+                                "summary": "Look up a user",
+                                "parameters": [{
+                                    "name": "id",
+                                    "in": "path",
+                                    "required": true,
+                                    "schema": {"type": "string"}
+                                }, {
+                                    "name": "verbose",
+                                    "in": "query",
+                                    "schema": {"type": "boolean"}
+                                }]
+                            }
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let actions = body_json(response).await;
+    assert_eq!(actions[0]["name"], json!("lookupUser"));
+    assert_eq!(actions[0]["method"], json!("GET"));
+    assert_eq!(
+        actions[0]["url"],
+        json!("https://api.example.invalid/v1/users/{id}")
+    );
+    assert_eq!(actions[0]["parameters"][0]["location"], json!("path"));
+    assert_eq!(actions[0]["auth_type"], json!("none"));
+    assert!(actions[0].get("auth_secret").is_none());
 }
 
 #[tokio::test]

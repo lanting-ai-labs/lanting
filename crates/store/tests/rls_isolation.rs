@@ -707,6 +707,7 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             budget: None,
             conversation_starters: &empty_strings,
             knowledge_collection_ids: &[],
+            actions: &json!([]),
             created_by_user_id: user.id,
         },
     )

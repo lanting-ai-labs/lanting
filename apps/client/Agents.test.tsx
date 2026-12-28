@@ -39,6 +39,7 @@ const AGENT: Agent = {
   budget: { max_steps: 4 },
   conversation_starters: ["Summarize the latest report"],
   knowledge_collection_ids: ["00000000-0000-0000-0000-0000000001c1"],
+  actions: [],
   version: 1,
   enabled: true,
   created_at: "2023-11-14T22:13:20Z",
@@ -125,6 +126,79 @@ test("编辑 Agent 后列表与请求体更新", async () => {
     "00000000-0000-0000-0000-0000000001c1",
   ]);
   expect(body.enabled).toBe(true);
+});
+
+test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => {
+  const importedAction = {
+    name: "lookupUser",
+    description: "Look up a user",
+    method: "GET",
+    url: "https://api.example.invalid/users/{id}",
+    parameters: [
+      {
+        name: "id",
+        location: "path",
+        required: true,
+        schema: { type: "string" },
+      },
+    ],
+    auth_type: "none",
+  };
+  const app = await openAgents({
+    [`POST ${BASE}/agent-actions/openapi`]: {
+      body: [importedAction],
+    },
+    [`POST ${BASE}/agents`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          ...AGENT,
+          ...body,
+          id: "00000000-0000-0000-0000-0000000001e3",
+          actions: [
+            {
+              ...importedAction,
+              auth_type: "bearer",
+              has_auth_secret: true,
+            },
+          ],
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.type(
+    "id:agent-openapi-input",
+    '{"openapi":"3.0.0","paths":{}}',
+  );
+  await app.press("id:agent-openapi-import");
+  await app.waitFor("text:GET · lookupUser");
+  await app.press("id:agent-action-auth-type");
+  await app.type("id:agent-action-auth-secret", "placeholder-secret");
+  await app.type("id:agent-name-input", "api-agent");
+  await app.press("id:agent-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/agents`,
+      ),
+  );
+  const create = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/agents`,
+    );
+  const body = JSON.parse(create?.body ?? "{}");
+  expect(body.actions[0].name).toBe("lookupUser");
+  expect(body.actions[0].auth_type).toBe("bearer");
+  expect(body.actions[0].auth_secret).toBe("placeholder-secret");
 });
 
 test("可以查看 Agent 版本历史并恢复旧版本", async () => {

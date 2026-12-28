@@ -68,9 +68,9 @@ flowchart LR
 | `lanting-auth` | lib | 认证：dev bearer token 与 OIDC resource server 双模式。校验 JWT 签名、`exp`/`iss`/`aud`/`sub`，JWKS 懒加载并缓存 5 分钟；token 只证明 OIDC 身份，空间和角色通过数据库 membership resolver 解析。未配置 OIDC 时保留 dev token | 已实现，带 dev token、OIDC 验签、空间选择与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
-| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用 | 已实现，带 provider 解析、工具循环、审批与记忆引用测试 |
+| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用；将 `agent_id` 传入 ToolContext 以选择 Agent Actions | 已实现，带 provider 解析、工具循环、审批与记忆引用测试 |
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
-| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
+| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、Agent HTTP `action:*`（URL 模板、path/query/header、JSON body、Bearer/API Key、禁重定向与 DNS/字面量私网拦截）、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接与图片块；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
@@ -122,6 +122,7 @@ flowchart LR
 | `0035_run_actor.sql` | `runs.created_by_user_id`：记录群聊或普通会话中实际发起该 run 的用户，供按用户隔离的外部连接使用；旧 run 回退到会话创建者 |
 | `0036_mcp_user_oauth.sql` | `mcp_user_oauth`：按 tenant/space/server/user 保存加密 OAuth access/refresh token 并强制 RLS；`mcp_servers.oauth` 仅保留客户端注册与授权服务器元数据，旧空间级令牌字段在迁移时清除 |
 | `0037_memory_user_scope.sql` | 为用户级记忆增加 `(tenant_id, space_id, user_id)` 部分索引；列表、召回、更新和删除均只允许本人访问用户级记忆，空间/项目记忆仍按空间共享 |
+| `0038_agent_actions.sql` | `agents.actions` 与 `agent_versions.actions`：随 Agent 及不可变版本保存密封的 HTTP Action 定义；密钥密文不进入公开分享或安装副本 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -479,8 +480,9 @@ sequenceDiagram
 | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` | `WriteMemory` |
 | `DELETE` | `/memories/{id}` | — | 204 | `WriteMemory` |
 | `GET` | `/agents` | — | `Agent[]` | `ReadAgent` |
-| `POST` | `/agents` | `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?}` | `Agent`（201） | `WriteAgent` |
+| `POST` | `/agents` | `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?, actions?}` | `Agent`（201） | `WriteAgent` |
 | `PATCH` | `/agents/{id}` | 同上任意子集 + `enabled?` | `Agent` | `WriteAgent` |
+| `POST` | `/agent-actions/openapi` | `{openapi, base_url?}` | OpenAPI 3 operation preview | `WriteAgent` |
 | `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
 | `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
 | `GET` / `POST` | `/agents/{id}/shares` | `{expires_in_hours?}` | 分享记录 / 一次性 token 与公开路径 | `ReadAgent` / `WriteAgent` |

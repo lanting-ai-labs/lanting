@@ -69,6 +69,7 @@ use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+pub mod agent_actions;
 pub mod agent_shares;
 pub mod agents;
 pub mod approvals;

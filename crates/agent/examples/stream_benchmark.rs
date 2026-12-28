@@ -95,6 +95,7 @@ impl RunStorage for BenchStorage {
             temporary: false,
             summary: None,
             agent: None,
+            agent_id: None,
         })
     }
 

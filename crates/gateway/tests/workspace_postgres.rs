@@ -95,6 +95,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             budget: None,
             conversation_starters: &empty,
             knowledge_collection_ids: &[],
+            actions: &serde_json::json!([]),
             created_by_user_id: owner.id,
         },
     )

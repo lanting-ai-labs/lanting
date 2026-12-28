@@ -5,6 +5,7 @@ import {
   createAgent,
   createAgentShare,
   deleteAgent,
+  importAgentActions,
   installAgentShare,
   installAgentTemplate,
   listAgentShares,
@@ -16,7 +17,15 @@ import {
   revokeAgentShare,
   updateAgent,
 } from "../api";
-import type { Agent, AgentShare, AgentTemplate, AgentVersion, Collection } from "../api";
+import type {
+  Agent,
+  AgentActionAuthType,
+  AgentActionInput,
+  AgentShare,
+  AgentTemplate,
+  AgentVersion,
+  Collection,
+} from "../api";
 import { API_BASE_URL } from "../config";
 import { describeError } from "../format";
 
@@ -41,6 +50,13 @@ export function AgentsPanel() {
   const starters = signal("");
   const selectedCollections = signal<string[]>([]);
   const enabled = signal(true);
+  const openapi = signal("");
+  const openapiBaseUrl = signal("");
+  const actions = signal<AgentActionInput[]>([]);
+  const actionAuthType = signal<AgentActionAuthType>("none");
+  const actionAuthName = signal("");
+  const actionAuthLocation = signal<"header" | "query">("header");
+  const actionAuthSecret = signal("");
   const templates = signal<AgentTemplate[]>([]);
   const collections = signal<Collection[]>([]);
   const versions = signal<AgentVersion[]>([]);
@@ -81,6 +97,13 @@ export function AgentsPanel() {
     starters.set("");
     selectedCollections.set([]);
     enabled.set(true);
+    openapi.set("");
+    openapiBaseUrl.set("");
+    actions.set([]);
+    actionAuthType.set("none");
+    actionAuthName.set("");
+    actionAuthLocation.set("header");
+    actionAuthSecret.set("");
   };
 
   const startEdit = (agent: Agent): void => {
@@ -102,6 +125,53 @@ export function AgentsPanel() {
     starters.set((agent.conversation_starters ?? []).join("\n"));
     selectedCollections.set([...(agent.knowledge_collection_ids ?? [])]);
     enabled.set(agent.enabled);
+    actions.set(
+      (agent.actions ?? []).map((action) => ({
+        name: action.name,
+        description: action.description,
+        method: action.method,
+        url: action.url,
+        parameters: action.parameters,
+        request_body: action.request_body,
+        request_body_required: action.request_body_required,
+        auth_type: action.auth_type,
+        auth_name: action.auth_name ?? undefined,
+        auth_location: action.auth_location ?? undefined,
+      })),
+    );
+    const firstAction = agent.actions?.[0];
+    actionAuthType.set(firstAction?.auth_type ?? "none");
+    actionAuthName.set(firstAction?.auth_name ?? "");
+    actionAuthLocation.set(firstAction?.auth_location ?? "header");
+    actionAuthSecret.set("");
+    openapi.set("");
+    openapiBaseUrl.set("");
+  };
+
+  const parseOpenApi = async (): Promise<void> => {
+    const raw = openapi().trim();
+    if (!raw) return;
+    message.set(null);
+    busy.set(true);
+    try {
+      const document = JSON.parse(raw) as unknown;
+      const parsed = await importAgentActions(
+        document,
+        openapiBaseUrl().trim() || undefined,
+      );
+      actions.set(parsed);
+      message.set(`已解析 ${parsed.length} 个 Action`);
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const cycleActionAuth = (): void => {
+    actionAuthType.update((value) =>
+      value === "none" ? "bearer" : value === "bearer" ? "api_key" : "none",
+    );
   };
 
   const toggleCollection = (id: string, checked: boolean): void => {
@@ -142,6 +212,23 @@ export function AgentsPanel() {
           .map((item) => item.trim())
           .filter(Boolean),
         knowledge_collection_ids: selectedCollections(),
+        actions: actions().map((action) => ({
+          ...action,
+          auth_type: actionAuthType(),
+          auth_name:
+            actionAuthType() === "api_key"
+              ? actionAuthName().trim() || undefined
+              : undefined,
+          auth_location:
+            actionAuthType() === "api_key"
+              ? actionAuthLocation()
+              : undefined,
+          auth_secret:
+            actionAuthType() === "none"
+              ? undefined
+              : actionAuthSecret().trim() || undefined,
+          clear_auth_secret: actionAuthType() === "none",
+        })),
       };
       const id = editingId();
       if (id) {
@@ -366,6 +453,119 @@ export function AgentsPanel() {
           multiline
           style={{ ...fieldStyle, minHeight: 72 }}
         />
+        <View class="gap-2 rounded-(--radius) border border-border p-2">
+          <Text class="text-xs font-medium text-muted-foreground">
+            HTTP Actions · OpenAPI 3 JSON
+          </Text>
+          <Input
+            testID="agent-openapi-base-url"
+            value={openapiBaseUrl()}
+            onChange={({ value }) => openapiBaseUrl.set(value)}
+            placeholder="Base URL（可覆盖 servers[0].url）"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Input
+            testID="agent-openapi-input"
+            value={openapi()}
+            onChange={({ value }) => openapi.set(value)}
+            placeholder="粘贴 OpenAPI 3 JSON"
+            multiline
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{ ...fieldStyle, minHeight: 96 }}
+          />
+          <Button
+            testID="agent-openapi-import"
+            onPress={() => {
+              void parseOpenApi();
+            }}
+            disabled={busy() || !openapi().trim()}
+            class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-sm text-foreground">解析 OpenAPI</Text>
+          </Button>
+          <View class="flex-row items-center gap-2">
+            <Button
+              testID="agent-action-auth-type"
+              onPress={cycleActionAuth}
+              class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">
+                鉴权：
+                {actionAuthType() === "none"
+                  ? "无"
+                  : actionAuthType() === "bearer"
+                    ? "Bearer"
+                    : "API Key"}
+              </Text>
+            </Button>
+            <If when={actionAuthType() === "api_key"}>
+              <Input
+                testID="agent-action-auth-name"
+                value={actionAuthName()}
+                onChange={({ value }) => actionAuthName.set(value)}
+                placeholder="Header 名，如 X-API-Key"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, flex: 1 }}
+              />
+              <Button
+                testID="agent-action-auth-location"
+                onPress={() =>
+                  actionAuthLocation.update((value) =>
+                    value === "header" ? "query" : "header",
+                  )
+                }
+                class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">
+                  {actionAuthLocation() === "header" ? "Header" : "Query"}
+                </Text>
+              </Button>
+            </If>
+          </View>
+          <If when={actionAuthType() !== "none"}>
+            <Input
+              testID="agent-action-auth-secret"
+              value={actionAuthSecret()}
+              onChange={({ value }) => actionAuthSecret.set(value)}
+              placeholder="Action 密钥（编辑时留空表示保留）"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+          </If>
+          <Each of={actions()} key={(action, index) => `${action.name}-${index}`}>
+            {(action, index) => (
+              <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted p-2">
+                <View class="flex-1">
+                  <Text class="text-xs text-foreground">
+                    {action().method} · {action().name}
+                  </Text>
+                  <Text
+                    class="text-xs text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {action().url}
+                  </Text>
+                </View>
+                <Button
+                  testID={`agent-action-remove-${index()}`}
+                  onPress={() =>
+                    actions.update((items) =>
+                      items.filter((_, itemIndex) => itemIndex !== index()),
+                    )
+                  }
+                  class="rounded-(--radius) px-2 py-1 active:bg-background"
+                >
+                  <Text class="text-xs text-destructive">移除</Text>
+                </Button>
+              </View>
+            )}
+          </Each>
+        </View>
         <If when={collections().length > 0}>
           <View class="gap-1">
             <Text class="text-xs font-medium text-muted-foreground">知识集合</Text>
@@ -606,6 +806,9 @@ export function AgentsPanel() {
                 {agent().tools.length > 0 ? agent().tools.join(", ") : "无工具白名单"}
                 {agent().knowledge_collection_ids?.length
                   ? ` · ${agent().knowledge_collection_ids.length} 个知识集合`
+                  : ""}
+                {agent().actions?.length
+                  ? ` · ${agent().actions.length} 个 Actions`
                   : ""}
               </Text>
             </View>

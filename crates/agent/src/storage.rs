@@ -9,8 +9,8 @@
 
 use async_trait::async_trait;
 use lanting_store::{
-    ApprovalStatus, MessageRow, Store, StoreError, agents, approvals, integrations, memories,
-    messages, projects, runs, sessions, users,
+    AgentId, ApprovalStatus, MessageRow, Store, StoreError, agents, approvals, integrations,
+    memories, messages, projects, runs, sessions, users,
 };
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -57,6 +57,8 @@ pub struct RunRecord {
     pub summary: Option<String>,
     /// Attached agent definition, when this is a teammate run.
     pub agent: Option<RunAgentRecord>,
+    /// Identifier of the attached Agent, when any.
+    pub agent_id: Option<AgentId>,
 }
 
 /// Agent definition fields needed by the run loop.
@@ -320,6 +322,7 @@ impl RunStorage for PgRunStorage {
             temporary: session.temporary,
             summary,
             agent,
+            agent_id: row.agent_id,
         })
     }
 

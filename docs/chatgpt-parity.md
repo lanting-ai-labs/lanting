@@ -32,6 +32,7 @@
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；支持描述、最多 6 条对话开场白、专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
+| GPT Actions | Custom GPT Actions / OpenAPI | Agent Builder 可粘贴 OpenAPI 3 JSON 并覆盖 Base URL，解析最多 20 个 operation 为 `action:<operationId>` 工具；支持 path/query/header 参数、JSON request body、Bearer 与 Header/Query API Key 鉴权，密钥加密存储且 API 只返回 `has_auth_secret`；GET/HEAD 自动执行，写操作走审批；Actions 随不可变版本保存/恢复，分享安装时剥离密钥 | 本轮补齐 |
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
@@ -127,6 +128,10 @@
   `knowledge_collection_ids`；`GET /agents/{id}/versions` 返回不可变修订，
   `POST /agents/{id}/versions/{version}/restore` 将旧修订恢复为新版本。集合删除时会自动从
   Agent 配置中解绑；运行时 `search_knowledge` 对多集合逐个召回并按 RRF 分数合并。
+- `POST /agent-actions/openapi` 将 OpenAPI 3.x JSON 转为 Agent Action 预览；Agent
+  创建/更新新增 `actions`，支持 path/query/header 参数、JSON body、Bearer 与 API Key
+  （header/query）鉴权。密钥使用 `LANTING_MASTER_KEY` 加密，响应仅暴露 `has_auth_secret`；
+  更新时省略 `auth_secret` 会保留同名 Action 的旧密钥，`clear_auth_secret` 可清除。
 - `POST /agents/{id}/shares` 创建可撤销 Agent 分享链接，`GET /agents/{id}/shares` 查看记录，
   `DELETE /agent-shares/{id}` 撤销；公开 `GET /agent-shares/{token}` 提供可分享 HTML 资料页，
   `/json` 返回名称、描述、开场白、模型与能力列表，不暴露系统提示或知识集合。`POST /agent-shares/{token}/install`
