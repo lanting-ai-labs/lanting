@@ -1070,7 +1070,7 @@ fn build_system_prompt(
     }
     if !run.temporary && run.user_id.is_some() {
         sections.push(
-            "Scheduled tasks: when the user explicitly asks to schedule a recurring or one-time task, call schedule_task. Never create a task without explicit intent. Use an IANA timezone and HH:MM for local calendar schedules, RFC3339 with an offset for one-time tasks, and ask a concise clarification question when the timing or timezone is ambiguous."
+            "Scheduled tasks: use schedule_task to create a task, list_tasks to inspect the user's tasks, and manage_task to update, pause, resume, run now or delete one task. Only act on explicit user intent, and call list_tasks first when the user refers to a task without an id. Use an IANA timezone and HH:MM for local calendar schedules, RFC3339 with an offset for one-time tasks, and ask a concise clarification question when the timing or timezone is ambiguous."
                 .to_owned(),
         );
     }
@@ -1164,7 +1164,7 @@ fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
     if name == "save_memory" {
         return !run.temporary && run.save_memories;
     }
-    if name == "schedule_task" {
+    if matches!(name, "schedule_task" | "list_tasks" | "manage_task") {
         return !run.temporary && run.user_id.is_some();
     }
     let Some(agent) = &run.agent else {
@@ -1187,7 +1187,7 @@ fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> 
         if name == "save_memory" {
             return Some("memory saving is disabled for this run".to_owned());
         }
-        if name == "schedule_task" {
+        if matches!(name, "schedule_task" | "list_tasks" | "manage_task") {
             return Some(
                 "scheduled tasks are unavailable in temporary or anonymous conversations"
                     .to_owned(),
@@ -2859,32 +2859,39 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_task_tool_requires_an_authenticated_non_temporary_run() {
+    fn scheduled_task_tools_require_an_authenticated_non_temporary_run() {
         let mut run = MockStorage::new(session_id(), "mock-model")
             .run
             .lock()
             .unwrap()
             .clone();
-        assert!(!run_tool_allowed(&run, "schedule_task"));
+        for tool in ["schedule_task", "list_tasks", "manage_task"] {
+            assert!(!run_tool_allowed(&run, tool));
+        }
         run.user_id = Some(UserId::new(Uuid::from_u128(0x78)));
-        assert!(run_tool_allowed(&run, "schedule_task"));
-        assert!(
-            build_system_prompt(&run, &[], &[])
-                .unwrap_or_default()
-                .contains("call schedule_task")
-        );
+        for tool in ["schedule_task", "list_tasks", "manage_task"] {
+            assert!(run_tool_allowed(&run, tool));
+        }
+        let prompt = build_system_prompt(&run, &[], &[]).unwrap_or_default();
+        assert!(prompt.contains("schedule_task"));
+        assert!(prompt.contains("list_tasks"));
+        assert!(prompt.contains("manage_task"));
         run.temporary = true;
-        assert!(!run_tool_allowed(&run, "schedule_task"));
+        for tool in ["schedule_task", "list_tasks", "manage_task"] {
+            assert!(!run_tool_allowed(&run, tool));
+        }
         assert!(
             !build_system_prompt(&run, &[], &[])
                 .unwrap_or_default()
-                .contains("call schedule_task")
+                .contains("schedule_task")
         );
-        assert!(
-            tool_denial_reason(&run, "schedule_task", &json!({}))
-                .unwrap_or_default()
-                .contains("temporary")
-        );
+        for tool in ["schedule_task", "list_tasks", "manage_task"] {
+            assert!(
+                tool_denial_reason(&run, tool, &json!({}))
+                    .unwrap_or_default()
+                    .contains("temporary")
+            );
+        }
     }
 
     #[tokio::test]

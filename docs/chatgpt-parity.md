@@ -53,7 +53,7 @@
 | 媒体库 | Library | `GET /media?session_id=&limit=` 列出空间生成的图片/视频/音频并为每项签发新令牌 URL；设置 → 媒体库网格展示，支持图片/视频预览、音频播放、打开与复制链接；`generated_media_tokens` 让原消息 URL 继续有效 | 本轮补齐 |
 | Canvas / Artifacts | 独立可编辑文档/代码画布与版本 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/删除，Agent 可通过 `artifact` 工具创建或更新 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
-| 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可调用 `schedule_task` 从对话直接创建（经审批、继承当前项目、触发时新建会话） | 本轮补齐 |
+| 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可通过 `schedule_task` 创建、`list_tasks` 查询、`manage_task` 修改/暂停/恢复/立即运行/删除本人任务（写操作经审批、创建继承当前项目、触发时新建会话） | 本轮补齐 |
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
@@ -163,6 +163,9 @@
 - Agent 工具 `schedule_task`：仅当用户明确要求安排一次性或重复任务时可用；支持与设置页相同的
   六种调度类型、IANA 时区、每周星期、月日期和 RFC3339 一次时间。调用走人工审批，创建的任务
   继承当前项目并在每次触发时新建会话；临时会话与匿名上下文不暴露该工具。
+- Agent 工具 `list_tasks` / `manage_task`：前者无需审批地列出当前用户在当前空间的任务；后者在
+  审批后更新、暂停、恢复、立即运行或删除任务。所有操作都校验 task 的 space 与 owner，临时会话
+  与匿名上下文不暴露这些工具。
 - Agent 工具 `set_chat_title`：仅在新会话标题为空时暴露；模型用用户语言生成 3–6 个词的
   主题标题，工具使用条件更新避免覆盖用户或前序 run 已设置的标题；模型未调用时由首轮输入
   生成去空白、最多 48 字符的兜底标题。

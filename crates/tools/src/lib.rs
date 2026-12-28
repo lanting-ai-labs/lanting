@@ -14,7 +14,7 @@ use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::agent_actions::{AgentActionAuthType, StoredAgentAction};
 use lanting_store::schedule::{ScheduleKind, ScheduleSpec};
-use lanting_store::{AgentId, ComputerId};
+use lanting_store::{AgentId, ComputerId, ScheduledTaskRow};
 use lanting_store::{
     CollectionId, Store, agents, artifacts, memories, messages, runs, schedule, sessions, tasks,
 };
@@ -230,9 +230,11 @@ impl ToolRegistry {
         self
     }
 
-    /// Registers the natural-language scheduled-task creation tool.
+    /// Registers the natural-language scheduled-task tools.
     pub fn with_task_tools(mut self, store: Store) -> Self {
-        self = self.register(Arc::new(ScheduleTaskTool::new(store)));
+        self = self.register(Arc::new(ScheduleTaskTool::new(store.clone())));
+        self = self.register(Arc::new(ListTasksTool::new(store.clone())));
+        self = self.register(Arc::new(ManageTaskTool::new(store)));
         self
     }
 
@@ -827,6 +829,14 @@ struct ScheduleTaskTool {
     store: Store,
 }
 
+struct ListTasksTool {
+    store: Store,
+}
+
+struct ManageTaskTool {
+    store: Store,
+}
+
 enum HttpActionAuth {
     None,
     Bearer(String),
@@ -1331,6 +1341,222 @@ fn parse_schedule_task_args(args: &Value) -> Result<ParsedScheduleTask, ToolErro
     })
 }
 
+#[derive(Debug, Default)]
+struct ParsedTaskPatch {
+    name: Option<String>,
+    prompt: Option<String>,
+    model: Option<Option<String>>,
+    schedule_kind: Option<String>,
+    interval_minutes: Option<i32>,
+    timezone: Option<String>,
+    run_time: Option<NaiveTime>,
+    weekdays: Option<Vec<u8>>,
+    day_of_month: Option<u8>,
+    run_at: Option<DateTime<Utc>>,
+    enabled: Option<bool>,
+}
+
+fn optional_text(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_owned()))
+        }
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "{key} must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ToolError::InvalidArguments(format!("{key} must be a boolean"))),
+    }
+}
+
+fn optional_model(args: &Value) -> Result<Option<Option<String>>, ToolError> {
+    match args.get("model") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(Some(None)),
+        Some(Value::String(value)) => Ok(Some(Some(value.trim().to_owned()))),
+        Some(_) => Err(ToolError::InvalidArguments(
+            "model must be a string or null".to_owned(),
+        )),
+    }
+}
+
+fn optional_run_time(args: &Value) -> Result<Option<NaiveTime>, ToolError> {
+    let Some(raw) = optional_text(args, "run_time")? else {
+        return Ok(None);
+    };
+    NaiveTime::parse_from_str(&raw, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(&raw, "%H:%M:%S"))
+        .map(Some)
+        .map_err(|_| ToolError::InvalidArguments("run_time must use HH:MM or HH:MM:SS".to_owned()))
+}
+
+fn optional_interval_minutes(args: &Value) -> Result<Option<i32>, ToolError> {
+    match args.get("interval_minutes") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("interval_minutes must be an integer".to_owned())
+            }),
+    }
+}
+
+fn optional_weekdays(args: &Value) -> Result<Option<Vec<u8>>, ToolError> {
+    match args.get("weekdays") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => {
+            let mut days = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok())
+                        .filter(|value| (1..=7).contains(value))
+                        .ok_or_else(|| {
+                            ToolError::InvalidArguments(
+                                "weekdays must use ISO values 1 (Monday) through 7 (Sunday)"
+                                    .to_owned(),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            days.sort_unstable();
+            days.dedup();
+            Ok(Some(days))
+        }
+        Some(_) => Err(ToolError::InvalidArguments(
+            "weekdays must be an array".to_owned(),
+        )),
+    }
+}
+
+fn optional_day_of_month(args: &Value) -> Result<Option<u8>, ToolError> {
+    match args.get("day_of_month") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                ToolError::InvalidArguments("day_of_month must be an integer".to_owned())
+            }),
+    }
+}
+
+fn optional_run_at(args: &Value) -> Result<Option<DateTime<Utc>>, ToolError> {
+    let Some(raw) = optional_text(args, "run_at")? else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|value| Some(value.with_timezone(&Utc)))
+        .map_err(|_| {
+            ToolError::InvalidArguments(
+                "run_at must be an RFC3339 timestamp with an offset".to_owned(),
+            )
+        })
+}
+
+fn parse_task_patch(args: &Value) -> Result<ParsedTaskPatch, ToolError> {
+    let name = optional_text(args, "name")?;
+    if name
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 120)
+    {
+        return Err(ToolError::InvalidArguments(
+            "task name must be at most 120 characters".to_owned(),
+        ));
+    }
+    let prompt = optional_text(args, "prompt")?;
+    if prompt
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 8_000)
+    {
+        return Err(ToolError::InvalidArguments(
+            "task prompt must be at most 8000 characters".to_owned(),
+        ));
+    }
+    let schedule_kind = optional_text(args, "schedule_kind")?;
+    if let Some(kind) = schedule_kind.as_deref()
+        && ScheduleKind::from_db(kind).is_none()
+    {
+        return Err(ToolError::InvalidArguments(format!(
+            "unknown schedule_kind `{kind}`"
+        )));
+    }
+    let timezone = optional_text(args, "timezone")?;
+    if let Some(timezone) = timezone.as_deref() {
+        schedule::parse_timezone(timezone).map_err(ToolError::InvalidArguments)?;
+    }
+    let patch = ParsedTaskPatch {
+        name,
+        prompt,
+        model: optional_model(args)?,
+        schedule_kind,
+        interval_minutes: optional_interval_minutes(args)?,
+        timezone,
+        run_time: optional_run_time(args)?,
+        weekdays: optional_weekdays(args)?,
+        day_of_month: optional_day_of_month(args)?,
+        run_at: optional_run_at(args)?,
+        enabled: optional_bool(args, "enabled")?,
+    };
+    if patch.name.is_none()
+        && patch.prompt.is_none()
+        && patch.model.is_none()
+        && patch.schedule_kind.is_none()
+        && patch.interval_minutes.is_none()
+        && patch.timezone.is_none()
+        && patch.run_time.is_none()
+        && patch.weekdays.is_none()
+        && patch.day_of_month.is_none()
+        && patch.run_at.is_none()
+        && patch.enabled.is_none()
+    {
+        return Err(ToolError::InvalidArguments(
+            "at least one task field must be supplied".to_owned(),
+        ));
+    }
+    Ok(patch)
+}
+
+fn scheduled_task_json(row: &ScheduledTaskRow) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "prompt": row.prompt,
+        "model": row.model,
+        "project_id": row.project_id,
+        "schedule_kind": row.schedule_kind,
+        "timezone": row.timezone,
+        "interval_minutes": row.interval_minutes,
+        "run_time": row.run_time.map(|value| value.format("%H:%M").to_string()),
+        "weekdays": row
+            .weekdays
+            .iter()
+            .filter_map(|day| u8::try_from(*day).ok())
+            .collect::<Vec<_>>(),
+        "day_of_month": row.day_of_month.and_then(|day| u8::try_from(day).ok()),
+        "run_at": row.run_at,
+        "enabled": row.enabled,
+        "next_run_at": row.next_run_at,
+        "last_run_at": row.last_run_at,
+        "last_run_id": row.last_run_id
+    })
+}
+
 impl ChatTitleTool {
     fn new(store: Store) -> Self {
         Self { store }
@@ -1524,20 +1750,246 @@ impl Tool for ScheduleTaskTool {
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
         Ok(ToolOutput {
+            content: scheduled_task_json(&row).to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+impl ListTasksTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ListTasksTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "list_tasks".to_owned(),
+            description: "List scheduled tasks owned by the current user in this space. Use this before changing, pausing, resuming, running or deleting a task.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, _args: Value) -> Result<ToolOutput, ToolError> {
+        let user_id = ctx.user_id.ok_or_else(|| {
+            ToolError::InvalidArguments("list_tasks requires an authenticated user".to_owned())
+        })?;
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let rows = tasks::list(&mut tx, ctx.space_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let owned = rows
+            .iter()
+            .filter(|row| row.user_id == Some(user_id))
+            .map(scheduled_task_json)
+            .collect::<Vec<_>>();
+        Ok(ToolOutput {
+            content: json!({ "tasks": owned }).to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+impl ManageTaskTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ManageTaskTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "manage_task".to_owned(),
+            description: "Update, pause, resume, run now, or delete one scheduled task owned by the current user. Use list_tasks first to obtain task_id. Only use this after an explicit user request.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task UUID returned by schedule_task or list_tasks"
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["update", "pause", "resume", "run_now", "delete"]
+                    },
+                    "name": {"type": "string", "maxLength": 120},
+                    "prompt": {"type": "string", "maxLength": 8000},
+                    "model": {
+                        "type": ["string", "null"],
+                        "description": "Model override; null or an empty string clears it"
+                    },
+                    "schedule_kind": {
+                        "type": "string",
+                        "enum": ["once", "interval", "daily", "weekdays", "weekly", "monthly"]
+                    },
+                    "timezone": {"type": "string"},
+                    "interval_minutes": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 525600
+                    },
+                    "run_time": {"type": "string"},
+                    "weekdays": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 7}
+                    },
+                    "day_of_month": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31
+                    },
+                    "run_at": {"type": "string"},
+                    "enabled": {"type": "boolean"}
+                },
+                "required": ["task_id", "action"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Ask
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let user_id = ctx.user_id.ok_or_else(|| {
+            ToolError::InvalidArguments("manage_task requires an authenticated user".to_owned())
+        })?;
+        let task_id = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("task_id is required".to_owned()))
+            .and_then(|value| {
+                uuid::Uuid::parse_str(value)
+                    .map_err(|_| ToolError::InvalidArguments("task_id must be a UUID".to_owned()))
+            })?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("action is required".to_owned()))?;
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let current = tasks::get(&mut tx, task_id).await.map_err(|err| {
+            if err.is_not_found() {
+                ToolError::InvalidArguments("scheduled task not found".to_owned())
+            } else {
+                ToolError::Daemon(err.to_string())
+            }
+        })?;
+        if current.space_id != ctx.space_id || current.user_id != Some(user_id) {
+            return Err(ToolError::InvalidArguments(
+                "scheduled task not found for the current user".to_owned(),
+            ));
+        }
+        if action == "delete" {
+            tasks::delete(&mut tx, task_id)
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+            return Ok(ToolOutput {
+                content: json!({
+                    "action": "delete",
+                    "deleted": true,
+                    "task_id": task_id
+                })
+                .to_string(),
+                is_error: false,
+                image_urls: Vec::new(),
+                video_urls: Vec::new(),
+            });
+        }
+        let row = match action.as_str() {
+            "pause" | "resume" => tasks::update(
+                &mut tx,
+                task_id,
+                tasks::TaskPatch {
+                    enabled: Some(action == "resume"),
+                    ..tasks::TaskPatch::default()
+                },
+            )
+            .await
+            .map_err(task_mutation_error)?,
+            "run_now" => tasks::trigger_now(&mut tx, task_id)
+                .await
+                .map_err(task_mutation_error)?,
+            "update" => {
+                let patch = parse_task_patch(&args)?;
+                tasks::update(
+                    &mut tx,
+                    task_id,
+                    tasks::TaskPatch {
+                        name: patch.name.as_deref(),
+                        prompt: patch.prompt.as_deref(),
+                        model: patch.model.as_ref().map(|value| value.as_deref()),
+                        schedule_kind: patch.schedule_kind.as_deref(),
+                        interval_minutes: patch.interval_minutes,
+                        timezone: patch.timezone.as_deref(),
+                        run_time: patch.run_time,
+                        weekdays: patch.weekdays.as_deref(),
+                        day_of_month: patch.day_of_month,
+                        run_at: patch.run_at,
+                        enabled: patch.enabled,
+                    },
+                )
+                .await
+                .map_err(task_mutation_error)?
+            }
+            _ => {
+                return Err(ToolError::InvalidArguments(
+                    "action must be update, pause, resume, run_now or delete".to_owned(),
+                ));
+            }
+        };
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
             content: json!({
-                "id": row.id,
-                "name": row.name,
-                "prompt": row.prompt,
-                "schedule_kind": row.schedule_kind,
-                "timezone": row.timezone,
-                "next_run_at": row.next_run_at,
-                "enabled": row.enabled
+                "action": action,
+                "task": scheduled_task_json(&row)
             })
             .to_string(),
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
         })
+    }
+}
+
+fn task_mutation_error(err: lanting_store::StoreError) -> ToolError {
+    if err.is_conflict() || err.is_not_found() {
+        ToolError::InvalidArguments(err.to_string())
+    } else {
+        ToolError::Daemon(err.to_string())
     }
 }
 
@@ -2999,6 +3451,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_patch_supports_partial_updates_and_model_clearing() {
+        let patch = parse_task_patch(&json!({
+            "name": "Morning digest",
+            "run_time": "08:15",
+            "weekdays": [3, 1, 3],
+            "model": null
+        }))
+        .unwrap();
+        assert_eq!(patch.name.as_deref(), Some("Morning digest"));
+        assert_eq!(patch.weekdays, Some(vec![1, 3]));
+        assert_eq!(patch.model, Some(None));
+        assert_eq!(patch.run_time, NaiveTime::from_hms_opt(8, 15, 0));
+        let error = parse_task_patch(&json!({})).unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidArguments(message) if message.contains("at least one"))
+        );
+        let error = parse_task_patch(&json!({"schedule_kind": "yearly"})).unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidArguments(message) if message.contains("schedule_kind"))
+        );
+    }
+
     #[tokio::test]
     async fn schedule_task_tool_creates_an_approved_task_inheriting_the_project() {
         let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
@@ -3056,17 +3531,20 @@ mod tests {
 
         let registry = ToolRegistry::new().with_task_tools(store.clone());
         assert_eq!(registry.approval("schedule_task"), ApprovalPolicy::Ask);
+        assert_eq!(registry.approval("list_tasks"), ApprovalPolicy::Auto);
+        assert_eq!(registry.approval("manage_task"), ApprovalPolicy::Ask);
+        let context = ToolContext {
+            tenant_id: tenant,
+            space_id: space.id,
+            session_id: session.id,
+            run_id: RunId::new(uuid::Uuid::new_v4()),
+            user_id: Some(user.id),
+            agent_id: None,
+            computer_id: None,
+        };
         let output = registry
             .execute(
-                &ToolContext {
-                    tenant_id: tenant,
-                    space_id: space.id,
-                    session_id: session.id,
-                    run_id: RunId::new(uuid::Uuid::new_v4()),
-                    user_id: Some(user.id),
-                    agent_id: None,
-                    computer_id: None,
-                },
+                &context,
                 "schedule_task",
                 json!({
                     "name": "Friday review",
@@ -3082,14 +3560,83 @@ mod tests {
         let result: Value = serde_json::from_str(&output.content).expect("parse tool output");
         assert_eq!(result["name"], json!("Friday review"));
         assert_eq!(result["schedule_kind"], json!("weekly"));
+        assert_eq!(result["project_id"], json!(project.id));
         assert!(result["next_run_at"].as_str().is_some());
+        let task_id = result["id"].as_str().unwrap().to_owned();
+
+        let output = registry
+            .execute(&context, "list_tasks", json!({}))
+            .await
+            .expect("list scheduled tasks");
+        let listed: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["tasks"][0]["id"], json!(task_id));
+
+        let output = registry
+            .execute(
+                &context,
+                "manage_task",
+                json!({"task_id": task_id, "action": "pause"}),
+            )
+            .await
+            .expect("pause scheduled task");
+        let paused: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(paused["task"]["enabled"], json!(false));
+
+        let output = registry
+            .execute(
+                &context,
+                "manage_task",
+                json!({
+                    "task_id": task_id,
+                    "action": "update",
+                    "name": "Midweek review",
+                    "run_time": "18:30",
+                    "weekdays": [1, 3]
+                }),
+            )
+            .await
+            .expect("update scheduled task");
+        let updated: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(updated["task"]["name"], json!("Midweek review"));
+        assert_eq!(updated["task"]["run_time"], json!("18:30"));
+        assert_eq!(updated["task"]["weekdays"], json!([1, 3]));
+
+        let output = registry
+            .execute(
+                &context,
+                "manage_task",
+                json!({"task_id": task_id, "action": "resume"}),
+            )
+            .await
+            .expect("resume scheduled task");
+        let resumed: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(resumed["task"]["enabled"], json!(true));
+
+        let output = registry
+            .execute(
+                &context,
+                "manage_task",
+                json!({"task_id": task_id, "action": "run_now"}),
+            )
+            .await
+            .expect("run scheduled task now");
+        let triggered: Value = serde_json::from_str(&output.content).unwrap();
+        assert!(triggered["task"]["next_run_at"].as_str().is_some());
+
+        let output = registry
+            .execute(
+                &context,
+                "manage_task",
+                json!({"task_id": task_id, "action": "delete"}),
+            )
+            .await
+            .expect("delete scheduled task");
+        let deleted: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(deleted["deleted"], json!(true));
 
         let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
         let rows = tasks::list(&mut tx, space.id).await.expect("list tasks");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].project_id, Some(project.id));
-        assert_eq!(rows[0].session_id, None);
-        assert_eq!(rows[0].user_id, Some(user.id));
-        assert_eq!(rows[0].weekdays, vec![5]);
+        assert!(rows.is_empty());
     }
 }
