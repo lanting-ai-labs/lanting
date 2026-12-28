@@ -45,6 +45,8 @@ pub struct RunRecord {
     pub project_instructions: String,
     /// Per-user custom instructions stored in `users.preferences`.
     pub custom_instructions: String,
+    /// Per-user response style stored in `users.preferences`.
+    pub response_style: String,
     /// Whether the user allows saved long-term memories to be recalled.
     pub reference_saved_memories: bool,
     /// Whether the assistant may save new long-term memories automatically.
@@ -268,24 +270,25 @@ impl RunStorage for PgRunStorage {
             None => String::new(),
         };
         let run_user_id = row.created_by_user_id.or(session.created_by_user_id);
-        let (custom_instructions, reference_saved_memories, save_memories, reference_chat_history) =
-            match run_user_id {
-                Some(user_id) => {
-                    let preferences = users::get(&mut tx, user_id).await?.preferences;
-                    (
-                        preferences
-                            .get("custom_instructions")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_owned(),
-                        preference_bool(&preferences, "reference_saved_memories"),
-                        preference_bool(&preferences, "save_memories"),
-                        preference_bool(&preferences, "reference_chat_history"),
-                    )
-                }
-                None => (String::new(), true, true, true),
-            };
+        let (
+            custom_instructions,
+            response_style,
+            reference_saved_memories,
+            save_memories,
+            reference_chat_history,
+        ) = match run_user_id {
+            Some(user_id) => {
+                let preferences = users::get(&mut tx, user_id).await?.preferences;
+                (
+                    preference_text(&preferences, "custom_instructions"),
+                    preference_text(&preferences, "response_style").to_ascii_lowercase(),
+                    preference_bool(&preferences, "reference_saved_memories"),
+                    preference_bool(&preferences, "save_memories"),
+                    preference_bool(&preferences, "reference_chat_history"),
+                )
+            }
+            None => (String::new(), String::new(), true, true, true),
+        };
         let summary = integrations::get_summary(&mut tx, row.session_id)
             .await?
             .filter(|_| !session.temporary)
@@ -316,6 +319,7 @@ impl RunStorage for PgRunStorage {
             budget: row.budget,
             project_instructions,
             custom_instructions,
+            response_style,
             reference_saved_memories,
             save_memories,
             reference_chat_history,
@@ -538,6 +542,15 @@ fn preference_bool(preferences: &Value, key: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn preference_text(preferences: &Value, key: &str) -> String {
+    preferences
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +568,16 @@ mod tests {
             &json!({"reference_chat_history": "invalid"}),
             "reference_chat_history"
         ));
+    }
+
+    #[test]
+    fn text_preferences_are_trimmed_and_ignore_wrong_types() {
+        let preferences = json!({
+            "response_style": "  efficient  ",
+            "custom_instructions": 42,
+        });
+        assert_eq!(preference_text(&preferences, "response_style"), "efficient");
+        assert_eq!(preference_text(&preferences, "custom_instructions"), "");
+        assert_eq!(preference_text(&preferences, "missing"), "");
     }
 }

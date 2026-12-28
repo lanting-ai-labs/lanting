@@ -80,6 +80,12 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
   await app.type("id:profile-display-name", "Ada");
   await app.type("id:profile-default-model", "openai:gpt-4o");
   await app.type("id:profile-custom-instructions", "Use tables");
+  await app.press("id:profile-response-style");
+  await app.waitFor("text:高效");
+  await app.press("text:高效");
+  await app.press("id:profile-tts-voice");
+  await app.waitFor("text:Coral");
+  await app.press("text:Coral");
   await app.press("id:profile-show-archived");
   await app.press("id:profile-save-memories");
   await app.press("id:profile-reference-memories");
@@ -96,6 +102,8 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
       theme_hint: "keep-me",
       default_model: "openai:gpt-4o",
       custom_instructions: "Use tables",
+      response_style: "efficient",
+      tts_voice: "coral",
       show_archived: true,
       save_memories: false,
       reference_saved_memories: false,

@@ -89,6 +89,7 @@ impl RunStorage for BenchStorage {
             budget: json!({}),
             project_instructions: String::new(),
             custom_instructions: String::new(),
+            response_style: String::new(),
             reference_saved_memories: true,
             save_memories: true,
             reference_chat_history: true,

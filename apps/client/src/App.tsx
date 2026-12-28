@@ -116,6 +116,8 @@ import {
 import type { Dictation } from "./voice";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
+import { parseTtsVoice } from "./personalization";
+import type { TtsVoice } from "./personalization";
 import { ChatPanel } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
@@ -264,6 +266,7 @@ export function App() {
   const voiceError = signal<string | null>(null);
   const voiceAutoSpeak = signal(true);
   const voiceContinuous = signal(false);
+  const speechVoice = signal<TtsVoice>("alloy");
   const speaking = signal(false);
   const prompts = signal<PromptTemplate[]>([]);
   const promptOpen = signal(false);
@@ -589,6 +592,7 @@ export function App() {
     let stream: SpeechStream;
     stream = new SpeechStream({
       sessionId: activeSessionId(),
+      voice: speechVoice(),
       onStart: () => {
         if (!voiceOpen() || !voiceAutoSpeak() || speechMutedForRun) {
           stream.stop();
@@ -635,6 +639,7 @@ export function App() {
       if (!speechPlayer) speechPlayer = new SpeechPlayer();
       await speechPlayer.speak(spoken, {
         sessionId: activeSessionId(),
+        voice: speechVoice(),
         onStart: () => speaking.set(true),
         onEnd: () => {
           if (!speaking()) return;
@@ -2084,6 +2089,7 @@ export function App() {
       displayName.set(current.display_name ?? "");
       const preferences = current.preferences ?? {};
       showArchived.set(Boolean(preferences.show_archived));
+      speechVoice.set(parseTtsVoice(preferences.tts_voice));
       if (
         !selectedModel() &&
         typeof preferences.default_model === "string" &&

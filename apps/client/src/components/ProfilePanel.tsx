@@ -1,8 +1,16 @@
 import { Clipboard, Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Checkbox, Editor, Input } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Editor, Input, Select } from "nsh/base";
+import type { SelectItem } from "nsh/base";
 
 import { deleteMyAccount, exportMyData, getMe, updateMe } from "../api";
 import { describeError } from "../format";
+import {
+  parseResponseStyle,
+  parseTtsVoice,
+  RESPONSE_STYLES,
+  TTS_VOICES,
+} from "../personalization";
+import type { ResponseStyle, TtsVoice } from "../personalization";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -11,6 +19,24 @@ const fieldStyle = {
   borderColor: "#d0d7de",
   borderRadius: 8,
 };
+
+const responseStyleLabels: Record<ResponseStyle, string> = {
+  default: "默认",
+  friendly: "友好",
+  candid: "直接",
+  efficient: "高效",
+  cynical: "犀利",
+};
+
+const responseStyleItems: SelectItem[] = RESPONSE_STYLES.map((value) => ({
+  value,
+  title: responseStyleLabels[value],
+}));
+
+const ttsVoiceItems: SelectItem[] = TTS_VOICES.map((value) => ({
+  value,
+  title: value.charAt(0).toUpperCase() + value.slice(1),
+}));
 
 export interface ProfilePanelProps {
   onUpdated?: () => void;
@@ -22,6 +48,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const displayName = signal("");
   const defaultModel = signal("");
   const customInstructions = signal("");
+  const responseStyle = signal<ResponseStyle>("default");
+  const ttsVoice = signal<TtsVoice>("alloy");
   const showArchived = signal(false);
   const saveMemories = signal(true);
   const referenceSavedMemories = signal(true);
@@ -50,6 +78,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           ? preferences.custom_instructions
           : "",
       );
+      responseStyle.set(parseResponseStyle(preferences.response_style));
+      ttsVoice.set(parseTtsVoice(preferences.tts_voice));
       showArchived.set(Boolean(preferences.show_archived));
       saveMemories.set(preferences.save_memories !== false);
       referenceSavedMemories.set(preferences.reference_saved_memories !== false);
@@ -81,6 +111,16 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         preferences.custom_instructions = instructions;
       } else {
         delete preferences.custom_instructions;
+      }
+      if (responseStyle() === "default") {
+        delete preferences.response_style;
+      } else {
+        preferences.response_style = responseStyle();
+      }
+      if (ttsVoice() === "alloy") {
+        delete preferences.tts_voice;
+      } else {
+        preferences.tts_voice = ttsVoice();
       }
       preferences.show_archived = showArchived();
       preferences.save_memories = saveMemories();
@@ -196,6 +236,52 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
               style={{ flex: 1 }}
             />
           </View>
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">回复风格</Text>
+          <Select
+            items={responseStyleItems}
+            value={responseStyle()}
+            onChange={({ value }) => responseStyle.set(parseResponseStyle(value))}
+            accessibilityLabel="回复风格"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="profile-response-style"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {responseStyleLabels[responseStyle()]}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">朗读声音</Text>
+          <Select
+            items={ttsVoiceItems}
+            value={ttsVoice()}
+            onChange={({ value }) => ttsVoice.set(parseTtsVoice(value))}
+            accessibilityLabel="朗读声音"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="profile-tts-voice"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {ttsVoice().charAt(0).toUpperCase() + ttsVoice().slice(1)}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
         </View>
         <Checkbox
           testID="profile-show-archived"

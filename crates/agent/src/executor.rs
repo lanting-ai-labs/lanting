@@ -1053,6 +1053,9 @@ fn build_system_prompt(
             run.custom_instructions.trim()
         ));
     }
+    if let Some(instruction) = response_style_instruction(&run.response_style) {
+        sections.push(instruction.to_owned());
+    }
     if run.session_title.trim().is_empty() {
         sections.push(
             "Conversation title: call set_chat_title exactly once near the start with a concise 3-6 word title in the user's language that captures the specific topic. Avoid generic titles such as New chat, Conversation, or Help."
@@ -1120,6 +1123,24 @@ fn build_system_prompt(
         ));
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+fn response_style_instruction(style: &str) -> Option<&'static str> {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "friendly" => Some(
+            "Response style: be warm, encouraging, and conversational while staying accurate and useful.",
+        ),
+        "candid" => Some(
+            "Response style: be direct and candid. Share honest assessments, including respectful disagreement, without being sycophantic or needlessly harsh.",
+        ),
+        "efficient" => Some(
+            "Response style: be concise and efficient. Lead with the answer, omit unnecessary preamble and repetition, and use compact structure.",
+        ),
+        "cynical" => Some(
+            "Response style: use a dry, skeptical, lightly irreverent tone when appropriate, while remaining accurate, helpful, and respectful.",
+        ),
+        _ => None,
+    }
 }
 
 fn compact_history_text(text: &str) -> String {
@@ -1460,6 +1481,7 @@ mod tests {
                     budget: json!({}),
                     project_instructions: String::new(),
                     custom_instructions: String::new(),
+                    response_style: String::new(),
                     reference_saved_memories: true,
                     save_memories: true,
                     reference_chat_history: true,
@@ -2769,6 +2791,7 @@ mod tests {
             MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hello");
         storage.run.lock().unwrap().custom_instructions =
             "Always answer in bullet points".to_owned();
+        storage.run.lock().unwrap().response_style = "efficient".to_owned();
         let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
         let executor = RunExecutor::new(
             Arc::new(provider),
@@ -2785,6 +2808,38 @@ mod tests {
                 .system
                 .as_deref()
                 .is_some_and(|system| system.contains("Always answer in bullet points"))
+        );
+        assert!(
+            requests[0]
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("Response style: be concise and efficient"))
+        );
+    }
+
+    #[test]
+    fn response_styles_map_to_distinct_system_instructions() {
+        assert_eq!(response_style_instruction("default"), None);
+        assert_eq!(response_style_instruction("unknown"), None);
+        assert!(
+            response_style_instruction("friendly")
+                .unwrap_or_default()
+                .contains("warm")
+        );
+        assert!(
+            response_style_instruction("candid")
+                .unwrap_or_default()
+                .contains("candid")
+        );
+        assert!(
+            response_style_instruction("efficient")
+                .unwrap_or_default()
+                .contains("concise")
+        );
+        assert!(
+            response_style_instruction("cynical")
+                .unwrap_or_default()
+                .contains("skeptical")
         );
     }
 

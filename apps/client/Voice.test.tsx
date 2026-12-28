@@ -37,7 +37,10 @@ function runFrames(...deltas: string[]): string {
   return out;
 }
 
-function workspace(overrides: Record<string, unknown> = {}) {
+function workspace(
+  overrides: Record<string, unknown> = {},
+  preferences: Record<string, unknown> = {},
+) {
   return {
     [`GET ${BASE}/auth/config`]: {
       body: { mode: "dev", features: { experimental: true } },
@@ -49,7 +52,7 @@ function workspace(overrides: Record<string, unknown> = {}) {
         display_name: "Member",
         tenant_id: "00000000-0000-0000-0000-0000000007f0",
         memberships: [{ space_id: SPACE_ID, space_name: "General", role: "owner" }],
-        preferences: {},
+        preferences,
       },
     },
     [`GET ${BASE}/sessions`]: { body: [] },
@@ -69,27 +72,30 @@ test("语音模式识别说话、自动发送并朗读回复", async () => {
       "auth.token": "test-token",
       "workspace.active_space": SPACE_ID,
     },
-    network: workspace({
-      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
-      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
-      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
-      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
-        status: 201,
-        body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
-      },
-      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
-        headers: { "content-type": "text/event-stream" },
-        body: COMPLETED_RUN_FRAMES,
-      },
-      [`POST ${BASE}/audio/speech`]: {
-        body: {
-          url: "/media/audio-token",
-          mime: "audio/mpeg",
-          model: "gpt-4o-mini-tts",
-          voice: "alloy",
+    network: workspace(
+      {
+        [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+        [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+        [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+        [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: {
+          status: 201,
+          body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+        },
+        [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+          headers: { "content-type": "text/event-stream" },
+          body: COMPLETED_RUN_FRAMES,
+        },
+        [`POST ${BASE}/audio/speech`]: {
+          body: {
+            url: "/media/audio-token",
+            mime: "audio/mpeg",
+            model: "gpt-4o-mini-tts",
+            voice: "coral",
+          },
         },
       },
-    }),
+      { tts_voice: "coral" },
+    ),
   });
 
   await app.press("id:voice-mode");
@@ -125,6 +131,7 @@ test("语音模式识别说话、自动发送并朗读回复", async () => {
   const body = JSON.parse(speech?.body ?? "{}");
   expect(body.input).toBe("hello");
   expect(body.session_id).toBe(SESSION_ALPHA_ID);
+  expect(body.voice).toBe("coral");
   expect(
     app.audio().some(
       (call) => call.command === "open" && call.src.endsWith("/media/audio-token"),

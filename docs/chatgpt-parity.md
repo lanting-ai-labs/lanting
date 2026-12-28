@@ -32,6 +32,7 @@
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
+| 回复风格与朗读声音 | Personalization | 用户偏好支持 `response_style`（默认/友好/直接/高效/犀利）并按轮注入 system prompt；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读，设置 → 个人可持久化选择 | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；支持描述、最多 6 条对话开场白、专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
 | GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
 | GPT Actions | Custom GPT Actions / OpenAPI | Agent Builder 可粘贴 OpenAPI 3 JSON 或 YAML 并覆盖 Base URL，展开 `components.parameters` / `requestBodies` / `schemas` 等本地 `$ref`，解析最多 20 个 operation 为 `action:<operationId>` 工具；支持 path/query/header 参数、JSON request body、Bearer、Header/Query API Key 与 OAuth 2.1（PKCE S256、Default/Basic token exchange）；静态密钥与 OAuth client secret 加密存储，access/refresh token 按用户隔离并自动刷新，API 只暴露 `has_*secret` 与 `oauth_connected`；GET/HEAD 自动执行，写操作走审批；Actions 随不可变版本保存/恢复，分享安装时剥离密钥 | 本轮补齐 |
@@ -110,7 +111,9 @@
   `GET /documents?project_id=`、`GET /knowledge/search?project_id=`：项目级文件与检索过滤。
 - `GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`：当前用户在当前空间的提示词库 CRUD。
 - `PATCH /me` 的 `preferences` 支持 `save_memories`、`reference_saved_memories` 与
-  `reference_chat_history`（默认均为 `true`）：关闭自动保存后模型不再获得 `save_memory`；
+  `reference_chat_history`（默认均为 `true`），以及 `response_style` 与 `tts_voice`：
+  `response_style` 可设为 `friendly` / `candid` / `efficient` / `cynical`，注入对应回复风格；
+  `tts_voice` 选择 `POST /audio/speech` 的声音；关闭自动保存后模型不再获得 `save_memory`；
   关闭记忆引用后 run 不再召回记忆；关闭历史引用后不再注入其他会话片段；历史检索只查同空间其他
   非临时会话，按关键词匹配最近 5 条文本消息。
 - `GET /me/export`：导出当前用户的资料与当前空间数据（不含密钥/令牌）；
