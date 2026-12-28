@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 lanting-computerd = { path = "../computerd" }
 lanting-knowledge = { path = "../knowledge" }

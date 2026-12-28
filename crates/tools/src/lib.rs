@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, NaiveTime, Utc};
 use futures_util::StreamExt;
 use lanting_computerd::browser::{BrowserRequest, BrowserResponse};
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
@@ -12,8 +13,11 @@ use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::agent_actions::{AgentActionAuthType, StoredAgentAction};
+use lanting_store::schedule::{ScheduleKind, ScheduleSpec};
 use lanting_store::{AgentId, ComputerId};
-use lanting_store::{CollectionId, Store, agents, artifacts, memories, messages, runs, sessions};
+use lanting_store::{
+    CollectionId, Store, agents, artifacts, memories, messages, runs, schedule, sessions, tasks,
+};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId, UserId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -223,6 +227,12 @@ impl ToolRegistry {
     /// Registers the automatic first-turn conversation title tool.
     pub fn with_chat_tools(mut self, store: Store) -> Self {
         self = self.register(Arc::new(ChatTitleTool::new(store)));
+        self
+    }
+
+    /// Registers the natural-language scheduled-task creation tool.
+    pub fn with_task_tools(mut self, store: Store) -> Self {
+        self = self.register(Arc::new(ScheduleTaskTool::new(store)));
         self
     }
 
@@ -813,6 +823,10 @@ struct ChatTitleTool {
     store: Store,
 }
 
+struct ScheduleTaskTool {
+    store: Store,
+}
+
 enum HttpActionAuth {
     None,
     Bearer(String),
@@ -1143,6 +1157,180 @@ async fn validate_action_destination(url: &url::Url) -> Result<(), ToolError> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct ParsedScheduleTask {
+    name: String,
+    prompt: String,
+    model: Option<String>,
+    schedule: ScheduleSpec,
+}
+
+fn parse_schedule_task_args(args: &Value) -> Result<ParsedScheduleTask, ToolError> {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments("name is required".to_owned()))?;
+    if name.chars().count() > 120 {
+        return Err(ToolError::InvalidArguments(
+            "task name must be at most 120 characters".to_owned(),
+        ));
+    }
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments("prompt is required".to_owned()))?;
+    if prompt.chars().count() > 8_000 {
+        return Err(ToolError::InvalidArguments(
+            "task prompt must be at most 8000 characters".to_owned(),
+        ));
+    }
+    let kind_raw = args
+        .get("schedule_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ToolError::InvalidArguments("schedule_kind is required".to_owned()))?;
+    let kind = ScheduleKind::from_db(kind_raw).ok_or_else(|| {
+        ToolError::InvalidArguments(format!("unknown schedule_kind `{kind_raw}`"))
+    })?;
+    let timezone = match args.get("timezone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "timezone must be a non-empty string".to_owned(),
+            ));
+        }
+    };
+    if timezone.is_none()
+        && matches!(
+            kind,
+            ScheduleKind::Daily
+                | ScheduleKind::Weekdays
+                | ScheduleKind::Weekly
+                | ScheduleKind::Monthly
+        )
+    {
+        return Err(ToolError::InvalidArguments(
+            "timezone is required for calendar schedules".to_owned(),
+        ));
+    }
+    let timezone = timezone.unwrap_or_else(|| "UTC".to_owned());
+    schedule::parse_timezone(&timezone).map_err(ToolError::InvalidArguments)?;
+    let run_time = match args.get("run_time") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => {
+            let raw = value.trim();
+            Some(
+                NaiveTime::parse_from_str(raw, "%H:%M")
+                    .or_else(|_| NaiveTime::parse_from_str(raw, "%H:%M:%S"))
+                    .map_err(|_| {
+                        ToolError::InvalidArguments(
+                            "run_time must use HH:MM or HH:MM:SS".to_owned(),
+                        )
+                    })?,
+            )
+        }
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "run_time must use HH:MM or HH:MM:SS".to_owned(),
+            ));
+        }
+    };
+    let interval_minutes = match args.get("interval_minutes") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments("interval_minutes must be an integer".to_owned())
+                })?,
+        ),
+    };
+    let mut weekdays = match args.get("weekdays") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|value| u8::try_from(value).ok())
+                    .filter(|value| (1..=7).contains(value))
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments(
+                            "weekdays must use ISO values 1 (Monday) through 7 (Sunday)".to_owned(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "weekdays must be an array".to_owned(),
+            ));
+        }
+    };
+    weekdays.sort_unstable();
+    weekdays.dedup();
+    let day_of_month = match args.get("day_of_month") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments("day_of_month must be an integer".to_owned())
+                })?,
+        ),
+    };
+    let run_at = match args.get("run_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(
+            DateTime::parse_from_rfc3339(value.trim())
+                .map(|value| value.with_timezone(&Utc))
+                .map_err(|_| {
+                    ToolError::InvalidArguments(
+                        "run_at must be an RFC3339 timestamp with an offset".to_owned(),
+                    )
+                })?,
+        ),
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "run_at must be an RFC3339 timestamp with an offset".to_owned(),
+            ));
+        }
+    };
+    let model = match args.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+        Some(_) => {
+            return Err(ToolError::InvalidArguments(
+                "model must be a non-empty string".to_owned(),
+            ));
+        }
+    };
+    let schedule = ScheduleSpec {
+        kind,
+        timezone,
+        interval_minutes,
+        run_time,
+        weekdays,
+        day_of_month,
+        run_at,
+    };
+    schedule::validate_schedule(&schedule).map_err(ToolError::InvalidArguments)?;
+    Ok(ParsedScheduleTask {
+        name: name.to_owned(),
+        prompt: prompt.to_owned(),
+        model,
+        schedule,
+    })
+}
+
 impl ChatTitleTool {
     fn new(store: Store) -> Self {
         Self { store }
@@ -1211,6 +1399,139 @@ impl Tool for ChatTitleTool {
             content: json!({
                 "updated": updated,
                 "title": effective_title
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+}
+
+impl ScheduleTaskTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ScheduleTaskTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "schedule_task".to_owned(),
+            description: "Create a recurring or one-time scheduled task only when the user explicitly asks to schedule it. Ask a concise clarification question first when the requested timing or timezone is ambiguous.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "A concise task name",
+                        "minLength": 1,
+                        "maxLength": 120
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "The complete prompt to send each time the task runs",
+                        "minLength": 1,
+                        "maxLength": 8000
+                    },
+                    "schedule_kind": {
+                        "type": "string",
+                        "enum": ["once", "interval", "daily", "weekdays", "weekly", "monthly"]
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "IANA timezone such as Asia/Shanghai. Required for daily, weekdays, weekly and monthly schedules."
+                    },
+                    "interval_minutes": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 525600
+                    },
+                    "run_time": {
+                        "type": "string",
+                        "description": "Local wall-clock time in HH:MM for calendar schedules"
+                    },
+                    "weekdays": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 7},
+                        "description": "ISO weekdays for weekly schedules: 1=Monday through 7=Sunday"
+                    },
+                    "day_of_month": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 31
+                    },
+                    "run_at": {
+                        "type": "string",
+                        "description": "RFC3339 timestamp with an offset for one-time schedules"
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model override; omit to inherit the project or deployment default"
+                    }
+                },
+                "required": ["name", "prompt", "schedule_kind"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Ask
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let parsed = parse_schedule_task_args(&args)?;
+        let user_id = ctx.user_id.ok_or_else(|| {
+            ToolError::InvalidArguments("schedule_task requires an authenticated user".to_owned())
+        })?;
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let session = sessions::get(&mut tx, ctx.session_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if session.space_id != ctx.space_id {
+            return Err(ToolError::InvalidArguments(
+                "the current session does not belong to this space".to_owned(),
+            ));
+        }
+        let row = tasks::create(
+            &mut tx,
+            tasks::NewTask {
+                space_id: ctx.space_id,
+                project_id: session.project_id,
+                session_id: None,
+                user_id: Some(user_id),
+                name: &parsed.name,
+                prompt: &parsed.prompt,
+                model: parsed.model.as_deref(),
+                schedule: parsed.schedule,
+                enabled: true,
+            },
+        )
+        .await
+        .map_err(|err| {
+            if err.is_conflict() {
+                ToolError::InvalidArguments(err.to_string())
+            } else {
+                ToolError::Daemon(err.to_string())
+            }
+        })?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "id": row.id,
+                "name": row.name,
+                "prompt": row.prompt,
+                "schedule_kind": row.schedule_kind,
+                "timezone": row.timezone,
+                "next_run_at": row.next_run_at,
+                "enabled": row.enabled
             })
             .to_string(),
             is_error: false,
@@ -2635,5 +2956,140 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn schedule_task_args_normalize_weekly_schedules_and_validate_timezone() {
+        let parsed = parse_schedule_task_args(&json!({
+            "name": "Weekly review",
+            "prompt": "Summarize the week",
+            "schedule_kind": "weekly",
+            "timezone": "Asia/Shanghai",
+            "run_time": "09:30",
+            "weekdays": [5, 1, 5],
+            "model": "openai:gpt-4o"
+        }))
+        .unwrap();
+        assert_eq!(parsed.schedule.kind, ScheduleKind::Weekly);
+        assert_eq!(parsed.schedule.weekdays, vec![1, 5]);
+        assert_eq!(parsed.schedule.timezone, "Asia/Shanghai");
+        assert_eq!(parsed.model.as_deref(), Some("openai:gpt-4o"));
+
+        let error = parse_schedule_task_args(&json!({
+            "name": "Daily digest",
+            "prompt": "Summarize news",
+            "schedule_kind": "daily",
+            "run_time": "09:00"
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidArguments(message) if message.contains("timezone"))
+        );
+
+        let error = parse_schedule_task_args(&json!({
+            "name": "Bad time",
+            "prompt": "Prompt",
+            "schedule_kind": "daily",
+            "timezone": "UTC",
+            "run_time": "25:99"
+        }))
+        .unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidArguments(message) if message.contains("run_time"))
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_task_tool_creates_an_approved_task_inheriting_the_project() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!("skipping: set LANTING_TEST_DATABASE_URL to run task tool tests");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(
+            &mut tx,
+            &format!("task-tool-test-{}", uuid::Uuid::new_v4().simple()),
+            "Task Tool Test",
+        )
+        .await
+        .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let user = lanting_store::users::upsert_by_email(
+            &mut tx,
+            &format!("task-tool-{}@example.invalid", uuid::Uuid::new_v4()),
+            "Task Tool User",
+        )
+        .await
+        .expect("create user");
+        let project = lanting_store::projects::create(
+            &mut tx,
+            lanting_store::projects::NewProject {
+                space_id: space.id,
+                name: "Weekly planning",
+                instructions: "",
+                default_model: None,
+            },
+        )
+        .await
+        .expect("create project");
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id: space.id,
+                project_id: Some(project.id),
+                title: "Planning",
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create session");
+        tx.commit().await.expect("commit");
+
+        let registry = ToolRegistry::new().with_task_tools(store.clone());
+        assert_eq!(registry.approval("schedule_task"), ApprovalPolicy::Ask);
+        let output = registry
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant,
+                    space_id: space.id,
+                    session_id: session.id,
+                    run_id: RunId::new(uuid::Uuid::new_v4()),
+                    user_id: Some(user.id),
+                    agent_id: None,
+                    computer_id: None,
+                },
+                "schedule_task",
+                json!({
+                    "name": "Friday review",
+                    "prompt": "Review the week and suggest next steps",
+                    "schedule_kind": "weekly",
+                    "timezone": "Asia/Shanghai",
+                    "run_time": "17:00",
+                    "weekdays": [5]
+                }),
+            )
+            .await
+            .expect("create scheduled task");
+        let result: Value = serde_json::from_str(&output.content).expect("parse tool output");
+        assert_eq!(result["name"], json!("Friday review"));
+        assert_eq!(result["schedule_kind"], json!("weekly"));
+        assert!(result["next_run_at"].as_str().is_some());
+
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        let rows = tasks::list(&mut tx, space.id).await.expect("list tasks");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project_id, Some(project.id));
+        assert_eq!(rows[0].session_id, None);
+        assert_eq!(rows[0].user_id, Some(user.id));
+        assert_eq!(rows[0].weekdays, vec![5]);
     }
 }

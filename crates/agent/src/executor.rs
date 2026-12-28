@@ -1068,6 +1068,12 @@ fn build_system_prompt(
                 .to_owned(),
         );
     }
+    if !run.temporary && run.user_id.is_some() {
+        sections.push(
+            "Scheduled tasks: when the user explicitly asks to schedule a recurring or one-time task, call schedule_task. Never create a task without explicit intent. Use an IANA timezone and HH:MM for local calendar schedules, RFC3339 with an offset for one-time tasks, and ask a concise clarification question when the timing or timezone is ambiguous."
+                .to_owned(),
+        );
+    }
     if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("search") {
         sections.push(
             "Search mode: use the web_search tool before answering, follow up with web_fetch on the most relevant URLs, synthesize multiple results, and cite sources inline as [n] matching the returned result order. If web_search is unavailable or the results are insufficient, say so explicitly instead of inventing facts."
@@ -1158,6 +1164,9 @@ fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
     if name == "save_memory" {
         return !run.temporary && run.save_memories;
     }
+    if name == "schedule_task" {
+        return !run.temporary && run.user_id.is_some();
+    }
     let Some(agent) = &run.agent else {
         return true;
     };
@@ -1177,6 +1186,12 @@ fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> 
         }
         if name == "save_memory" {
             return Some("memory saving is disabled for this run".to_owned());
+        }
+        if name == "schedule_task" {
+            return Some(
+                "scheduled tasks are unavailable in temporary or anonymous conversations"
+                    .to_owned(),
+            );
         }
         return Some(format!("tool {name} is not enabled for this agent"));
     }
@@ -2662,9 +2677,9 @@ mod tests {
         run.save_memories = false;
         assert!(!run_tool_allowed(&run, "save_memory"));
         assert!(
-            build_system_prompt(&run, &[], &[])
+            !build_system_prompt(&run, &[], &[])
                 .unwrap_or_default()
-                .is_empty()
+                .contains("call save_memory")
         );
 
         run.save_memories = true;
@@ -2840,6 +2855,35 @@ mod tests {
             response_style_instruction("cynical")
                 .unwrap_or_default()
                 .contains("skeptical")
+        );
+    }
+
+    #[test]
+    fn scheduled_task_tool_requires_an_authenticated_non_temporary_run() {
+        let mut run = MockStorage::new(session_id(), "mock-model")
+            .run
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(!run_tool_allowed(&run, "schedule_task"));
+        run.user_id = Some(UserId::new(Uuid::from_u128(0x78)));
+        assert!(run_tool_allowed(&run, "schedule_task"));
+        assert!(
+            build_system_prompt(&run, &[], &[])
+                .unwrap_or_default()
+                .contains("call schedule_task")
+        );
+        run.temporary = true;
+        assert!(!run_tool_allowed(&run, "schedule_task"));
+        assert!(
+            !build_system_prompt(&run, &[], &[])
+                .unwrap_or_default()
+                .contains("call schedule_task")
+        );
+        assert!(
+            tool_denial_reason(&run, "schedule_task", &json!({}))
+                .unwrap_or_default()
+                .contains("temporary")
         );
     }
 
