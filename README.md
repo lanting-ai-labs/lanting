@@ -299,6 +299,8 @@ PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动�
 断开并刷新授权状态。MCP 工具结果中的 `structuredContent`、资源链接与图片块会被保留，
 客户端工具卡片可展开查看结构化字段并打开资源。Skill 支持 Git 仓库/单个 `SKILL.md` 导入、渐进披露
 `skill_load` 和签名 UI 扩展包；网关 `POST /mcp` 提供外部 JSON-RPC MCP 入口。
+MCP 连接器同时发现 resources、resource templates 与 prompts，模型可通过
+`mcp:<server>:resources` / `mcp:<server>:prompts` 列出并读取服务端公开内容；未实现这些可选能力的服务器仍可正常使用工具。
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
 个人记忆仅对所属用户可见，空间/项目记忆对空间成员可见。run 上下文按置顶优先并用

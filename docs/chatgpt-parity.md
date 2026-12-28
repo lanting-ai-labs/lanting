@@ -36,6 +36,7 @@
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
 | MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256，access/refresh token 按用户加密隔离并绑定 run 发起者，到期前自动刷新；设置页只显示并管理当前账号的连接状态 | 本轮补齐 |
+| MCP Resources / Prompts | Connector resources / prompt templates | MCP 客户端在工具之外自动发现 `resources/list`、`resources/templates/list` 与 `prompts/list`，支持游标分页、`resources/read` 与 `prompts/get`；通过 `mcp:<server>:resources` 和 `mcp:<server>:prompts` 暴露给 Agent，支持 allowlist/审批策略；不支持可选能力或返回 `-32601` 的服务器仍可正常使用工具，三类 `list_changed` 通知分别失效对应缓存 | 本轮补齐 |
 | MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；结构化数据与资源链接以 JSON 信封写入工具结果，图片块转为助手图片；客户端工具卡片展开后显示结构化字段与可打开资源链接 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
@@ -166,6 +167,9 @@
   获得该 MCP 工具，也不会回退到其他成员的令牌或静态 bearer。
 - MCP 工具结果：`McpToolset` 保留 `structuredContent`、资源链接与图片块；结构化结果以
   `{text, structuredContent, resources}` JSON 返回，客户端工具卡片渲染结构化字段与资源按钮。
+- MCP 资源与提示词：worker 连接服务器时同时预热 tools、resources/templates 与 prompts 清单；
+  Agent 可用 `mcp:<server>:resources` 执行 `list` / `read`，用 `mcp:<server>:prompts` 执行
+  `list` / `get`。分页游标最多跟随 20 页，`-32601` 视为服务器未实现该可选能力，不阻断工具发现。
 - 浏览器操作：云电脑 `POST /browser` 接受 `{action, url?, ref?, selector?, text?, key?, amount?, full_page?}`，
   懒启动无头 Chromium 并通过 CDP 执行动作；Agent 工具 `browser` 返回当前 URL、标题、正文、
   带 `ref` 的可交互元素列表，截图作为 assistant 图片持久化；内置 `browser-agent`

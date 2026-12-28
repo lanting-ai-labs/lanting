@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lanting_provider::ToolSpec;
 use lanting_tools::{ApprovalPolicy, ToolContext, ToolError, ToolExecutor, ToolOutput};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -63,6 +65,72 @@ pub struct McpResourceLink {
     /// MIME type, when known.
     #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+}
+
+/// A concrete resource advertised by an MCP server.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpResource {
+    /// Resource URI.
+    pub uri: String,
+    /// Display name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// MIME type, when known.
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
+    /// Size in bytes, when advertised.
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+/// A parameterized MCP resource URI template.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpResourceTemplate {
+    /// RFC 6570 URI template.
+    #[serde(rename = "uriTemplate")]
+    pub uri_template: String,
+    /// Display name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// MIME type, when known.
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: Option<String>,
+}
+
+/// One argument accepted by an MCP prompt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpPromptArgument {
+    /// Argument name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the argument is required.
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A reusable prompt advertised by an MCP server.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpPrompt {
+    /// Prompt name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Accepted arguments.
+    #[serde(default)]
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+#[derive(Clone)]
+struct ResourceManifest {
+    resources: Vec<McpResource>,
+    templates: Vec<McpResourceTemplate>,
 }
 
 struct ParsedToolResult {
@@ -338,6 +406,10 @@ pub struct McpToolset {
     client: Arc<dyn McpClient>,
     cache_ttl: Duration,
     cache: Mutex<Option<(Instant, Vec<McpTool>)>>,
+    resource_cache: Mutex<Option<(Instant, ResourceManifest)>>,
+    prompt_cache: Mutex<Option<(Instant, Vec<McpPrompt>)>>,
+    resources_supported: AtomicBool,
+    prompts_supported: AtomicBool,
     allowed_tools: Vec<String>,
     approval_policy: ApprovalPolicy,
 }
@@ -350,6 +422,10 @@ impl McpToolset {
             client,
             cache_ttl: Duration::from_secs(60),
             cache: Mutex::new(None),
+            resource_cache: Mutex::new(None),
+            prompt_cache: Mutex::new(None),
+            resources_supported: AtomicBool::new(false),
+            prompts_supported: AtomicBool::new(false),
             allowed_tools: Vec::new(),
             approval_policy: ApprovalPolicy::Ask,
         }
@@ -368,14 +444,23 @@ impl McpToolset {
         *self.cache.lock().unwrap() = None;
     }
 
-    /// Applies an MCP `notifications/tools/list_changed` notification.
+    fn invalidate_resources(&self) {
+        *self.resource_cache.lock().unwrap() = None;
+    }
+
+    fn invalidate_prompts(&self) {
+        *self.prompt_cache.lock().unwrap() = None;
+    }
+
+    /// Applies an MCP list-changed notification to the matching cache.
     pub fn handle_notification(&self, method: &str) -> bool {
-        if method == "notifications/tools/list_changed" {
-            self.invalidate();
-            true
-        } else {
-            false
+        match method {
+            "notifications/tools/list_changed" => self.invalidate(),
+            "notifications/resources/list_changed" => self.invalidate_resources(),
+            "notifications/prompts/list_changed" => self.invalidate_prompts(),
+            _ => return false,
         }
+        true
     }
 
     /// Lists MCP tools with caching.
@@ -396,6 +481,119 @@ impl McpToolset {
         Ok(tools)
     }
 
+    async fn collect_pages<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        key: &str,
+    ) -> Result<Option<Vec<T>>, McpError> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| json!({"cursor": cursor}))
+                .unwrap_or_else(|| json!({}));
+            let result = match self.client.request(method, params).await {
+                Ok(result) => result,
+                Err(McpError::Server { code: -32601, .. }) if cursor.is_none() => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+            let page: Vec<T> = serde_json::from_value(
+                result
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+            )
+            .map_err(|err| McpError::Protocol(err.to_string()))?;
+            items.extend(page);
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(Some(items));
+            }
+        }
+        Err(McpError::Protocol(format!(
+            "{method} exceeded the pagination limit"
+        )))
+    }
+
+    async fn refresh_resources(&self) -> Result<(), McpError> {
+        let resources = self
+            .collect_pages::<McpResource>("resources/list", "resources")
+            .await?;
+        let templates = self
+            .collect_pages::<McpResourceTemplate>("resources/templates/list", "resourceTemplates")
+            .await?;
+        let supported = resources.is_some() || templates.is_some();
+        let manifest = ResourceManifest {
+            resources: resources.unwrap_or_default(),
+            templates: templates.unwrap_or_default(),
+        };
+        self.resources_supported.store(supported, Ordering::Relaxed);
+        *self.resource_cache.lock().unwrap() = Some((Instant::now(), manifest));
+        Ok(())
+    }
+
+    async fn refresh_prompts(&self) -> Result<(), McpError> {
+        let prompts = self
+            .collect_pages::<McpPrompt>("prompts/list", "prompts")
+            .await?;
+        self.prompts_supported
+            .store(prompts.is_some(), Ordering::Relaxed);
+        *self.prompt_cache.lock().unwrap() = Some((Instant::now(), prompts.unwrap_or_default()));
+        Ok(())
+    }
+
+    /// Warms tool, resource and prompt discovery caches.
+    ///
+    /// Tool discovery is required. Resource and prompt discovery are optional
+    /// MCP capabilities, so unsupported or failing endpoints do not prevent a
+    /// server's tools from being used.
+    pub async fn warm(&self) -> Result<(), McpError> {
+        self.tools().await?;
+        if let Err(err) = self.refresh_resources().await {
+            tracing::debug!(server = %self.server_name, error = %err, "MCP resource discovery unavailable");
+        }
+        if let Err(err) = self.refresh_prompts().await {
+            tracing::debug!(server = %self.server_name, error = %err, "MCP prompt discovery unavailable");
+        }
+        Ok(())
+    }
+
+    async fn resource_manifest(&self) -> Result<ResourceManifest, McpError> {
+        if let Ok(cache) = self.resource_cache.lock()
+            && let Some((fetched_at, manifest)) = cache.as_ref()
+            && fetched_at.elapsed() < self.cache_ttl
+        {
+            return Ok(manifest.clone());
+        }
+        self.refresh_resources().await?;
+        self.resource_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(|(_, manifest)| manifest.clone()))
+            .ok_or_else(|| McpError::Protocol("resource manifest cache is unavailable".to_owned()))
+    }
+
+    async fn prompt_manifest(&self) -> Result<Vec<McpPrompt>, McpError> {
+        if let Ok(cache) = self.prompt_cache.lock()
+            && let Some((fetched_at, prompts)) = cache.as_ref()
+            && fetched_at.elapsed() < self.cache_ttl
+        {
+            return Ok(prompts.clone());
+        }
+        self.refresh_prompts().await?;
+        self.prompt_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.as_ref().map(|(_, prompts)| prompts.clone()))
+            .ok_or_else(|| McpError::Protocol("prompt manifest cache is unavailable".to_owned()))
+    }
+
     fn namespaced(&self, tool: &str) -> String {
         format!("mcp:{}:{tool}", self.server_name)
     }
@@ -407,6 +605,96 @@ impl McpToolset {
 
     fn is_allowed(&self, tool: &str) -> bool {
         self.allowed_tools.is_empty() || self.allowed_tools.iter().any(|item| item == tool)
+    }
+
+    async fn execute_resource(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        let content = match action {
+            "list" => {
+                let manifest = self
+                    .resource_manifest()
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                json!({
+                    "resources": manifest.resources,
+                    "resourceTemplates": manifest.templates
+                })
+                .to_string()
+            }
+            "read" => {
+                let uri = args
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments(
+                            "uri is required when action is read".to_owned(),
+                        )
+                    })?;
+                self.client
+                    .request("resources/read", json!({"uri": uri}))
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?
+                    .to_string()
+            }
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "unsupported resource action {other}"
+                )));
+            }
+        };
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
+
+    async fn execute_prompt(&self, args: Value) -> Result<ToolOutput, ToolError> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        let content = match action {
+            "list" => json!({
+                "prompts": self
+                    .prompt_manifest()
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?
+            })
+            .to_string(),
+            "get" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        ToolError::InvalidArguments(
+                            "name is required when action is get".to_owned(),
+                        )
+                    })?;
+                let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if !arguments.is_object() {
+                    return Err(ToolError::InvalidArguments(
+                        "prompt arguments must be an object".to_owned(),
+                    ));
+                }
+                self.client
+                    .request("prompts/get", json!({"name": name, "arguments": arguments}))
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?
+                    .to_string()
+            }
+            other => {
+                return Err(ToolError::InvalidArguments(format!(
+                    "unsupported prompt action {other}"
+                )));
+            }
+        };
+        Ok(ToolOutput {
+            content,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
     }
 }
 
@@ -429,6 +717,34 @@ impl ToolExecutor for McpToolset {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if self.resources_supported.load(Ordering::Relaxed) && self.is_allowed("resources") {
+            specs.push(ToolSpec {
+                name: self.namespaced("resources"),
+                description: "List or read resources exposed by this MCP server".to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "read"], "default": "list"},
+                        "uri": {"type": "string", "description": "Resource URI required for read"}
+                    }
+                }),
+            });
+        }
+        if self.prompts_supported.load(Ordering::Relaxed) && self.is_allowed("prompts") {
+            specs.push(ToolSpec {
+                name: self.namespaced("prompts"),
+                description: "List or instantiate reusable prompts exposed by this MCP server"
+                    .to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "get"], "default": "list"},
+                        "name": {"type": "string", "description": "Prompt name required for get"},
+                        "arguments": {"type": "object", "description": "Prompt arguments for get"}
+                    }
+                }),
+            });
+        }
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
     }
@@ -449,6 +765,12 @@ impl ToolExecutor for McpToolset {
             .local_name(name)
             .filter(|local| self.is_allowed(local))
             .ok_or_else(|| ToolError::Unknown(name.to_owned()))?;
+        if local == "resources" {
+            return self.execute_resource(args).await;
+        }
+        if local == "prompts" {
+            return self.execute_prompt(args).await;
+        }
         let result = self
             .client
             .request("tools/call", json!({"name": local, "arguments": args}))
@@ -496,7 +818,7 @@ impl McpAggregator {
     /// Warms every manifest cache.
     pub async fn warm(&self) -> Result<(), McpError> {
         for set in &self.sets {
-            set.tools().await?;
+            set.warm().await?;
         }
         Ok(())
     }
@@ -672,7 +994,170 @@ mod tests {
         assert_eq!(set.approval("mcp:docs:search"), ApprovalPolicy::Auto);
         assert_eq!(set.approval("mcp:docs:delete"), ApprovalPolicy::Deny);
         assert!(set.handle_notification("notifications/tools/list_changed"));
-        assert!(!set.handle_notification("notifications/resources/list_changed"));
+        assert!(set.handle_notification("notifications/resources/list_changed"));
+        assert!(set.handle_notification("notifications/prompts/list_changed"));
+        assert!(!set.handle_notification("notifications/unknown/list_changed"));
+    }
+
+    struct RichMcpClient;
+
+    #[async_trait]
+    impl McpClient for RichMcpClient {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+            match method {
+                "tools/list" => Ok(json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search docs",
+                        "inputSchema": {"type": "object"}
+                    }]
+                })),
+                "resources/list" if params.get("cursor").is_none() => Ok(json!({
+                    "resources": [{
+                        "uri": "docs://one",
+                        "name": "One",
+                        "mimeType": "text/plain"
+                    }],
+                    "nextCursor": "page-2"
+                })),
+                "resources/list" => Ok(json!({
+                    "resources": [{
+                        "uri": "docs://two",
+                        "name": "Two",
+                        "description": "Second page"
+                    }]
+                })),
+                "resources/templates/list" => Ok(json!({
+                    "resourceTemplates": [{
+                        "uriTemplate": "docs://{slug}",
+                        "name": "Document"
+                    }]
+                })),
+                "resources/read" => {
+                    assert_eq!(params["uri"], "docs://one");
+                    Ok(json!({
+                        "contents": [{
+                            "uri": "docs://one",
+                            "mimeType": "text/plain",
+                            "text": "resource body"
+                        }]
+                    }))
+                }
+                "prompts/list" => Ok(json!({
+                    "prompts": [{
+                        "name": "summarize",
+                        "description": "Summarize a document",
+                        "arguments": [{"name": "uri", "required": true}]
+                    }]
+                })),
+                "prompts/get" => {
+                    assert_eq!(params["name"], "summarize");
+                    assert_eq!(params["arguments"]["uri"], "docs://one");
+                    Ok(json!({
+                        "description": "Summarize a document",
+                        "messages": [{
+                            "role": "user",
+                            "content": {"type": "text", "text": "Summarize docs://one"}
+                        }]
+                    }))
+                }
+                _ => Err(McpError::Server {
+                    code: -32601,
+                    message: "method not found".to_owned(),
+                }),
+            }
+        }
+    }
+
+    struct ToolsOnlyMcpClient;
+
+    #[async_trait]
+    impl McpClient for ToolsOnlyMcpClient {
+        async fn request(&self, method: &str, _params: Value) -> Result<Value, McpError> {
+            if method == "tools/list" {
+                Ok(json!({
+                    "tools": [{
+                        "name": "ping",
+                        "description": "Ping",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }))
+            } else {
+                Err(McpError::Server {
+                    code: -32601,
+                    message: "method not found".to_owned(),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_templates_and_prompts_are_discovered_and_bridged() {
+        let set = McpToolset::new("docs", Arc::new(RichMcpClient));
+        set.warm().await.unwrap();
+        let names: Vec<_> = set.specs().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            names,
+            vec!["mcp:docs:prompts", "mcp:docs:resources", "mcp:docs:search"]
+        );
+        let ctx = ToolContext {
+            tenant_id: lanting_types::TenantId::new(uuid::Uuid::from_u128(1)),
+            space_id: lanting_types::SpaceId::new(uuid::Uuid::from_u128(2)),
+            session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
+            run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
+            user_id: None,
+            computer_id: None,
+        };
+
+        let resources = set
+            .execute(&ctx, "mcp:docs:resources", json!({"action": "list"}))
+            .await
+            .unwrap();
+        let resources: Value = serde_json::from_str(&resources.content).unwrap();
+        assert_eq!(resources["resources"].as_array().unwrap().len(), 2);
+        assert_eq!(resources["resourceTemplates"][0]["name"], "Document");
+
+        let read = set
+            .execute(
+                &ctx,
+                "mcp:docs:resources",
+                json!({"action": "read", "uri": "docs://one"}),
+            )
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(&read.content).unwrap();
+        assert_eq!(read["contents"][0]["text"], "resource body");
+
+        let prompts = set
+            .execute(&ctx, "mcp:docs:prompts", json!({"action": "list"}))
+            .await
+            .unwrap();
+        let prompts: Value = serde_json::from_str(&prompts.content).unwrap();
+        assert_eq!(prompts["prompts"][0]["name"], "summarize");
+
+        let prompt = set
+            .execute(
+                &ctx,
+                "mcp:docs:prompts",
+                json!({
+                    "action": "get",
+                    "name": "summarize",
+                    "arguments": {"uri": "docs://one"}
+                }),
+            )
+            .await
+            .unwrap();
+        let prompt: Value = serde_json::from_str(&prompt.content).unwrap();
+        assert_eq!(prompt["messages"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn unsupported_optional_capabilities_do_not_break_tool_discovery() {
+        let set = McpToolset::new("minimal", Arc::new(ToolsOnlyMcpClient));
+        set.warm().await.unwrap();
+        let specs = set.specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "mcp:minimal:ping");
     }
 
     struct StructuredMcpClient;

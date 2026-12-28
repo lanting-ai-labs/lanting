@@ -1549,9 +1549,10 @@ async fn build_tool_executor(
     };
     for (name, client, allowed_tools, approval) in persisted {
         let set = Arc::new(McpToolset::new(name, client).with_policy(allowed_tools, approval));
-        match set.tools().await {
-            Ok(tools) => {
-                tracing::info!(server = %set.specs().len(), count = tools.len(), "connected MCP server");
+        match set.warm().await {
+            Ok(()) => {
+                let count = set.tools().await.map(|tools| tools.len()).unwrap_or(0);
+                tracing::info!(server = %set.specs().len(), count, "connected MCP server");
                 executors.push(set);
             }
             Err(err) => tracing::warn!(error = %err, "could not load MCP tools"),
@@ -1568,9 +1569,10 @@ async fn build_tool_executor(
         for server in servers {
             let client = Arc::new(HttpMcpClient::new(server.url, server.bearer));
             let set = Arc::new(McpToolset::new(server.name, client));
-            match set.tools().await {
-                Ok(tools) => {
-                    tracing::info!(server = %set.specs().len(), count = tools.len(), "connected MCP server");
+            match set.warm().await {
+                Ok(()) => {
+                    let count = set.tools().await.map(|tools| tools.len()).unwrap_or(0);
+                    tracing::info!(server = %set.specs().len(), count, "connected MCP server");
                     executors.push(set);
                 }
                 Err(err) => tracing::warn!(error = %err, "could not load MCP tools"),
