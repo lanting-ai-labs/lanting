@@ -81,6 +81,7 @@ test("通知面板显示未读并可单条与全部已读", async () => {
   await app.waitUntil(() => app.shows("id:notifications-button"));
   await app.press("id:notifications-button");
   await app.waitFor("id:notifications-dialog");
+  await app.waitFor("id:notifications-system-status");
   expect(app.texts()).toContain("群聊新消息");
   await app.press("id:notification-read-n1");
   await app.waitUntil(() =>

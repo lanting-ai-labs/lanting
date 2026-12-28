@@ -3,6 +3,7 @@ import {
   cleanup,
   Clipboard,
   keyboardFrame,
+  Notifications,
   Picker,
   Scroll,
   signal,
@@ -315,6 +316,7 @@ export function App() {
   const pulseOpen = signal(false);
   const notifications = signal<NotificationItem[]>([]);
   const notificationsOpen = signal(false);
+  const systemNotificationPermission = signal("default");
 
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
@@ -338,6 +340,8 @@ export function App() {
   let dictationBargeIn = false;
   let sendGeneration = 0;
   let groupPollTimer: number | null = null;
+  let notificationPollTimer: number | null = null;
+  let seenNotificationIds: Set<string> | null = null;
   let collab: ArtifactCollabConnection | null = null;
   let collabArtifactId: string | null = null;
   let collabConnecting: string | null = null;
@@ -1979,9 +1983,77 @@ export function App() {
     }
   };
 
+  const updateNotificationBadge = (rows: NotificationItem[]): void => {
+    void Notifications.setBadge(rows.filter((item) => !item.read_at).length).catch(
+      () => {},
+    );
+  };
+
+  const refreshSystemNotificationPermission = async (): Promise<void> => {
+    try {
+      systemNotificationPermission.set(await Notifications.permission());
+    } catch {
+      systemNotificationPermission.set("unavailable");
+    }
+  };
+
+  const showSystemNotification = async (item: NotificationItem): Promise<void> => {
+    try {
+      const permission = await Notifications.permission();
+      systemNotificationPermission.set(permission);
+      if (permission !== "granted") return;
+      await Notifications.show({
+        id: `lanting:${item.id}`,
+        title: item.title,
+        body: item.body,
+      });
+    } catch {
+      // System notifications are optional on unsupported platforms.
+    }
+  };
+
+  const enableSystemNotifications = async (): Promise<void> => {
+    try {
+      const permission = await Notifications.requestPermission();
+      systemNotificationPermission.set(permission);
+      if (permission === "granted") {
+        const latest = notifications().find((item) => !item.read_at);
+        if (latest) await showSystemNotification(latest);
+      }
+    } catch {
+      systemNotificationPermission.set("unavailable");
+    }
+  };
+
+  const stopNotificationPolling = (): void => {
+    if (notificationPollTimer !== null) {
+      clearTimeout(notificationPollTimer);
+      notificationPollTimer = null;
+    }
+  };
+
+  const startNotificationPolling = (): void => {
+    if (notificationPollTimer !== null) return;
+    notificationPollTimer = setTimeout(() => {
+      notificationPollTimer = null;
+      void loadNotifications().finally(() => startNotificationPolling());
+    }, 20000);
+  };
+
   const loadNotifications = async (): Promise<void> => {
     try {
-      notifications.set(await listNotifications(50));
+      const rows = await listNotifications(50);
+      const previous = seenNotificationIds;
+      seenNotificationIds = new Set(rows.map((item) => item.id));
+      if (previous) {
+        for (const item of rows) {
+          if (!item.read_at && !previous.has(item.id)) {
+            void showSystemNotification(item);
+          }
+        }
+      }
+      notifications.set(rows);
+      updateNotificationBadge(rows);
     } catch {
       // Notifications are optional for older gateways and offline fixtures.
     }
@@ -1993,6 +2065,7 @@ export function App() {
       notifications.update((list) =>
         list.map((item) => (item.id === id ? updated : item)),
       );
+      updateNotificationBadge(notifications());
     } catch (error) {
       errorText.set(describeError(error));
     }
@@ -2005,6 +2078,7 @@ export function App() {
       notifications.update((list) =>
         list.map((item) => (item.read_at ? item : { ...item, read_at: now })),
       );
+      updateNotificationBadge(notifications());
     } catch (error) {
       errorText.set(describeError(error));
     }
@@ -2053,6 +2127,7 @@ export function App() {
       activeSpace.set(selected);
       if (selected) {
         await loadWorkspaceData();
+        startNotificationPolling();
       } else {
         sessions.set([]);
         projects.set([]);
@@ -2069,6 +2144,7 @@ export function App() {
       spaces.set([]);
       activeSpace.set(await readActiveSpace());
       await loadWorkspaceData();
+      startNotificationPolling();
     }
   };
 
@@ -2092,6 +2168,12 @@ export function App() {
 
   const logout = async (): Promise<void> => {
     stop();
+    stopNotificationPolling();
+    seenNotificationIds = null;
+    notifications.set([]);
+    notificationsOpen.set(false);
+    void Notifications.closeAll().catch(() => {});
+    void Notifications.setBadge(0).catch(() => {});
     await clearOidcSession();
     await writeActiveSpace(null);
     spaces.set([]);
@@ -2455,6 +2537,25 @@ export function App() {
   void refreshWorkspace();
   void loadStoredModel();
   void loadStoredRunOptions();
+  void refreshSystemNotificationPermission();
+  let stopNotificationPress = (): void => {};
+  try {
+    stopNotificationPress = Notifications.on("press", (press) => {
+      const notificationId = press.id.startsWith("lanting:")
+        ? press.id.slice("lanting:".length)
+        : press.id;
+      const item = notifications().find((entry) => entry.id === notificationId);
+      if (item?.link) {
+        void markOneNotification(item.id);
+        openNotificationLink(item.link);
+      } else {
+        notificationsOpen.set(true);
+        void loadNotifications();
+      }
+    });
+  } catch {
+    stopNotificationPress = () => {};
+  }
   const stopTokenListener = subscribeAuthToken(() => {
     statusText.set("登录成功");
     errorText.set(null);
@@ -2484,6 +2585,8 @@ export function App() {
       clearTimeout(groupPollTimer);
       groupPollTimer = null;
     }
+    stopNotificationPolling();
+    stopNotificationPress();
     resetCollab();
   });
 
@@ -3334,6 +3437,7 @@ export function App() {
       <If when={notificationsOpen()}>
         <NotificationsPanel
           notifications={notifications}
+          systemPermission={systemNotificationPermission}
           onRefresh={() => {
             void loadNotifications();
           }}
@@ -3342,6 +3446,9 @@ export function App() {
           }}
           onMarkAllRead={() => {
             void markAllNotifications();
+          }}
+          onEnableSystem={() => {
+            void enableSystemNotifications();
           }}
           onOpenLink={openNotificationLink}
           onClose={() => notificationsOpen.set(false)}

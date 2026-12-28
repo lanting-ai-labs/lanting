@@ -6,9 +6,11 @@ import type { NotificationItem } from "../api";
 
 export interface NotificationsPanelProps {
   notifications: Accessor<NotificationItem[]>;
+  systemPermission: Accessor<string>;
   onRefresh: () => void;
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
+  onEnableSystem: () => void;
   onOpenLink: (link: string) => void;
   onClose: () => void;
 }
@@ -16,6 +18,18 @@ export interface NotificationsPanelProps {
 export function NotificationsPanel(props: NotificationsPanelProps) {
   const unread = (): number =>
     props.notifications().filter((item) => !item.read_at).length;
+  const systemLabel = (): string => {
+    switch (props.systemPermission()) {
+      case "granted":
+        return "已开启";
+      case "denied":
+        return "被系统禁用";
+      case "unavailable":
+        return "当前平台不可用";
+      default:
+        return "未开启";
+    }
+  };
 
   return (
     <Dialog
@@ -59,6 +73,21 @@ export function NotificationsPanel(props: NotificationsPanelProps) {
             <Text class="text-xs text-foreground">关闭</Text>
           </Button>
         </View>
+      </View>
+
+      <View class="flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/30 px-2 py-1.5">
+        <Text testID="notifications-system-status" class="text-xs text-muted-foreground">
+          系统通知：{systemLabel()}
+        </Text>
+        <If when={props.systemPermission() === "default"}>
+          <Button
+            testID="notifications-enable-system"
+            onPress={props.onEnableSystem}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">开启系统通知</Text>
+          </Button>
+        </If>
       </View>
 
       <Scroll style={{ maxHeight: 460 }} contentStyle={{ gap: 8 }}>
