@@ -17,10 +17,11 @@
 //! `deploy/docker-compose.yml`, not secrets.
 
 use chrono::{Duration, Utc};
+use lanting_authz::Role as AuthzRole;
 use lanting_store::{
     Store, agent_actions, agent_store, agents, builder_profiles, compliance, credentials, events,
     identities, integrations, invitations, memberships, memories, messages, runs, scim_users,
-    sessions, spaces, tenants, usage, user_files, users,
+    session_drafts, sessions, spaces, tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -509,6 +510,26 @@ async fn raw_tx_with_tenant(
         .execute(&mut *tx)
         .await
         .expect("install tenant context");
+    tx
+}
+
+/// Opens a raw application-role transaction with tenant and user context set.
+async fn raw_tx_with_user(
+    pool: &PgPool,
+    tenant: TenantId,
+    user_id: lanting_types::UserId,
+) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut tx = raw_tx_with_tenant(pool, tenant).await;
+    sqlx::query(
+        "SELECT set_config('app.user_id', $1, true),
+                set_config('app.space_role', 'member', true),
+                set_config('app.is_space_admin', 'off', true),
+                set_config('app.project_acl_bypass', 'off', true)",
+    )
+    .bind(user_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("install user context");
     tx
 }
 
@@ -1520,6 +1541,160 @@ async fn user_scoped_memories_are_private_to_their_owner() {
         "Bob prefers examples"
     );
     tx.commit().await.expect("commit tenant a");
+}
+
+#[tokio::test]
+async fn session_drafts_are_private_to_the_authoring_user() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let suffix = Uuid::new_v4();
+    let alice =
+        users::upsert_by_email(&mut tx, &format!("alice-{suffix}@example.invalid"), "Alice")
+            .await
+            .expect("create Alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("bob-{suffix}@example.invalid"), "Bob")
+        .await
+        .expect("create Bob");
+    tx.commit().await.expect("commit users");
+
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice");
+    let saved = session_drafts::save(
+        &mut tx,
+        seeded.space,
+        seeded.session,
+        alice.id,
+        "Alice's unfinished message",
+    )
+    .await
+    .expect("save Alice draft")
+    .expect("non-empty draft");
+    assert_eq!(saved.text, "Alice's unfinished message");
+    tx.commit().await.expect("commit Alice draft");
+
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, bob.id, AuthzRole::Member)
+        .await
+        .expect("begin Bob");
+    assert!(
+        session_drafts::get(&mut tx, seeded.space, seeded.session, bob.id)
+            .await
+            .expect("read Bob draft")
+            .is_none(),
+        "Bob must not see Alice's private draft"
+    );
+    session_drafts::save(
+        &mut tx,
+        seeded.space,
+        seeded.session,
+        bob.id,
+        "Bob's unfinished message",
+    )
+    .await
+    .expect("save Bob draft");
+    tx.commit().await.expect("commit Bob draft");
+
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice again");
+    let alice_drafts = session_drafts::list_for_space_user(&mut tx, seeded.space, alice.id)
+        .await
+        .expect("list Alice drafts");
+    assert_eq!(alice_drafts.len(), 1);
+    assert_eq!(alice_drafts[0].text, "Alice's unfinished message");
+    assert!(
+        session_drafts::save(&mut tx, seeded.space, seeded.session, alice.id, "")
+            .await
+            .expect("clear Alice draft")
+            .is_none()
+    );
+    tx.commit().await.expect("commit clear");
+}
+
+#[tokio::test]
+async fn session_draft_rls_hides_other_users_drafts() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let suffix = Uuid::new_v4();
+    let alice =
+        users::upsert_by_email(&mut tx, &format!("alice-{suffix}@example.invalid"), "Alice")
+            .await
+            .expect("create Alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("bob-{suffix}@example.invalid"), "Bob")
+        .await
+        .expect("create Bob");
+    memberships::upsert(&mut tx, seeded.space, alice.id, AuthzRole::Member)
+        .await
+        .expect("add Alice");
+    memberships::upsert(&mut tx, seeded.space, bob.id, AuthzRole::Member)
+        .await
+        .expect("add Bob");
+    tx.commit().await.expect("commit users");
+
+    let pool = db.probe_pool();
+    if !rls_enforced(pool).await {
+        println!("skipping: the probe role can bypass row level security");
+        return;
+    }
+
+    let mut tx = raw_tx_with_user(pool, seeded.tenant, alice.id).await;
+    sqlx::query(
+        "INSERT INTO session_drafts
+             (tenant_id, space_id, session_id, user_id, text)
+         VALUES ($1, $2, $3, $4, 'Alice private draft')",
+    )
+    .bind(seeded.tenant.into_inner())
+    .bind(seeded.space.into_inner())
+    .bind(seeded.session.into_inner())
+    .bind(alice.id.into_inner())
+    .execute(&mut *tx)
+    .await
+    .expect("Alice inserts her own draft");
+    tx.commit().await.expect("commit Alice draft");
+
+    let mut tx = raw_tx_with_user(pool, seeded.tenant, bob.id).await;
+    let visible =
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM session_drafts WHERE session_id = $1")
+            .bind(seeded.session.into_inner())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count drafts visible to Bob");
+    assert_eq!(visible, 0, "RLS must hide Alice's private draft from Bob");
+    tx.commit().await.expect("commit Bob read");
+
+    let mut tx = raw_tx_with_user(pool, seeded.tenant, alice.id).await;
+    let text = sqlx::query_scalar::<_, String>(
+        "SELECT text FROM session_drafts WHERE session_id = $1 AND user_id = $2",
+    )
+    .bind(seeded.session.into_inner())
+    .bind(alice.id.into_inner())
+    .fetch_one(&mut *tx)
+    .await
+    .expect("Alice reads her own draft");
+    assert_eq!(text, "Alice private draft");
+    tx.commit().await.expect("commit Alice read");
 }
 
 #[tokio::test]

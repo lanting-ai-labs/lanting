@@ -15,6 +15,8 @@
 //! | `POST` | `/sessions` | `{ "title"?, "project_id"? }` | `Session` |
 //! | `PATCH` | `/sessions/{id}` | `{ "title"?, "pinned"?, "archived"?, "project_id"? }` | `Session` |
 //! | `DELETE` | `/sessions/{id}` | — | `204` |
+//! | `GET` | `/sessions/{id}/draft` | — | `SessionDraft` |
+//! | `PUT` | `/sessions/{id}/draft` | `{ "text" }` | `SessionDraft` |
 //! | `GET` | `/sessions/search?q=&project_id=&archived=` | — | `Session[]` |
 //! | `POST` | `/sessions/{id}/runs` | `{ "input": { "type": "text", "text": string } }` | `Run` |
 //! | `POST` | `/runs/{id}/cancel` | — | `Run` |
@@ -110,10 +112,13 @@ use crate::state::{
     ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
     PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PulseDigestView,
     RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    UsageBreakdownView, UsageView, UserFileView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageView, UserFileView,
 };
+
+/// Maximum length of one per-session composer draft.
+pub const MAX_SESSION_DRAFT_CHARS: usize = 65_536;
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
 pub async fn healthz() -> impl IntoResponse {
@@ -1408,6 +1413,68 @@ pub async fn update_session(
         .await?;
 
     Ok(Json(session))
+}
+
+/// `GET /sessions/{id}/draft` — the caller's private composer draft.
+pub async fn get_session_draft(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<SessionDraftView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .get_session_draft(
+                principal.tenant_id,
+                principal.space_id,
+                session_id,
+                principal.user_id,
+            )
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /sessions/{id}/draft`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SaveSessionDraftRequest {
+    /// Unsent composer text; an empty string clears the draft.
+    #[serde(default)]
+    pub text: String,
+}
+
+/// `PUT /sessions/{id}/draft` — saves or clears the caller's private draft.
+pub async fn save_session_draft(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<SaveSessionDraftRequest>,
+) -> Result<Json<SessionDraftView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if body.text.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_session_draft",
+            "session draft cannot contain NUL characters",
+        ));
+    }
+    if body.text.chars().count() > MAX_SESSION_DRAFT_CHARS {
+        return Err(ApiError::bad_request(
+            "session_draft_too_long",
+            format!("session draft cannot exceed {MAX_SESSION_DRAFT_CHARS} characters"),
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .save_session_draft(
+                principal.tenant_id,
+                principal.space_id,
+                session_id,
+                principal.user_id,
+                &body.text,
+            )
+            .await?,
+    ))
 }
 
 /// `DELETE /sessions/{id}` — deletes a session and everything that hangs off

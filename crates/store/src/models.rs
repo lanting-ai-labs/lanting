@@ -674,6 +674,32 @@ pg_row!(SessionRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// One user's private composer draft for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionDraftRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the session.
+    pub space_id: SpaceId,
+    /// Session the draft belongs to.
+    pub session_id: SessionId,
+    /// User who owns the private draft.
+    pub user_id: UserId,
+    /// Unsent composer text.
+    pub text: String,
+    /// Last save timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(SessionDraftRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    text: row.try_get("text")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `session_shares`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionShareRow {

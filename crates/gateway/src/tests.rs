@@ -32,7 +32,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
-use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS};
+use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS, MAX_SESSION_DRAFT_CHARS};
 
 const TOKEN: &str = "dev-token";
 
@@ -172,9 +172,13 @@ struct StoredCredential {
     revoked_at: Option<DateTime<Utc>>,
 }
 
+/// A private draft as the mock stores it: text plus its last-save timestamp.
+type StoredSessionDraft = (String, DateTime<Utc>);
+
 /// In-memory [`Backend`] recording what the handlers asked for.
 pub(crate) struct MockBackend {
     sessions: Mutex<Vec<SessionView>>,
+    drafts: Mutex<HashMap<(SessionId, UserId), StoredSessionDraft>>,
     messages: Mutex<Vec<Message>>,
     participants: Mutex<Vec<(SessionId, SessionParticipantView)>>,
     message_authors: Mutex<Vec<(SessionId, MessageAuthorView)>>,
@@ -245,6 +249,7 @@ impl Default for MockBackend {
     fn default() -> Self {
         Self {
             sessions: Mutex::new(Vec::new()),
+            drafts: Mutex::new(HashMap::new()),
             messages: Mutex::new(Vec::new()),
             participants: Mutex::new(Vec::new()),
             message_authors: Mutex::new(Vec::new()),
@@ -776,6 +781,66 @@ impl Backend for MockBackend {
         }
         session.updated_at = timestamp();
         Ok(session.clone())
+    }
+
+    async fn get_session_draft(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<SessionDraftView, StoreError> {
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.id == session_id)
+        {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let drafts = self.drafts.lock().unwrap();
+        let stored = drafts.get(&(session_id, user_id));
+        Ok(SessionDraftView {
+            session_id,
+            text: stored.map(|(text, _)| text.clone()).unwrap_or_default(),
+            updated_at: stored.map(|(_, updated_at)| *updated_at),
+        })
+    }
+
+    async fn save_session_draft(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        text: &str,
+    ) -> Result<SessionDraftView, StoreError> {
+        if !self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.id == session_id)
+        {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let mut drafts = self.drafts.lock().unwrap();
+        if text.is_empty() {
+            drafts.remove(&(session_id, user_id));
+            return Ok(SessionDraftView {
+                session_id,
+                text: String::new(),
+                updated_at: None,
+            });
+        }
+        let updated_at = timestamp();
+        drafts.insert((session_id, user_id), (text.to_owned(), updated_at));
+        Ok(SessionDraftView {
+            session_id,
+            text: text.to_owned(),
+            updated_at: Some(updated_at),
+        })
     }
 
     async fn delete_session(
@@ -4796,6 +4861,20 @@ impl Backend for MockBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<Value, StoreError> {
+        let drafts = self
+            .drafts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((_, owner), _)| *owner == user_id)
+            .map(|((session_id, _), (text, updated_at))| {
+                json!({
+                    "session_id": session_id,
+                    "text": text,
+                    "updated_at": updated_at,
+                })
+            })
+            .collect::<Vec<_>>();
         Ok(json!({
             "exported_at": timestamp(),
             "user": {
@@ -4811,6 +4890,7 @@ impl Backend for MockBackend {
             })).collect::<Vec<_>>(),
             "memories": self.memories.lock().unwrap().clone(),
             "files": self.user_files.lock().unwrap().clone(),
+            "drafts": drafts,
         }))
     }
 
@@ -6649,6 +6729,146 @@ async fn a_session_can_be_patched_pinned_archived_and_reparented() {
     let session = body_json(response).await;
     assert_eq!(session["pinned"], json!(true));
     assert_eq!(session["project_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn session_drafts_are_saved_loaded_exported_and_cleared() {
+    let app = router(
+        Role::Member,
+        MockBackend::default().with_session(session_id()),
+    );
+    let path = format!("/sessions/{}/draft", session_id());
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let draft = body_json(response).await;
+    assert_eq!(draft["session_id"], json!(session_id().to_string()));
+    assert_eq!(draft["text"], json!(""));
+    assert_eq!(draft["updated_at"], Value::Null);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(json!({ "text": "  unfinished\nmessage  " })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let draft = body_json(response).await;
+    assert_eq!(draft["text"], json!("  unfinished\nmessage  "));
+    assert!(draft["updated_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(response).await["text"],
+        json!("  unfinished\nmessage  ")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me/export", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let exported = body_json(response).await;
+    assert_eq!(exported["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        exported["drafts"][0]["text"],
+        json!("  unfinished\nmessage  ")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(json!({ "text": "" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let draft = body_json(response).await;
+    assert_eq!(draft["text"], json!(""));
+    assert_eq!(draft["updated_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn session_drafts_validate_length_nul_and_write_access() {
+    let app = router(
+        Role::Member,
+        MockBackend::default().with_session(session_id()),
+    );
+    let path = format!("/sessions/{}/draft", session_id());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(json!({ "text": "a".repeat(MAX_SESSION_DRAFT_CHARS + 1) })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("session_draft_too_long")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(json!({ "text": "bad\u{0000}text" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_session_draft")
+    );
+
+    let missing = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/sessions/00000000-0000-0000-0000-000000000099/draft",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let viewer = router(
+        Role::Viewer,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = viewer
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(json!({ "text": "viewer draft" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

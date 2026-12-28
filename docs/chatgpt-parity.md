@@ -7,6 +7,7 @@
 |---|---|---|---|
 | 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
 | 会话历史、自动标题、置顶、归档、项目、分页 | 支持 | 新会话首轮由模型调用 `set_chat_title` 生成简洁主题标题，未调用时自动截取规范化用户输入兜底；已有标题永不覆盖，run 完成后侧栏自动刷新；`sessions` 全量字段、项目、归档箱、游标分页 | 本轮补齐 |
+| 草稿持久化与生成中队列 | 输入草稿自动保存；生成中可继续排队消息 | `session_drafts` 按会话与用户隔离并受项目 ACL 约束，输入后 650ms 防抖保存、切换会话立即落盘，重新打开自动恢复；生成中可按普通、搜索、学习、代码、购物、生图、改图或视频模式排队最多 20 条消息，队列可逐条移除，当前回复自然完成后自动发送下一条，手动停止后保留队列并可“继续发送”；草稿不包含附件二进制，会随个人数据导出和会话/账号删除清理 | 本轮补齐 |
 | 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；侧栏“群聊”对话框选择成员创建，会话头部显示人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
 | 编辑用户消息、重新生成 | 在原会话中切换分支 | 分支会话以 `parent_session_id` 挂在根会话下且不出现在侧栏/搜索中；客户端在同一会话内通过 `‹ 分支 1/N ›` 切换器切换根与各分支，编辑/重新生成后自动进入新分支并立即启动 run；`GET /sessions/{id}/family` 返回根与全部隐藏分支 | 本轮补齐 |
@@ -29,7 +30,7 @@
 | 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
 | 私有项目与协作者 | Projects collaboration | 项目支持 `space` / `private` 可见范围；私有项目仅创建者、空间管理员和显式协作者可见，协作者可设为 `editor` 或 `viewer`。PostgreSQL 限制性 RLS 把项目权限传播到会话、消息、运行、事件、用量、项目集合/文档/分块、项目记忆、画布和定时任务，viewer 不能写入或创建分享链接；设置项目时可添加、改权、移除协作者，创建者可管理可见范围 | 本轮补齐 |
 | 长期记忆 | 自动记忆、来源追溯、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；自动记忆记录 `source_session_id` / `source_message_id`，来源删除后自动清空链接，设置 → 记忆可一键打开来源会话；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
-| 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
+| 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、私有草稿、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
@@ -80,6 +81,10 @@
 - `POST /shares/{token}/fork`：把仍有效的公开分享复制到调用者当前空间的新会话；只复制公开
   用户/助手文本，排除推理、工具、附件二进制与账号信息，并写入 `session.share.fork` 审计。
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
+- `GET/PUT /sessions/{id}/draft`：读取、保存或清空当前用户在该会话的私有草稿；空字符串删除草稿行，
+  最大 65,536 字符并拒绝 NUL；响应为 `{session_id, text, updated_at}`。草稿按
+  `(session_id, user_id)` 隔离，`session_drafts` 同时受租户 RLS 与会话所属项目的限制性 ACL 约束；
+  `GET /me/export` 会导出当前用户的草稿文本与更新时间。
 - `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
   `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；
   `GET /sessions/{id}/message-authors` 返回消息作者映射。

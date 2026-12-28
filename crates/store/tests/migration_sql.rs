@@ -79,6 +79,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0047_project_collaboration.sql"),
     "\n",
     include_str!("../migrations/0048_memory_sources.sql"),
+    "\n",
+    include_str!("../migrations/0049_session_drafts.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -119,6 +121,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "user_files",
     "agent_store_favorites",
     "project_members",
+    "session_drafts",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -309,6 +312,7 @@ fn project_collaboration_uses_restrictive_acl_policies() {
         "runs_project_acl",
         "artifacts_project_acl",
         "memories_project_acl",
+        "session_drafts_project_acl",
     ] {
         assert!(
             sql.iter().any(|statement| {
@@ -342,7 +346,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 46, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 47, "unexpected extra table in the migration");
 }
 
 #[test]

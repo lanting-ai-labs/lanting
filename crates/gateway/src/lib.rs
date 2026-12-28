@@ -61,9 +61,10 @@ pub use state::{
     PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
     PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
     ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
+    UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -138,6 +139,8 @@ async fn scope_request_actor(
 /// GET    /sessions/search?q=&project_id=&archived=
 /// PATCH  /sessions/{id}
 /// DELETE /sessions/{id}
+/// GET    /sessions/{id}/draft
+/// PUT    /sessions/{id}/draft
 /// GET    /sessions/{id}/messages?limit=
 /// GET    /sessions/{id}/export?format=
 /// POST   /sessions/{id}/runs
@@ -310,6 +313,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/sessions/{id}",
             patch(routes::update_session).delete(routes::delete_session),
+        )
+        .route(
+            "/sessions/{id}/draft",
+            get(routes::get_session_draft).put(routes::save_session_draft),
         )
         .route("/sessions/{id}/messages", get(routes::list_messages))
         .route(

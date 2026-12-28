@@ -111,6 +111,7 @@ pub mod run_steps;
 pub mod runs;
 pub mod schedule;
 pub mod scim_users;
+pub mod session_drafts;
 pub mod sessions;
 pub mod shares;
 pub mod spaces;
@@ -131,8 +132,9 @@ pub use models::{
     McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
     NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
     PromptTemplateRow, PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
-    SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow,
-    StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
+    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow,
+    UserRow,
 };
 pub use tx::TenantTx;
 

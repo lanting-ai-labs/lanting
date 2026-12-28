@@ -29,6 +29,23 @@ import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
 import { mcpAppDocument } from "../mcp-app";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 
+export type ChatSendMode =
+  | "chat"
+  | "image"
+  | "video"
+  | "edit"
+  | "search"
+  | "study"
+  | "code"
+  | "shopping";
+
+export interface QueuedChatMessage {
+  id: string;
+  text: string;
+  attachments: ChatAttachment[];
+  mode: ChatSendMode;
+}
+
 export interface ChatPanelProps {
   title: Accessor<string | null>;
   messages: Accessor<ChatMessage[]>;
@@ -37,6 +54,7 @@ export interface ChatPanelProps {
   approvals: Accessor<Approval[]>;
   runTree: Accessor<RunTreeNode[]>;
   pendingAttachments: Accessor<ChatAttachment[]>;
+  queuedMessages: Accessor<QueuedChatMessage[]>;
   feedback: Accessor<Record<string, FeedbackRating>>;
   narrow: Accessor<boolean>;
   groupChat?: Accessor<boolean>;
@@ -67,6 +85,8 @@ export interface ChatPanelProps {
   onPickAudio?: () => void;
   onAttachLibraryFile?: (file: UserFile) => void;
   onRemoveAttachment: (index: number) => void;
+  onRemoveQueued: (id: string) => void;
+  onResumeQueue: () => void;
   onCopyMessage?: (message: ChatMessage) => void;
   onEditMessage?: (message: ChatMessage) => void;
   onRegenerate?: (message: ChatMessage) => void;
@@ -430,6 +450,50 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
+      <If when={props.queuedMessages().length > 0}>
+        <View
+          testID="message-queue"
+          class="gap-2 border-t border-border bg-muted/20 px-3 py-2"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-xs font-medium text-foreground">
+              待发送 · {props.queuedMessages().length}
+            </Text>
+            <If when={!props.running()}>
+              <Button
+                testID="resume-queue"
+                onPress={props.onResumeQueue}
+                class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+              >
+                <Text class="text-[11px] text-primary-foreground">继续发送</Text>
+              </Button>
+            </If>
+          </View>
+          <Each of={props.queuedMessages()} key={(item) => item.id}>
+            {(item) => (
+              <View
+                testID={`queued-message-${item().id}`}
+                class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-background px-2 py-1.5"
+              >
+                <Text
+                  class="flex-1 text-xs text-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {queuePreview(item())}
+                </Text>
+                <Button
+                  testID={`remove-queued-${item().id}`}
+                  onPress={() => props.onRemoveQueued(item().id)}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-[11px] text-destructive">移除</Text>
+                </Button>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+
       <View class="flex-row flex-wrap items-end gap-2 border-t border-border p-3">
         <Button
           testID="attach-file"
@@ -467,7 +531,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="search-mode"
             onPress={() => props.onSendSearch?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">搜索</Text>
@@ -477,7 +541,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="study-mode"
             onPress={() => props.onSendStudy?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">学习</Text>
@@ -487,7 +551,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="code-mode"
             onPress={() => props.onSendCode?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">代码</Text>
@@ -497,7 +561,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="shopping-mode"
             onPress={() => props.onSendShopping?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">购物</Text>
@@ -507,7 +571,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="generate-image"
             onPress={() => props.onSendImage?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">生图</Text>
@@ -517,7 +581,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="edit-image"
             onPress={() => props.onSendEditImage?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">改图</Text>
@@ -527,7 +591,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <Button
             testID="generate-video"
             onPress={() => props.onSendVideo?.()}
-            disabled={props.draft().trim().length === 0 || props.running()}
+            disabled={props.draft().trim().length === 0}
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">视频</Text>
@@ -538,7 +602,7 @@ export function ChatPanel(props: ChatPanelProps) {
           value={props.draft()}
           onChange={({ value }) => props.onDraftChange(value)}
           onSubmit={() => props.onSend()}
-          placeholder="输入消息，回车发送"
+          placeholder={props.running() ? "输入消息并排队，回车发送" : "输入消息，回车发送"}
           returnKeyType={returnKeyType}
           submitBehavior="submit"
           style={{
@@ -566,17 +630,55 @@ export function ChatPanel(props: ChatPanelProps) {
             </Button>
           }
         >
-          <Button
-            testID="stop-run"
-            onPress={props.onStop}
-            class="rounded-(--radius) bg-destructive px-4 py-2.5"
-          >
-            <Text class="text-sm text-primary-foreground">停止</Text>
-          </Button>
+          <View class="flex-row items-center gap-1">
+            <If
+              when={
+                props.draft().trim().length > 0 ||
+                props.pendingAttachments().length > 0
+              }
+            >
+              <Button
+                testID="queue-message"
+                onPress={() => props.onSend()}
+                class="rounded-(--radius) bg-primary px-3 py-2.5 active:bg-primary/90"
+              >
+                <Text class="text-xs text-primary-foreground">排队</Text>
+              </Button>
+            </If>
+            <Button
+              testID="stop-run"
+              onPress={props.onStop}
+              class="rounded-(--radius) bg-destructive px-4 py-2.5"
+            >
+              <Text class="text-sm text-primary-foreground">停止</Text>
+            </Button>
+          </View>
         </If>
       </View>
     </View>
   );
+}
+
+function queuePreview(item: QueuedChatMessage): string {
+  const label =
+    item.mode === "image"
+      ? "生图"
+      : item.mode === "edit"
+        ? "改图"
+        : item.mode === "video"
+          ? "视频"
+          : item.mode === "search"
+            ? "搜索"
+            : item.mode === "study"
+              ? "学习"
+              : item.mode === "code"
+                ? "代码"
+                : item.mode === "shopping"
+                  ? "购物"
+                  : "对话";
+  const body = item.text || item.attachments[0]?.name || "附件消息";
+  const extra = item.attachments.length > 0 ? ` · ${item.attachments.length} 个附件` : "";
+  return `${label} · ${truncateText(body, 90)}${extra}`;
 }
 
 function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {

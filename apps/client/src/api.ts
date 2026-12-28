@@ -38,6 +38,12 @@ export interface Session {
   updated_at?: string;
 }
 
+export interface SessionDraft {
+  session_id: string;
+  text: string;
+  updated_at?: string | null;
+}
+
 export interface SessionFamilyMember {
   id: string;
   title?: string | null;
@@ -1691,6 +1697,33 @@ export function updateSession(
     "PATCH",
     `/sessions/${encodeURIComponent(sessionId)}`,
     body,
+    options,
+  );
+}
+
+/** Load the caller's private composer draft for a session. */
+export function getSessionDraft(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<SessionDraft> {
+  return request<SessionDraft>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/draft`,
+    undefined,
+    options,
+  );
+}
+
+/** Save or clear the caller's private composer draft for a session. */
+export function saveSessionDraft(
+  sessionId: string,
+  text: string,
+  options: ApiOptions = {},
+): Promise<SessionDraft> {
+  return request<SessionDraft>(
+    "PUT",
+    `/sessions/${encodeURIComponent(sessionId)}/draft`,
+    { text },
     options,
   );
 }

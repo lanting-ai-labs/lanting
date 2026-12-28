@@ -2,6 +2,7 @@ import {
   AudioPlayer,
   cleanup,
   Clipboard,
+  effect,
   keyboardFrame,
   Notifications,
   Picker,
@@ -9,6 +10,7 @@ import {
   signal,
   Storage,
   Text,
+  untracked,
   View,
   windowSize,
 } from "nsh";
@@ -35,6 +37,7 @@ import {
   getAuthConfig,
   getMe,
   getRunTree,
+  getSessionDraft,
   getSessionFamily,
   getUsage,
   importArtifactShare,
@@ -63,6 +66,7 @@ import {
   readToken,
   SESSION_PAGE_SIZE,
   searchSessions,
+  saveSessionDraft,
   revokeProjectShare,
   revokeArtifactShare,
   revokeSessionShare,
@@ -138,6 +142,7 @@ import type { RunEvent, RunSubscription } from "./sse";
 import { parseTtsVoice } from "./personalization";
 import type { TtsVoice } from "./personalization";
 import { ChatPanel } from "./components/ChatPanel";
+import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
@@ -147,6 +152,15 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
+const MAX_QUEUED_MESSAGES = 20;
+
+interface QueuedMessage extends QueuedChatMessage {
+  model: string | null;
+  agentId: string | null;
+  reasoningEffort: ReasoningEffort | null;
+}
+
+type DispatchResult = "started" | "cancelled" | "failed";
 
 function shareTokenFromInput(raw: string): string | null {
   const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
@@ -336,6 +350,7 @@ export function App() {
   const messages = signal<ChatMessage[]>([]);
   const draft = signal("");
   const pendingAttachments = signal<ChatAttachment[]>([]);
+  const queuedMessages = signal<QueuedMessage[]>([]);
   const feedback = signal<Record<string, FeedbackRating>>({});
   const errorText = signal<string | null>(null);
   const statusText = signal<string | null>(null);
@@ -374,6 +389,7 @@ export function App() {
   } | null = null;
   let collabDirty = false;
   let nextLocalId = 0;
+  let nextQueuedId = 0;
   let listSeq = 0;
   let sharesSeq = 0;
   let projectSharesSeq = 0;
@@ -383,6 +399,12 @@ export function App() {
   let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
+  const sessionDrafts = new Map<string, string>();
+  const sessionDraftDirty = new Set<string>();
+  const sessionDraftTimers = new Map<string, number>();
+  const sessionMessageQueues = new Map<string, QueuedMessage[]>();
+  let activeDraftSessionId: string | null = null;
+  let draftLoadSeq = 0;
 
   const narrow = (): boolean => windowSize().width < NARROW_BREAKPOINT;
   const isAdmin = (): boolean => {
@@ -403,6 +425,167 @@ export function App() {
     nextLocalId += 1;
     return `${prefix}-${Date.now()}-${nextLocalId}`;
   };
+
+  const currentQueueKey = (): string => activeSessionId() ?? "__new__";
+
+  const syncQueuedMessages = (): void => {
+    queuedMessages.set([...(sessionMessageQueues.get(currentQueueKey()) ?? [])]);
+  };
+
+  const saveDraftValue = async (sessionId: string, text: string): Promise<void> => {
+    try {
+      await saveSessionDraft(sessionId, text);
+      if (sessionDrafts.get(sessionId) === text) {
+        sessionDraftDirty.delete(sessionId);
+      }
+    } catch {
+      // Draft persistence is best effort and stays compatible with older gateways.
+    }
+  };
+
+  const flushDraftSave = (sessionId: string, text: string): void => {
+    const timer = sessionDraftTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      sessionDraftTimers.delete(sessionId);
+    }
+    if (!sessionDraftDirty.has(sessionId)) return;
+    void saveDraftValue(sessionId, text);
+  };
+
+  const scheduleDraftSave = (sessionId: string, text: string): void => {
+    const previous = sessionDraftTimers.get(sessionId);
+    if (previous !== undefined) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      sessionDraftTimers.delete(sessionId);
+      void saveDraftValue(sessionId, sessionDrafts.get(sessionId) ?? text);
+    }, 650);
+    sessionDraftTimers.set(sessionId, timer);
+  };
+
+  const updateDraft = (
+    value: string,
+    persist = true,
+    immediate = false,
+  ): void => {
+    draft.set(value);
+    const sessionId = activeSessionId();
+    if (!persist || !sessionId) return;
+    sessionDrafts.set(sessionId, value);
+    sessionDraftDirty.add(sessionId);
+    if (immediate) flushDraftSave(sessionId, value);
+    else scheduleDraftSave(sessionId, value);
+  };
+
+  const discardSessionDraft = (sessionId: string): void => {
+    const timer = sessionDraftTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      sessionDraftTimers.delete(sessionId);
+    }
+    sessionDrafts.delete(sessionId);
+    sessionDraftDirty.delete(sessionId);
+    sessionMessageQueues.delete(sessionId);
+    if (activeSessionId() === sessionId) syncQueuedMessages();
+  };
+
+  const resetDraftState = (): void => {
+    for (const timer of sessionDraftTimers.values()) clearTimeout(timer);
+    sessionDraftTimers.clear();
+    sessionDrafts.clear();
+    sessionDraftDirty.clear();
+    sessionMessageQueues.clear();
+    queuedMessages.set([]);
+    activeDraftSessionId = null;
+    draftLoadSeq += 1;
+    draft.set("");
+  };
+
+  const enqueueMessage = (
+    mode: ChatSendMode,
+    text: string,
+    attachments: ChatAttachment[],
+  ): boolean => {
+    const key = currentQueueKey();
+    const existing = sessionMessageQueues.get(key) ?? [];
+    if (existing.length >= MAX_QUEUED_MESSAGES) {
+      errorText.set(`最多排队 ${MAX_QUEUED_MESSAGES} 条消息`);
+      return false;
+    }
+    nextQueuedId += 1;
+    const item: QueuedMessage = {
+      id: `queued-${Date.now()}-${nextQueuedId}`,
+      mode,
+      text,
+      attachments,
+      model: selectedModel(),
+      agentId: selectedAgentId(),
+      reasoningEffort: selectedReasoningEffort(),
+    };
+    sessionMessageQueues.set(key, [...existing, item]);
+    syncQueuedMessages();
+    return true;
+  };
+
+  const removeQueuedMessage = (id: string): void => {
+    const key = currentQueueKey();
+    const remaining = (sessionMessageQueues.get(key) ?? []).filter((item) => item.id !== id);
+    if (remaining.length > 0) sessionMessageQueues.set(key, remaining);
+    else sessionMessageQueues.delete(key);
+    syncQueuedMessages();
+  };
+
+  const migratePendingQueue = (sessionId: string): void => {
+    const pending = sessionMessageQueues.get("__new__");
+    if (!pending?.length) return;
+    sessionMessageQueues.set(sessionId, [
+      ...(sessionMessageQueues.get(sessionId) ?? []),
+      ...pending,
+    ]);
+    sessionMessageQueues.delete("__new__");
+    syncQueuedMessages();
+  };
+
+  effect(() => {
+    const next = activeSessionId();
+    if (next === activeDraftSessionId) return;
+    const previous = activeDraftSessionId;
+    if (previous) {
+      const value = untracked(draft);
+      if (sessionDraftDirty.has(previous)) flushDraftSave(previous, value);
+    }
+    activeDraftSessionId = next;
+    const seq = ++draftLoadSeq;
+    queueMicrotask(() => {
+      if (seq !== draftLoadSeq) return;
+      syncQueuedMessages();
+      if (!next) {
+        draft.set("");
+        return;
+      }
+      const cached = sessionDrafts.get(next);
+      if (cached !== undefined) {
+        draft.set(cached);
+        return;
+      }
+      draft.set("");
+      void getSessionDraft(next)
+        .then((saved) => {
+          if (
+            seq !== draftLoadSeq ||
+            activeSessionId() !== next ||
+            sessionDraftDirty.has(next)
+          ) {
+            return;
+          }
+          sessionDrafts.set(next, saved.text);
+          draft.set(saved.text);
+        })
+        .catch(() => {
+          // A missing draft endpoint simply leaves the composer empty.
+        });
+    });
+  });
 
   const appendMessage = (message: ChatMessage): void => {
     messages.update((list) => [...list, message]);
@@ -800,7 +983,7 @@ export function App() {
           interruptVoiceTurn();
         }
         voiceTranscript.set(finalText);
-        draft.set(finalText);
+        updateDraft(finalText);
         if (!voiceContinuous() && running()) {
           voiceStatus.set("回复生成中，可稍后发送");
           return;
@@ -823,7 +1006,7 @@ export function App() {
   const sendVoiceTranscript = (): void => {
     const text = voiceTranscript().trim();
     if (!text || running()) return;
-    draft.set(text);
+    updateDraft(text);
     voiceStatus.set("正在发送…");
     void send("chat").then(() => {
       if (running()) voiceStatus.set("正在生成回复…");
@@ -884,7 +1067,7 @@ export function App() {
   };
 
   const usePrompt = (prompt: PromptTemplate): void => {
-    draft.set(prompt.body);
+    updateDraft(prompt.body);
     promptOpen.set(false);
     promptMessage.set(null);
   };
@@ -925,7 +1108,12 @@ export function App() {
         void refreshUsage();
         if (event.runId) void refreshRunTree(event.runId);
         void loadSessions();
-        void loadSessionMessages(activeSessionId(), true);
+        const completedSessionId = activeSessionId();
+        void loadSessionMessages(completedSessionId, true).finally(() => {
+          if (activeSessionId() === completedSessionId && !running()) {
+            void dispatchQueuedMessage();
+          }
+        });
         if (voiceOpen() && voiceAutoSpeak() && !speechMutedForRun) {
           if (speechStream) {
             voiceStatus.set(
@@ -959,6 +1147,12 @@ export function App() {
           voiceStatus.set("回复生成失败");
           if (voiceContinuous() && !voiceListening()) startVoiceListening();
         }
+        const failedSessionId = activeSessionId();
+        void loadSessionMessages(failedSessionId, true).finally(() => {
+          if (activeSessionId() === failedSessionId && !running()) {
+            void dispatchQueuedMessage();
+          }
+        });
         break;
       case "tool.call":
         appendMessage({
@@ -1094,27 +1288,24 @@ export function App() {
     });
   };
 
-  const send = async (
-    mode:
-      | "chat"
-      | "image"
-      | "video"
-      | "edit"
-      | "search"
-      | "study"
-      | "code"
-      | "shopping" = "chat",
-  ): Promise<void> => {
-    const text = draft().trim();
-    const attachments = pendingAttachments();
-    if ((!text && attachments.length === 0) || running()) return;
+  const sendNow = async (
+    mode: ChatSendMode,
+    rawText: string,
+    attachments: ChatAttachment[],
+    snapshot?: Pick<QueuedMessage, "model" | "agentId" | "reasoningEffort">,
+  ): Promise<DispatchResult> => {
+    const text = rawText.trim();
+    if ((!text && attachments.length === 0) || running()) return "cancelled";
     const generation = ++sendGeneration;
+    const model = snapshot ? snapshot.model : selectedModel();
+    const agentId = snapshot ? snapshot.agentId : selectedAgentId();
+    const reasoning = snapshot
+      ? snapshot.reasoningEffort
+      : selectedReasoningEffort();
     stopSpeaking(true);
     errorText.set(null);
     statusText.set(null);
     approvals.set([]);
-    draft.set("");
-    pendingAttachments.set([]);
     running.set(true);
     try {
       const token = await readToken();
@@ -1131,6 +1322,7 @@ export function App() {
         branchRootId.set(created.id);
         branchFamily.set([]);
         loadedSessionId = created.id;
+        migratePendingQueue(created.id);
       } else if (loadedSessionId !== sessionId) {
         await loadSessionMessages(sessionId, true);
       }
@@ -1150,10 +1342,10 @@ export function App() {
             ? `Use the generate_video tool to create: ${text}`
             : text;
       const run = await createRun(sessionId, inputText, {
-        model: selectedModel(),
+        model,
         attachments: attachments.map(toRunAttachment),
-        agentId: selectedAgentId(),
-        reasoningEffort: selectedReasoningEffort(),
+        agentId,
+        reasoningEffort: reasoning,
         mode:
           mode === "search" ||
           mode === "study" ||
@@ -1166,20 +1358,59 @@ export function App() {
         cancelRun(run.id).catch((error) =>
           console.warn("cancelRun failed:", describeError(error)),
         );
-        return;
+        return "cancelled";
       }
       const assistantId = localId("assistant");
       activeAssistantId = assistantId;
       appendMessage({ id: assistantId, role: "assistant", text: "", streaming: true });
       currentRunId.set(run.id);
       startRun(run.id, assistantId, token);
+      return "started";
     } catch (error) {
-      if (generation !== sendGeneration) return;
-      if (attachments.length > 0) pendingAttachments.set(attachments);
+      if (generation !== sendGeneration) return "cancelled";
       running.set(false);
       currentRunId.set(null);
       activeAssistantId = null;
       errorText.set(describeError(error));
+      return "failed";
+    }
+  };
+
+  const send = async (mode: ChatSendMode = "chat"): Promise<void> => {
+    const text = draft().trim();
+    const attachments = pendingAttachments();
+    if (!text && attachments.length === 0) return;
+    if (running()) {
+      if (!enqueueMessage(mode, text, attachments)) return;
+      updateDraft("", true, true);
+      pendingAttachments.set([]);
+      return;
+    }
+    updateDraft("", true, true);
+    pendingAttachments.set([]);
+    const result = await sendNow(mode, text, attachments);
+    if (result === "failed" && draft().trim().length === 0) {
+      updateDraft(text, true, true);
+      if (attachments.length > 0) pendingAttachments.set(attachments);
+    }
+  };
+
+  const dispatchQueuedMessage = async (): Promise<void> => {
+    const sessionId = activeSessionId();
+    if (!sessionId || running()) return;
+    const queued = sessionMessageQueues.get(sessionId);
+    if (!queued?.length) return;
+    const [next, ...remaining] = queued;
+    if (remaining.length > 0) sessionMessageQueues.set(sessionId, remaining);
+    else sessionMessageQueues.delete(sessionId);
+    syncQueuedMessages();
+    const result = await sendNow(next.mode, next.text, next.attachments, next);
+    if (result === "failed") {
+      sessionMessageQueues.set(sessionId, [
+        next,
+        ...(sessionMessageQueues.get(sessionId) ?? []),
+      ]);
+      syncQueuedMessages();
     }
   };
 
@@ -2502,6 +2733,7 @@ export function App() {
     stop();
     activeSpace.set(spaceId);
     void writeActiveSpace(spaceId).then(() => {
+      resetDraftState();
       activeSessionId.set(null);
       branchRootId.set(null);
       branchFamily.set([]);
@@ -2536,6 +2768,7 @@ export function App() {
     promptOpen.set(false);
     usage.set(null);
     clearMessages();
+    resetDraftState();
     activeSessionId.set(null);
     branchRootId.set(null);
     branchFamily.set([]);
@@ -2699,6 +2932,7 @@ export function App() {
     errorText.set(null);
     try {
       await deleteSession(session.id);
+      discardSessionDraft(session.id);
       const remaining = sortSessions(
         sessions().filter((item) => item.id !== session.id),
       );
@@ -3093,6 +3327,7 @@ export function App() {
               approvals={approvals}
               runTree={runTree}
               pendingAttachments={pendingAttachments}
+              queuedMessages={queuedMessages}
               feedback={feedback}
               narrow={narrow}
               groupChat={() =>
@@ -3107,7 +3342,11 @@ export function App() {
               branchIndex={branchPosition()}
               onBranchPrev={() => switchBranch(-1)}
               onBranchNext={() => switchBranch(1)}
-              onDraftChange={(value) => draft.set(value)}
+              onDraftChange={(value) => updateDraft(value)}
+              onRemoveQueued={removeQueuedMessage}
+              onResumeQueue={() => {
+                void dispatchQueuedMessage();
+              }}
               onSend={() => {
                 void send("chat");
               }}

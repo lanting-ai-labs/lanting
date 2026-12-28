@@ -46,8 +46,8 @@ use lanting_store::{
     agents, approvals, artifact_shares, artifacts, audit, builder_profiles, collections,
     compliance, credentials, documents, events, feedback, identities, integrations, invitations,
     media, memberships, memories, messages, notifications, pats, project_members, project_shares,
-    projects, prompts, pulse, runs, schedule, scim_users, sessions, shares, spaces, tasks, usage,
-    user_files, users,
+    projects, prompts, pulse, runs, schedule, scim_users, session_drafts, sessions, shares, spaces,
+    tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -140,6 +140,17 @@ pub struct SessionView {
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
     pub updated_at: DateTime<Utc>,
+}
+
+/// One user's private composer draft for a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDraftView {
+    /// Session the draft belongs to.
+    pub session_id: SessionId,
+    /// Unsent composer text; empty when no draft is stored.
+    pub text: String,
+    /// Last save timestamp, absent when no draft is stored.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Fields required to create a session.
@@ -1883,6 +1894,25 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
         patch: SessionPatch,
     ) -> Result<SessionView, StoreError>;
+
+    /// Loads the caller's private composer draft for a session.
+    async fn get_session_draft(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<SessionDraftView, StoreError>;
+
+    /// Saves or clears the caller's private composer draft for a session.
+    async fn save_session_draft(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        text: &str,
+    ) -> Result<SessionDraftView, StoreError>;
 
     /// Deletes a session and everything that hangs off it.
     async fn delete_session(
@@ -4806,6 +4836,47 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(session_view(row))
+    }
+
+    async fn get_session_draft(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+    ) -> Result<SessionDraftView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = session_drafts::get(&mut tx, space_id, session_id, user_id).await?;
+        tx.commit().await?;
+        Ok(SessionDraftView {
+            session_id,
+            text: row
+                .as_ref()
+                .map(|draft| draft.text.clone())
+                .unwrap_or_default(),
+            updated_at: row.map(|draft| draft.updated_at),
+        })
+    }
+
+    async fn save_session_draft(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        user_id: UserId,
+        text: &str,
+    ) -> Result<SessionDraftView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = session_drafts::save(&mut tx, space_id, session_id, user_id, text).await?;
+        tx.commit().await?;
+        Ok(SessionDraftView {
+            session_id,
+            text: row
+                .as_ref()
+                .map(|draft| draft.text.clone())
+                .unwrap_or_default(),
+            updated_at: row.map(|draft| draft.updated_at),
+        })
     }
 
     async fn delete_session(
@@ -8769,6 +8840,17 @@ impl Backend for PgBackend {
             .into_iter()
             .map(artifact_view)
             .collect::<Vec<_>>();
+        let drafts = session_drafts::list_for_space_user(&mut tx, space_id, user_id)
+            .await?
+            .into_iter()
+            .map(|draft| {
+                serde_json::json!({
+                    "session_id": draft.session_id,
+                    "text": draft.text,
+                    "updated_at": draft.updated_at,
+                })
+            })
+            .collect::<Vec<_>>();
         let pulse_digests = pulse::list_for_user(&mut tx, space_id, user_id, 100)
             .await?
             .into_iter()
@@ -8808,6 +8890,7 @@ impl Backend for PgBackend {
             "prompts": prompts,
             "tasks": tasks,
             "artifacts": artifacts,
+            "drafts": drafts,
             "pulse": pulse_digests,
             "notifications": notifications,
             "files": files,
