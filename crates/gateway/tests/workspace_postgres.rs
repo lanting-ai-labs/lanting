@@ -6,8 +6,8 @@ use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
-    CreateSessionInput, PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate,
-    SessionFilter,
+    CreateSessionInput, NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions,
+    ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, identities, memberships, messages, schedule, sessions, spaces,
@@ -625,6 +625,46 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             .await
             .expect_err("unpublished listing is hidden")
             .is_not_found()
+    );
+
+    let object_key = format!(
+        "{}/{}/library/{}/{}",
+        tenant,
+        space.id,
+        owner.id,
+        Uuid::new_v4()
+    );
+    let library_file = backend
+        .create_user_file(
+            tenant,
+            space.id,
+            owner.id,
+            NewUserFileInput {
+                name: "notes.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                kind: "text".to_owned(),
+                byte_size: 12,
+                object_key: object_key.clone(),
+            },
+        )
+        .await
+        .expect("create personal library file");
+    assert_eq!(library_file.name, "notes.txt");
+    assert_eq!(
+        backend
+            .list_user_files(tenant, space.id, owner.id, Some("text"), 50, 0)
+            .await
+            .expect("list personal library")
+            .len(),
+        1
+    );
+    assert_eq!(
+        backend
+            .delete_user_file(tenant, space.id, owner.id, library_file.id)
+            .await
+            .expect("delete personal library file")
+            .object_key,
+        object_key
     );
 
     let page = backend

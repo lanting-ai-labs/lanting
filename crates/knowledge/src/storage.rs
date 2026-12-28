@@ -97,6 +97,34 @@ impl S3Store {
         Ok(bytes.to_vec())
     }
 
+    /// Uploads one object through a short-lived presigned PUT URL.
+    pub async fn put(&self, key: &str, content_type: &str, bytes: &[u8]) -> Result<()> {
+        validate_key(key)?;
+        let url = self.presign_put(key, Duration::from_secs(300))?;
+        self.client
+            .put(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| KnowledgeError::ObjectStore(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Deletes one object through a short-lived presigned DELETE URL.
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        validate_key(key)?;
+        let url = self.presign_at("DELETE", key, Duration::from_secs(300), Utc::now())?;
+        self.client
+            .delete(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| KnowledgeError::ObjectStore(err.to_string()))?;
+        Ok(())
+    }
+
     fn presign_at(
         &self,
         method: &str,

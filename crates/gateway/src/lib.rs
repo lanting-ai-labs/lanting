@@ -44,14 +44,14 @@ pub use state::{
     InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
     MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
     MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NotificationView, PatView,
-    PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
-    PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView, RunOptions,
-    RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
-    UsageModelView, UsageView,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView,
+    PromptView, PublicAgentShareView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
+    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth,
+    ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -69,9 +69,10 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
-/// Upper bound for JSON requests. Image attachments are bounded separately in
-/// the run handler; this leaves room for a few compressed images and text.
-pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for HTTP requests. Individual attachments are bounded by type;
+/// this leaves room for a 25 MiB audio attachment encoded as base64 and a few
+/// compressed images.
+pub const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
 
 /// Builds the gateway router.
 ///
@@ -338,6 +339,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/documents/uploads", post(routes::create_document_upload))
         .route("/documents/{id}", delete(routes::delete_document))
+        .route(
+            "/files",
+            get(routes::list_user_files).post(routes::upload_user_file),
+        )
+        .route(
+            "/files/{id}",
+            get(routes::get_user_file).delete(routes::delete_user_file),
+        )
+        .route("/files/{id}/content", get(routes::get_user_file_content))
         .route("/knowledge/search", get(routes::search_knowledge))
         .route("/chunks/{id}", get(routes::get_citation))
         .route(

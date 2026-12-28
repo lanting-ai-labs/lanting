@@ -16,9 +16,10 @@ use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
+use lanting_knowledge::S3Store;
 use lanting_store::{
     AgentId, AgentListingId, ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId,
-    DocumentId, DocumentStatus, EventRow, McpServerId, SkillId, StoreError,
+    DocumentId, DocumentStatus, EventRow, McpServerId, SkillId, StoreError, UserFileId,
     media::GeneratedMediaContent,
 };
 use lanting_types::{
@@ -190,6 +191,7 @@ pub(crate) struct MockBackend {
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
     memories: Mutex<Vec<MemoryView>>,
+    user_files: Mutex<Vec<UserFileView>>,
     agents: Mutex<Vec<AgentView>>,
     agent_versions: Mutex<Vec<AgentVersionView>>,
     agent_shares: Mutex<Vec<(AgentShareView, String)>>,
@@ -253,6 +255,7 @@ impl Default for MockBackend {
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
+            user_files: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             agent_versions: Mutex::new(Vec::new()),
             agent_shares: Mutex::new(Vec::new()),
@@ -2293,6 +2296,79 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn list_user_files(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        kind: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<UserFileView>, StoreError> {
+        Ok(self
+            .user_files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|file| kind.is_none_or(|kind| file.kind == kind))
+            .skip(usize::try_from(offset.max(0)).unwrap_or(0))
+            .take(usize::try_from(limit.clamp(1, 200)).unwrap_or(50))
+            .cloned()
+            .collect())
+    }
+
+    async fn get_user_file(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError> {
+        self.user_files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("user_file", id))
+    }
+
+    async fn create_user_file(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        input: NewUserFileInput,
+    ) -> Result<UserFileView, StoreError> {
+        let view = UserFileView {
+            id: UserFileId::new(Uuid::new_v4()),
+            name: input.name,
+            mime: input.mime,
+            kind: input.kind,
+            byte_size: input.byte_size,
+            created_at: timestamp(),
+            object_key: input.object_key,
+        };
+        self.user_files.lock().unwrap().push(view.clone());
+        Ok(view)
+    }
+
+    async fn delete_user_file(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError> {
+        self.ensure_deletions_allowed()?;
+        let mut files = self.user_files.lock().unwrap();
+        let index = files
+            .iter()
+            .position(|file| file.id == id)
+            .ok_or_else(|| StoreError::not_found("user_file", id))?;
+        Ok(files.remove(index))
+    }
+
     async fn list_computers(
         &self,
         _tenant_id: TenantId,
@@ -3832,6 +3908,7 @@ impl Backend for MockBackend {
                 "messages": self.messages.lock().unwrap().iter().filter(|message| message.session_id == session.id).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "memories": self.memories.lock().unwrap().clone(),
+            "files": self.user_files.lock().unwrap().clone(),
         }))
     }
 
@@ -4091,6 +4168,71 @@ fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) ->
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     }
+}
+
+fn raw_request(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    mime: &str,
+    body: impl Into<Body>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", mime);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder.body(body.into()).unwrap()
+}
+
+async fn fake_s3_handler(
+    axum::extract::State(objects): axum::extract::State<FakeS3Objects>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+) -> (StatusCode, Vec<u8>) {
+    let key = uri.path().trim_start_matches("/lanting/").to_owned();
+    match method.as_str() {
+        "PUT" => {
+            objects.lock().unwrap().insert(key, body.to_vec());
+            (StatusCode::OK, Vec::new())
+        }
+        "GET" => match objects.lock().unwrap().get(&key).cloned() {
+            Some(bytes) => (StatusCode::OK, bytes),
+            None => (StatusCode::NOT_FOUND, Vec::new()),
+        },
+        "DELETE" => {
+            objects.lock().unwrap().remove(&key);
+            (StatusCode::NO_CONTENT, Vec::new())
+        }
+        _ => (StatusCode::METHOD_NOT_ALLOWED, Vec::new()),
+    }
+}
+
+type FakeS3Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+async fn start_fake_s3() -> (S3Store, FakeS3Objects) {
+    let objects = Arc::new(Mutex::new(HashMap::new()));
+    let app = Router::new()
+        .fallback(fake_s3_handler)
+        .with_state(objects.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        S3Store::new(
+            format!("http://{address}"),
+            "lanting",
+            "us-east-1",
+            "test-access",
+            "test-secret",
+        ),
+        objects,
+    )
 }
 
 /// A request carrying the WebSocket upgrade headers.
@@ -7146,6 +7288,123 @@ async fn direct_document_uploads_return_a_presigned_url_and_register_the_object(
     let document = body_json(response).await;
     assert_eq!(document["object_key"], json!(object_key));
     assert_eq!(document["status"], json!("pending"));
+}
+
+#[tokio::test]
+async fn personal_file_library_uploads_lists_attaches_and_deletes_files() {
+    let (store, objects) = start_fake_s3().await;
+    let state = state(Role::Owner, MockBackend::default())
+        .0
+        .with_object_store(Some(store));
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(raw_request(
+            "POST",
+            "/files?name=notes.txt&mime=text%2Fplain",
+            Some(TOKEN),
+            "text/plain",
+            "library marker",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let file = body_json(response).await;
+    assert_eq!(file["name"], json!("notes.txt"));
+    assert_eq!(file["kind"], json!("text"));
+    assert!(file.get("object_key").is_none());
+    let file_id = file["id"].as_str().unwrap().to_owned();
+    assert_eq!(objects.lock().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/files?kind=text&limit=20",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], json!(file_id));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/files/{file_id}/content"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, "library marker");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions",
+            Some(TOKEN),
+            Some(json!({"title": "library run"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "summarize"},
+                "attachments": [{"type": "file", "file_id": file_id}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/files?name=payload.exe&mime=application%2Fx-msdownload",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("unsupported_file_type")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/files/{file_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(objects.lock().unwrap().is_empty());
+
+    let response = app
+        .oneshot(request("GET", "/files", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

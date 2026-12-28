@@ -125,6 +125,7 @@ flowchart LR
 | `0038_agent_actions.sql` | `agents.actions` 与 `agent_versions.actions`：随 Agent 及不可变版本保存密封的 HTTP Action 定义；密钥密文不进入公开分享或安装副本 |
 | `0039_agent_action_oauth.sql` | `agent_action_oauth_tokens`：按 tenant/space/agent/action/user 保存加密 OAuth token 并强制 RLS；全局 `agent_action_oauth_states` 保存一次性 state hash、PKCE verifier、redirect URI 与 10 分钟过期时间 |
 | `0040_agent_store.sql` | 全局 `agent_listings` 保存跨租户可发现的公开 Agent 元数据、分类标签、安装量与运行量；`agents.catalog_listing_id` 关联已安装副本，完整定义仍在源租户 RLS 内读取 |
+| `0041_user_files.sql` | `user_files`：按 tenant/space/user 保存个人文件库元数据（名称、MIME、类型、大小、S3 key），带 RLS 与用户时间索引；二进制内容只存对象存储 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -474,6 +475,11 @@ sequenceDiagram
 | `POST` | `/documents` | `{collection_id?, name, mime, content}` | `Document`（201，`status = pending`）／`400 content_too_large` | `WriteKnowledge` |
 | `POST` | `/documents/uploads` | `{name, mime, byte_size?}` | `{object_key, upload_url, expires_in}` | `WriteKnowledge` |
 | `DELETE` | `/documents/{id}` | — | 204（连带删 `chunks`） | `WriteKnowledge` |
+| `GET` | `/files` | `?kind=&limit=&offset=` | 当前用户个人文件库 | `ReadSession` |
+| `POST` | `/files?name=&mime=` | raw file bytes | 上传文件到个人文件库（201） | `WriteSession` |
+| `GET` | `/files/{id}` | — | 文件元数据 | `ReadSession` |
+| `GET` | `/files/{id}/content` | — | 经网关代理的文件内容 | `ReadSession` |
+| `DELETE` | `/files/{id}` | — | 删除个人文件及对象存储内容 | `WriteSession` |
 | `GET` | `/knowledge/search` | `?q=&collection_id=&project_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
 | `GET` | `/chunks/{id}` | — | `Citation` = `{chunk_id, document_id, document_name, content, page, char_offset}` | `ReadKnowledge` |
 | `POST` | `/mcp` | JSON-RPC (`initialize` / `tools/list` / `tools/call`) | JSON-RPC response | 视调用工具而定 |
@@ -522,8 +528,9 @@ sequenceDiagram
 `cpu_limit` / `memory_mb` 非正；`503 computer_runtime_unavailable` 表示容器
 运行时不可用；终端路由在升级前完成鉴权与租户校验（401 / 403 / 404 先于
 WebSocket 升级）。鉴权失败为 `401 unauthorized`，OIDC/JWKS 暂时不可用为
-`503 auth_unavailable`，每用户令牌桶超限为 `429 rate_limited`。网关 JSON 请求体
-上限为 16 MiB（`MAX_REQUEST_BYTES`），足以承载压缩后的图片附件；业务字段仍在
+`503 auth_unavailable`，每用户令牌桶超限为 `429 rate_limited`。网关请求体
+上限为 36 MiB（`MAX_REQUEST_BYTES`），足以承载 25 MiB 音频附件的 base64 编码、
+图片附件和原始文件库上传；业务字段仍在
 应用层做更严格的显式约束：
 `POST /documents` 的 `content` 上限 `MAX_CONTENT_BYTES` = 1 MiB（字节，超了回
 `400 content_too_large`），保证一次摄取的分块与嵌入量有界；`GET /knowledge/search`

@@ -20,7 +20,7 @@ use chrono::{Duration, Utc};
 use lanting_store::{
     Store, agent_actions, agent_store, agents, compliance, credentials, events, identities,
     integrations, invitations, memberships, memories, messages, runs, scim_users, sessions, spaces,
-    tenants, usage, users,
+    tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1218,6 +1218,109 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
             .await
             .expect("load tenant b installations")
             .is_empty()
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn personal_file_library_is_private_per_user_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("files-alice-{suffix}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create Alice");
+    let bob = users::upsert_by_email(
+        &mut tx,
+        &format!("files-bob-{suffix}@example.invalid"),
+        "Bob",
+    )
+    .await
+    .expect("create Bob");
+    let alice_key = format!("{}/library/alice", Uuid::new_v4());
+    let bob_key = format!("{}/library/bob", Uuid::new_v4());
+    let alice_file = user_files::create(
+        &mut tx,
+        user_files::NewUserFile {
+            space_id: a.space,
+            user_id: alice.id,
+            name: "alice.txt",
+            mime: "text/plain",
+            kind: "text",
+            byte_size: 5,
+            object_key: &alice_key,
+        },
+    )
+    .await
+    .expect("create Alice file");
+    let bob_file = user_files::create(
+        &mut tx,
+        user_files::NewUserFile {
+            space_id: a.space,
+            user_id: bob.id,
+            name: "bob.txt",
+            mime: "text/plain",
+            kind: "text",
+            byte_size: 3,
+            object_key: &bob_key,
+        },
+    )
+    .await
+    .expect("create Bob file");
+    assert_eq!(
+        user_files::list(&mut tx, a.space, alice.id, None, 50, 0)
+            .await
+            .expect("list Alice files")
+            .iter()
+            .map(|file| file.id)
+            .collect::<Vec<_>>(),
+        vec![alice_file.id]
+    );
+    assert!(
+        user_files::get(&mut tx, a.space, alice.id, bob_file.id)
+            .await
+            .expect_err("Alice cannot read Bob's file")
+            .is_not_found()
+    );
+    assert_eq!(
+        user_files::delete(&mut tx, a.space, alice.id, alice_file.id)
+            .await
+            .expect("delete Alice file")
+            .id,
+        alice_file.id
+    );
+    assert_eq!(
+        user_files::get(&mut tx, a.space, bob.id, bob_file.id)
+            .await
+            .expect("reload Bob file")
+            .id,
+        bob_file.id
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        user_files::get(&mut tx, a.space, bob.id, bob_file.id)
+            .await
+            .expect_err("foreign tenant cannot read file")
+            .is_not_found()
     );
     tx.commit().await.expect("commit tenant b");
 }

@@ -112,6 +112,7 @@ pub mod tasks;
 pub mod tenants;
 mod tx;
 pub mod usage;
+pub mod user_files;
 pub mod users;
 
 pub use error::{Result, StoreError};
@@ -124,7 +125,8 @@ pub use models::{
     MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
     ProjectRow, PromptTemplateRow, PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow,
     ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
-    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserRow,
+    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow,
+    UserRow,
 };
 pub use tx::TenantTx;
 

@@ -60,6 +60,7 @@
 //! names and types, so the existing client keeps working unchanged.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
@@ -79,7 +80,7 @@ use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, Fs
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
     AgentId, AgentListingId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId,
-    McpServerId, SkillId,
+    McpServerId, SkillId, UserFileId,
     agent_actions::{AgentActionAuthType, AgentActionParameter},
 };
 use lanting_types::{
@@ -101,11 +102,12 @@ use crate::state::{
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
     MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectPatch,
+    ProjectView, PromptView, PublicAgentShareView, PublicSessionShareView, PulseDigestView,
+    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -2808,6 +2810,8 @@ pub enum RunAttachmentInput {
         mime: String,
         data_base64: String,
     },
+    /// A file previously uploaded to the caller's personal library.
+    File { file_id: UserFileId },
 }
 
 /// Request body of `POST /sessions/{id}/runs`.
@@ -2863,6 +2867,37 @@ const MAX_TEXT_ATTACHMENTS_TOTAL_CHARS: usize = 500_000;
 const MAX_DATA_IMAGE_URL_CHARS: usize = 4_000_000;
 const MAX_DOCUMENT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AUDIO_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const MAX_USER_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_USER_IMAGE_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_USER_DOCUMENT_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_USER_AUDIO_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+fn user_file_kind_and_limit(mime: &str) -> Option<(&'static str, usize)> {
+    if matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        Some(("image", MAX_USER_IMAGE_FILE_BYTES))
+    } else if is_audio_mime(mime) {
+        Some(("audio", MAX_USER_AUDIO_FILE_BYTES))
+    } else if is_extractable_document_mime(mime) {
+        Some(("document", MAX_USER_DOCUMENT_FILE_BYTES))
+    } else if is_text_mime(mime) {
+        Some(("text", MAX_USER_TEXT_FILE_BYTES))
+    } else {
+        None
+    }
+}
+
+fn user_file_max_bytes(kind: &str) -> usize {
+    match kind {
+        "text" => MAX_USER_TEXT_FILE_BYTES,
+        "image" => MAX_USER_IMAGE_FILE_BYTES,
+        "document" => MAX_USER_DOCUMENT_FILE_BYTES,
+        "audio" => MAX_USER_AUDIO_FILE_BYTES,
+        _ => 0,
+    }
+}
 
 async fn build_run_parts(
     state: &AppState,
@@ -3070,6 +3105,122 @@ async fn build_run_parts(
                     mime,
                     text,
                 });
+            }
+            RunAttachmentInput::File { file_id } => {
+                let file = state
+                    .backend
+                    .get_user_file(
+                        principal.tenant_id,
+                        principal.space_id,
+                        principal.user_id,
+                        file_id,
+                    )
+                    .await?;
+                let Some(store) = &state.object_store else {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "s3_disabled",
+                        "object storage is required to attach library files",
+                    ));
+                };
+                let bytes = store.get(&file.object_key).await.map_err(|err| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "object_store_error",
+                        err.to_string(),
+                    )
+                })?;
+                if bytes.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "empty_attachment",
+                        "library file is empty",
+                    ));
+                }
+                if bytes.len() > user_file_max_bytes(&file.kind) {
+                    return Err(ApiError::bad_request(
+                        "attachment_too_large",
+                        "library file exceeds the supported size limit",
+                    ));
+                }
+                match file.kind.as_str() {
+                    "image" => {
+                        let url = format!(
+                            "data:{};base64,{}",
+                            file.mime,
+                            base64::engine::general_purpose::STANDARD.encode(&bytes)
+                        );
+                        parts.push(Part::Image { url });
+                    }
+                    "text" | "document" => {
+                        let text = if file.kind == "text" {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        } else {
+                            let extract_mime = file.mime.clone();
+                            tokio::task::spawn_blocking(move || {
+                                lanting_knowledge::extract_text(&extract_mime, &bytes)
+                            })
+                            .await
+                            .map_err(|err| {
+                                ApiError::internal(format!(
+                                    "library attachment extraction failed: {err}"
+                                ))
+                            })?
+                            .map_err(|err| {
+                                ApiError::bad_request("attachment_extract_failed", err.to_string())
+                            })?
+                        };
+                        let text = bounded_attachment_text(text);
+                        total_text += text.chars().count();
+                        if total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+                            return Err(ApiError::bad_request(
+                                "attachments_too_large",
+                                format!(
+                                    "combined attachment text exceeds {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+                                ),
+                            ));
+                        }
+                        parts.push(Part::Attachment {
+                            name: file.name,
+                            mime: file.mime,
+                            text,
+                        });
+                    }
+                    "audio" => {
+                        let transcript = state
+                            .backend
+                            .transcribe_audio(
+                                principal.tenant_id,
+                                principal.space_id,
+                                AudioTranscriptionInput {
+                                    filename: file.name.clone(),
+                                    mime: file.mime.clone(),
+                                    bytes,
+                                },
+                            )
+                            .await?;
+                        let text = bounded_attachment_text(transcript);
+                        total_text += text.chars().count();
+                        if total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+                            return Err(ApiError::bad_request(
+                                "attachments_too_large",
+                                format!(
+                                    "combined attachment text exceeds {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+                                ),
+                            ));
+                        }
+                        parts.push(Part::Attachment {
+                            name: file.name,
+                            mime: file.mime,
+                            text,
+                        });
+                    }
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "unsupported_attachment_type",
+                            "library file has an unsupported kind",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -4170,6 +4321,240 @@ pub async fn delete_document(
         .delete_document(principal.tenant_id, principal.space_id, document_id)
         .await?;
 
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Query of `POST /files`.
+#[derive(Debug, Deserialize)]
+pub struct UploadUserFileQuery {
+    /// Original file name.
+    pub name: String,
+    /// MIME type.
+    pub mime: String,
+}
+
+/// Query of `GET /files`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UserFileListQuery {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+/// `POST /files?name=&mime=` — uploads raw bytes into the caller's personal
+/// file library through object storage.
+pub async fn upload_user_file(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<UploadUserFileQuery>,
+    bytes: Bytes,
+) -> Result<(StatusCode, Json<UserFileView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let name = query.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Err(ApiError::bad_request(
+            "invalid_file_name",
+            "file name must be 1..=200 characters",
+        ));
+    }
+    let mime = normalize_mime(&query.mime);
+    let (kind, max_bytes) = user_file_kind_and_limit(&mime).ok_or_else(|| {
+        ApiError::bad_request(
+            "unsupported_file_type",
+            format!("unsupported library file MIME type {mime:?}"),
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_file",
+            "library file must not be empty",
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(ApiError::bad_request(
+            "file_too_large",
+            format!("library file exceeds {max_bytes} bytes"),
+        ));
+    }
+    let Some(store) = &state.object_store else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "s3_disabled",
+            "LANTING_S3_ENDPOINT, LANTING_S3_ACCESS_KEY and LANTING_S3_SECRET_KEY are required",
+        ));
+    };
+    let object_key = format!(
+        "{}/{}/library/{}/{}",
+        principal.tenant_id,
+        principal.space_id,
+        principal.user_id,
+        Uuid::new_v4()
+    );
+    store.put(&object_key, &mime, &bytes).await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "object_store_error",
+            err.to_string(),
+        )
+    })?;
+    let file = match state
+        .backend
+        .create_user_file(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            NewUserFileInput {
+                name: name.to_owned(),
+                mime,
+                kind: kind.to_owned(),
+                byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                object_key: object_key.clone(),
+            },
+        )
+        .await
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = store.delete(&object_key).await;
+            return Err(error.into());
+        }
+    };
+    Ok((StatusCode::CREATED, Json(file)))
+}
+
+/// `GET /files` — lists the caller's personal file library.
+pub async fn list_user_files(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<UserFileListQuery>,
+) -> Result<Json<Vec<UserFileView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if kind.is_some_and(|value| !matches!(value, "text" | "image" | "document" | "audio")) {
+        return Err(ApiError::bad_request(
+            "invalid_file_kind",
+            "file kind must be text, image, document or audio",
+        ));
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError::bad_request(
+            "invalid_file_limit",
+            "file limit must be between 1 and 200",
+        ));
+    }
+    let offset = query.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(ApiError::bad_request(
+            "invalid_file_offset",
+            "file offset must not be negative",
+        ));
+    }
+    let files = state
+        .backend
+        .list_user_files(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            kind,
+            limit,
+            offset,
+        )
+        .await?;
+    Ok(Json(files))
+}
+
+/// `GET /files/{id}` — loads one personal file library item.
+pub async fn get_user_file(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(file_id): Path<UserFileId>,
+) -> Result<Json<UserFileView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let file = state
+        .backend
+        .get_user_file(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            file_id,
+        )
+        .await?;
+    Ok(Json(file))
+}
+
+/// `GET /files/{id}/content` — authenticated gateway proxy for one library
+/// object, avoiding direct object-store URLs in clients.
+pub async fn get_user_file_content(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(file_id): Path<UserFileId>,
+) -> Result<Response, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let file = state
+        .backend
+        .get_user_file(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            file_id,
+        )
+        .await?;
+    let Some(store) = &state.object_store else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "s3_disabled",
+            "object storage is not configured",
+        ));
+    };
+    let bytes = store.get(&file.object_key).await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "object_store_error",
+            err.to_string(),
+        )
+    })?;
+    let content_type = HeaderValue::from_str(&file.mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=300"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `DELETE /files/{id}` — removes one personal library item and its object.
+pub async fn delete_user_file(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(file_id): Path<UserFileId>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let file = state
+        .backend
+        .delete_user_file(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            file_id,
+        )
+        .await?;
+    if let Some(store) = &state.object_store {
+        let _ = store.delete(&file.object_key).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

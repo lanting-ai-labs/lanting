@@ -120,6 +120,10 @@ uuid_id!(
     /// Identifies one public Agent Store listing.
     AgentListingId
 );
+uuid_id!(
+    /// Identifies one personal file library item.
+    UserFileId
+);
 
 /// Scope of a memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -762,6 +766,44 @@ pub struct AgentListingRow {
     /// Last metadata update timestamp.
     pub updated_at: DateTime<Utc>,
 }
+
+/// A row of `user_files`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserFileRow {
+    /// File identifier.
+    pub id: UserFileId,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Owning space.
+    pub space_id: SpaceId,
+    /// User who owns the file.
+    pub user_id: UserId,
+    /// Original file name.
+    pub name: String,
+    /// MIME type.
+    pub mime: String,
+    /// `text`, `image`, `document` or `audio`.
+    pub kind: String,
+    /// Object size in bytes.
+    pub byte_size: i64,
+    /// Object-storage key.
+    pub object_key: String,
+    /// Upload timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(UserFileRow, |row| {
+    id: UserFileId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    name: row.try_get("name")?,
+    mime: row.try_get("mime")?,
+    kind: row.try_get("kind")?,
+    byte_size: row.try_get("byte_size")?,
+    object_key: row.try_get("object_key")?,
+    created_at: row.try_get("created_at")?,
+});
 
 pg_row!(AgentListingRow, |row| {
     id: AgentListingId::new(row.try_get("id")?),

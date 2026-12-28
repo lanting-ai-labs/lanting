@@ -80,6 +80,7 @@ import type {
   SessionParticipant,
   SessionShare,
   UsageSummary,
+  UserFile,
 } from "./api";
 import {
   clearOidcSession,
@@ -103,6 +104,7 @@ import {
 import type { CollabParticipant, CursorPosition } from "./collab-protocol";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
+import { audioMime, documentMime, isDocumentMime } from "./file-types";
 import { storedMessagesToChat } from "./messages";
 import {
   speakableText,
@@ -149,6 +151,12 @@ async function fileToBase64(file: File): Promise<string> {
 }
 
 function toRunAttachment(attachment: ChatAttachment): RunAttachment {
+  if (attachment.type === "file" && attachment.fileId) {
+    return {
+      type: "file",
+      file_id: attachment.fileId,
+    };
+  }
   if (attachment.type === "image") {
     return {
       type: "image",
@@ -179,66 +187,6 @@ function toRunAttachment(attachment: ChatAttachment): RunAttachment {
     mime: attachment.mime,
     text: attachment.text ?? "",
   };
-}
-
-function isDocumentMime(mime: string, name: string): boolean {
-  const normalized = mime.toLowerCase();
-  if (
-    [
-      "application/pdf",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ].includes(normalized)
-  ) {
-    return true;
-  }
-  return /\.(pdf|docx|pptx|xlsx)$/i.test(name);
-}
-
-function documentMime(mime: string, name: string): string {
-  const normalized = mime.toLowerCase();
-  if (normalized && normalized !== "application/octet-stream") return normalized;
-  const extension = name.toLowerCase().split(".").pop() ?? "";
-  switch (extension) {
-    case "pdf":
-      return "application/pdf";
-    case "docx":
-      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-    case "pptx":
-      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-    case "xlsx":
-      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-    case "html":
-    case "htm":
-      return "text/html";
-    default:
-      return normalized || "text/plain";
-  }
-}
-
-function audioMime(mime: string, name: string): string {
-  const normalized = mime.toLowerCase();
-  if (normalized.startsWith("audio/")) return normalized;
-  const extension = name.toLowerCase().split(".").pop() ?? "";
-  switch (extension) {
-    case "mp3":
-      return "audio/mpeg";
-    case "wav":
-      return "audio/wav";
-    case "m4a":
-      return "audio/mp4";
-    case "ogg":
-      return "audio/ogg";
-    case "webm":
-      return "audio/webm";
-    case "flac":
-      return "audio/flac";
-    case "aac":
-      return "audio/aac";
-    default:
-      return normalized || "audio/mpeg";
-  }
 }
 
 function artifactDefaults(text: string): {
@@ -1376,6 +1324,20 @@ export function App() {
 
   const removePendingAttachment = (index: number): void => {
     pendingAttachments.update((list) => list.filter((_, itemIndex) => itemIndex !== index));
+  };
+
+  const attachLibraryFile = (file: UserFile): void => {
+    pendingAttachments.update((list) =>
+      [
+        ...list,
+        {
+          type: "file" as const,
+          fileId: file.id,
+          name: file.name,
+          mime: file.mime,
+        },
+      ].slice(0, 8),
+    );
   };
 
   const refreshShares = async (sessionId: string): Promise<void> => {
@@ -2772,6 +2734,7 @@ export function App() {
               onPickAudio={() => {
                 void pickAudio();
               }}
+              onAttachLibraryFile={attachLibraryFile}
               onRemoveAttachment={removePendingAttachment}
               onCopyMessage={(message) => {
                 void copyMessage(message);

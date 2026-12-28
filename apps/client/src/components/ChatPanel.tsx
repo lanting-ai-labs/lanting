@@ -11,9 +11,11 @@ import type {
   RunTreeNode,
   SearchHit,
   SessionParticipant,
+  UserFile,
 } from "../api";
 import { describeError, formatDetail, formatScore, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
+import { FileLibraryPanel } from "./FileLibraryPanel";
 
 export interface ChatPanelProps {
   title: Accessor<string | null>;
@@ -51,6 +53,7 @@ export interface ChatPanelProps {
   onPickFiles: () => void;
   onPickImages: () => void;
   onPickAudio?: () => void;
+  onAttachLibraryFile?: (file: UserFile) => void;
   onRemoveAttachment: (index: number) => void;
   onCopyMessage?: (message: ChatMessage) => void;
   onEditMessage?: (message: ChatMessage) => void;
@@ -77,6 +80,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const kbError = signal<string | null>(null);
   const kbSearching = signal(false);
   const kbSearched = signal(false);
+  const libraryOpen = signal(false);
 
   const searchDraft = async (): Promise<void> => {
     const query = props.draft().trim();
@@ -356,6 +360,18 @@ export function ChatPanel(props: ChatPanelProps) {
         </Text>
       </View>
 
+      <If when={libraryOpen()}>
+        <View class="border-t border-border bg-muted/20 p-3">
+          <FileLibraryPanel
+            compact
+            onAttach={(file) => {
+              props.onAttachLibraryFile?.(file);
+              libraryOpen.set(false);
+            }}
+          />
+        </View>
+      </If>
+
       <If when={props.pendingAttachments().length > 0}>
         <View class="flex-row flex-wrap gap-2 border-t border-border px-3 py-2">
           <Each
@@ -380,6 +396,8 @@ export function ChatPanel(props: ChatPanelProps) {
                   <Text class="text-[11px] text-muted-foreground">
                     {attachment().type === "image"
                       ? "图片"
+                      : attachment().type === "file"
+                        ? "文件库"
                       : attachment().type === "document"
                         ? "PDF / Office"
                         : attachment().type === "audio"
@@ -408,6 +426,15 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           <Text class="text-xs text-foreground">文件</Text>
         </Button>
+        <If when={Boolean(props.onAttachLibraryFile)}>
+          <Button
+            testID="open-file-library"
+            onPress={() => libraryOpen.update((value) => !value)}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">文件库</Text>
+          </Button>
+        </If>
         <Button
           testID="attach-image"
           onPress={props.onPickImages}

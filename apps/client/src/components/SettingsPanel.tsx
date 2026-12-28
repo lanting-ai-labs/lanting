@@ -13,6 +13,7 @@ import { ComputerPanel } from "./ComputerPanel";
 import { AgentsPanel } from "./AgentsPanel";
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { AuditPanel } from "./AuditPanel";
+import { FileLibraryPanel } from "./FileLibraryPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { MemoryPanel } from "./MemoryPanel";
@@ -28,6 +29,7 @@ type SettingsTab =
   | "credentials"
   | "knowledge"
   | "media"
+  | "files"
   | "usage"
   | "computers"
   | "memories"
@@ -244,6 +246,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <Text class="text-sm text-foreground">媒体库</Text>
         </Button>
         <Button
+          testID="settings-tab-files"
+          onPress={() => tab.set("files")}
+          class={
+            tab() === "files"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+              : "rounded-(--radius) px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-sm text-foreground">文件库</Text>
+        </Button>
+        <Button
           testID="settings-tab-usage"
           onPress={() => tab.set("usage")}
           class={
@@ -350,6 +363,11 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "media"}>
         <MediaPanel />
+      </If>
+      <If when={tab() === "files"}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
+          <FileLibraryPanel />
+        </Scroll>
       </If>
       <If when={tab() === "usage"}>
         <UsagePanel />

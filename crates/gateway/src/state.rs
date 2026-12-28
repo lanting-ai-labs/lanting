@@ -35,7 +35,7 @@ use lanting_store::{
     AgentId, AgentListingId, AgentListingRow, ApprovalId, ApprovalStatus, ChunkId, CitationRow,
     CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow,
     McpServerId, McpServerRow, MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store,
-    StoreError, TenantTx,
+    StoreError, TenantTx, UserFileId, UserFileRow,
     agent_actions::{
         self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
         StoredAgentAction,
@@ -45,7 +45,7 @@ use lanting_store::{
     agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
     feedback, identities, integrations, invitations, media, memberships, memories, messages,
     notifications, pats, projects, prompts, pulse, runs, schedule, scim_users, sessions, shares,
-    spaces, tasks, usage, users,
+    spaces, tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -1487,6 +1487,41 @@ pub struct NewDocumentInput {
     pub byte_size: Option<i64>,
 }
 
+/// One personal file library item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UserFileView {
+    /// File identifier.
+    pub id: UserFileId,
+    /// Original file name.
+    pub name: String,
+    /// MIME type.
+    pub mime: String,
+    /// `text`, `image`, `document` or `audio`.
+    pub kind: String,
+    /// File size in bytes.
+    pub byte_size: i64,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Object-storage key, kept internal.
+    #[serde(skip_serializing)]
+    pub object_key: String,
+}
+
+/// Metadata used to register one uploaded library file.
+#[derive(Clone, Debug)]
+pub struct NewUserFileInput {
+    /// Original file name.
+    pub name: String,
+    /// MIME type.
+    pub mime: String,
+    /// `text`, `image`, `document` or `audio`.
+    pub kind: String,
+    /// File size in bytes.
+    pub byte_size: i64,
+    /// Object-storage key.
+    pub object_key: String,
+}
+
 /// A knowledge search request (`GET /knowledge/search`).
 #[derive(Clone, Debug)]
 pub struct KnowledgeSearchRequest {
@@ -2193,6 +2228,44 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         document_id: DocumentId,
     ) -> Result<(), StoreError>;
+
+    /// Lists one user's personal file library.
+    async fn list_user_files(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        kind: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<UserFileView>, StoreError>;
+
+    /// Loads one personal file library item.
+    async fn get_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError>;
+
+    /// Registers uploaded file metadata.
+    async fn create_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewUserFileInput,
+    ) -> Result<UserFileView, StoreError>;
+
+    /// Deletes one personal file library item.
+    async fn delete_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError>;
 
     /// Lists the live computers of one space, newest first.
     async fn list_computers(
@@ -3264,6 +3337,18 @@ fn document_view(row: lanting_store::DocumentRow) -> DocumentView {
         status: row.status,
         error: row.error,
         created_at: row.created_at,
+    }
+}
+
+fn user_file_view(row: UserFileRow) -> UserFileView {
+    UserFileView {
+        id: row.id,
+        name: row.name,
+        mime: row.mime,
+        kind: row.kind,
+        byte_size: row.byte_size,
+        created_at: row.created_at,
+        object_key: row.object_key,
     }
 }
 
@@ -5557,6 +5642,73 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn list_user_files(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        kind: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<UserFileView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = user_files::list(&mut tx, space_id, user_id, kind, limit, offset).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(user_file_view).collect())
+    }
+
+    async fn get_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = user_files::get(&mut tx, space_id, user_id, id).await?;
+        tx.commit().await?;
+        Ok(user_file_view(row))
+    }
+
+    async fn create_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewUserFileInput,
+    ) -> Result<UserFileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = user_files::create(
+            &mut tx,
+            user_files::NewUserFile {
+                space_id,
+                user_id,
+                name: &input.name,
+                mime: &input.mime,
+                kind: &input.kind,
+                byte_size: input.byte_size,
+                object_key: &input.object_key,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(user_file_view(row))
+    }
+
+    async fn delete_user_file(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        id: UserFileId,
+    ) -> Result<UserFileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
+        let row = user_files::delete(&mut tx, space_id, user_id, id).await?;
+        tx.commit().await?;
+        Ok(user_file_view(row))
+    }
+
     async fn list_computers(
         &self,
         tenant_id: TenantId,
@@ -7236,6 +7388,18 @@ impl Backend for PgBackend {
             .into_iter()
             .map(notification_view)
             .collect::<Vec<_>>();
+        let files = user_files::list(
+            &mut tx,
+            space_id,
+            user_id,
+            None,
+            user_files::MAX_LIST_LIMIT,
+            0,
+        )
+        .await?
+        .into_iter()
+        .map(user_file_view)
+        .collect::<Vec<_>>();
         tx.commit().await?;
         Ok(serde_json::json!({
             "exported_at": Utc::now(),
@@ -7255,6 +7419,7 @@ impl Backend for PgBackend {
             "artifacts": artifacts,
             "pulse": pulse_digests,
             "notifications": notifications,
+            "files": files,
         }))
     }
 

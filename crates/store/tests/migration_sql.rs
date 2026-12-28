@@ -63,6 +63,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0039_agent_action_oauth.sql"),
     "\n",
     include_str!("../migrations/0040_agent_store.sql"),
+    "\n",
+    include_str!("../migrations/0041_user_files.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -100,6 +102,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "agent_versions",
     "mcp_user_oauth",
     "agent_action_oauth_tokens",
+    "user_files",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -287,7 +290,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 39, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 40, "unexpected extra table in the migration");
 }
 
 #[test]

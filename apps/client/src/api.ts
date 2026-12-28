@@ -306,6 +306,17 @@ export interface Document {
   created_at?: string;
 }
 
+export type UserFileKind = "text" | "image" | "document" | "audio";
+
+export interface UserFile {
+  id: string;
+  name: string;
+  mime: string;
+  kind: UserFileKind;
+  byte_size: number;
+  created_at?: string;
+}
+
 export interface SearchHit {
   chunk_id: string;
   document_id: string;
@@ -612,7 +623,8 @@ export type RunAttachment =
   | { type: "text"; name: string; mime: string; text: string }
   | { type: "image"; name: string; mime: string; url: string }
   | { type: "document"; name: string; mime: string; data_base64: string }
-  | { type: "audio"; name: string; mime: string; data_base64: string };
+  | { type: "audio"; name: string; mime: string; data_base64: string }
+  | { type: "file"; file_id: string };
 
 export type FeedbackRating = "up" | "down";
 
@@ -2332,6 +2344,83 @@ export function deleteDocument(documentId: string, options: ApiOptions = {}): Pr
   return request<void>(
     "DELETE",
     `/documents/${encodeURIComponent(documentId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Upload raw bytes into the caller's personal file library. */
+export async function uploadUserFile(
+  input: { name: string; mime: string; bytes: Uint8Array },
+  options: ApiOptions = {},
+): Promise<UserFile> {
+  const token = await readToken();
+  if (!token) {
+    throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
+  }
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Authorization: `Bearer ${token}`,
+    "Content-Type": input.mime,
+  };
+  const activeSpace = await Storage.getItem(ACTIVE_SPACE_STORAGE_KEY);
+  if (activeSpace?.trim()) {
+    headers["X-Lanting-Space"] = activeSpace.trim();
+  }
+  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const path = withQuery("/files", [
+    ["name", input.name],
+    ["mime", input.mime],
+  ]);
+  const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
+    method: "POST",
+    headers,
+    body: input.bytes,
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    const { code, detail } = await readError(response);
+    throw new ApiError(
+      `POST /files 失败（HTTP ${response.status} ${code}）：${detail}`,
+      response.status,
+      code,
+    );
+  }
+  return (await response.json()) as UserFile;
+}
+
+/** List the caller's personal file library. */
+export function listUserFiles(
+  query: { kind?: UserFileKind; limit?: number; offset?: number } = {},
+  options: ApiOptions = {},
+): Promise<UserFile[]> {
+  return request<UserFile[]>(
+    "GET",
+    withQuery("/files", [
+      ["kind", query.kind],
+      ["limit", query.limit],
+      ["offset", query.offset],
+    ]),
+    undefined,
+    options,
+  );
+}
+
+/** Load one personal file library item. */
+export function getUserFile(id: string, options: ApiOptions = {}): Promise<UserFile> {
+  return request<UserFile>(
+    "GET",
+    `/files/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Delete one personal file library item and its stored object. */
+export function deleteUserFile(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/files/${encodeURIComponent(id)}`,
     undefined,
     options,
   );
