@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合；解析结构化工具结果、资源链接与图片块；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、调用桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈与 Agent Builder/不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
@@ -116,6 +116,7 @@ flowchart LR
 | `0029_retention_policy.sql` | `space_settings.retention_days`：空间级会话保留天数（1–3650 或 NULL），供 worker 定期清理过期非临时会话 |
 | `0030_scim_directory.sql` | `scim_users`：按 tenant/space/user 保存 SCIM externalId、userName、displayName、最后角色与激活状态，带 RLS 与更新时间索引；停用后保留记录供目录对账 |
 | `0031_legal_hold.sql` | `space_settings.legal_hold_enabled` / `legal_hold_reason` / `legal_hold_updated_at`：空间级合规保全，暂停删除与保留策略清理，并记录最近变更时间 |
+| `0032_agent_builder.sql` | `agents.description` / `conversation_starters` / `knowledge_collection_ids` / `version` 与不可变 `agent_versions` 快照表；回填现有 Agent 为 v1，带 RLS 与空间时间索引 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -472,8 +473,10 @@ sequenceDiagram
 | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` | `WriteMemory` |
 | `DELETE` | `/memories/{id}` | — | 204 | `WriteMemory` |
 | `GET` | `/agents` | — | `Agent[]` | `ReadAgent` |
-| `POST` | `/agents` | `{name, system_prompt?, model, tools?, skills?, budget?}` | `Agent`（201） | `WriteAgent` |
-| `PATCH` | `/agents/{id}` | `{name?, system_prompt?, model?, tools?, skills?, budget?, enabled?}` | `Agent` | `WriteAgent` |
+| `POST` | `/agents` | `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?}` | `Agent`（201） | `WriteAgent` |
+| `PATCH` | `/agents/{id}` | 同上任意子集 + `enabled?` | `Agent` | `WriteAgent` |
+| `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
+| `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
 | `DELETE` | `/agents/{id}` | — | 204 | `WriteAgent` |
 | `GET` | `/api-keys` | — | `Pat[]`（无明文） | `ReadCredential` |
 | `POST` | `/api-keys` | `{name, scopes?}` | `Pat`（明文 token 仅此一次） | `WriteCredential` |
@@ -532,7 +535,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前至
-`0031_legal_hold.sql`），
+`0032_agent_builder.sql`），
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

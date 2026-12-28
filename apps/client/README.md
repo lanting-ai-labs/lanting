@@ -27,7 +27,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（提示、模型、工具/Skill、预算、启用状态）和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
@@ -93,7 +93,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PATCH /memories/{id}` `{content?, pinned?}` → `Memory`
   - `DELETE /memories/{id}` → 204
   - `GET /agents` → `Agent[]`
-  - `POST /agents` `{name, system_prompt?, model, tools?, skills?, budget?}` → 201 `Agent`
+  - `POST /agents` `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?}` → 201 `Agent`
+  - `GET /agents/{id}/versions`、`POST /agents/{id}/versions/{version}/restore` → Agent 不可变版本历史与恢复
   - `DELETE /agents/{id}` → 204
   - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
@@ -162,6 +163,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话标题栏“语音”打开语音模式：通过 `nsh-extra` 的 `Speech` 模块实时识别说话内容（macOS/iOS/Android/Windows/Web），结束时自动发送；回复按句流式切分后由 `POST /audio/speech` 合成并交给 `AudioPlayer` 排队朗读。开启“连续对话”后朗读期间保持监听，用户开口立即打断播放并发送新语音；可关闭自动朗读或逐条点击“朗读”。
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
+- 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
 - 输入框“搜索”按钮以 `mode: "search"` 创建 run，保留原始问题并让 Agent 先调用 `web_search`、必要时 `web_fetch`，再综合多个来源以 `[n]` 引用；来源以可点击卡片展示。

@@ -341,14 +341,34 @@ export interface Memory {
 export interface Agent {
   id: string;
   name: string;
+  description: string;
   system_prompt: string;
   model: string;
   tools: string[];
   skills: string[];
   budget: unknown;
+  conversation_starters: string[];
+  knowledge_collection_ids: string[];
+  version: number;
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface AgentVersion {
+  agent_id: string;
+  version: number;
+  name: string;
+  description: string;
+  system_prompt: string;
+  model: string;
+  tools: string[];
+  skills: string[];
+  budget: unknown;
+  conversation_starters: string[];
+  knowledge_collection_ids: string[];
+  created_by_user_id?: string | null;
+  created_at?: string;
 }
 
 export interface McpServer {
@@ -2230,11 +2250,14 @@ export function listAgents(options: ApiOptions = {}): Promise<Agent[]> {
 export function createAgent(
   input: {
     name: string;
+    description?: string;
     system_prompt?: string;
     model: string;
     tools?: string[];
     skills?: string[];
     budget?: unknown;
+    conversation_starters?: string[];
+    knowledge_collection_ids?: string[];
   },
   options: ApiOptions = {},
 ): Promise<Agent> {
@@ -2246,11 +2269,14 @@ export function updateAgent(
   agentId: string,
   patch: {
     name?: string;
+    description?: string;
     system_prompt?: string;
     model?: string;
     tools?: string[];
     skills?: string[];
     budget?: unknown;
+    conversation_starters?: string[];
+    knowledge_collection_ids?: string[];
     enabled?: boolean;
   },
   options: ApiOptions = {},
@@ -2259,6 +2285,33 @@ export function updateAgent(
     "PATCH",
     `/agents/${encodeURIComponent(agentId)}`,
     definedFields(patch),
+    options,
+  );
+}
+
+/** List immutable revisions of one agent. */
+export function listAgentVersions(
+  agentId: string,
+  options: ApiOptions = {},
+): Promise<AgentVersion[]> {
+  return request<AgentVersion[]>(
+    "GET",
+    `/agents/${encodeURIComponent(agentId)}/versions`,
+    undefined,
+    options,
+  );
+}
+
+/** Restore an earlier revision as a new current revision. */
+export function restoreAgentVersion(
+  agentId: string,
+  version: number,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "POST",
+    `/agents/${encodeURIComponent(agentId)}/versions/${version}/restore`,
+    {},
     options,
   );
 }

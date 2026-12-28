@@ -81,7 +81,7 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
-（按文件名顺序，当前至 `0031_legal_hold.sql`）→
+（按文件名顺序，当前至 `0032_agent_builder.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -323,7 +323,8 @@ PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 s
 
 产品补齐：`PATCH /me` 支持显示名称与 `preferences`（默认模型、启动时打开归档箱），
 `GET /sessions?limit=&offset=` 支持分页，`GET /sessions/{id}/export?format=markdown|json`
-导出完整会话；知识库集合支持重命名，Agent 支持编辑提示、模型、工具、Skill、预算与启用状态。
+导出完整会话；知识库集合支持重命名，Agent 支持编辑描述、开场白、专属知识集合、提示、模型、
+工具、Skill、预算与启用状态，并保存不可变版本历史供恢复。
 
 ChatGPT 对标补齐：会话搜索同时匹配标题与消息正文；用户消息可编辑并从该点 fork
 新分支重新生成，助手回答可赞/踩和复制；输入框支持文本文件与图片附件；会话可创建

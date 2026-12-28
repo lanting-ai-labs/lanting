@@ -32,21 +32,22 @@ pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
-    AgentPatch, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
-    ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,
-    CollectionView, ComplianceConversationView, ComplianceExportView, ComplianceFilterView,
-    ComplianceMessageView, ComplianceSearchFilter, ComputerView, CreateSessionInput,
-    CreatedInvitationView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NotificationView, PatView,
-    PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
-    PublicShareMessage, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
+    AgentPatch, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit,
+    ArtifactCollabResult, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
+    Backend, CitationView, CollectionView, ComplianceConversationView, ComplianceExportView,
+    ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter, ComputerView,
+    CreateSessionInput, CreatedInvitationView, CreatedSessionShareView, CredentialView,
+    DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView,
+    PromptView, PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView,
+    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
+    ScimUserView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
+    UsageModelView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -384,6 +385,11 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/agents/{id}",
                 patch(routes::update_agent).delete(routes::delete_agent),
+            )
+            .route("/agents/{id}/versions", get(routes::list_agent_versions))
+            .route(
+                "/agents/{id}/versions/{version}/restore",
+                post(routes::restore_agent_version),
             )
             .route("/agent-templates", get(routes::list_agent_templates))
             .route(

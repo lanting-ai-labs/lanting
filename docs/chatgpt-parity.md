@@ -31,7 +31,7 @@
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
-| GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手，沿用其指令/模型/工具白名单/预算；内置 Deep Research、Writing Editor、Data Analyst、Research team 模板；Agent 编辑、工具/Skill/预算、父子 run 树 | 本轮补齐 |
+| GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；支持描述、最多 6 条对话开场白、专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
@@ -116,6 +116,10 @@
   `mode: "chat" | "search" | "study" | "code" | "shopping"`，非 `chat` 模式写入 run 预算并启用对应系统提示；
   `GET /agent-templates` 新增 `deep-research`、`writing-editor`、`data-analyst`、
   `browser-agent`、`study-coach`、`coding-agent`、`shopping-researcher` 模板，模板可自带 Agent 预算。
+- Agent 创建/更新新增 `description`、`conversation_starters` 与
+  `knowledge_collection_ids`；`GET /agents/{id}/versions` 返回不可变修订，
+  `POST /agents/{id}/versions/{version}/restore` 将旧修订恢复为新版本。集合删除时会自动从
+  Agent 配置中解绑；运行时 `search_knowledge` 对多集合逐个召回并按 RRF 分数合并。
 - `GET /artifacts/{id}/versions`：按版本号倒序列出 `artifact_versions` 中的历史修订。
 - `GET /artifacts/{id}/collab`（WebSocket，`?token=` 或 Bearer）：协作房间，支持
   `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /

@@ -2691,6 +2691,9 @@ export function App() {
               }
               participants={sessionParticipants}
               activeProjectId={activeProjectId()}
+              agent={() =>
+                agents().find((item) => item.id === selectedAgentId()) ?? null
+              }
               branchCount={branchFamily().length}
               branchIndex={branchPosition()}
               onBranchPrev={() => switchBranch(-1)}

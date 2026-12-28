@@ -1275,6 +1275,8 @@ pub struct AgentRow {
     pub space_id: SpaceId,
     /// Unique display name inside the space.
     pub name: String,
+    /// Public-facing description shown in pickers and shared profiles.
+    pub description: String,
     /// System prompt.
     pub system_prompt: String,
     /// Model used for child runs.
@@ -1285,6 +1287,12 @@ pub struct AgentRow {
     pub skills: Vec<String>,
     /// Default budget JSON.
     pub budget: Value,
+    /// Suggested prompts shown before the first message.
+    pub conversation_starters: Vec<String>,
+    /// Knowledge collections this agent may search.
+    pub knowledge_collection_ids: Vec<Uuid>,
+    /// Current immutable revision number.
+    pub version: i32,
     /// Whether the agent can be spawned.
     pub enabled: bool,
     /// Creation timestamp.
@@ -1298,14 +1306,73 @@ pg_row!(AgentRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     name: row.try_get("name")?,
+    description: row.try_get("description")?,
     system_prompt: row.try_get("system_prompt")?,
     model: row.try_get("model")?,
     tools: row.try_get("tools")?,
     skills: row.try_get("skills")?,
     budget: row.try_get("budget")?,
+    conversation_starters: row.try_get("conversation_starters")?,
+    knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
+    version: row.try_get("version")?,
     enabled: row.try_get("enabled")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
+});
+
+/// An immutable revision of an agent definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentVersionRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the agent.
+    pub space_id: SpaceId,
+    /// Agent the revision belongs to.
+    pub agent_id: AgentId,
+    /// Monotonic revision number.
+    pub version: i32,
+    /// Agent name at this revision.
+    pub name: String,
+    /// Public description at this revision.
+    pub description: String,
+    /// System prompt at this revision.
+    pub system_prompt: String,
+    /// Model at this revision.
+    pub model: String,
+    /// Allowed tools at this revision.
+    pub tools: Vec<String>,
+    /// Allowed skills at this revision.
+    pub skills: Vec<String>,
+    /// Budget JSON at this revision.
+    pub budget: Value,
+    /// Conversation starters at this revision.
+    pub conversation_starters: Vec<String>,
+    /// Attached knowledge collection ids at this revision.
+    pub knowledge_collection_ids: Vec<Uuid>,
+    /// User who produced the revision, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Revision timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(AgentVersionRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    agent_id: AgentId::new(row.try_get("agent_id")?),
+    version: row.try_get("version")?,
+    name: row.try_get("name")?,
+    description: row.try_get("description")?,
+    system_prompt: row.try_get("system_prompt")?,
+    model: row.try_get("model")?,
+    tools: row.try_get("tools")?,
+    skills: row.try_get("skills")?,
+    budget: row.try_get("budget")?,
+    conversation_starters: row.try_get("conversation_starters")?,
+    knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
 });
 
 /// A row of `mcp_servers`. The bearer ciphertext is intentionally absent;

@@ -18,8 +18,8 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, compliance, credentials, events, identities, integrations, invitations, memberships,
-    messages, runs, scim_users, sessions, spaces, tenants, usage, users,
+    Store, agents, compliance, credentials, events, identities, integrations, invitations,
+    memberships, messages, runs, scim_users, sessions, spaces, tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use sqlx::PgPool;
@@ -690,6 +690,25 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
     integrations::update_retention_days(&mut tx, a.space, Some(30))
         .await
         .expect("set retention while held");
+    let empty_strings: Vec<String> = Vec::new();
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: a.space,
+            name: "tenant-a-agent",
+            description: "tenant a",
+            system_prompt: "",
+            model: "mock-model",
+            tools: &empty_strings,
+            skills: &empty_strings,
+            budget: None,
+            conversation_starters: &empty_strings,
+            knowledge_collection_ids: &[],
+            created_by_user_id: user.id,
+        },
+    )
+    .await
+    .expect("create agent");
     invitations::create(
         &mut tx,
         invitations::NewInvitation {
@@ -769,6 +788,13 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
         .len(),
         1
     );
+    assert_eq!(
+        agents::list_versions(&mut tx, a.space, agent.id)
+            .await
+            .expect("list agent versions")
+            .len(),
+        1
+    );
     tx.commit().await.expect("commit tenant a read");
 
     let mut tx = db
@@ -811,6 +837,16 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
         .await
         .expect("search foreign compliance")
         .is_empty()
+    );
+    assert!(
+        agents::get(&mut tx, agent.id).await.is_err(),
+        "foreign tenants must not read the agent"
+    );
+    assert!(
+        agents::list(&mut tx, a.space)
+            .await
+            .expect("list foreign agents")
+            .is_empty()
     );
     tx.commit().await.expect("commit tenant b");
 }

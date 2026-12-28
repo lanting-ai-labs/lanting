@@ -12,7 +12,7 @@ use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
-use lanting_store::{Store, agents, artifacts, messages, runs, sessions};
+use lanting_store::{CollectionId, Store, agents, artifacts, messages, runs, sessions};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -822,27 +822,44 @@ impl Tool for KnowledgeSearchTool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?;
-        let collection_id = args
+        let collection_id: Option<CollectionId> = args
             .get("collection_id")
             .and_then(Value::as_str)
             .and_then(|value| value.parse().ok());
+        let mut lookup = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let session_project = sessions::get(&mut lookup, ctx.session_id)
+            .await
+            .ok()
+            .and_then(|session| session.project_id);
+        let agent_collections = match runs::get(&mut lookup, ctx.run_id)
+            .await
+            .ok()
+            .and_then(|run| run.agent_id)
+        {
+            Some(agent_id) => agents::get(&mut lookup, agent_id)
+                .await
+                .map(|agent| agent.knowledge_collection_ids)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let _ = lookup.commit().await;
         let project_id = match args.get("project_id") {
             Some(Value::String(raw)) if raw.trim().is_empty() => None,
             Some(Value::String(raw)) => raw.parse().ok(),
-            _ => {
-                let mut lookup = self
-                    .store
-                    .begin_tenant(ctx.tenant_id)
-                    .await
-                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
-                let project = sessions::get(&mut lookup, ctx.session_id)
-                    .await
-                    .ok()
-                    .and_then(|session| session.project_id);
-                let _ = lookup.commit().await;
-                project
-            }
+            _ => session_project,
         };
+        if let Some(requested) = collection_id
+            && !agent_collections.is_empty()
+            && !agent_collections.contains(&requested.into_inner())
+        {
+            return Err(ToolError::InvalidArguments(
+                "collection_id is not attached to this agent".to_owned(),
+            ));
+        }
         let top_k = args
             .get("top_k")
             .and_then(Value::as_i64)
@@ -867,17 +884,47 @@ impl Tool for KnowledgeSearchTool {
             .begin_tenant(ctx.tenant_id)
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
-        let hits = hybrid_search(
-            &mut tx,
-            ctx.space_id,
-            query,
-            embedding.as_deref(),
-            collection_id,
-            project_id,
-            top_k,
-        )
-        .await
-        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let hits = if !agent_collections.is_empty() {
+            let targets = collection_id
+                .map(|id| vec![id.into_inner()])
+                .unwrap_or_else(|| agent_collections.clone());
+            let mut hits = Vec::new();
+            for collection in targets {
+                hits.extend(
+                    hybrid_search(
+                        &mut tx,
+                        ctx.space_id,
+                        query,
+                        embedding.as_deref(),
+                        Some(CollectionId::new(collection)),
+                        None,
+                        top_k,
+                    )
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?,
+                );
+            }
+            hits.sort_by(|left, right| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| left.chunk_id.cmp(&right.chunk_id))
+            });
+            hits.truncate(top_k as usize);
+            hits
+        } else {
+            hybrid_search(
+                &mut tx,
+                ctx.space_id,
+                query,
+                embedding.as_deref(),
+                collection_id,
+                project_id,
+                top_k,
+            )
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?
+        };
         tx.commit()
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
@@ -1598,6 +1645,124 @@ mod tests {
             .unwrap();
         assert!(output.content.contains("Example Domain"));
         assert_eq!(output.image_urls, vec!["data:image/png;base64,QUJD"]);
+    }
+
+    #[tokio::test]
+    async fn agent_knowledge_search_rejects_collections_not_attached_to_the_agent() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!("skipping: set LANTING_TEST_DATABASE_URL to run knowledge tool tests");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(
+            &mut tx,
+            &format!("tool-test-{}", uuid::Uuid::new_v4().simple()),
+            "Tool Test",
+        )
+        .await
+        .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let user = lanting_store::users::upsert_by_email(
+            &mut tx,
+            &format!("tool-{}@example.invalid", uuid::Uuid::new_v4()),
+            "Tool User",
+        )
+        .await
+        .expect("create user");
+        let attached = lanting_store::collections::create(
+            &mut tx,
+            lanting_store::collections::NewCollection {
+                space_id: space.id,
+                project_id: None,
+                name: "Attached",
+            },
+        )
+        .await
+        .expect("create attached collection");
+        let other = lanting_store::collections::create(
+            &mut tx,
+            lanting_store::collections::NewCollection {
+                space_id: space.id,
+                project_id: None,
+                name: "Other",
+            },
+        )
+        .await
+        .expect("create other collection");
+        let empty_strings: Vec<String> = Vec::new();
+        let agent = agents::create(
+            &mut tx,
+            agents::NewAgent {
+                space_id: space.id,
+                name: "knowledge-agent",
+                description: "test",
+                system_prompt: "",
+                model: "mock-model",
+                tools: &empty_strings,
+                skills: &empty_strings,
+                budget: None,
+                conversation_starters: &empty_strings,
+                knowledge_collection_ids: &[attached.id.into_inner()],
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("create agent");
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id: space.id,
+                project_id: None,
+                title: "Knowledge test",
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create session");
+        let run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: session.id,
+                parent_run_id: None,
+                agent_id: Some(agent.id),
+                model: "mock-model",
+                budget: None,
+            },
+        )
+        .await
+        .expect("create run");
+        tx.commit().await.expect("commit");
+
+        let registry = ToolRegistry::new().with_knowledge_search(store, None);
+        let error = registry
+            .execute(
+                &ToolContext {
+                    tenant_id: tenant,
+                    space_id: space.id,
+                    session_id: session.id,
+                    run_id: run.id,
+                    computer_id: None,
+                },
+                "search_knowledge",
+                json!({
+                    "query": "anything",
+                    "collection_id": other.id.to_string()
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidArguments(message) if message.contains("not attached"))
+        );
     }
 
     #[tokio::test]

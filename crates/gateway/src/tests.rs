@@ -132,6 +132,7 @@ pub(crate) struct MockBackend {
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
+    agent_versions: Mutex<Vec<AgentVersionView>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
@@ -187,6 +188,7 @@ impl Default for MockBackend {
             artifact_versions: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
+            agent_versions: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
@@ -238,6 +240,24 @@ impl MockBackend {
                 created_by_user_id: user_id,
                 created_at: artifact.updated_at,
             });
+    }
+
+    fn record_agent_version(&self, agent: &AgentView, user_id: Option<UserId>) {
+        self.agent_versions.lock().unwrap().push(AgentVersionView {
+            agent_id: agent.id,
+            version: agent.version,
+            name: agent.name.clone(),
+            description: agent.description.clone(),
+            system_prompt: agent.system_prompt.clone(),
+            model: agent.model.clone(),
+            tools: agent.tools.clone(),
+            skills: agent.skills.clone(),
+            budget: agent.budget.clone(),
+            conversation_starters: agent.conversation_starters.clone(),
+            knowledge_collection_ids: agent.knowledge_collection_ids.clone(),
+            created_by_user_id: user_id,
+            created_at: agent.updated_at,
+        });
     }
 
     fn scim_snapshot(&self) -> Vec<ScimUserView> {
@@ -2299,21 +2319,27 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError> {
         let view = AgentView {
             id: lanting_store::AgentId::new(Uuid::from_u128(0xa6e17)),
             name: input.name,
+            description: input.description,
             system_prompt: input.system_prompt,
             model: input.model,
             tools: input.tools,
             skills: input.skills,
             budget: input.budget.unwrap_or_else(|| json!({})),
+            conversation_starters: input.conversation_starters,
+            knowledge_collection_ids: input.knowledge_collection_ids,
+            version: 1,
             enabled: true,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
         self.agents.lock().unwrap().push(view.clone());
+        self.record_agent_version(&view, Some(user_id));
         Ok(view)
     }
 
@@ -2321,6 +2347,7 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
         agent_id: lanting_store::AgentId,
         patch: AgentPatch,
     ) -> Result<AgentView, StoreError> {
@@ -2331,6 +2358,9 @@ impl Backend for MockBackend {
             .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
         if let Some(name) = patch.name {
             agent.name = name;
+        }
+        if let Some(description) = patch.description {
+            agent.description = description;
         }
         if let Some(system_prompt) = patch.system_prompt {
             agent.system_prompt = system_prompt;
@@ -2347,11 +2377,77 @@ impl Backend for MockBackend {
         if let Some(budget) = patch.budget {
             agent.budget = budget;
         }
+        if let Some(starters) = patch.conversation_starters {
+            agent.conversation_starters = starters;
+        }
+        if let Some(collections) = patch.knowledge_collection_ids {
+            agent.knowledge_collection_ids = collections;
+        }
         if let Some(enabled) = patch.enabled {
             agent.enabled = enabled;
         }
+        agent.version += 1;
         agent.updated_at = timestamp();
-        Ok(agent.clone())
+        let updated = agent.clone();
+        drop(agents);
+        self.record_agent_version(&updated, Some(user_id));
+        Ok(updated)
+    }
+
+    async fn list_agent_versions(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: lanting_store::AgentId,
+    ) -> Result<Vec<AgentVersionView>, StoreError> {
+        let mut versions = self
+            .agent_versions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|version| version.agent_id == agent_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        versions.sort_by_key(|version| std::cmp::Reverse(version.version));
+        Ok(versions)
+    }
+
+    async fn restore_agent_version(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        agent_id: lanting_store::AgentId,
+        version: i32,
+    ) -> Result<AgentView, StoreError> {
+        let snapshot = self
+            .agent_versions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.agent_id == agent_id && item.version == version)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("agent_version", version))?;
+        let mut agents = self.agents.lock().unwrap();
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
+        agent.name = snapshot.name;
+        agent.description = snapshot.description;
+        agent.system_prompt = snapshot.system_prompt;
+        agent.model = snapshot.model;
+        agent.tools = snapshot.tools;
+        agent.skills = snapshot.skills;
+        agent.budget = snapshot.budget;
+        agent.conversation_starters = snapshot.conversation_starters;
+        agent.knowledge_collection_ids = snapshot.knowledge_collection_ids;
+        agent.version += 1;
+        agent.updated_at = timestamp();
+        let restored = agent.clone();
+        drop(agents);
+        self.record_agent_version(&restored, Some(user_id));
+        Ok(restored)
     }
 
     async fn delete_agent(
@@ -2367,6 +2463,10 @@ impl Backend for MockBackend {
         if agents.len() == before {
             return Err(StoreError::not_found("agent", agent_id));
         }
+        self.agent_versions
+            .lock()
+            .unwrap()
+            .retain(|version| version.agent_id != agent_id);
         Ok(())
     }
 
@@ -5177,9 +5277,11 @@ async fn agents_can_be_created_updated_and_deleted() {
             Some(TOKEN),
             Some(json!({
                 "name": "researcher",
+                "description": "Research helper",
                 "model": "mock-model",
                 "system_prompt": "be concise",
-                "tools": ["search_knowledge"]
+                "tools": ["search_knowledge"],
+                "conversation_starters": ["Summarize the latest report"]
             })),
         ))
         .await
@@ -5187,6 +5289,12 @@ async fn agents_can_be_created_updated_and_deleted() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let created = body_json(response).await;
     let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["description"], "Research helper");
+    assert_eq!(created["version"], 1);
+    assert_eq!(
+        created["conversation_starters"][0],
+        "Summarize the latest report"
+    );
 
     let response = app
         .clone()
@@ -5196,8 +5304,10 @@ async fn agents_can_be_created_updated_and_deleted() {
             Some(TOKEN),
             Some(json!({
                 "name": "analyst",
+                "description": "Data analysis helper",
                 "model": "gpt-4o",
                 "tools": ["search_knowledge", "computer_exec"],
+                "conversation_starters": ["Analyze this dataset", "Compare these files"],
                 "enabled": false
             })),
         ))
@@ -5208,14 +5318,49 @@ async fn agents_can_be_created_updated_and_deleted() {
     assert_eq!(updated["name"], json!("analyst"));
     assert_eq!(updated["model"], json!("gpt-4o"));
     assert_eq!(updated["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["description"], "Data analysis helper");
+    assert_eq!(
+        updated["conversation_starters"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(updated["enabled"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agents/{id}/versions"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let history = body_json(response).await;
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history[0]["version"], 2);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/agents/{id}/versions/1/restore"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    let restored = body_json(response).await;
+    assert_eq!(restored["name"], "researcher");
+    assert_eq!(restored["description"], "Research helper");
+    assert_eq!(restored["version"], 3);
 
     let response = app
         .clone()
         .oneshot(request("GET", "/agents", Some(TOKEN), None))
         .await
         .unwrap();
-    assert_eq!(body_json(response).await[0]["name"], json!("analyst"));
+    assert_eq!(body_json(response).await[0]["name"], json!("researcher"));
 
     let response = app
         .clone()

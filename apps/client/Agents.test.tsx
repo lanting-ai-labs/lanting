@@ -31,11 +31,15 @@ const ME: Me = {
 const AGENT: Agent = {
   id: AGENT_ID,
   name: "researcher",
+  description: "Research helper",
   system_prompt: "be concise",
   model: "mock-model",
   tools: ["search_knowledge"],
   skills: [],
   budget: { max_steps: 4 },
+  conversation_starters: ["Summarize the latest report"],
+  knowledge_collection_ids: ["00000000-0000-0000-0000-0000000001c1"],
+  version: 1,
   enabled: true,
   created_at: "2023-11-14T22:13:20Z",
   updated_at: "2023-11-14T22:13:20Z",
@@ -61,6 +65,15 @@ function openAgents(overrides: Routes = {}) {
       [`GET ${BASE}/credentials`]: { body: [] },
       [`GET ${BASE}/agents`]: { body: [AGENT] },
       [`GET ${BASE}/agent-templates`]: { body: [] },
+      [`GET ${BASE}/collections`]: {
+        body: [
+          {
+            id: "00000000-0000-0000-0000-0000000001c1",
+            name: "Research",
+            created_at: "2023-11-14T22:13:20Z",
+          },
+        ],
+      },
       ...overrides,
     },
   });
@@ -88,8 +101,12 @@ test("编辑 Agent 后列表与请求体更新", async () => {
 
   await app.clear("id:agent-name-input");
   await app.type("id:agent-name-input", "analyst");
+  await app.clear("id:agent-description-input");
+  await app.type("id:agent-description-input", "Analyzes datasets");
   await app.clear("id:agent-prompt-input");
   await app.type("id:agent-prompt-input", "be brief");
+  await app.clear("id:agent-starters-input");
+  await app.type("id:agent-starters-input", "Analyze this dataset");
   await app.press("id:agent-create");
   await app.waitFor("text:analyst");
 
@@ -101,6 +118,44 @@ test("编辑 Agent 后列表与请求体更新", async () => {
     );
   const body = JSON.parse(patch?.body ?? "{}") as Partial<Agent>;
   expect(body.name).toBe("analyst");
+  expect(body.description).toBe("Analyzes datasets");
   expect(body.system_prompt).toBe("be brief");
+  expect(body.conversation_starters).toEqual(["Analyze this dataset"]);
+  expect(body.knowledge_collection_ids).toEqual([
+    "00000000-0000-0000-0000-0000000001c1",
+  ]);
   expect(body.enabled).toBe(true);
+});
+
+test("可以查看 Agent 版本历史并恢复旧版本", async () => {
+  const app = await openAgents({
+    [`GET ${BASE}/agents/${AGENT_ID}/versions`]: {
+      body: [
+        { ...AGENT, version: 2, name: "analyst" },
+        { ...AGENT, version: 1 },
+      ],
+    },
+    [`POST ${BASE}/agents/${AGENT_ID}/versions/1/restore`]: {
+      body: { ...AGENT, version: 3, name: "researcher" },
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor(`id:agent-versions-${AGENT_ID}`);
+  await app.press(`id:agent-versions-${AGENT_ID}`);
+  await app.waitFor(`id:agent-restore-${AGENT_ID}-1`);
+  await app.press(`id:agent-restore-${AGENT_ID}-1`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url ===
+            `${BASE}/agents/${AGENT_ID}/versions/1/restore`,
+      ),
+  );
+  await app.waitFor("text:mock-model · v3");
 });

@@ -4,6 +4,7 @@ import { Button, Input, TextView } from "nsh/base";
 
 import { getCitation, searchKnowledge } from "../api";
 import type {
+  Agent,
   Approval,
   Citation,
   FeedbackRating,
@@ -27,6 +28,7 @@ export interface ChatPanelProps {
   groupChat?: Accessor<boolean>;
   participants?: Accessor<SessionParticipant[]>;
   activeProjectId?: string | null;
+  agent?: Accessor<Agent | null>;
   branchCount?: number;
   branchIndex?: number;
   onBranchPrev?: () => void;
@@ -198,7 +200,41 @@ export function ChatPanel(props: ChatPanelProps) {
         maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 80 }}
         keyboardDismissMode={keyboardDismissMode}
         empty={
-          <View class="items-center justify-center p-6">
+          <View class="items-center justify-center gap-3 p-6">
+            <If when={props.agent?.()}>
+              {(agent) => (
+                <View class="items-center gap-2">
+                  <Text class="text-sm font-medium text-foreground">
+                    {agent()?.name}
+                  </Text>
+                  <If when={agent()?.description}>
+                    <Text class="text-center text-xs text-muted-foreground">
+                      {agent()?.description}
+                    </Text>
+                  </If>
+                  <If when={(agent()?.conversation_starters?.length ?? 0) > 0}>
+                    <View class="mt-2 flex-row flex-wrap justify-center gap-2">
+                      <Each
+                        of={agent()?.conversation_starters ?? []}
+                        key={(starter) => starter}
+                      >
+                        {(starter) => (
+                          <Button
+                            onPress={() => {
+                              props.onDraftChange(starter());
+                              props.onSend();
+                            }}
+                            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                          >
+                            <Text class="text-xs text-foreground">{starter()}</Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              )}
+            </If>
             <Text class="text-sm text-muted-foreground">发送一条消息开始对话</Text>
           </View>
         }

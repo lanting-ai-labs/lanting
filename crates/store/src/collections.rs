@@ -112,6 +112,28 @@ pub async fn rename(
     row.ok_or_else(|| StoreError::not_found("collection", id))
 }
 
+/// Returns whether a collection belongs to the current tenant and space.
+pub async fn exists_in_space(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    id: CollectionId,
+) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    let exists = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM collections
+              WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+         )",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id.into_inner())
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(exists)
+}
+
 /// Deletes a collection; the documents filed into it survive with
 /// `collection_id = NULL` (`ON DELETE SET NULL`), their chunks stay searchable.
 ///
@@ -134,6 +156,20 @@ pub async fn delete(tx: &mut TenantTx<'_>, space_id: SpaceId, id: CollectionId) 
     if deleted == 0 {
         return Err(StoreError::not_found("collection", id));
     }
+
+    sqlx::query(
+        "UPDATE agents
+            SET knowledge_collection_ids = array_remove(knowledge_collection_ids, $3),
+                updated_at = now()
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND $3 = ANY(knowledge_collection_ids)",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id.into_inner())
+    .execute(tx.conn())
+    .await?;
 
     Ok(())
 }

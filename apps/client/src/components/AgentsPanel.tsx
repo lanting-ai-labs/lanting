@@ -5,11 +5,14 @@ import {
   createAgent,
   deleteAgent,
   installAgentTemplate,
+  listAgentVersions,
   listAgents,
   listAgentTemplates,
+  listCollections,
+  restoreAgentVersion,
   updateAgent,
 } from "../api";
-import type { Agent, AgentTemplate } from "../api";
+import type { Agent, AgentTemplate, AgentVersion, Collection } from "../api";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -24,20 +27,32 @@ export function AgentsPanel() {
   const agents = signal<Agent[]>([]);
   const editingId = signal<string | null>(null);
   const name = signal("");
+  const description = signal("");
   const model = signal("mock-model");
   const prompt = signal("");
   const tools = signal("");
   const skills = signal("");
   const budget = signal("");
+  const starters = signal("");
+  const selectedCollections = signal<string[]>([]);
   const enabled = signal(true);
   const templates = signal<AgentTemplate[]>([]);
+  const collections = signal<Collection[]>([]);
+  const versions = signal<AgentVersion[]>([]);
+  const versionAgentId = signal<string | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
 
   const load = async (): Promise<void> => {
     try {
-      agents.set(await listAgents());
-      templates.set(await listAgentTemplates());
+      const [agentList, templateList, collectionList] = await Promise.all([
+        listAgents(),
+        listAgentTemplates(),
+        listCollections(),
+      ]);
+      agents.set(agentList);
+      templates.set(templateList);
+      collections.set(collectionList);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -46,17 +61,21 @@ export function AgentsPanel() {
   const resetForm = (): void => {
     editingId.set(null);
     name.set("");
+    description.set("");
     model.set("mock-model");
     prompt.set("");
     tools.set("");
     skills.set("");
     budget.set("");
+    starters.set("");
+    selectedCollections.set([]);
     enabled.set(true);
   };
 
   const startEdit = (agent: Agent): void => {
     editingId.set(agent.id);
     name.set(agent.name);
+    description.set(agent.description ?? "");
     model.set(agent.model);
     prompt.set(agent.system_prompt ?? "");
     tools.set(agent.tools.join(", "));
@@ -69,7 +88,19 @@ export function AgentsPanel() {
         ? JSON.stringify(currentBudget)
         : "",
     );
+    starters.set((agent.conversation_starters ?? []).join("\n"));
+    selectedCollections.set([...(agent.knowledge_collection_ids ?? [])]);
     enabled.set(agent.enabled);
+  };
+
+  const toggleCollection = (id: string, checked: boolean): void => {
+    selectedCollections.update((items) =>
+      checked
+        ? items.includes(id)
+          ? items
+          : [...items, id]
+        : items.filter((item) => item !== id),
+    );
   };
 
   const save = async (): Promise<void> => {
@@ -83,6 +114,7 @@ export function AgentsPanel() {
       }
       const input = {
         name: name().trim(),
+        description: description().trim() || undefined,
         model: model().trim(),
         system_prompt: prompt().trim() || undefined,
         tools: tools()
@@ -94,6 +126,11 @@ export function AgentsPanel() {
           .map((item) => item.trim())
           .filter(Boolean),
         budget: parsedBudget,
+        conversation_starters: starters()
+          .split("\n")
+          .map((item) => item.trim())
+          .filter(Boolean),
+        knowledge_collection_ids: selectedCollections(),
       };
       const id = editingId();
       if (id) {
@@ -101,6 +138,9 @@ export function AgentsPanel() {
         agents.update((items) =>
           items.map((item) => (item.id === id ? updated : item)),
         );
+        if (versionAgentId() === id) {
+          versions.set(await listAgentVersions(id));
+        }
       } else {
         const created = await createAgent(input);
         agents.update((items) => [created, ...items]);
@@ -119,6 +159,32 @@ export function AgentsPanel() {
     try {
       const installed = await installAgentTemplate(template.id);
       agents.update((items) => [...installed, ...items]);
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const showVersions = async (agent: Agent): Promise<void> => {
+    message.set(null);
+    try {
+      versions.set(await listAgentVersions(agent.id));
+      versionAgentId.set(agent.id);
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const restoreVersion = async (agentId: string, version: number): Promise<void> => {
+    message.set(null);
+    busy.set(true);
+    try {
+      const restored = await restoreAgentVersion(agentId, version);
+      agents.update((items) =>
+        items.map((item) => (item.id === agentId ? restored : item)),
+      );
+      versions.set(await listAgentVersions(agentId));
     } catch (error) {
       message.set(describeError(error));
     } finally {
@@ -157,6 +223,13 @@ export function AgentsPanel() {
           value={name()}
           onChange={({ value }) => name.set(value)}
           placeholder="名称（如 researcher）"
+          style={fieldStyle}
+        />
+        <Input
+          testID="agent-description-input"
+          value={description()}
+          onChange={({ value }) => description.set(value)}
+          placeholder="描述（可选）"
           style={fieldStyle}
         />
         <Input
@@ -200,6 +273,39 @@ export function AgentsPanel() {
           placeholder="系统提示（可选）"
           style={fieldStyle}
         />
+        <Input
+          testID="agent-starters-input"
+          value={starters()}
+          onChange={({ value }) => starters.set(value)}
+          placeholder="对话开场白（每行一条，最多 6 条）"
+          multiline
+          style={{ ...fieldStyle, minHeight: 72 }}
+        />
+        <If when={collections().length > 0}>
+          <View class="gap-1">
+            <Text class="text-xs font-medium text-muted-foreground">知识集合</Text>
+            <Each of={collections()} key={(collection) => collection.id}>
+              {(collection) => (
+                <Checkbox
+                  testID={`agent-collection-${collection().id}`}
+                  checked={selectedCollections().includes(collection().id)}
+                  onChange={({ checked }) =>
+                    toggleCollection(collection().id, checked)
+                  }
+                  class="flex-row items-center gap-2 py-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="flex-1 text-sm text-foreground">
+                    {collection().name}
+                  </Text>
+                </Checkbox>
+              )}
+            </Each>
+          </View>
+        </If>
         <If when={editingId()}>
           <Checkbox
             testID="agent-enabled"
@@ -270,6 +376,38 @@ export function AgentsPanel() {
         </Each>
       </View>
 
+      <If when={versionAgentId()}>
+        {(agentId) => (
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <Text class="text-sm font-medium text-foreground">版本历史</Text>
+            <Each of={versions()} key={(version) => String(version.version)}>
+              {(version) => (
+                <View class="flex-row items-center gap-2 border-b border-border py-2">
+                  <View class="flex-1">
+                    <Text class="text-sm text-foreground">
+                      v{version().version} · {version().name}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {version().created_at ?? "—"}
+                    </Text>
+                  </View>
+                  <Button
+                    testID={`agent-restore-${agentId() ?? ""}-${version().version}`}
+                    disabled={busy()}
+                    onPress={() => {
+                      void restoreVersion(agentId() ?? "", version().version);
+                    }}
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-foreground">恢复</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </View>
+        )}
+      </If>
+
       <Each of={agents()} key={(agent) => agent.id}>
         {(agent) => (
           <View
@@ -278,12 +416,34 @@ export function AgentsPanel() {
           >
             <View class="flex-1">
               <Text class="text-sm text-foreground">{agent().name}</Text>
-              <Text class="text-xs text-muted-foreground">{agent().model}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {agent().model} · v{agent().version ?? 1}
+              </Text>
+              <If when={agent().description}>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {agent().description}
+                </Text>
+              </If>
               <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
                 {agent().tools.length > 0 ? agent().tools.join(", ") : "无工具白名单"}
+                {agent().knowledge_collection_ids?.length
+                  ? ` · ${agent().knowledge_collection_ids.length} 个知识集合`
+                  : ""}
               </Text>
             </View>
             <View class="flex-row items-center gap-1">
+              <Button
+                testID={`agent-versions-${agent().id}`}
+                onPress={() => {
+                  void showVersions(agent());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">版本</Text>
+              </Button>
               <Button
                 testID={`agent-edit-${agent().id}`}
                 onPress={() => startEdit(agent())}

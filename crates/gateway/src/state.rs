@@ -766,6 +766,8 @@ pub struct AgentView {
     pub id: AgentId,
     /// Name.
     pub name: String,
+    /// Public description.
+    pub description: String,
     /// System prompt.
     pub system_prompt: String,
     /// Model.
@@ -776,12 +778,49 @@ pub struct AgentView {
     pub skills: Vec<String>,
     /// Budget JSON.
     pub budget: serde_json::Value,
+    /// Suggested prompts shown before the first message.
+    pub conversation_starters: Vec<String>,
+    /// Knowledge collections this agent may search.
+    pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Current immutable revision number.
+    pub version: i32,
     /// Enabled flag.
     pub enabled: bool,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// One immutable revision of an agent definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentVersionView {
+    /// Agent identifier.
+    pub agent_id: AgentId,
+    /// Revision number.
+    pub version: i32,
+    /// Name at this revision.
+    pub name: String,
+    /// Public description at this revision.
+    pub description: String,
+    /// System prompt at this revision.
+    pub system_prompt: String,
+    /// Model at this revision.
+    pub model: String,
+    /// Allowed tools at this revision.
+    pub tools: Vec<String>,
+    /// Allowed skills at this revision.
+    pub skills: Vec<String>,
+    /// Budget JSON at this revision.
+    pub budget: serde_json::Value,
+    /// Conversation starters at this revision.
+    pub conversation_starters: Vec<String>,
+    /// Attached knowledge collections at this revision.
+    pub knowledge_collection_ids: Vec<CollectionId>,
+    /// User who produced this revision, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Revision timestamp.
+    pub created_at: DateTime<Utc>,
 }
 
 /// A registered MCP server as the client sees it. Bearer tokens are never
@@ -937,6 +976,8 @@ pub struct ScimUserUpdate {
 pub struct NewAgentInput {
     /// Name.
     pub name: String,
+    /// Public description.
+    pub description: String,
     /// System prompt.
     pub system_prompt: String,
     /// Model.
@@ -947,6 +988,10 @@ pub struct NewAgentInput {
     pub skills: Vec<String>,
     /// Budget JSON.
     pub budget: Option<serde_json::Value>,
+    /// Suggested prompts.
+    pub conversation_starters: Vec<String>,
+    /// Attached knowledge collections.
+    pub knowledge_collection_ids: Vec<CollectionId>,
 }
 
 /// Partial update of an agent definition.
@@ -954,6 +999,8 @@ pub struct NewAgentInput {
 pub struct AgentPatch {
     /// New name.
     pub name: Option<String>,
+    /// New public description.
+    pub description: Option<String>,
     /// New system prompt.
     pub system_prompt: Option<String>,
     /// New model.
@@ -964,6 +1011,10 @@ pub struct AgentPatch {
     pub skills: Option<Vec<String>>,
     /// New budget JSON.
     pub budget: Option<serde_json::Value>,
+    /// New conversation starters.
+    pub conversation_starters: Option<Vec<String>>,
+    /// New attached knowledge collections.
+    pub knowledge_collection_ids: Option<Vec<CollectionId>>,
     /// New enabled flag.
     pub enabled: Option<bool>,
 }
@@ -1953,6 +2004,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError>;
 
@@ -1961,8 +2013,27 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
         patch: AgentPatch,
+    ) -> Result<AgentView, StoreError>;
+
+    /// Lists immutable revisions of one agent.
+    async fn list_agent_versions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Vec<AgentVersionView>, StoreError>;
+
+    /// Restores an earlier revision as a new current revision.
+    async fn restore_agent_version(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        version: i32,
     ) -> Result<AgentView, StoreError>;
 
     /// Deletes an agent definition.
@@ -2800,14 +2871,44 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
     AgentView {
         id: row.id,
         name: row.name,
+        description: row.description,
         system_prompt: row.system_prompt,
         model: row.model,
         tools: row.tools,
         skills: row.skills,
         budget: row.budget,
+        conversation_starters: row.conversation_starters,
+        knowledge_collection_ids: row
+            .knowledge_collection_ids
+            .into_iter()
+            .map(CollectionId::new)
+            .collect(),
+        version: row.version,
         enabled: row.enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
+    AgentVersionView {
+        agent_id: row.agent_id,
+        version: row.version,
+        name: row.name,
+        description: row.description,
+        system_prompt: row.system_prompt,
+        model: row.model,
+        tools: row.tools,
+        skills: row.skills,
+        budget: row.budget,
+        conversation_starters: row.conversation_starters,
+        knowledge_collection_ids: row
+            .knowledge_collection_ids
+            .into_iter()
+            .map(CollectionId::new)
+            .collect(),
+        created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
     }
 }
 
@@ -2949,6 +3050,35 @@ async fn ensure_deletions_allowed(
         ));
     }
     Ok(())
+}
+
+async fn ensure_agent_collections(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[CollectionId],
+) -> Result<(), StoreError> {
+    for id in ids {
+        if !collections::exists_in_space(tx, space_id, *id).await? {
+            return Err(StoreError::Conflict(format!(
+                "agent knowledge collection {id} does not belong to this space"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn existing_agent_collections(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[CollectionId],
+) -> Result<Vec<CollectionId>, StoreError> {
+    let mut existing = Vec::with_capacity(ids.len());
+    for id in ids {
+        if collections::exists_in_space(tx, space_id, *id).await? {
+            existing.push(*id);
+        }
+    }
+    Ok(existing)
 }
 
 fn membership_view(row: MembershipRow) -> MembershipView {
@@ -4851,19 +4981,30 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        ensure_agent_collections(&mut tx, space_id, &input.knowledge_collection_ids).await?;
+        let knowledge_collection_ids = input
+            .knowledge_collection_ids
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<Vec<_>>();
         let row = agents::create(
             &mut tx,
             agents::NewAgent {
                 space_id,
                 name: &input.name,
+                description: &input.description,
                 system_prompt: &input.system_prompt,
                 model: &input.model,
                 tools: &input.tools,
                 skills: &input.skills,
                 budget: input.budget,
+                conversation_starters: &input.conversation_starters,
+                knowledge_collection_ids: &knowledge_collection_ids,
+                created_by_user_id: user_id,
             },
         )
         .await?;
@@ -4875,23 +5016,106 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
         patch: AgentPatch,
     ) -> Result<AgentView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        if let Some(ids) = patch.knowledge_collection_ids.as_deref() {
+            ensure_agent_collections(&mut tx, space_id, ids).await?;
+        }
+        let knowledge_collection_ids = patch
+            .knowledge_collection_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
         let row = agents::update(
             &mut tx,
             space_id,
             agent_id,
             agents::AgentUpdate {
                 name: patch.name.as_deref(),
+                description: patch.description.as_deref(),
                 system_prompt: patch.system_prompt.as_deref(),
                 model: patch.model.as_deref(),
                 tools: patch.tools.as_deref(),
                 skills: patch.skills.as_deref(),
                 budget: patch.budget,
+                conversation_starters: patch.conversation_starters.as_deref(),
+                knowledge_collection_ids: knowledge_collection_ids.as_deref(),
                 enabled: patch.enabled,
             },
+            user_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn list_agent_versions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Vec<AgentVersionView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        let rows = agents::list_versions(&mut tx, space_id, agent_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(agent_version_view).collect())
+    }
+
+    async fn restore_agent_version(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        version: i32,
+    ) -> Result<AgentView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        let snapshot = agents::get_version(&mut tx, agent_id, version).await?;
+        if snapshot.space_id != space_id {
+            return Err(StoreError::not_found("agent_version", version));
+        }
+        let valid_collections = existing_agent_collections(
+            &mut tx,
+            space_id,
+            &snapshot
+                .knowledge_collection_ids
+                .iter()
+                .copied()
+                .map(CollectionId::new)
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        let valid_collection_ids = valid_collections
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<Vec<_>>();
+        let row = agents::update(
+            &mut tx,
+            space_id,
+            agent_id,
+            agents::AgentUpdate {
+                name: Some(&snapshot.name),
+                description: Some(&snapshot.description),
+                system_prompt: Some(&snapshot.system_prompt),
+                model: Some(&snapshot.model),
+                tools: Some(&snapshot.tools),
+                skills: Some(&snapshot.skills),
+                budget: Some(snapshot.budget.clone()),
+                conversation_starters: Some(&snapshot.conversation_starters),
+                knowledge_collection_ids: Some(&valid_collection_ids),
+                enabled: None,
+            },
+            user_id,
         )
         .await?;
         tx.commit().await?;

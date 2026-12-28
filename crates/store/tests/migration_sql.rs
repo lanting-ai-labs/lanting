@@ -45,6 +45,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0030_scim_directory.sql"),
     "\n",
     include_str!("../migrations/0031_legal_hold.sql"),
+    "\n",
+    include_str!("../migrations/0032_agent_builder.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -79,6 +81,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "scheduled_tasks",
     "artifacts",
     "scim_users",
+    "agent_versions",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -254,7 +257,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 33, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 34, "unexpected extra table in the migration");
 }
 
 #[test]

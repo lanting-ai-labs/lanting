@@ -367,11 +367,15 @@ test("选择自定义助手和推理强度并随 run 发送", async () => {
         {
           id: AGENT_ID,
           name: "Deep Researcher",
+          description: "Research with citations",
           system_prompt: "Research with citations",
           model: "claude-sonnet-4-5",
           tools: ["deep_research", "web_search"],
           skills: [],
           budget: { max_steps: 24 },
+          conversation_starters: ["Summarize the latest report"],
+          knowledge_collection_ids: [],
+          version: 1,
           enabled: true,
         },
       ],
@@ -407,6 +411,52 @@ test("选择自定义助手和推理强度并随 run 发送", async () => {
   expect(body.agent_id).toBe(AGENT_ID);
   expect(body.reasoning_effort).toBe("high");
   expect(body.model).toBe("anthropic:claude-sonnet-4-5");
+});
+
+test("选择 Agent 后可以从对话开场白直接发送", async () => {
+  const AGENT_ID = "00000000-0000-0000-0000-0000000009b1";
+  const app = await openDesktop({
+    [`GET ${BASE}/agents`]: {
+      body: [
+        {
+          id: AGENT_ID,
+          name: "Research Coach",
+          description: "Helps structure research questions",
+          system_prompt: "Be rigorous",
+          model: "claude-sonnet-4-5",
+          tools: [],
+          skills: [],
+          budget: {},
+          conversation_starters: ["Summarize the latest report"],
+          knowledge_collection_ids: [],
+          version: 1,
+          enabled: true,
+        },
+      ],
+    },
+    [CREATE_RUN_URL]: { status: 201, body: { id: RUN_ID, status: "queued" } },
+    [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+      headers: { "content-type": "text/event-stream" },
+      body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
+    },
+  });
+
+  await app.waitFor("id:agent-trigger");
+  await app.press("id:agent-trigger");
+  await app.waitFor("text:Research Coach");
+  await app.press("text:Research Coach");
+  await app.waitFor("text:Summarize the latest report");
+  await app.press("text:Summarize the latest report");
+  await app.waitUntil(() =>
+    app.requests().some((item) => `${item.method} ${item.url}` === CREATE_RUN_URL),
+  );
+  const request = app
+    .requests()
+    .find((item) => `${item.method} ${item.url}` === CREATE_RUN_URL);
+  const body = JSON.parse(request?.body ?? "{}");
+  expect(body.input.text).toBe("Summarize the latest report");
+  expect(body.model).toBe("anthropic:claude-sonnet-4-5");
+  expect(body.agent_id).toBe(AGENT_ID);
 });
 
 test("429 quota_exceeded 在 UI 上显示为错误条", async () => {

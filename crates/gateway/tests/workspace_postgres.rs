@@ -67,24 +67,38 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     )
     .await
     .expect("create collection");
+    let foreign_collection = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: other_space.id,
+            project_id: None,
+            name: "Foreign Collection",
+        },
+    )
+    .await
+    .expect("create foreign collection");
+    let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
+        .await
+        .expect("create owner");
     let empty: Vec<String> = Vec::new();
     let agent = agents::create(
         &mut tx,
         agents::NewAgent {
             space_id: space.id,
             name: "researcher",
+            description: "research helper",
             system_prompt: "be concise",
             model: "mock-model",
             tools: &empty,
             skills: &empty,
             budget: None,
+            conversation_starters: &empty,
+            knowledge_collection_ids: &[],
+            created_by_user_id: owner.id,
         },
     )
     .await
     .expect("create agent");
-    let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
-        .await
-        .expect("create owner");
     identities::upsert(
         &mut tx,
         owner.id,
@@ -329,14 +343,33 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .expect("rename collection");
     assert_eq!(renamed.name, "Renamed Collection");
 
+    let invalid_attachment = backend
+        .update_agent(
+            tenant,
+            space.id,
+            owner.id,
+            agent.id,
+            AgentPatch {
+                knowledge_collection_ids: Some(vec![foreign_collection.id]),
+                ..AgentPatch::default()
+            },
+        )
+        .await
+        .expect_err("cross-space collection attachment is rejected");
+    assert!(invalid_attachment.is_conflict());
+
     let updated_agent = backend
         .update_agent(
             tenant,
             space.id,
+            owner.id,
             agent.id,
             AgentPatch {
                 name: Some("analyst".to_owned()),
+                description: Some("Data analysis helper".to_owned()),
                 model: Some("gpt-4o".to_owned()),
+                conversation_starters: Some(vec!["Analyze this dataset".to_owned()]),
+                knowledge_collection_ids: Some(vec![collection.id]),
                 enabled: Some(false),
                 ..AgentPatch::default()
             },
@@ -344,8 +377,33 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("update agent");
     assert_eq!(updated_agent.name, "analyst");
+    assert_eq!(updated_agent.description, "Data analysis helper");
     assert_eq!(updated_agent.model, "gpt-4o");
+    assert_eq!(updated_agent.version, 2);
+    assert_eq!(updated_agent.knowledge_collection_ids, vec![collection.id]);
     assert!(!updated_agent.enabled);
+    backend
+        .delete_collection(tenant, space.id, collection.id)
+        .await
+        .expect("delete attached collection");
+    let detached = backend
+        .list_agents(tenant, space.id)
+        .await
+        .expect("list agents after collection deletion");
+    assert!(detached[0].knowledge_collection_ids.is_empty());
+    let history = backend
+        .list_agent_versions(tenant, space.id, agent.id)
+        .await
+        .expect("list agent versions");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].version, 2);
+    let restored = backend
+        .restore_agent_version(tenant, space.id, owner.id, agent.id, 1)
+        .await
+        .expect("restore agent version");
+    assert_eq!(restored.version, 3);
+    assert_eq!(restored.name, "researcher");
+    assert_eq!(restored.description, "research helper");
 
     let page = backend
         .list_sessions(

@@ -91,18 +91,18 @@ use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactVersionView,
-    ArtifactView, AuditEventView, CitationView, CollectionView, ComplianceExportView,
-    ComplianceSearchFilter, ComputerView, CreatedInvitationView, CreatedSessionShareView,
-    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NotificationView, PatView, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
-    PulseDigestView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageView,
+    AgentPatch, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactPatch,
+    ArtifactVersionView, ArtifactView, AuditEventView, CitationView, CollectionView,
+    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedInvitationView,
+    CreatedSessionShareView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
+    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -4233,6 +4233,8 @@ pub async fn list_agents(
 pub struct CreateAgentRequest {
     pub name: String,
     #[serde(default)]
+    pub description: String,
+    #[serde(default)]
     pub system_prompt: String,
     pub model: String,
     #[serde(default)]
@@ -4241,6 +4243,72 @@ pub struct CreateAgentRequest {
     pub skills: Vec<String>,
     #[serde(default)]
     pub budget: Option<serde_json::Value>,
+    #[serde(default)]
+    pub conversation_starters: Vec<String>,
+    #[serde(default)]
+    pub knowledge_collection_ids: Vec<CollectionId>,
+}
+
+const MAX_AGENT_DESCRIPTION_CHARS: usize = 2000;
+const MAX_AGENT_STARTERS: usize = 6;
+const MAX_AGENT_STARTER_CHARS: usize = 200;
+const MAX_AGENT_KNOWLEDGE_COLLECTIONS: usize = 20;
+
+fn normalize_agent_description(raw: String) -> Result<String, ApiError> {
+    let description = raw.trim().to_owned();
+    if description.chars().count() > MAX_AGENT_DESCRIPTION_CHARS {
+        return Err(ApiError::bad_request(
+            "invalid_agent_description",
+            format!("agent description must be at most {MAX_AGENT_DESCRIPTION_CHARS} characters"),
+        ));
+    }
+    Ok(description)
+}
+
+fn normalize_agent_starters(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut starters = Vec::new();
+    for value in raw {
+        let starter = value.trim();
+        if starter.is_empty() {
+            continue;
+        }
+        if starter.chars().count() > MAX_AGENT_STARTER_CHARS {
+            return Err(ApiError::bad_request(
+                "invalid_agent_starter",
+                format!(
+                    "conversation starters must be at most {MAX_AGENT_STARTER_CHARS} characters"
+                ),
+            ));
+        }
+        if !starters.iter().any(|existing| existing == starter) {
+            starters.push(starter.to_owned());
+        }
+    }
+    if starters.len() > MAX_AGENT_STARTERS {
+        return Err(ApiError::bad_request(
+            "too_many_agent_starters",
+            format!("an agent may have at most {MAX_AGENT_STARTERS} conversation starters"),
+        ));
+    }
+    Ok(starters)
+}
+
+fn normalize_agent_collections(raw: Vec<CollectionId>) -> Result<Vec<CollectionId>, ApiError> {
+    let mut collections = Vec::new();
+    for collection_id in raw {
+        if !collections.contains(&collection_id) {
+            collections.push(collection_id);
+        }
+    }
+    if collections.len() > MAX_AGENT_KNOWLEDGE_COLLECTIONS {
+        return Err(ApiError::bad_request(
+            "too_many_agent_collections",
+            format!(
+                "an agent may attach at most {MAX_AGENT_KNOWLEDGE_COLLECTIONS} knowledge collections"
+            ),
+        ));
+    }
+    Ok(collections)
 }
 
 /// `POST /agents`.
@@ -4258,18 +4326,25 @@ pub async fn create_agent(
             "agent name and model are required",
         ));
     }
+    let description = normalize_agent_description(body.description)?;
+    let conversation_starters = normalize_agent_starters(body.conversation_starters)?;
+    let knowledge_collection_ids = normalize_agent_collections(body.knowledge_collection_ids)?;
     let agent = state
         .backend
         .create_agent(
             principal.tenant_id,
             principal.space_id,
+            principal.user_id,
             NewAgentInput {
                 name: name.to_owned(),
+                description,
                 system_prompt: body.system_prompt,
                 model: model.to_owned(),
                 tools: body.tools,
                 skills: body.skills,
                 budget: body.budget,
+                conversation_starters,
+                knowledge_collection_ids,
             },
         )
         .await?;
@@ -4282,6 +4357,8 @@ pub struct UpdateAgentRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -4291,6 +4368,10 @@ pub struct UpdateAgentRequest {
     pub skills: Option<Vec<String>>,
     #[serde(default)]
     pub budget: Option<serde_json::Value>,
+    #[serde(default)]
+    pub conversation_starters: Option<Vec<String>>,
+    #[serde(default)]
+    pub knowledge_collection_ids: Option<Vec<CollectionId>>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -4311,25 +4392,92 @@ pub async fn update_agent(
             "agent name and model must not be empty",
         ));
     }
+    let description = body
+        .description
+        .map(normalize_agent_description)
+        .transpose()?;
+    let conversation_starters = body
+        .conversation_starters
+        .map(normalize_agent_starters)
+        .transpose()?;
+    let knowledge_collection_ids = body
+        .knowledge_collection_ids
+        .map(normalize_agent_collections)
+        .transpose()?;
     Ok(Json(
         state
             .backend
             .update_agent(
                 principal.tenant_id,
                 principal.space_id,
+                principal.user_id,
                 agent_id,
                 AgentPatch {
                     name,
+                    description,
                     system_prompt: body.system_prompt,
                     model,
                     tools: body.tools,
                     skills: body.skills,
                     budget: body.budget,
+                    conversation_starters,
+                    knowledge_collection_ids,
                     enabled: body.enabled,
                 },
             )
             .await?,
     ))
+}
+
+/// `GET /agents/{id}/versions` — immutable revisions of an agent, newest first.
+pub async fn list_agent_versions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<lanting_store::AgentId>,
+) -> Result<Json<Vec<AgentVersionView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .list_agent_versions(principal.tenant_id, principal.space_id, agent_id)
+            .await?,
+    ))
+}
+
+/// `POST /agents/{id}/versions/{version}/restore` — restores a revision by
+/// creating a new current revision from the requested snapshot.
+pub async fn restore_agent_version(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((agent_id, version)): Path<(lanting_store::AgentId, i32)>,
+) -> Result<Json<AgentView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    if version < 1 {
+        return Err(ApiError::bad_request(
+            "invalid_agent_version",
+            "agent version must be at least 1",
+        ));
+    }
+    let agent = state
+        .backend
+        .restore_agent_version(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            agent_id,
+            version,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.version.restore",
+        )
+        .await;
+    Ok(Json(agent))
 }
 
 /// `DELETE /agents/{id}`.
@@ -5253,6 +5401,7 @@ pub async fn install_agent_template(
         "max_wall_time_secs": 300
     });
     let mut installed = Vec::with_capacity(template.agents.len());
+    let template_description = template.description.to_owned();
     for agent in template.agents {
         let budget = agent
             .budget
@@ -5263,13 +5412,17 @@ pub async fn install_agent_template(
             .create_agent(
                 principal.tenant_id,
                 principal.space_id,
+                principal.user_id,
                 NewAgentInput {
                     name: agent.name.to_owned(),
+                    description: format!("{} · {template_description}", agent.role),
                     system_prompt: agent.system_prompt.to_owned(),
                     model: agent.model.to_owned(),
                     tools: agent.tools.into_iter().map(str::to_owned).collect(),
                     skills: Vec::new(),
                     budget: Some(budget),
+                    conversation_starters: Vec::new(),
+                    knowledge_collection_ids: Vec::new(),
                 },
             )
             .await?;
