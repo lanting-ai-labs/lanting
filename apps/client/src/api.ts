@@ -367,6 +367,14 @@ export interface Agent {
   updated_at?: string;
 }
 
+export interface AgentDraft {
+  name: string;
+  description: string;
+  system_prompt: string;
+  conversation_starters: string[];
+  model: string;
+}
+
 export interface AgentVersion {
   agent_id: string;
   version: number;
@@ -2526,6 +2534,19 @@ export function forkSessionShare(
 /** List configured agents. */
 export function listAgents(options: ApiOptions = {}): Promise<Agent[]> {
   return request<Agent[]>("GET", "/agents", undefined, options);
+}
+
+/** Draft an editable Agent configuration from a natural-language description. */
+export function draftAgent(
+  input: { description: string; model?: string },
+  options: ApiOptions = {},
+): Promise<AgentDraft> {
+  return request<AgentDraft>(
+    "POST",
+    "/agent-builder/draft",
+    definedFields(input),
+    options,
+  );
 }
 
 /** Create a configured agent. */

@@ -2639,6 +2639,25 @@ impl Backend for MockBackend {
         Ok(agents)
     }
 
+    async fn draft_agent(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        description: &str,
+        model: Option<&str>,
+    ) -> Result<AgentDraftView, AgentDraftError> {
+        Ok(AgentDraftView {
+            name: "Paper Scout".to_owned(),
+            description: description.to_owned(),
+            system_prompt: "Find reliable papers and cite every claim.".to_owned(),
+            conversation_starters: vec![
+                "Find recent papers".to_owned(),
+                "Summarize this paper".to_owned(),
+            ],
+            model: model.unwrap_or("mock-model").to_owned(),
+        })
+    }
+
     async fn create_agent(
         &self,
         _tenant_id: TenantId,
@@ -6374,6 +6393,64 @@ async fn session_pages_honour_limit_and_offset() {
     assert_eq!(page.as_array().unwrap().len(), 2);
     assert_eq!(page[0]["title"], json!("session-1"));
     assert_eq!(page[1]["title"], json!("session-2"));
+}
+
+#[tokio::test]
+async fn agent_builder_drafts_configuration_from_a_description() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agent-builder/draft",
+            Some(TOKEN),
+            Some(json!({
+                "description": "Help researchers find and summarize papers",
+                "model": "openai:gpt-5-mini"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let draft = body_json(response).await;
+    assert_eq!(draft["name"], json!("Paper Scout"));
+    assert_eq!(
+        draft["description"],
+        json!("Help researchers find and summarize papers")
+    );
+    assert_eq!(draft["model"], json!("openai:gpt-5-mini"));
+    assert_eq!(
+        draft["conversation_starters"][0],
+        json!("Find recent papers")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agent-builder/draft",
+            Some(TOKEN),
+            Some(json!({"description": "   "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_agent_builder_input")
+    );
+
+    let viewer = router(Role::Viewer, MockBackend::default());
+    let response = viewer
+        .oneshot(request(
+            "POST",
+            "/agent-builder/draft",
+            Some(TOKEN),
+            Some(json!({"description": "Research helper"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

@@ -129,6 +129,78 @@ test("编辑 Agent 后列表与请求体更新", async () => {
   expect(body.enabled).toBe(true);
 });
 
+test("可以根据自然语言描述生成并保存 Agent 草稿", async () => {
+  const app = await openAgents({
+    [`POST ${BASE}/agent-builder/draft`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        description?: string;
+        model?: string;
+      };
+      return {
+        body: {
+          name: "Paper Scout",
+          description: body.description ?? "",
+          system_prompt: "Find reliable papers and cite every claim.",
+          conversation_starters: [
+            "Find recent papers",
+            "Summarize this paper",
+          ],
+          model: body.model ?? "mock-model",
+        },
+      };
+    },
+    [`POST ${BASE}/agents`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as Partial<Agent>;
+      return {
+        status: 201,
+        body: {
+          ...AGENT,
+          ...body,
+          id: "00000000-0000-0000-0000-0000000001e9",
+          version: 1,
+          created_at: "2023-11-14T22:14:20Z",
+          updated_at: "2023-11-14T22:14:20Z",
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor("id:agent-builder-idea");
+  await app.type(
+    "id:agent-builder-idea",
+    "帮助研究员查找并总结论文",
+  );
+  await app.press("id:agent-builder-draft");
+  await app.waitFor("id:agent-builder-message");
+  expect(app.value("id:agent-name-input")).toBe("Paper Scout");
+  expect(app.value("id:agent-prompt-input")).toBe(
+    "Find reliable papers and cite every claim.",
+  );
+
+  await app.press("id:agent-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.method === "POST" && request.url === `${BASE}/agents`),
+  );
+  const request = app
+    .requests()
+    .find((item) => item.method === "POST" && item.url === `${BASE}/agents`);
+  const body = JSON.parse(request?.body ?? "{}") as Partial<Agent>;
+  expect(body.name).toBe("Paper Scout");
+  expect(body.description).toBe("帮助研究员查找并总结论文");
+  expect(body.system_prompt).toBe(
+    "Find reliable papers and cite every claim.",
+  );
+  expect(body.conversation_starters).toEqual([
+    "Find recent papers",
+    "Summarize this paper",
+  ]);
+});
+
 test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => {
   const importedAction = {
     name: "lookupUser",

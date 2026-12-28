@@ -12,6 +12,7 @@ use lanting_computer::ComputerError;
 use lanting_store::StoreError;
 use serde_json::json;
 
+use crate::agent_builder::AgentDraftError;
 use crate::agent_oauth::AgentActionOAuthError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::speech::SpeechError;
@@ -171,6 +172,37 @@ impl From<AgentActionOAuthError> for ApiError {
                 StatusCode::BAD_REQUEST,
                 "agent_action_oauth_invalid_state",
                 err.to_string(),
+            ),
+        }
+    }
+}
+
+impl From<AgentDraftError> for ApiError {
+    fn from(err: AgentDraftError) -> Self {
+        match err {
+            AgentDraftError::Store(store_err) => Self::from(store_err),
+            AgentDraftError::InvalidInput(message) => {
+                Self::bad_request("invalid_agent_builder_input", message)
+            }
+            AgentDraftError::NotConfigured(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_builder_not_configured",
+                message,
+            ),
+            AgentDraftError::Credential(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_builder_credential_error",
+                message,
+            ),
+            AgentDraftError::Provider(message) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "agent_builder_provider_error",
+                message,
+            ),
+            AgentDraftError::InvalidOutput(message) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "agent_builder_invalid_output",
+                message,
             ),
         }
     }

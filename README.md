@@ -212,9 +212,9 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `crates/agent`（`quota`），网关与 worker 都读 | 每个 space 每个 UTC 日允许的 run 数；不设或 `0` 表示不限（默认）。超限时 `POST /sessions/{id}/runs` 返回 `429 quota_exceeded` |
 | `LANTING_DEFAULT_MODEL` | `crates/server` | 新建 run 使用的模型，缺省 `mock-model` |
 | `LANTING_WORKER_TENANT_IDS` | `crates/worker` | 逗号分隔的租户 UUID；worker 按轮询顺序处理所有列出的租户。未设置时沿用 dev principal 的租户 |
-| `LANTING_DEFAULT_PROVIDER` | `crates/worker` | 模型不在目录中时使用的 provider；已知模型自动按目录选择 |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker`、`crates/gateway` | worker 的 OpenAI 聊天/摄取与嵌入、网关知识库查询嵌入；space BYOK 优先于部署级 key |
-| `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `crates/worker` | 对应 provider 的部署级默认凭据与可选 base URL；space 没有 BYOK 时使用 |
+| `LANTING_DEFAULT_PROVIDER` | `crates/worker`、`crates/gateway` | 模型不在目录中时使用的 provider；已知模型自动按目录选择，网关 Agent Builder 草稿也使用该回退 |
+| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `crates/worker`、`crates/gateway` | worker 的 OpenAI 聊天/摄取与嵌入、网关知识库嵌入、语音与 Agent Builder 草稿；space BYOK 优先于部署级 key |
+| `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `crates/worker`、`crates/gateway` | 对应 provider 的部署级默认凭据与可选 base URL；worker 运行和网关 Agent Builder 草稿在 space 没有 BYOK 时使用 |
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
@@ -314,7 +314,8 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 事件。父 run 顺序等待子 run，把结果回传并接收 `subrun.finished`；预算继承取父子
 限制的较小值，执行器硬约束步数、token、wall time 与工具调用数。`GET /runs/{id}/tree`
 和客户端团队树展示整棵子 run 树，取消父 run 会递归取消全部子 run。
-Agent Builder 支持导入 OpenAPI 3 JSON/YAML 并展开本地 `$ref`，生成 `action:<operationId>` HTTP
+Agent Builder 支持输入自然语言用途，由所选模型生成名称、描述、系统提示和开场白草稿并回填
+表单继续编辑；也支持导入 OpenAPI 3 JSON/YAML 并展开本地 `$ref`，生成 `action:<operationId>` HTTP
 工具，覆盖 path/query/header 参数、JSON body、Bearer/API Key/OAuth 2.1 鉴权；静态密钥与 OAuth client secret 加密保存，
 OAuth access/refresh token 按当前用户隔离并在到期前自动刷新，写操作请求审批，Actions 随
 Agent 版本保存和恢复。Agent Store 支持发布/下架、分类与标签、跨空间目录搜索/排序、详情和

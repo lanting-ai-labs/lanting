@@ -6,6 +6,7 @@ import {
   createAgentShare,
   deleteAgent,
   disconnectAgentActionOAuth,
+  draftAgent,
   favoriteAgentStoreListing,
   getAgentStoreAnalytics,
   getAgentStoreListingForAgent,
@@ -137,6 +138,9 @@ export function AgentsPanel() {
   const installToken = signal("");
   const sharingBusy = signal(false);
   const message = signal<string | null>(null);
+  const builderIdea = signal("");
+  const builderMessage = signal<string | null>(null);
+  const builderBusy = signal(false);
   const busy = signal(false);
 
   const load = async (): Promise<void> => {
@@ -181,6 +185,8 @@ export function AgentsPanel() {
     actionOAuthClientSecret.set("");
     actionOAuthScopes.set("");
     actionOAuthTokenExchangeMethod.set("default");
+    builderIdea.set("");
+    builderMessage.set(null);
   };
 
   const resetStoreEditor = (): void => {
@@ -718,6 +724,29 @@ export function AgentsPanel() {
     }
   };
 
+  const generateDraft = async (): Promise<void> => {
+    const idea = builderIdea().trim();
+    if (!idea) return;
+    builderMessage.set(null);
+    builderBusy.set(true);
+    try {
+      const draft = await draftAgent({
+        description: idea,
+        model: model().trim() || undefined,
+      });
+      name.set(draft.name);
+      description.set(draft.description);
+      prompt.set(draft.system_prompt);
+      starters.set(draft.conversation_starters.join("\n"));
+      if (draft.model.trim()) model.set(draft.model.trim());
+      builderMessage.set("草稿已生成，可继续修改后保存");
+    } catch (error) {
+      builderMessage.set(describeError(error));
+    } finally {
+      builderBusy.set(false);
+    }
+  };
+
   void load();
 
   return (
@@ -726,6 +755,38 @@ export function AgentsPanel() {
         <Text class="text-sm font-medium text-foreground">
           {editingId() ? "编辑 Agent" : "新建 Agent"}
         </Text>
+        <View class="gap-2 rounded-(--radius) border border-border p-2">
+          <Text class="text-xs font-medium text-muted-foreground">
+            AI 草稿
+          </Text>
+          <Input
+            testID="agent-builder-idea"
+            value={builderIdea()}
+            onChange={({ value }) => builderIdea.set(value)}
+            placeholder="描述用途，例如：帮助研究员查找并总结论文"
+            multiline
+            style={{ ...fieldStyle, minHeight: 64 }}
+          />
+          <Button
+            testID="agent-builder-draft"
+            disabled={builderBusy() || !builderIdea().trim()}
+            onPress={() => {
+              void generateDraft();
+            }}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">
+              {builderBusy() ? "生成中…" : "生成 Agent 草稿"}
+            </Text>
+          </Button>
+          <If when={builderMessage()}>
+            {(text) => (
+              <Text testID="agent-builder-message" class="text-xs text-muted-foreground">
+                {text()}
+              </Text>
+            )}
+          </If>
+        </View>
         <Input
           testID="agent-name-input"
           value={name()}

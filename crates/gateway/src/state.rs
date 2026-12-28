@@ -28,7 +28,7 @@ use lanting_knowledge::S3Store;
 use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
 use lanting_provider::{
     EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
-    TranscriptionRequest as ProviderTranscriptionRequest,
+    TranscriptionRequest as ProviderTranscriptionRequest, build_provider, provider_for_model,
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
@@ -56,6 +56,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::agent_builder::{
+    AgentDraftError, AgentDraftView, draft_agent_with_provider, mock_agent_draft,
+    normalize_agent_description, normalize_agent_draft_model,
+};
 use crate::agent_oauth::{
     AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart,
 };
@@ -2411,6 +2415,15 @@ pub trait Backend: Send + Sync {
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError>;
 
+    /// Drafts an editable Agent configuration from a natural-language request.
+    async fn draft_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        description: &str,
+        model: Option<&str>,
+    ) -> Result<AgentDraftView, AgentDraftError>;
+
     /// Applies a partial update to an agent definition.
     async fn update_agent(
         &self,
@@ -3042,6 +3055,74 @@ impl PgBackend {
         Ok((agent.map(|agent| agent.id), selected_model, budget))
     }
 
+    async fn resolve_agent_draft_provider(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        selector: &str,
+    ) -> Result<Arc<dyn ModelProvider>, AgentDraftError> {
+        let provider = match provider_for_model(selector) {
+            Some(provider) => normalize_draft_provider(provider),
+            None => std::env::var(ENV_DEFAULT_PROVIDER)
+                .ok()
+                .map(|value| normalize_draft_provider(&value))
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AgentDraftError::NotConfigured(format!(
+                        "model {selector:?} is not in the catalogue; set {ENV_DEFAULT_PROVIDER} or choose a known model"
+                    ))
+                })?,
+        };
+        let aliases = draft_provider_aliases(&provider)
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect::<Vec<_>>();
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
+        if !model_is_allowed(&settings.allowed_models, selector) {
+            return Err(AgentDraftError::InvalidInput(format!(
+                "model {selector} is not allowed in this space"
+            )));
+        }
+        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases).await?;
+        tx.commit().await?;
+        let api_key = if let Some(secret) = secret {
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                AgentDraftError::Credential(format!(
+                    "space has a BYOK credential for {provider}, but LANTING_MASTER_KEY is unavailable"
+                ))
+            })?;
+            let plaintext = cipher
+                .decrypt(&secret.ciphertext, &secret.nonce)
+                .map_err(|err| {
+                    AgentDraftError::Credential(format!("could not decrypt BYOK credential: {err}"))
+                })?;
+            String::from_utf8(plaintext).map_err(|_| {
+                AgentDraftError::Credential("decrypted BYOK credential is not UTF-8".to_owned())
+            })?
+        } else {
+            let env_name = draft_provider_api_key_env(&provider);
+            if env_name.is_empty() {
+                return Err(AgentDraftError::NotConfigured(format!(
+                    "unsupported provider {provider}; use openai, anthropic, gemini or openai-compat"
+                )));
+            }
+            std::env::var(env_name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    AgentDraftError::NotConfigured(format!(
+                        "no API key configured for provider {provider} in this space; add a BYOK credential or set {env_name}"
+                    ))
+                })?
+        };
+        let base_url = draft_provider_base_url_env(&provider)
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|value| !value.trim().is_empty());
+        build_provider(&provider, api_key, base_url)
+            .map_err(|err| AgentDraftError::NotConfigured(err.to_string()))
+    }
+
     async fn speech_api_key(
         &self,
         tenant_id: TenantId,
@@ -3154,6 +3235,52 @@ fn embedder_from_env() -> Option<Arc<dyn ModelProvider>> {
         .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
 
     Some(Arc::new(OpenAiProvider::new(api_key, base_url)))
+}
+
+const ENV_DEFAULT_PROVIDER: &str = "LANTING_DEFAULT_PROVIDER";
+
+fn normalize_draft_provider(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => "anthropic".to_owned(),
+        "google" => "gemini".to_owned(),
+        "compat" | "openai_compat" | "openai-compatible" => "openai-compat".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn draft_provider_aliases(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["openai"],
+        "anthropic" => &["anthropic", "claude"],
+        "gemini" => &["gemini", "google"],
+        "openai-compat" => &[
+            "openai-compat",
+            "openai_compat",
+            "openai-compatible",
+            "compat",
+        ],
+        _ => &[],
+    }
+}
+
+fn draft_provider_api_key_env(provider: &str) -> &'static str {
+    match provider {
+        "openai" => "LANTING_OPENAI_API_KEY",
+        "anthropic" => "LANTING_ANTHROPIC_API_KEY",
+        "gemini" => "LANTING_GEMINI_API_KEY",
+        "openai-compat" => "LANTING_OPENAI_COMPAT_API_KEY",
+        _ => "",
+    }
+}
+
+fn draft_provider_base_url_env(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" => Some("LANTING_OPENAI_BASE_URL"),
+        "anthropic" => Some("LANTING_ANTHROPIC_BASE_URL"),
+        "gemini" => Some("LANTING_GEMINI_BASE_URL"),
+        "openai-compat" => Some("LANTING_OPENAI_COMPAT_BASE_URL"),
+        _ => None,
+    }
 }
 
 fn session_view(row: lanting_store::SessionRow) -> SessionView {
@@ -5973,6 +6100,24 @@ impl Backend for PgBackend {
             .into_iter()
             .map(|row| agent_view_with_oauth(row, &credentials))
             .collect())
+    }
+
+    async fn draft_agent(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        description: &str,
+        model: Option<&str>,
+    ) -> Result<AgentDraftView, AgentDraftError> {
+        let description = normalize_agent_description(description)?;
+        let selector = normalize_agent_draft_model(model, &self.model)?;
+        if selector == DEFAULT_MODEL {
+            return Ok(mock_agent_draft(&description, &selector));
+        }
+        let provider = self
+            .resolve_agent_draft_provider(tenant_id, space_id, &selector)
+            .await?;
+        draft_agent_with_provider(provider, &selector, &description).await
     }
 
     async fn create_agent(

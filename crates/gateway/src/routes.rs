@@ -90,6 +90,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::agent_builder::AgentDraftView;
 use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
@@ -4772,6 +4773,37 @@ pub async fn list_agents(
         state
             .backend
             .list_agents(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /agent-builder/draft`.
+#[derive(Debug, Deserialize)]
+pub struct AgentDraftRequest {
+    /// Natural-language description of the desired assistant.
+    pub description: String,
+    /// Optional model selector used to generate the draft.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `POST /agent-builder/draft` — turn a description into an editable Agent draft.
+pub async fn draft_agent(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<AgentDraftRequest>,
+) -> Result<Json<AgentDraftView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let description = crate::agent_builder::normalize_agent_description(&body.description)?;
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    Ok(Json(
+        state
+            .backend
+            .draft_agent(principal.tenant_id, principal.space_id, &description, model)
             .await?,
     ))
 }
