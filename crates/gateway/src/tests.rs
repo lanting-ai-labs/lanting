@@ -136,6 +136,7 @@ pub(crate) struct MockBackend {
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
+    scim_users: Mutex<Vec<ScimUserView>>,
     spaces: Mutex<Vec<MembershipView>>,
     members: Mutex<Vec<MemberView>>,
     invitations: Mutex<Vec<(InvitationView, String)>>,
@@ -194,6 +195,7 @@ impl Default for MockBackend {
                 updated_at: timestamp(),
             }),
             pats: Mutex::new(Vec::new()),
+            scim_users: Mutex::new(Vec::new()),
             spaces: Mutex::new(vec![MembershipView {
                 space_id: space_id(),
                 space_name: "Test Space".to_owned(),
@@ -233,6 +235,32 @@ impl MockBackend {
                 created_by_user_id: user_id,
                 created_at: artifact.updated_at,
             });
+    }
+
+    fn scim_snapshot(&self) -> Vec<ScimUserView> {
+        let stored = self.scim_users.lock().unwrap().clone();
+        let members = self.members.lock().unwrap().clone();
+        let mut users = stored;
+        for member in members {
+            if let Some(user) = users.iter_mut().find(|user| user.user_id == member.user_id) {
+                user.user_name = member.email.clone();
+                user.display_name = member.display_name.clone();
+                user.role = member.role;
+                user.active = true;
+            } else {
+                users.push(ScimUserView {
+                    user_id: member.user_id,
+                    external_id: None,
+                    user_name: member.email,
+                    display_name: member.display_name,
+                    role: member.role,
+                    active: true,
+                    created_at: member.created_at,
+                    updated_at: member.created_at,
+                });
+            }
+        }
+        users
     }
 
     fn with_session(self, id: SessionId) -> Self {
@@ -2556,6 +2584,143 @@ impl Backend for MockBackend {
             }))
     }
 
+    async fn authenticate_scim_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<ScimTokenAuth>, StoreError> {
+        let pats = self.pats.lock().unwrap();
+        let Some((view, _)) = pats
+            .iter()
+            .find(|(view, plaintext)| plaintext == token && view.revoked_at.is_none())
+        else {
+            return Ok(None);
+        };
+        if !view.scopes.iter().any(|scope| scope == "scim") {
+            return Ok(Some(ScimTokenAuth::InsufficientScope));
+        }
+        Ok(Some(ScimTokenAuth::Authorized(lanting_auth::Principal {
+            tenant_id: tenant_id(),
+            space_id: space_id(),
+            user_id: UserId::new(Uuid::from_u128(0x0e)),
+            role: Role::Owner,
+        })))
+    }
+
+    async fn list_scim_users(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<ScimUserView>, StoreError> {
+        Ok(self.scim_snapshot())
+    }
+
+    async fn get_scim_user(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<ScimUserView, StoreError> {
+        self.scim_snapshot()
+            .into_iter()
+            .find(|user| user.user_id == user_id)
+            .ok_or_else(|| StoreError::not_found("scim user", user_id))
+    }
+
+    async fn create_scim_user(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        external_id: Option<&str>,
+        user_name: &str,
+        display_name: &str,
+        active: bool,
+    ) -> Result<ScimUserView, StoreError> {
+        if self
+            .scim_snapshot()
+            .iter()
+            .any(|user| user.user_name.eq_ignore_ascii_case(user_name))
+        {
+            return Err(StoreError::Conflict(
+                "a user with this userName already exists".to_owned(),
+            ));
+        }
+        let user = ScimUserView {
+            user_id: UserId::new(Uuid::new_v4()),
+            external_id: external_id.map(str::to_owned),
+            user_name: user_name.to_ascii_lowercase(),
+            display_name: display_name.to_owned(),
+            role: Role::Member,
+            active,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.scim_users.lock().unwrap().push(user.clone());
+        if active {
+            self.members.lock().unwrap().push(MemberView {
+                user_id: user.user_id,
+                email: user.user_name.clone(),
+                display_name: user.display_name.clone(),
+                role: user.role,
+                created_at: user.created_at,
+            });
+        }
+        Ok(user)
+    }
+
+    async fn update_scim_user(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        update: ScimUserUpdate,
+    ) -> Result<ScimUserView, StoreError> {
+        let mut user = self
+            .scim_snapshot()
+            .into_iter()
+            .find(|user| user.user_id == user_id)
+            .ok_or_else(|| StoreError::not_found("scim user", user_id))?;
+        if let Some(external_id) = update.external_id {
+            user.external_id = external_id;
+        }
+        if let Some(user_name) = update.user_name {
+            user.user_name = user_name.to_ascii_lowercase();
+        }
+        if let Some(display_name) = update.display_name {
+            user.display_name = display_name;
+        }
+        if let Some(active) = update.active {
+            user.active = active;
+        }
+        user.updated_at = timestamp();
+
+        let mut members = self.members.lock().unwrap();
+        members.retain(|member| member.user_id != user_id || user.active);
+        if user.active {
+            if let Some(member) = members.iter_mut().find(|member| member.user_id == user_id) {
+                member.email = user.user_name.clone();
+                member.display_name = user.display_name.clone();
+                member.role = user.role;
+            } else {
+                members.push(MemberView {
+                    user_id,
+                    email: user.user_name.clone(),
+                    display_name: user.display_name.clone(),
+                    role: user.role,
+                    created_at: user.created_at,
+                });
+            }
+        }
+        drop(members);
+
+        let mut stored = self.scim_users.lock().unwrap();
+        if let Some(existing) = stored.iter_mut().find(|item| item.user_id == user_id) {
+            *existing = user.clone();
+        } else {
+            stored.push(user.clone());
+        }
+        Ok(user)
+    }
+
     async fn me(
         &self,
         identity: &lanting_auth::AuthenticatedIdentity,
@@ -3015,6 +3180,227 @@ async fn personal_access_tokens_authenticate_mcp_and_can_be_revoked() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn scim_directory_provisions_updates_and_deactivates_users() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api-keys",
+            Some(TOKEN),
+            Some(json!({"name": "okta", "scopes": ["scim"]})),
+        ))
+        .await
+        .unwrap();
+    let created_pat = body_json(response).await;
+    let scim_token = created_pat["token"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/scim/v2/ServiceProviderConfig",
+            Some(&scim_token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/scim+json");
+    let config = body_json(response).await;
+    assert_eq!(config["patch"]["supported"], true);
+    assert_eq!(config["filter"]["maxResults"], 200);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/scim/v2/Users",
+            Some(&scim_token),
+            Some(json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+                "externalId": "employee-42",
+                "userName": "Scim.User@Example.Invalid",
+                "displayName": "SCIM User",
+                "active": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers()["location"]
+            .to_str()
+            .unwrap()
+            .split('/')
+            .count(),
+        5
+    );
+    let user = body_json(response).await;
+    let user_id = user["id"].as_str().unwrap().to_owned();
+    assert_eq!(user["userName"], "scim.user@example.invalid");
+    assert_eq!(user["externalId"], "employee-42");
+    assert_eq!(user["roles"][0]["value"], "member");
+    assert_eq!(user["active"], true);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/scim/v2/Users?filter=userName%20eq%20%22scim.user%40example.invalid%22",
+            Some(&scim_token),
+            None,
+        ))
+        .await
+        .unwrap();
+    let list = body_json(response).await;
+    assert_eq!(list["totalResults"], 1);
+    assert_eq!(list["Resources"][0]["id"], user_id);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/scim/v2/Users/{user_id}"),
+            Some(&scim_token),
+            Some(json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [
+                    {"op": "replace", "path": "displayName", "value": "Ada Lovelace"},
+                    {"op": "replace", "path": "active", "value": false}
+                ]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let patched = body_json(response).await;
+    assert_eq!(patched["displayName"], "Ada Lovelace");
+    assert_eq!(patched["active"], false);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/members", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let members = body_json(response).await;
+    assert!(
+        !members
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["user_id"] == user_id)
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/scim/v2/Users/{user_id}"),
+            Some(&scim_token),
+            Some(json!({
+                "Operations": [{"op": "replace", "path": "active", "value": true}]
+            })),
+        ))
+        .await
+        .unwrap();
+    let reactivated = body_json(response).await;
+    assert_eq!(reactivated["active"], true);
+    assert_eq!(reactivated["roles"][0]["value"], "member");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/scim/v2/Groups/admin",
+            Some(&scim_token),
+            Some(json!({
+                "displayName": "Admin",
+                "members": [{"value": user_id}]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["members"][0]["value"], user_id);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/scim/v2/Users/{user_id}"),
+            Some(&scim_token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["roles"][0]["value"], "admin");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/scim/v2/Users/{user_id}"),
+            Some(&scim_token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/scim/v2/Users/{user_id}"),
+            Some(&scim_token),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["active"], false);
+}
+
+#[tokio::test]
+async fn scim_requires_a_scoped_admin_pat() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api-keys",
+            Some(TOKEN),
+            Some(json!({"name": "read-only", "scopes": ["read_session"]})),
+        ))
+        .await
+        .unwrap();
+    let unscoped = body_json(response).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/scim/v2/Users", Some(&unscoped), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["content-type"], "application/scim+json");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["schemas"][0],
+        "urn:ietf:params:scim:api:messages:2.0:Error"
+    );
+
+    let response = app
+        .oneshot(request("GET", "/scim/v2/Users", Some("invalid"), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response.headers().contains_key("www-authenticate"));
 }
 
 #[tokio::test]

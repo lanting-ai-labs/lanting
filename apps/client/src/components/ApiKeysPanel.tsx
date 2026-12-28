@@ -83,7 +83,7 @@ export function ApiKeysPanel() {
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">创建 API 密钥</Text>
         <Text class="text-xs text-muted-foreground">
-          用于外部 MCP / API 调用，明文只在创建时显示一次。
+          用于外部 MCP / API / SCIM 调用，明文只在创建时显示一次。
         </Text>
         <Input
           testID="api-key-name-input"
@@ -98,7 +98,7 @@ export function ApiKeysPanel() {
           testID="api-key-scopes-input"
           value={scopes()}
           onChange={({ value }) => scopes.set(value)}
-          placeholder="scopes（逗号分隔，留空继承当前角色）"
+          placeholder="scopes（逗号分隔；SCIM 填写 scim）"
           autoCapitalize="none"
           autoCorrect={false}
           style={fieldStyle}

@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::Store;
 use crate::error::{Result, StoreError};
+use crate::tx::TenantTx;
 
 /// A stored PAT row.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,12 +24,13 @@ pub struct PatRow {
 }
 
 /// Authenticated PAT principal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatPrincipal {
     pub tenant_id: TenantId,
     pub space_id: SpaceId,
     pub user_id: UserId,
     pub role: Role,
+    pub scopes: Vec<String>,
 }
 
 impl Store {
@@ -100,7 +102,7 @@ impl Store {
     /// Looks up a live PAT by its SHA-256 hash.
     pub async fn lookup_pat(&self, token_hash: &str) -> Result<Option<PatPrincipal>> {
         let row = sqlx::query(
-            "SELECT tenant_id, space_id, user_id, role
+            "SELECT tenant_id, space_id, user_id, scopes
                FROM pat_tokens
               WHERE token_hash = $1 AND revoked_at IS NULL",
         )
@@ -111,16 +113,51 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let role: String = row.try_get("role")?;
-        let role = Role::from_db(&role)
-            .ok_or_else(|| StoreError::Conflict(format!("invalid PAT role {role}")))?;
+        let tenant_id = TenantId::new(row.try_get("tenant_id")?);
+        let space_id = SpaceId::new(row.try_get("space_id")?);
+        let user_id = UserId::new(row.try_get("user_id")?);
+        let scopes: Vec<String> = row.try_get("scopes")?;
+
+        // `memberships` is protected by RLS, so the live role check must run
+        // inside a tenant transaction rather than in the global PAT lookup.
+        let mut tx = self.begin_tenant(tenant_id).await?;
+        let membership = crate::memberships::get(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        let Some(membership) = membership else {
+            return Ok(None);
+        };
         Ok(Some(PatPrincipal {
-            tenant_id: TenantId::new(row.try_get("tenant_id")?),
-            space_id: SpaceId::new(row.try_get("space_id")?),
-            user_id: UserId::new(row.try_get("user_id")?),
-            role,
+            tenant_id,
+            space_id,
+            user_id,
+            role: membership.role,
+            scopes,
         }))
     }
+}
+
+/// Revokes every live PAT belonging to a user in one space.
+pub async fn revoke_for_user(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Result<u64> {
+    let tenant_id = tx.tenant_id();
+    let affected = sqlx::query(
+        "UPDATE pat_tokens
+            SET revoked_at = COALESCE(revoked_at, now())
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND user_id = $3
+            AND revoked_at IS NULL",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(affected)
 }
 
 fn row_to_pat(row: &sqlx::postgres::PgRow) -> Result<PatRow> {

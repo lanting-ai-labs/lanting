@@ -35,8 +35,8 @@ use lanting_store::{
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
     approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, media, memberships, memories, messages, notifications, projects,
-    prompts, pulse, runs, sessions, shares, spaces, tasks, usage, users,
+    integrations, invitations, media, memberships, memories, messages, notifications, pats,
+    projects, prompts, pulse, runs, scim_users, sessions, shares, spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -780,6 +780,51 @@ pub struct PatView {
     pub revoked_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// Result of authenticating a bearer token against the SCIM directory scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScimTokenAuth {
+    /// The PAT has the `scim` scope and an administrator role.
+    Authorized(Principal),
+    /// The PAT is valid but does not carry the required scope.
+    InsufficientScope,
+    /// The PAT belongs to a member or viewer and cannot manage the directory.
+    Forbidden,
+}
+
+/// One SCIM 2.0 user resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScimUserView {
+    /// Local user identifier exposed as the SCIM resource id.
+    pub user_id: UserId,
+    /// Stable external identifier supplied by the identity provider.
+    pub external_id: Option<String>,
+    /// Normalized userName.
+    pub user_name: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Effective workspace role.
+    pub role: lanting_authz::Role,
+    /// Whether the identity can currently access the space.
+    pub active: bool,
+    /// Provisioning timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Partial SCIM user update; nested `Some(None)` clears `external_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScimUserUpdate {
+    /// Replacement external identifier.
+    pub external_id: Option<Option<String>>,
+    /// Replacement normalized email.
+    pub user_name: Option<String>,
+    /// Replacement display name.
+    pub display_name: Option<String>,
+    /// Replacement activation state.
+    pub active: Option<bool>,
 }
 
 /// Fields required to create an agent.
@@ -1944,6 +1989,48 @@ pub trait Backend: Send + Sync {
         token: &str,
     ) -> Result<Option<lanting_auth::Principal>, StoreError>;
 
+    /// Authenticates a PAT for SCIM directory operations.
+    async fn authenticate_scim_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<ScimTokenAuth>, StoreError>;
+
+    /// Lists active and retained inactive SCIM identities in a space.
+    async fn list_scim_users(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ScimUserView>, StoreError>;
+
+    /// Loads one SCIM identity by its local user id.
+    async fn get_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<ScimUserView, StoreError>;
+
+    /// Provisions a user and optionally grants space access.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        external_id: Option<&str>,
+        user_name: &str,
+        display_name: &str,
+        active: bool,
+    ) -> Result<ScimUserView, StoreError>;
+
+    /// Applies a SCIM profile or activation update.
+    async fn update_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        update: ScimUserUpdate,
+    ) -> Result<ScimUserView, StoreError>;
+
     /// Loads the current user's workspace memberships.
     async fn me(
         &self,
@@ -2756,6 +2843,19 @@ fn member_view(row: MembershipRow) -> MemberView {
         display_name: row.display_name,
         role: row.role,
         created_at: row.created_at,
+    }
+}
+
+fn scim_user_view(row: lanting_store::ScimUserRow) -> ScimUserView {
+    ScimUserView {
+        user_id: row.user_id,
+        external_id: row.external_id,
+        user_name: row.user_name,
+        display_name: row.display_name,
+        role: row.role,
+        active: row.active,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -5036,6 +5136,167 @@ impl Backend for PgBackend {
             }))
     }
 
+    async fn authenticate_scim_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<ScimTokenAuth>, StoreError> {
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let Some(pat) = self.store.lookup_pat(&hash).await? else {
+            return Ok(None);
+        };
+        if !pat.scopes.iter().any(|scope| scope == "scim") {
+            return Ok(Some(ScimTokenAuth::InsufficientScope));
+        }
+        if !matches!(
+            pat.role,
+            lanting_authz::Role::Owner | lanting_authz::Role::Admin
+        ) {
+            return Ok(Some(ScimTokenAuth::Forbidden));
+        }
+        Ok(Some(ScimTokenAuth::Authorized(Principal {
+            tenant_id: pat.tenant_id,
+            space_id: pat.space_id,
+            user_id: pat.user_id,
+            role: pat.role,
+        })))
+    }
+
+    async fn list_scim_users(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ScimUserView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = scim_users::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(scim_user_view).collect())
+    }
+
+    async fn get_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<ScimUserView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = scim_users::get(&mut tx, space_id, user_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("scim user", user_id))?;
+        tx.commit().await?;
+        Ok(scim_user_view(row))
+    }
+
+    async fn create_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        external_id: Option<&str>,
+        user_name: &str,
+        display_name: &str,
+        active: bool,
+    ) -> Result<ScimUserView, StoreError> {
+        let email = user_name.trim().to_ascii_lowercase();
+        let display_name = display_name.trim();
+        let display_name = if display_name.is_empty() {
+            email.as_str()
+        } else {
+            display_name
+        };
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        if let Some(existing) = users::find_by_email(&mut tx, &email).await?
+            && (memberships::get(&mut tx, space_id, existing.id)
+                .await?
+                .is_some()
+                || scim_users::get(&mut tx, space_id, existing.id)
+                    .await?
+                    .is_some())
+        {
+            return Err(StoreError::Conflict(
+                "a user with this userName already exists".to_owned(),
+            ));
+        }
+        let user = users::upsert_by_email(&mut tx, &email, display_name).await?;
+        let user = users::update_identity(&mut tx, user.id, &email, display_name).await?;
+        if active {
+            memberships::upsert(&mut tx, space_id, user.id, lanting_authz::Role::Member).await?;
+        }
+        let row = scim_users::upsert(
+            &mut tx,
+            space_id,
+            user.id,
+            external_id,
+            &user.email,
+            &user.display_name,
+            lanting_authz::Role::Member,
+            active,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(scim_user_view(row))
+    }
+
+    async fn update_scim_user(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        update: ScimUserUpdate,
+    ) -> Result<ScimUserView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let current = scim_users::get(&mut tx, space_id, user_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("scim user", user_id))?;
+        let external_id = match update.external_id {
+            Some(value) => value
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            None => current.external_id.clone(),
+        };
+        let user_name = update
+            .user_name
+            .unwrap_or_else(|| current.user_name.clone())
+            .trim()
+            .to_ascii_lowercase();
+        let display_name = update
+            .display_name
+            .unwrap_or_else(|| current.display_name.clone());
+        let display_name = display_name.trim();
+        let display_name = if display_name.is_empty() {
+            user_name.as_str()
+        } else {
+            display_name
+        };
+        let active = update.active.unwrap_or(current.active);
+        let membership = memberships::get(&mut tx, space_id, user_id).await?;
+        if active && membership.is_none() {
+            memberships::upsert(&mut tx, space_id, user_id, current.role).await?;
+        } else if !active && membership.is_some() {
+            if current.role == lanting_authz::Role::Owner
+                && memberships::owner_count(&mut tx, space_id).await? <= 1
+            {
+                return Err(StoreError::Conflict(
+                    "the last owner of a space cannot be deactivated".to_owned(),
+                ));
+            }
+            pats::revoke_for_user(&mut tx, space_id, user_id).await?;
+            memberships::delete(&mut tx, space_id, user_id).await?;
+        }
+        users::update_identity(&mut tx, user_id, &user_name, display_name).await?;
+        let row = scim_users::upsert(
+            &mut tx,
+            space_id,
+            user_id,
+            external_id.as_deref(),
+            &user_name,
+            display_name,
+            current.role,
+            active,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(scim_user_view(row))
+    }
+
     async fn me(&self, identity: &AuthenticatedIdentity) -> Result<MeView, StoreError> {
         let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
         let user = if identity.is_dev {
@@ -5303,6 +5564,7 @@ impl Backend for PgBackend {
                 "the last owner of a space cannot be removed".to_owned(),
             ));
         }
+        pats::revoke_for_user(&mut tx, space_id, user_id).await?;
         memberships::delete(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(())

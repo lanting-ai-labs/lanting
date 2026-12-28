@@ -18,8 +18,8 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, credentials, events, identities, invitations, memberships, messages, runs, sessions,
-    spaces, tenants, usage, users,
+    Store, credentials, events, identities, invitations, memberships, messages, runs, scim_users,
+    sessions, spaces, tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use sqlx::PgPool;
@@ -672,6 +672,18 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
     memberships::upsert(&mut tx, a.space, user.id, lanting_authz::Role::Owner)
         .await
         .expect("create membership");
+    scim_users::upsert(
+        &mut tx,
+        a.space,
+        user.id,
+        Some("directory-user-a"),
+        "member@example.invalid",
+        "Member",
+        lanting_authz::Role::Owner,
+        true,
+    )
+    .await
+    .expect("create SCIM user");
     invitations::create(
         &mut tx,
         invitations::NewInvitation {
@@ -712,6 +724,19 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             .len(),
         1
     );
+    assert!(
+        scim_users::get(&mut tx, a.space, user.id)
+            .await
+            .expect("read SCIM user")
+            .is_some()
+    );
+    assert_eq!(
+        scim_users::list(&mut tx, a.space)
+            .await
+            .expect("list SCIM users")
+            .len(),
+        1
+    );
     tx.commit().await.expect("commit tenant a read");
 
     let mut tx = db
@@ -729,6 +754,12 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
         invitations::list(&mut tx, a.space)
             .await
             .expect("list foreign invitations")
+            .is_empty()
+    );
+    assert!(
+        scim_users::list(&mut tx, a.space)
+            .await
+            .expect("list foreign SCIM users")
             .is_empty()
     );
     tx.commit().await.expect("commit tenant b");

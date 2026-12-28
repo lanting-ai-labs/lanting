@@ -464,6 +464,44 @@ pg_row!(MembershipRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// A SCIM directory entry joined with the local user and membership state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScimUserRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space managed by the SCIM token.
+    pub space_id: SpaceId,
+    /// Local user identifier exposed as the SCIM resource id.
+    pub user_id: UserId,
+    /// Stable identifier supplied by the identity provider.
+    pub external_id: Option<String>,
+    /// Normalized userName returned to the identity provider.
+    pub user_name: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Effective role, preferring the live membership when one exists.
+    pub role: MembershipRole,
+    /// Whether the account can currently access the space.
+    pub active: bool,
+    /// Directory provisioning timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last profile or activation update.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ScimUserRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    external_id: row.try_get("external_id")?,
+    user_name: row.try_get("user_name")?,
+    display_name: row.try_get("display_name")?,
+    role: membership_role_from_db(row.try_get("role")?)?,
+    active: row.try_get("active")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// An external OIDC identity bound to a user in one tenant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OidcIdentityRow {

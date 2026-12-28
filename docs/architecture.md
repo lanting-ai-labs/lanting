@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具清单 TTL 缓存与 `list_changed` 失效、`mcp:<server>:<tool>` 命名空间和 ToolExecutor 组合；解析结构化工具结果、资源链接与图片块；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、调用桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈与 Agent 管理 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
@@ -114,6 +114,7 @@ flowchart LR
 | `0027_pulse.sql` | `pulse_digests`：按用户/空间保存标题、摘要、结构化 items、创建时间与已读时间，带 RLS 与 owner 索引 |
 | `0028_notifications.sql` | `notifications`：按用户/空间保存 kind、title、body、link、已读时间，带 RLS、owner 索引与未读部分索引 |
 | `0029_retention_policy.sql` | `space_settings.retention_days`：空间级会话保留天数（1–3650 或 NULL），供 worker 定期清理过期非临时会话 |
+| `0030_scim_directory.sql` | `scim_users`：按 tenant/space/user 保存 SCIM externalId、userName、displayName、最后角色与激活状态，带 RLS 与更新时间索引；停用后保留记录供目录对账 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -406,6 +407,11 @@ sequenceDiagram
 | `GET` / `POST` | `/invitations` | `{email,role}` | invitation list / one-time token | `InviteMember` |
 | `DELETE` | `/invitations/{id}` | — | 204 | `InviteMember` |
 | `POST` | `/invitations/{token}/accept` | — | `Me` | authenticated identity |
+| `GET` | `/scim/v2/ServiceProviderConfig`、`/ResourceTypes`、`/Schemas` | — | SCIM 2.0 能力发现 | `scim` scope + owner/admin PAT |
+| `GET` / `POST` | `/scim/v2/Users` | `{userName, externalId?, displayName?, active?}`；`?filter=&startIndex=&count=` | SCIM ListResponse / User（201） | `scim` scope + owner/admin PAT |
+| `GET` / `PUT` / `PATCH` / `DELETE` | `/scim/v2/Users/{id}` | SCIM User / PatchOp | User / 204 | `scim` scope + owner/admin PAT |
+| `GET` | `/scim/v2/Groups` | `?filter=&startIndex=&count=` | 四个固定角色组的 ListResponse | `scim` scope + owner/admin PAT |
+| `GET` / `PUT` / `PATCH` | `/scim/v2/Groups/{id}` | Group / PatchOp | Group | `scim` scope + owner/admin PAT |
 | `GET` | `/audit-events` | `?limit=` | `AuditEvent[]` | `ReadAudit`（owner/admin） |
 | `GET` | `/projects` | — | `Project[]` | `ReadProject` |
 | `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
@@ -522,13 +528,8 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
-`crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前是
-`0001_init.sql`、`0002_projects_usage_credentials.sql`、`0003_knowledge.sql`、
-`0004_computers.sql`、`0005_tool_approvals.sql`、`0006_document_objects.sql`、`0007_memories.sql`、
-`0008_agents.sql`、`0009_audit_events.sql`、`0010_pat_tokens.sql`、
-`0011_integrations_agent_runtime.sql`、`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、
-`0014_user_preferences.sql`、`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`、
-`0017_artifacts.sql`，
+`crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前至
+`0030_scim_directory.sql`），
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

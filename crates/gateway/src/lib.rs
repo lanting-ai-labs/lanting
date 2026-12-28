@@ -16,6 +16,7 @@ pub mod error;
 pub mod mcp_oauth;
 pub mod rate_limit;
 pub mod routes;
+pub mod scim;
 pub mod speech;
 pub mod sse;
 pub mod state;
@@ -41,10 +42,10 @@ pub use state::{
     NewSkillInput, NewTaskInput, NotificationView, PatView, PgBackend, PgPrincipalResolver,
     ProjectPatch, ProjectView, PromptView, PublicSessionShareView, PublicShareMessage,
     PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
-    UsageModelView, UsageView,
+    ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -171,6 +172,34 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/invitations/{token}/accept",
             post(routes::accept_invitation),
+        )
+        .route(
+            "/scim/v2/ServiceProviderConfig",
+            get(scim::service_provider_config),
+        )
+        .route("/scim/v2/ResourceTypes", get(scim::resource_types))
+        .route("/scim/v2/Schemas", get(scim::schemas))
+        .route(
+            "/scim/v2/Users",
+            get(scim::list_users).post(scim::create_user),
+        )
+        .route(
+            "/scim/v2/Users/{id}",
+            get(scim::get_user)
+                .put(scim::replace_user)
+                .patch(scim::patch_user)
+                .delete(scim::delete_user),
+        )
+        .route(
+            "/scim/v2/Groups",
+            get(scim::list_groups).post(scim::create_group),
+        )
+        .route(
+            "/scim/v2/Groups/{id}",
+            get(scim::get_group)
+                .put(scim::replace_group)
+                .patch(scim::patch_group)
+                .delete(scim::delete_group),
         )
         .route("/audit-events", get(routes::list_audit_events))
         .route("/audit-events/export", get(routes::export_audit_events))

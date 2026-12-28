@@ -88,6 +88,34 @@ pub async fn update_profile(
     row.ok_or_else(|| StoreError::not_found("user", user_id))
 }
 
+/// Updates the identity fields synchronized from an external directory.
+pub async fn update_identity(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+    email: &str,
+    display_name: &str,
+) -> Result<UserRow> {
+    let email = email.trim().to_ascii_lowercase();
+    let display_name = display_name.trim().to_owned();
+    let display_name = if display_name.is_empty() {
+        email.clone()
+    } else {
+        display_name
+    };
+    let row = sqlx::query_as::<_, UserRow>(
+        "UPDATE users
+            SET email = $2, display_name = $3
+          WHERE id = $1
+         RETURNING id, email, display_name, preferences, created_at",
+    )
+    .bind(user_id.into_inner())
+    .bind(&email)
+    .bind(&display_name)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("user", user_id))
+}
+
 /// Deletes a global user account; tenant-scoped rows cascade.
 pub async fn delete(tx: &mut TenantTx<'_>, user_id: UserId) -> Result<()> {
     let deleted = sqlx::query("DELETE FROM users WHERE id = $1")

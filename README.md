@@ -81,12 +81,7 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
-（按文件名顺序，当前是 `0001_init.sql`、`0002_projects_usage_credentials.sql`、
-`0003_knowledge.sql`、`0004_computers.sql`、`0005_tool_approvals.sql`、
-`0006_document_objects.sql`、`0007_memories.sql`、`0008_agents.sql`、
-`0009_audit_events.sql`、`0010_pat_tokens.sql`、`0011_integrations_agent_runtime.sql`、
-`0012_memory_embeddings.sql`、`0013_workspace_identity.sql`、`0014_user_preferences.sql`、
-`0015_chatgpt_parity.sql`、`0016_scheduled_tasks.sql`、`0017_artifacts.sql`）→
+（按文件名顺序，当前至 `0030_scim_directory.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -364,6 +359,9 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 编辑或重新生成消息会在同一会话内创建隐藏分支，通过消息区上方的 `分支 1/N` 切换器在
 原回答与各变体之间切换，侧栏只保留根会话。
 标题栏“提示词”打开提示词库，可把当前输入保存为提示词并在任意会话中一键复用。
+企业目录可通过 SCIM 2.0 `/scim/v2` 同步用户与 Owner/Admin/Member/Viewer 角色组；
+在设置中创建带 `scim` scope 的 owner/admin PAT 即可接入身份提供商，停用用户会立即
+撤销空间访问与已有 PAT。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

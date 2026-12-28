@@ -52,6 +52,7 @@
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
+| SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
 
@@ -77,6 +78,13 @@
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：
   应用内通知列表、单条已读与全部已读；群聊新消息与定时任务触发会产生通知。
+- `GET /scim/v2/ServiceProviderConfig`、`GET /scim/v2/ResourceTypes`、`GET /scim/v2/Schemas`：
+  SCIM 2.0 能力发现；`GET/POST /scim/v2/Users` 与
+  `GET/PUT/PATCH/DELETE /scim/v2/Users/{id}` 支持 `userName`、`externalId`、`displayName`、
+  `active`、分页和 `eq` 筛选；`GET /scim/v2/Groups` 与
+  `GET/PUT/PATCH /scim/v2/Groups/{id}` 将 Owner、Admin、Member、Viewer 固定角色组同步为
+  空间成员角色。SCIM 只接受带 `scim` scope 的 owner/admin PAT，响应类型为
+  `application/scim+json`。
 - 客户端系统通知：请求 `notifications` 能力后使用 NSH `Notifications.show`/`setBadge`/`on("press")`，
   新通知到达时弹出系统通知并更新角标，点击通知打开对应会话，登出时 `closeAll`。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：

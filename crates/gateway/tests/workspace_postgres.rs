@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
-use lanting_gateway::{AgentPatch, Backend, PgBackend, PgPrincipalResolver, SessionFilter};
+use lanting_gateway::{
+    AgentPatch, Backend, PgBackend, PgPrincipalResolver, ScimTokenAuth, ScimUserUpdate,
+    SessionFilter,
+};
 use lanting_store::{
     Store, agents, collections, identities, memberships, messages, sessions, spaces, tenants, users,
 };
@@ -170,6 +173,115 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
     assert_eq!(me.preferences, json!({}));
+
+    let scim_pat = backend
+        .create_pat(
+            tenant,
+            space.id,
+            owner.id,
+            Role::Owner,
+            "directory sync",
+            vec!["scim".to_owned()],
+        )
+        .await
+        .expect("create SCIM PAT");
+    let scim_token = scim_pat.token.as_deref().expect("plaintext SCIM PAT");
+    assert!(matches!(
+        backend
+            .authenticate_scim_token(scim_token)
+            .await
+            .expect("authenticate SCIM PAT"),
+        Some(ScimTokenAuth::Authorized(principal)) if principal.user_id == owner.id
+    ));
+    let provisioned_email = format!("scim-{}@example.invalid", Uuid::new_v4());
+    let provisioned = backend
+        .create_scim_user(
+            tenant,
+            space.id,
+            Some("employee-42"),
+            &provisioned_email,
+            "Provisioned User",
+            true,
+        )
+        .await
+        .expect("provision SCIM user");
+    assert_eq!(provisioned.role, Role::Member);
+    assert!(provisioned.active);
+    let member_pat = backend
+        .create_pat(
+            tenant,
+            space.id,
+            provisioned.user_id,
+            Role::Member,
+            "member token",
+            vec![],
+        )
+        .await
+        .expect("create member PAT");
+    let member_token = member_pat.token.as_deref().expect("plaintext member PAT");
+    assert!(
+        backend
+            .authenticate_pat(member_token)
+            .await
+            .expect("authenticate active member PAT")
+            .is_some()
+    );
+    let deactivated = backend
+        .update_scim_user(
+            tenant,
+            space.id,
+            provisioned.user_id,
+            ScimUserUpdate {
+                active: Some(false),
+                ..ScimUserUpdate::default()
+            },
+        )
+        .await
+        .expect("deactivate SCIM user");
+    assert!(!deactivated.active);
+    assert!(
+        backend
+            .authenticate_pat(member_token)
+            .await
+            .expect("authenticate deactivated member PAT")
+            .is_none()
+    );
+    let reactivated = backend
+        .update_scim_user(
+            tenant,
+            space.id,
+            provisioned.user_id,
+            ScimUserUpdate {
+                display_name: Some("Ada Provisioned".to_owned()),
+                active: Some(true),
+                ..ScimUserUpdate::default()
+            },
+        )
+        .await
+        .expect("reactivate SCIM user");
+    assert!(reactivated.active);
+    assert_eq!(reactivated.display_name, "Ada Provisioned");
+    assert!(
+        backend
+            .authenticate_pat(member_token)
+            .await
+            .expect("authenticate revoked member PAT")
+            .is_none(),
+        "deactivation must revoke existing PATs permanently"
+    );
+    let last_owner = backend
+        .update_scim_user(
+            tenant,
+            space.id,
+            owner.id,
+            ScimUserUpdate {
+                active: Some(false),
+                ..ScimUserUpdate::default()
+            },
+        )
+        .await
+        .expect_err("the last owner cannot be deactivated through SCIM");
+    assert!(last_owner.is_conflict());
 
     let renamed = backend
         .rename_collection(tenant, space.id, collection.id, "Renamed Collection")

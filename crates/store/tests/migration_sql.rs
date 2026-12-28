@@ -41,6 +41,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0016_scheduled_tasks.sql"),
     "\n",
     include_str!("../migrations/0017_artifacts.sql"),
+    "\n",
+    include_str!("../migrations/0030_scim_directory.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -74,6 +76,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "message_feedback",
     "scheduled_tasks",
     "artifacts",
+    "scim_users",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -222,9 +225,10 @@ fn users_is_a_global_table_without_row_level_security() {
     let statements = statements(MIGRATION);
 
     assert!(
-        !statements.iter().any(
-            |statement| statement.contains("ROW LEVEL SECURITY") && statement.contains("users")
-        ),
+        !statements
+            .iter()
+            .any(|statement| statement.contains("ROW LEVEL SECURITY")
+                && statement.contains("ALTER TABLE users ")),
         "users is global: a tenant predicate would break the login lookup by email"
     );
     // The decision is documented in the migration itself.
@@ -248,7 +252,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 32, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 33, "unexpected extra table in the migration");
 }
 
 #[test]

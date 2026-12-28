@@ -126,7 +126,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
   - `GET/POST /invitations`、`DELETE /invitations/{id}`、`POST /invitations/{token}/accept`
-  - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）
+  - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）；外部 MCP/API 或 SCIM 2.0 目录同步令牌在此创建，SCIM 需填写 `scim` scope
   - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
   - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
