@@ -109,18 +109,19 @@ use crate::state::{
     ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView,
     BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
     ComputerView, CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
-    CreatedProjectShareView, CreatedSessionShareView, CredentialView, DocumentView,
-    ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView,
-    ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
-    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView,
-    SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
+    CreatedProjectShareView, CreatedSessionShareView, CreatedTaskWebhookView, CredentialView,
+    DocumentView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
+    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
+    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PulseDigestView,
+    RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput, SamlLoginCompletion,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -2846,6 +2847,91 @@ pub async fn trigger_task(
             .backend
             .trigger_task(principal.tenant_id, principal.space_id, task_id)
             .await?,
+    ))
+}
+
+/// `POST /tasks/{id}/webhook` — create or rotate the task's webhook URL.
+pub async fn create_task_webhook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<CreatedTaskWebhookView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = hash_share_token(&token);
+    let webhook = state
+        .backend
+        .create_task_webhook(
+            principal.tenant_id,
+            principal.space_id,
+            task_id,
+            principal.user_id,
+            &token_hash,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedTaskWebhookView {
+            webhook,
+            path: format!("/task-webhooks/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `DELETE /tasks/{id}/webhook` — revoke the task's active webhook URL.
+pub async fn revoke_task_webhook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<TaskWebhookView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .revoke_task_webhook(
+                principal.tenant_id,
+                principal.space_id,
+                task_id,
+                principal.user_id,
+            )
+            .await?,
+    ))
+}
+
+/// `POST /task-webhooks/{token}` — public webhook trigger for one task.
+pub async fn trigger_task_webhook(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Task webhook not found"));
+    }
+    if body.len() > 16 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "webhook_payload_too_large",
+            "webhook payload must be at most 16 KiB",
+        ));
+    }
+    let payload = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| {
+            ApiError::bad_request("invalid_webhook_payload", "webhook body must be valid JSON")
+        })?
+    };
+    let triggered = state
+        .backend
+        .trigger_task_webhook(&hash_share_token(&token), &payload)
+        .await?;
+    if !triggered {
+        return Err(ApiError::not_found("Task webhook not found"));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"accepted": true})),
     ))
 }
 

@@ -90,8 +90,12 @@ pub async fn get(tx: &mut TenantTx<'_>, id: Uuid) -> Result<ScheduledTaskRow> {
 /// Creates a task and computes its first run.
 pub async fn create(tx: &mut TenantTx<'_>, new: NewTask<'_>) -> Result<ScheduledTaskRow> {
     validate_schedule(&new.schedule).map_err(StoreError::Conflict)?;
-    let next_run_at = next_run_after(&new.schedule, Utc::now()).map_err(StoreError::Conflict)?;
-    if new.enabled && next_run_at.is_none() {
+    let next_run_at = if new.schedule.kind == ScheduleKind::Webhook {
+        None
+    } else {
+        next_run_after(&new.schedule, Utc::now()).map_err(StoreError::Conflict)?
+    };
+    if new.enabled && new.schedule.kind != ScheduleKind::Webhook && next_run_at.is_none() {
         return Err(StoreError::Conflict(
             "one-time task run_at must be in the future".to_owned(),
         ));
@@ -178,7 +182,7 @@ pub async fn update(
     } else {
         existing.next_run_at
     };
-    if enabled && next_run_at.is_none() {
+    if enabled && kind != ScheduleKind::Webhook && next_run_at.is_none() {
         return Err(StoreError::Conflict(
             "one-time task run_at must be in the future".to_owned(),
         ));
@@ -292,6 +296,10 @@ pub async fn claim_due(
     let mut claimed = Vec::with_capacity(rows.len());
     for row in rows {
         let schedule = schedule_from_row(&row)?;
+        if schedule.kind == ScheduleKind::Webhook {
+            claimed.push(row);
+            continue;
+        }
         let next = next_run_after(&schedule, now).map_err(StoreError::Conflict)?;
         let enabled = next.is_some();
         let updated = sqlx::query_as::<_, ScheduledTaskRow>(

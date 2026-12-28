@@ -785,7 +785,8 @@ export interface ScheduledTask {
     | "daily"
     | "weekdays"
     | "weekly"
-    | "monthly";
+    | "monthly"
+    | "webhook";
   interval_minutes?: number | null;
   timezone: string;
   run_time?: string | null;
@@ -796,8 +797,23 @@ export interface ScheduledTask {
   last_run_at?: string | null;
   next_run_at?: string | null;
   last_run_id?: string | null;
+  webhook_configured?: boolean;
+  webhook_last_triggered_at?: string | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface TaskWebhook {
+  task_id: string;
+  configured: boolean;
+  created_at?: string | null;
+  last_triggered_at?: string | null;
+}
+
+export interface CreatedTaskWebhook {
+  webhook: TaskWebhook;
+  token: string;
+  path: string;
 }
 
 export interface CreateScheduledTaskInput {
@@ -2256,6 +2272,32 @@ export function triggerTask(taskId: string, options: ApiOptions = {}): Promise<S
     "POST",
     `/tasks/${encodeURIComponent(taskId)}/run-now`,
     {},
+    options,
+  );
+}
+
+/** Create or rotate a task's webhook URL; the token is returned only once. */
+export function createTaskWebhook(
+  taskId: string,
+  options: ApiOptions = {},
+): Promise<CreatedTaskWebhook> {
+  return request<CreatedTaskWebhook>(
+    "POST",
+    `/tasks/${encodeURIComponent(taskId)}/webhook`,
+    undefined,
+    options,
+  );
+}
+
+/** Revoke a task's active webhook URL. */
+export function revokeTaskWebhook(
+  taskId: string,
+  options: ApiOptions = {},
+): Promise<TaskWebhook> {
+  return request<TaskWebhook>(
+    "DELETE",
+    `/tasks/${encodeURIComponent(taskId)}/webhook`,
+    undefined,
     options,
   );
 }

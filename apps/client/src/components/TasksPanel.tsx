@@ -1,15 +1,18 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Clipboard, Scroll, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import {
   createTask,
+  createTaskWebhook,
   deleteTask,
   listTasks,
+  revokeTaskWebhook,
   triggerTask,
   updateTask,
 } from "../api";
 import type { ScheduledTask } from "../api";
+import { API_BASE_URL } from "../config";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -27,6 +30,7 @@ const scheduleItems: SelectItem[] = [
   { value: "weekdays", title: "工作日" },
   { value: "weekly", title: "每周" },
   { value: "monthly", title: "每月" },
+  { value: "webhook", title: "Webhook 触发" },
 ];
 
 const weekdayItems = [
@@ -81,7 +85,13 @@ function scheduleSummary(task: ScheduledTask): string {
     }
     case "monthly":
       return `每月 ${task.day_of_month ?? 1} 日 ${task.run_time ?? "09:00"} · ${timezone}`;
+    case "webhook":
+      return "Webhook 触发";
   }
+}
+
+function taskWebhookUrl(path: string): string {
+  return `${API_BASE_URL.replace(/\/+$/, "")}${path}`;
 }
 
 export function TasksPanel() {
@@ -97,6 +107,7 @@ export function TasksPanel() {
   const dayOfMonth = signal("1");
   const model = signal("");
   const editingId = signal<string | null>(null);
+  const webhookLink = signal<{ taskId: string; url: string } | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
 
@@ -135,7 +146,7 @@ export function TasksPanel() {
       message.set("间隔必须是不小于 5 的整数分钟");
       return;
     }
-    if (!timezone().trim()) {
+    if (kind !== "webhook" && !timezone().trim()) {
       message.set("请填写 IANA 时区");
       return;
     }
@@ -175,14 +186,38 @@ export function TasksPanel() {
         model: model().trim() || null,
       };
       const id = editingId();
+      let saved: ScheduledTask;
       if (id) {
-        const updated = await updateTask(id, input);
-        tasks.update((list) => list.map((task) => (task.id === id ? updated : task)));
+        saved = await updateTask(id, input);
+        tasks.update((list) => list.map((task) => (task.id === id ? saved : task)));
         message.set("任务已更新");
       } else {
-        const created = await createTask({ ...input, enabled: true });
-        tasks.update((list) => [created, ...list]);
+        saved = await createTask({ ...input, enabled: true });
+        tasks.update((list) => [saved, ...list]);
         message.set("任务已创建");
+      }
+      if (kind === "webhook" && !saved.webhook_configured) {
+        try {
+          const created = await createTaskWebhook(saved.id);
+          webhookLink.set({
+            taskId: saved.id,
+            url: taskWebhookUrl(created.path),
+          });
+          tasks.update((list) =>
+            list.map((task) =>
+              task.id === saved.id
+                ? {
+                    ...task,
+                    webhook_configured: true,
+                    webhook_last_triggered_at: created.webhook.last_triggered_at ?? null,
+                  }
+                : task,
+            ),
+          );
+          message.set("Webhook 任务已创建，请复制 URL");
+        } catch (error) {
+          message.set(describeError(error));
+        }
       }
       resetForm();
     } catch (error) {
@@ -226,6 +261,73 @@ export function TasksPanel() {
     }
   };
 
+  const createWebhook = async (task: ScheduledTask): Promise<void> => {
+    message.set(null);
+    busy.set(true);
+    try {
+      const created = await createTaskWebhook(task.id);
+      webhookLink.set({ taskId: task.id, url: taskWebhookUrl(created.path) });
+      tasks.update((list) =>
+        list.map((item) =>
+          item.id === task.id
+            ? {
+                ...item,
+                webhook_configured: true,
+                webhook_last_triggered_at: created.webhook.last_triggered_at ?? null,
+              }
+            : item,
+        ),
+      );
+      message.set("Webhook URL 已生成，仅显示一次");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const copyWebhook = async (): Promise<void> => {
+    const link = webhookLink();
+    if (!link) return;
+    try {
+      const result = await Clipboard.writeText(link.url);
+      message.set(result === "failed" ? "复制失败" : "Webhook URL 已复制");
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const revokeWebhook = async (task: ScheduledTask): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "撤销 Webhook？",
+      description: `“${task.name}” 的现有 Webhook URL 将立即失效。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "revoke", label: "确认撤销", role: "destructive" },
+      ],
+    });
+    if (result.action !== "revoke") return;
+    try {
+      const revoked = await revokeTaskWebhook(task.id);
+      tasks.update((list) =>
+        list.map((item) =>
+          item.id === task.id
+            ? {
+                ...item,
+                webhook_configured: false,
+                webhook_last_triggered_at:
+                  revoked.last_triggered_at ?? item.webhook_last_triggered_at,
+              }
+            : item,
+        ),
+      );
+      if (webhookLink()?.taskId === task.id) webhookLink.set(null);
+      message.set("Webhook 已撤销");
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
   const remove = async (task: ScheduledTask): Promise<void> => {
     const result = await AlertDialog.show({
       title: "删除定时任务？",
@@ -239,6 +341,7 @@ export function TasksPanel() {
     try {
       await deleteTask(task.id);
       tasks.update((list) => list.filter((item) => item.id !== task.id));
+      if (webhookLink()?.taskId === task.id) webhookLink.set(null);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -411,6 +514,40 @@ export function TasksPanel() {
         </If>
       </View>
 
+      <If when={webhookLink()}>
+        {(link) => (
+          <View
+            testID="task-webhook-card"
+            class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-3"
+          >
+            <Text class="text-sm font-medium text-foreground">
+              Webhook URL（仅显示一次）
+            </Text>
+            <Text testID="task-webhook-url" class="text-xs text-muted-foreground">
+              {link().url}
+            </Text>
+            <View class="flex-row items-center gap-2">
+              <Button
+                testID="task-webhook-copy"
+                onPress={() => {
+                  void copyWebhook();
+                }}
+                class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+              >
+                <Text class="text-xs text-primary-foreground">复制 URL</Text>
+              </Button>
+              <Button
+                testID="task-webhook-dismiss"
+                onPress={() => webhookLink.set(null)}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">关闭</Text>
+              </Button>
+            </View>
+          </View>
+        )}
+      </If>
+
       <View class="gap-2">
         <Text class="text-sm font-medium text-foreground">已安排</Text>
         <If when={tasks().length === 0}>
@@ -431,11 +568,52 @@ export function TasksPanel() {
                 </Text>
               </View>
               <Text class="text-xs text-muted-foreground">
-                {scheduleSummary(task())} · 下次 {formatTimestamp(task().next_run_at)}
+                {scheduleSummary(task())}
+                {task().schedule_kind === "webhook"
+                  ? ""
+                  : ` · 下次 ${formatTimestamp(task().next_run_at)}`}
               </Text>
               <Text class="text-xs text-muted-foreground">
                 {task().prompt}
               </Text>
+              <If when={task().schedule_kind === "webhook" || task().webhook_configured}>
+                <View class="gap-1 rounded-(--radius) bg-muted/40 px-2 py-1.5">
+                  <Text
+                    testID={`task-webhook-status-${task().id}`}
+                    class="text-xs text-muted-foreground"
+                  >
+                    Webhook：{task().webhook_configured ? "已配置" : "未配置"}
+                    {task().webhook_last_triggered_at
+                      ? ` · 最近触发 ${formatTimestamp(task().webhook_last_triggered_at)}`
+                      : ""}
+                  </Text>
+                  <View class="flex-row items-center gap-1">
+                    <Button
+                      testID={`task-webhook-manage-${task().id}`}
+                      disabled={busy()}
+                      onPress={() => {
+                        void createWebhook(task());
+                      }}
+                      class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">
+                        {task().webhook_configured ? "轮换 URL" : "生成 URL"}
+                      </Text>
+                    </Button>
+                    <If when={task().webhook_configured}>
+                      <Button
+                        testID={`task-webhook-revoke-${task().id}`}
+                        onPress={() => {
+                          void revokeWebhook(task());
+                        }}
+                        class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                      >
+                        <Text class="text-xs text-destructive">撤销</Text>
+                      </Button>
+                    </If>
+                  </View>
+                </View>
+              </If>
               <View class="flex-row flex-wrap items-center gap-1">
                 <Button
                   testID={`task-run-now-${task().id}`}

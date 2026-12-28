@@ -1134,6 +1134,43 @@ pg_row!(ScheduledTaskRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `task_webhooks`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskWebhookRow {
+    /// Webhook identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the task.
+    pub space_id: SpaceId,
+    /// Task triggered by this webhook.
+    pub task_id: Uuid,
+    /// User who created the webhook, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// SHA-256 hash of the bearer token.
+    pub token_hash: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Most recent successful trigger.
+    pub last_triggered_at: Option<DateTime<Utc>>,
+}
+
+pg_row!(TaskWebhookRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    task_id: row.try_get("task_id")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    token_hash: row.try_get("token_hash")?,
+    created_at: row.try_get("created_at")?,
+    revoked_at: row.try_get("revoked_at")?,
+    last_triggered_at: row.try_get("last_triggered_at")?,
+});
+
 /// A row of `pulse_digests`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PulseDigestRow {

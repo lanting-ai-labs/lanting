@@ -7,12 +7,13 @@ use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
     CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewSkillInput,
-    NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions, SamlLoginCompletion,
-    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
+    NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions,
+    SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
-    Store, agents, artifacts, collections, crypto::Cipher, identities, memberships, memories,
-    messages, notifications, runs, schedule, sessions, spaces, tasks, tenants, users,
+    Store, agents, artifacts, audit, collections, crypto::Cipher, identities, memberships,
+    memories, messages, notifications, runs, schedule, sessions, spaces, task_webhooks, tasks,
+    tenants, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -1819,5 +1820,153 @@ async fn activity_aggregates_current_user_runs_tasks_and_notifications() {
             .iter()
             .all(|item| item.run_id != Some(other_run.id)),
         "another user's run must not appear"
+    );
+}
+
+#[tokio::test]
+async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("webhook-{tenant}"), "Webhook Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("webhook-{}@example.invalid", Uuid::new_v4()),
+        "Webhook User",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store.clone());
+    let task = backend
+        .create_task(
+            tenant,
+            space.id,
+            user.id,
+            NewTaskInput {
+                name: "Deploy watcher".to_owned(),
+                prompt: "Summarize the deployment event".to_owned(),
+                model: Some("mock-model".to_owned()),
+                project_id: None,
+                session_id: None,
+                schedule_kind: "webhook".to_owned(),
+                interval_minutes: None,
+                timezone: "UTC".to_owned(),
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create webhook task");
+    assert!(task.next_run_at.is_none());
+    assert!(!task.webhook_configured);
+
+    let token_hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let webhook = backend
+        .create_task_webhook(tenant, space.id, task.id, user.id, &token_hash)
+        .await
+        .expect("create task webhook");
+    assert!(webhook.configured);
+    assert!(webhook.created_at.is_some());
+
+    let triggered = backend
+        .trigger_task_webhook(
+            &token_hash,
+            &json!({"event": "deploy", "ok": true, "build": 42}),
+        )
+        .await
+        .expect("trigger webhook");
+    assert!(triggered);
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin inspect tx");
+    let stored_task = tasks::list(&mut tx, space.id)
+        .await
+        .expect("list tasks")
+        .into_iter()
+        .find(|row| row.id == task.id)
+        .expect("stored task");
+    assert!(stored_task.enabled);
+    assert!(stored_task.next_run_at.is_none());
+    let run_id = stored_task.last_run_id.expect("task run id");
+    let run = runs::get(&mut tx, run_id).await.expect("load run");
+    assert_eq!(run.created_by_user_id, Some(user.id));
+    assert_eq!(run.model, "mock-model");
+    let messages = messages::list_recent_by_session(&mut tx, run.session_id, 10)
+        .await
+        .expect("list messages");
+    let text = messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Summarize the deployment event"));
+    assert!(text.contains("\"event\": \"deploy\""));
+    assert!(text.contains("\"build\": 42"));
+    let notifications = notifications::list_for_user(&mut tx, space.id, user.id, 10)
+        .await
+        .expect("list notifications");
+    assert_eq!(notifications[0].title, "Webhook 任务已运行");
+    let active = task_webhooks::get_active(&mut tx, space.id, task.id)
+        .await
+        .expect("load active webhook")
+        .expect("active webhook");
+    assert!(active.last_triggered_at.is_some());
+    let audit_events = audit::list(&mut tx, space.id, 20)
+        .await
+        .expect("list audit");
+    assert!(
+        audit_events
+            .iter()
+            .any(|event| event.action == "task.webhook.trigger")
+    );
+    tx.commit().await.expect("commit inspect tx");
+
+    backend
+        .trigger_task(tenant, space.id, task.id)
+        .await
+        .expect("mark task run-now");
+    let mut tx = store.begin_tenant(tenant).await.expect("begin claim tx");
+    let due = tasks::claim_due(
+        &mut tx,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        10,
+    )
+    .await
+    .expect("claim due webhook task");
+    assert_eq!(due.len(), 1);
+    assert!(due[0].enabled);
+    assert!(due[0].next_run_at.is_none());
+    tx.commit().await.expect("commit claim tx");
+
+    let revoked = backend
+        .revoke_task_webhook(tenant, space.id, task.id, user.id)
+        .await
+        .expect("revoke webhook");
+    assert!(!revoked.configured);
+    assert!(
+        !backend
+            .trigger_task_webhook(&token_hash, &json!({}))
+            .await
+            .expect("trigger revoked webhook")
     );
 }

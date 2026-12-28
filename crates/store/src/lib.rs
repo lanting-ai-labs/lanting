@@ -118,6 +118,7 @@ pub mod session_drafts;
 pub mod sessions;
 pub mod shares;
 pub mod spaces;
+pub mod task_webhooks;
 pub mod tasks;
 pub mod tenants;
 mod tx;
@@ -137,8 +138,8 @@ pub use models::{
     ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PulseDigestRow, RunRow,
     SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
     SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
-    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow,
-    UserRow,
+    SpaceSettingsRow, StepRow, StepStatus, TaskWebhookRow, TenantRow, UsageRecordRow, UserFileId,
+    UserFileRow, UserRow,
 };
 pub use tx::TenantTx;
 

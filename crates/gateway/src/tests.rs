@@ -207,6 +207,7 @@ pub(crate) struct MockBackend {
     media_items: Mutex<Vec<MediaItemView>>,
     prompts: Mutex<Vec<PromptView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
+    task_webhooks: Mutex<HashMap<Uuid, MockTaskWebhook>>,
     pulses: Mutex<Vec<PulseDigestView>>,
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
@@ -256,6 +257,13 @@ pub(crate) struct MockBackend {
     reads_left: Mutex<Option<usize>>,
 }
 
+#[derive(Clone, Debug)]
+struct MockTaskWebhook {
+    token_hash: String,
+    created_at: DateTime<Utc>,
+    last_triggered_at: Option<DateTime<Utc>>,
+}
+
 impl Default for MockBackend {
     fn default() -> Self {
         Self {
@@ -294,6 +302,7 @@ impl Default for MockBackend {
             media_items: Mutex::new(Vec::new()),
             prompts: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
+            task_webhooks: Mutex::new(HashMap::new()),
             pulses: Mutex::new(Vec::new()),
             notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
@@ -1645,13 +1654,19 @@ impl Backend for MockBackend {
             run_at: input.run_at,
             enabled: input.enabled,
             last_run_at: None,
-            next_run_at: input.run_at.or_else(|| {
-                input
-                    .interval_minutes
-                    .map(|minutes| timestamp() + chrono::Duration::minutes(i64::from(minutes)))
-                    .or_else(|| Some(timestamp() + chrono::Duration::days(1)))
-            }),
+            next_run_at: if input.schedule_kind == "webhook" {
+                None
+            } else {
+                input.run_at.or_else(|| {
+                    input
+                        .interval_minutes
+                        .map(|minutes| timestamp() + chrono::Duration::minutes(i64::from(minutes)))
+                        .or_else(|| Some(timestamp() + chrono::Duration::days(1)))
+                })
+            },
             last_run_id: None,
+            webhook_configured: false,
+            webhook_last_triggered_at: None,
             created_at: timestamp(),
             updated_at: timestamp(),
         };
@@ -1682,6 +1697,14 @@ impl Backend for MockBackend {
         }
         if let Some(kind) = patch.schedule_kind {
             task.schedule_kind = kind;
+            if task.schedule_kind == "webhook" {
+                task.next_run_at = None;
+                task.interval_minutes = None;
+                task.run_time = None;
+                task.weekdays.clear();
+                task.day_of_month = None;
+                task.run_at = None;
+            }
         }
         if let Some(interval) = patch.interval_minutes {
             task.interval_minutes = Some(interval);
@@ -1856,24 +1879,31 @@ impl Backend for MockBackend {
             .iter()
             .filter(|task| task.enabled)
             .take(limit)
-            .map(|task| ActivityItemView {
-                id: task.id.to_string(),
-                kind: "task".to_owned(),
-                title: task.name.clone(),
-                detail: format!(
-                    "{} · 下次 {}",
-                    task.schedule_kind,
-                    task.next_run_at
-                        .map(|value| value.to_rfc3339())
-                        .unwrap_or_else(|| "未安排".to_owned())
-                ),
-                status: "watching".to_owned(),
-                session_id: task.session_id,
-                run_id: task.last_run_id,
-                task_id: Some(task.id),
-                link: None,
-                occurred_at: task.created_at,
-                due_at: task.next_run_at,
+            .map(|task| {
+                let detail = if task.schedule_kind == "webhook" {
+                    format!("{} · 等待触发", task.schedule_kind)
+                } else {
+                    format!(
+                        "{} · 下次 {}",
+                        task.schedule_kind,
+                        task.next_run_at
+                            .map(|value| value.to_rfc3339())
+                            .unwrap_or_else(|| "未安排".to_owned())
+                    )
+                };
+                ActivityItemView {
+                    id: task.id.to_string(),
+                    kind: "task".to_owned(),
+                    title: task.name.clone(),
+                    detail,
+                    status: "watching".to_owned(),
+                    session_id: task.session_id,
+                    run_id: task.last_run_id,
+                    task_id: Some(task.id),
+                    link: None,
+                    occurred_at: task.created_at,
+                    due_at: task.next_run_at,
+                }
             })
             .collect();
 
@@ -1957,6 +1987,155 @@ impl Backend for MockBackend {
         task.next_run_at = Some(timestamp());
         task.updated_at = timestamp();
         Ok(task.clone())
+    }
+
+    async fn create_task_webhook(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+        _user_id: UserId,
+        token_hash: &str,
+    ) -> Result<TaskWebhookView, StoreError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| StoreError::not_found("scheduled_task", task_id))?;
+        let webhook = MockTaskWebhook {
+            token_hash: token_hash.to_owned(),
+            created_at: timestamp(),
+            last_triggered_at: None,
+        };
+        task.webhook_configured = true;
+        task.webhook_last_triggered_at = None;
+        let view = TaskWebhookView {
+            task_id,
+            configured: true,
+            created_at: Some(webhook.created_at),
+            last_triggered_at: None,
+        };
+        self.task_webhooks.lock().unwrap().insert(task_id, webhook);
+        Ok(view)
+    }
+
+    async fn revoke_task_webhook(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+        _user_id: UserId,
+    ) -> Result<TaskWebhookView, StoreError> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| StoreError::not_found("scheduled_task", task_id))?;
+        task.webhook_configured = false;
+        let removed = self.task_webhooks.lock().unwrap().remove(&task_id);
+        Ok(TaskWebhookView {
+            task_id,
+            configured: false,
+            created_at: None,
+            last_triggered_at: removed.and_then(|webhook| webhook.last_triggered_at),
+        })
+    }
+
+    async fn trigger_task_webhook(
+        &self,
+        token_hash: &str,
+        _payload: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let task_id = {
+            let webhooks = self.task_webhooks.lock().unwrap();
+            webhooks
+                .iter()
+                .find(|(_, webhook)| webhook.token_hash == token_hash)
+                .map(|(task_id, _)| *task_id)
+        };
+        let Some(task_id) = task_id else {
+            return Ok(false);
+        };
+        let task = {
+            let tasks = self.tasks.lock().unwrap();
+            tasks.iter().find(|task| task.id == task_id).cloned()
+        };
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        if !task.enabled {
+            return Ok(false);
+        }
+        let session_id = match task.session_id {
+            Some(session_id)
+                if self.sessions.lock().unwrap().iter().any(|session| {
+                    session.id == session_id && !session.archived && !session.temporary
+                }) =>
+            {
+                session_id
+            }
+            _ => {
+                let session = SessionView {
+                    id: SessionId::new(Uuid::new_v4()),
+                    title: task.name.clone(),
+                    pinned: false,
+                    archived: false,
+                    temporary: false,
+                    group_chat: false,
+                    project_id: task.project_id,
+                    created_at: timestamp(),
+                    updated_at: timestamp(),
+                };
+                let id = session.id;
+                self.sessions.lock().unwrap().push(session);
+                id
+            }
+        };
+        let run_id = RunId::new(Uuid::new_v4());
+        self.runs.lock().unwrap().push(RunView {
+            id: run_id,
+            session_id,
+            status: RunStatus::Queued,
+            created_at: timestamp(),
+        });
+        if let Some(task) = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|task| task.id == task_id)
+        {
+            task.last_run_at = Some(timestamp());
+            task.last_run_id = Some(run_id);
+            task.updated_at = timestamp();
+        }
+        let triggered_at =
+            if let Some(webhook) = self.task_webhooks.lock().unwrap().get_mut(&task_id) {
+                webhook.last_triggered_at = Some(timestamp());
+                webhook.last_triggered_at
+            } else {
+                None
+            };
+        if let Some(task) = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|task| task.id == task_id)
+        {
+            task.webhook_last_triggered_at = triggered_at;
+        }
+        let link = format!("session:{session_id}");
+        self.notifications.lock().unwrap().push(NotificationView {
+            id: Uuid::new_v4(),
+            kind: "task".to_owned(),
+            title: "Webhook 任务已运行".to_owned(),
+            body: task.name,
+            link: Some(link),
+            read_at: None,
+            created_at: timestamp(),
+        });
+        Ok(true)
     }
 
     async fn list_artifacts(
@@ -13014,6 +13193,174 @@ async fn scheduled_tasks_support_timezone_aware_calendar_schedules() {
 }
 
 #[tokio::test]
+async fn webhook_tasks_create_rotate_trigger_and_revoke() {
+    let backend = MockBackend::default().with_session(session_id());
+    let app = router(Role::Owner, backend);
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Deploy watcher",
+                "prompt": "Summarize the deployment event",
+                "schedule_kind": "webhook",
+                "session_id": session_id()
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let task = body_json(created).await;
+    assert_eq!(task["schedule_kind"], json!("webhook"));
+    assert!(task["next_run_at"].is_null());
+    assert_eq!(task["webhook_configured"], json!(false));
+    let task_id = task["id"].as_str().unwrap().to_owned();
+
+    let webhook = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/tasks/{task_id}/webhook"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(webhook.status(), StatusCode::CREATED);
+    let webhook = body_json(webhook).await;
+    let token = webhook["token"].as_str().unwrap().to_owned();
+    assert_eq!(token.len(), 64);
+    assert_eq!(webhook["webhook"]["configured"], json!(true));
+    assert_eq!(webhook["path"], json!(format!("/task-webhooks/{token}")));
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/tasks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(listed).await[0]["webhook_configured"],
+        json!(true)
+    );
+
+    let triggered = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/task-webhooks/{token}"),
+            None,
+            Some(json!({"event": "build.failed", "build": 42})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(triggered.status(), StatusCode::ACCEPTED);
+    assert_eq!(body_json(triggered).await["accepted"], json!(true));
+
+    let activity = app
+        .clone()
+        .oneshot(request("GET", "/activity?limit=5", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let activity = body_json(activity).await;
+    assert_eq!(activity["working"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        activity["working"][0]["link"],
+        json!(format!("session:{}", session_id()))
+    );
+
+    let notifications = app
+        .clone()
+        .oneshot(request("GET", "/notifications?limit=20", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(notifications).await[0]["title"],
+        json!("Webhook 任务已运行")
+    );
+
+    let rotated = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/tasks/{task_id}/webhook"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let rotated = body_json(rotated).await;
+    let new_token = rotated["token"].as_str().unwrap().to_owned();
+    assert_ne!(new_token, token);
+
+    let old = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/task-webhooks/{token}"),
+            None,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+
+    let invalid = app
+        .clone()
+        .oneshot(raw_request(
+            "POST",
+            &format!("/task-webhooks/{new_token}"),
+            None,
+            "application/json",
+            "{not-json",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_webhook_payload")
+    );
+
+    let empty = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/task-webhooks/{new_token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::ACCEPTED);
+
+    let revoked = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/tasks/{task_id}/webhook"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(body_json(revoked).await["configured"], json!(false));
+
+    let after_revoke = app
+        .oneshot(request(
+            "POST",
+            &format!("/task-webhooks/{new_token}"),
+            None,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn pulse_generate_list_and_read_roundtrip() {
     let app = router(Role::Owner, MockBackend::default());
     let generated = app
@@ -13140,6 +13487,8 @@ async fn activity_groups_runs_tasks_and_notifications() {
         last_run_at: None,
         next_run_at: Some(timestamp()),
         last_run_id: None,
+        webhook_configured: false,
+        webhook_last_triggered_at: None,
         created_at: timestamp(),
         updated_at: timestamp(),
     });

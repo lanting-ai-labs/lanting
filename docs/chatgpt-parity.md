@@ -65,6 +65,7 @@
 | Canvas / Artifacts | 独立可编辑文档/代码画布、版本历史、下载与分享 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/下载/删除，Agent 可通过 `artifact` 工具创建或更新；客户端可查看全部历史版本并恢复旧内容为新版本，不覆盖已有历史；画布可生成带可选过期时间的可撤销公开链接，公开 HTML 会转义内容，JSON 返回标题/类型/语言/版本/内容；下载使用 30–600 秒有效、仅存 SHA-256 摘要的随机票据，按语言推导 `.md`/`.rs`/`.tsx`/`.py` 等文件名并支持 JSON 备份，客户端通过系统浏览器/下载能力打开附件链接；登录用户粘贴 `/artifact-shares/` 链接后，在当前空间创建新会话和可继续编辑的画布副本，不复制原会话、协作者或账号信息 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
 | 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可通过 `schedule_task` 创建、`list_tasks` 查询、`manage_task` 修改/暂停/恢复/立即运行/删除本人任务（写操作经审批、创建继承当前项目、触发时新建会话） | 本轮补齐 |
+| Webhook 触发任务 | Webhook-triggered tasks | `scheduled_tasks.schedule_kind` 新增 `webhook`（无日程、`next_run_at=NULL`）；`POST /tasks/{id}/webhook` 生成或轮换 256-bit Webhook URL（仅存 SHA-256、明文仅返回一次），`DELETE /tasks/{id}/webhook` 撤销；`POST /task-webhooks/{token}` 免登录接收可选 JSON payload（≤16 KiB）并注入任务提示词，创建 run、会话、用户消息、通知与 `task.webhook.trigger` 审计；暂停任务不可触发，Webhook 任务支持“立即运行”且不会被 worker 停用；设置 → 定时任务提供 Webhook 触发类型、一次性 URL 展示/复制、轮换与撤销 | 本轮补齐 |
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
 | 后台活动 | Activity / Dots | `GET /activity?limit=` 聚合当前用户在当前空间的最近运行、已启用定时任务与最近通知；`queued`/`streaming`/`tool_call`/`waiting_approval` 归入“正在执行”，其余运行归入“已完成”，定时任务归入“持续关注”，通知归入“最近提醒”；TopBar “活动”面板分四区展示状态、模型、详情与时间，支持刷新、空状态和打开关联会话 | 本轮补齐 |
@@ -108,6 +109,11 @@
   `weekdays` / `weekly` / `monthly`）、`timezone`、`run_time`、`weekdays`、`day_of_month`
   与 `run_at`；`interval_minutes` 仅用于间隔任务。月度任务在短月自动使用最后一天，
   DST 歧义时间取较早实例，不存在的本地时间顺延到下一有效日期。
+- `POST /tasks/{id}/webhook`、`DELETE /tasks/{id}/webhook`：创建/轮换或撤销任务 Webhook；
+  返回 `{webhook, token, path}`，token 仅显示一次且数据库只保存 SHA-256 摘要。
+- `POST /task-webhooks/{token}`：公开 Webhook 触发入口，接受空 body 或 ≤16 KiB JSON payload；
+  校验任务启用状态后创建 queued run、会话、带 payload 的用户消息、通知与审计，返回
+  `202 {"accepted": true}`；未知、已撤销或已暂停任务返回 404。
 - `GET /pulse?limit=`、`POST /pulse/generate`、`POST /pulse/{id}/read`：Pulse 每日摘要列表、
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：

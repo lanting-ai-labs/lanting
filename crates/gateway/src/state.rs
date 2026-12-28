@@ -47,7 +47,8 @@ use lanting_store::{
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
     identities, integrations, invitations, media, memberships, memories, messages, notifications,
     pats, project_members, project_shares, projects, prompts, pulse, runs, saml, schedule,
-    scim_users, session_drafts, sessions, shares, spaces, tasks, usage, user_files, users,
+    scim_users, session_drafts, sessions, shares, spaces, task_webhooks, tasks, usage, user_files,
+    users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -482,10 +483,38 @@ pub struct ScheduledTaskView {
     pub next_run_at: Option<DateTime<Utc>>,
     /// Run created by the latest execution.
     pub last_run_id: Option<RunId>,
+    /// Whether an active webhook URL is configured for this task.
+    pub webhook_configured: bool,
+    /// Most recent webhook trigger, when one has occurred.
+    pub webhook_last_triggered_at: Option<DateTime<Utc>>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Metadata for one task webhook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskWebhookView {
+    /// Task triggered by the webhook.
+    pub task_id: Uuid,
+    /// Whether an active webhook URL exists.
+    pub configured: bool,
+    /// Creation timestamp of the active webhook.
+    pub created_at: Option<DateTime<Utc>>,
+    /// Most recent accepted trigger.
+    pub last_triggered_at: Option<DateTime<Utc>>,
+}
+
+/// A task webhook plus its one-time plaintext bearer token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedTaskWebhookView {
+    /// Webhook metadata.
+    pub webhook: TaskWebhookView,
+    /// Plaintext bearer token; returned only once.
+    pub token: String,
+    /// Relative public webhook path.
+    pub path: String,
 }
 
 /// Fields required to create a scheduled task.
@@ -2377,6 +2406,32 @@ pub trait Backend: Send + Sync {
         task_id: Uuid,
     ) -> Result<ScheduledTaskView, StoreError>;
 
+    /// Creates or rotates a webhook URL for a task.
+    async fn create_task_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<TaskWebhookView, StoreError>;
+
+    /// Revokes the active webhook URL of a task.
+    async fn revoke_task_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        user_id: UserId,
+    ) -> Result<TaskWebhookView, StoreError>;
+
+    /// Triggers a task by webhook token hash and JSON payload.
+    async fn trigger_task_webhook(
+        &self,
+        token_hash: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, StoreError>;
+
     /// Lists artifacts of one session.
     async fn list_artifacts(
         &self,
@@ -4153,7 +4208,30 @@ fn share_view(row: lanting_store::SessionShareRow) -> SessionShareView {
     }
 }
 
-fn task_view(row: lanting_store::ScheduledTaskRow) -> ScheduledTaskView {
+fn task_webhook_view(row: &lanting_store::TaskWebhookRow) -> TaskWebhookView {
+    TaskWebhookView {
+        task_id: row.task_id,
+        configured: row.revoked_at.is_none(),
+        created_at: Some(row.created_at),
+        last_triggered_at: row.last_triggered_at,
+    }
+}
+
+fn task_webhook_prompt(prompt: &str, payload: &serde_json::Value) -> String {
+    if payload.is_null() {
+        return prompt.to_owned();
+    }
+    let rendered = match payload {
+        serde_json::Value::String(value) => value.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| "{}".to_owned()),
+    };
+    format!("{prompt}\n\nWebhook payload:\n{rendered}")
+}
+
+fn task_view(
+    row: lanting_store::ScheduledTaskRow,
+    webhook: Option<&lanting_store::TaskWebhookRow>,
+) -> ScheduledTaskView {
     ScheduledTaskView {
         id: row.id,
         name: row.name,
@@ -4176,6 +4254,8 @@ fn task_view(row: lanting_store::ScheduledTaskRow) -> ScheduledTaskView {
         last_run_at: row.last_run_at,
         next_run_at: row.next_run_at,
         last_run_id: row.last_run_id,
+        webhook_configured: webhook.is_some(),
+        webhook_last_triggered_at: webhook.and_then(|row| row.last_triggered_at),
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -5870,8 +5950,17 @@ impl Backend for PgBackend {
     ) -> Result<Vec<ScheduledTaskView>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         let rows = tasks::list(&mut tx, space_id).await?;
+        let webhooks = task_webhooks::list_active_for_space(&mut tx, space_id).await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(task_view).collect())
+        let webhooks: HashMap<Uuid, lanting_store::TaskWebhookRow> =
+            webhooks.into_iter().map(|row| (row.task_id, row)).collect();
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let webhook = webhooks.get(&row.id);
+                task_view(row, webhook)
+            })
+            .collect())
     }
 
     async fn create_task(
@@ -5925,7 +6014,7 @@ impl Backend for PgBackend {
         )
         .await?;
         tx.commit().await?;
-        Ok(task_view(row))
+        Ok(task_view(row, None))
     }
 
     async fn update_task(
@@ -5958,8 +6047,9 @@ impl Backend for PgBackend {
             },
         )
         .await?;
+        let webhook = task_webhooks::get_active(&mut tx, space_id, task_id).await?;
         tx.commit().await?;
-        Ok(task_view(row))
+        Ok(task_view(row, webhook.as_ref()))
     }
 
     async fn delete_task(
@@ -6166,11 +6256,16 @@ impl Backend for PgBackend {
                 .next_run_at
                 .map(|value| value.to_rfc3339())
                 .unwrap_or_else(|| "未安排".to_owned());
+            let detail = if row.schedule_kind == "webhook" {
+                format!("{} · 等待触发", row.schedule_kind)
+            } else {
+                format!("{} · 下次 {}", row.schedule_kind, next)
+            };
             watching.push(ActivityItemView {
                 id: row.id.to_string(),
                 kind: "task".to_owned(),
                 title: row.name,
-                detail: format!("{} · 下次 {}", row.schedule_kind, next),
+                detail,
                 status: "watching".to_owned(),
                 session_id: row.session_id,
                 run_id: row.last_run_id,
@@ -6250,8 +6345,206 @@ impl Backend for PgBackend {
             return Err(StoreError::not_found("scheduled_task", task_id));
         }
         let row = tasks::trigger_now(&mut tx, task_id).await?;
+        let webhook = task_webhooks::get_active(&mut tx, space_id, task_id).await?;
         tx.commit().await?;
-        Ok(task_view(row))
+        Ok(task_view(row, webhook.as_ref()))
+    }
+
+    async fn create_task_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<TaskWebhookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = task_webhooks::create_or_rotate(
+            &mut tx,
+            task_webhooks::NewTaskWebhook {
+                space_id,
+                task_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+            },
+        )
+        .await?;
+        audit::record(
+            &mut tx,
+            space_id,
+            user_id,
+            "task.webhook.create",
+            &task_id.to_string(),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task_webhook_view(&row))
+    }
+
+    async fn revoke_task_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+        user_id: UserId,
+    ) -> Result<TaskWebhookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = task_webhooks::revoke(&mut tx, space_id, task_id).await?;
+        audit::record(
+            &mut tx,
+            space_id,
+            user_id,
+            "task.webhook.revoke",
+            &task_id.to_string(),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(TaskWebhookView {
+            task_id,
+            configured: false,
+            created_at: None,
+            last_triggered_at: row.and_then(|row| row.last_triggered_at),
+        })
+    }
+
+    async fn trigger_task_webhook(
+        &self,
+        token_hash: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        let Some(webhook) = self.store.lookup_task_webhook(token_hash).await? else {
+            return Ok(false);
+        };
+        let mut tx = self.begin(webhook.tenant_id).await?;
+        let Some(active) =
+            task_webhooks::get_active(&mut tx, webhook.space_id, webhook.task_id).await?
+        else {
+            return Ok(false);
+        };
+        if active.id != webhook.id {
+            return Ok(false);
+        }
+        let Ok(task) = tasks::get(&mut tx, webhook.task_id).await else {
+            return Ok(false);
+        };
+        if task.space_id != webhook.space_id || !task.enabled {
+            return Ok(false);
+        }
+
+        let now = Utc::now();
+        let (agent_id, selected_model, budget) = self
+            .resolve_run_config(
+                &mut tx,
+                task.space_id,
+                task.project_id,
+                RunOptions {
+                    model: task.model.clone(),
+                    agent_id: None,
+                    budget: Some(serde_json::json!({
+                        "task_id": task.id.to_string(),
+                        "trigger": "webhook"
+                    })),
+                    actor_user_id: task.user_id,
+                },
+            )
+            .await?;
+        let session_id = match task.session_id {
+            Some(session_id) => match sessions::get(&mut tx, session_id).await {
+                Ok(session)
+                    if session.space_id == task.space_id
+                        && !session.temporary
+                        && !session.archived =>
+                {
+                    session_id
+                }
+                _ => {
+                    sessions::create(
+                        &mut tx,
+                        sessions::NewSession {
+                            space_id: task.space_id,
+                            project_id: task.project_id,
+                            title: &task.name,
+                            temporary: false,
+                            group_chat: false,
+                            created_by_user_id: task.user_id,
+                        },
+                    )
+                    .await?
+                    .id
+                }
+            },
+            None => {
+                sessions::create(
+                    &mut tx,
+                    sessions::NewSession {
+                        space_id: task.space_id,
+                        project_id: task.project_id,
+                        title: &task.name,
+                        temporary: false,
+                        group_chat: false,
+                        created_by_user_id: task.user_id,
+                    },
+                )
+                .await?
+                .id
+            }
+        };
+        let run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id,
+                parent_run_id: None,
+                agent_id,
+                created_by_user_id: task.user_id,
+                model: &selected_model,
+                budget,
+            },
+        )
+        .await?;
+        let parts = [Part::Text {
+            text: task_webhook_prompt(&task.prompt, payload),
+        }];
+        messages::insert_with_author(
+            &mut tx,
+            messages::NewMessage {
+                session_id,
+                role: Role::User,
+                parts: &parts,
+                run_id: Some(run.id),
+            },
+            task.user_id,
+        )
+        .await?;
+        tasks::record_run(&mut tx, task.id, run.id, now).await?;
+        task_webhooks::record_trigger(&mut tx, webhook.id, now).await?;
+        if let Some(user_id) = task.user_id {
+            let link = format!("session:{session_id}");
+            notifications::create(
+                &mut tx,
+                notifications::NewNotification {
+                    space_id: task.space_id,
+                    user_id,
+                    kind: "task",
+                    title: "Webhook 任务已运行",
+                    body: &task.name,
+                    link: Some(&link),
+                },
+            )
+            .await?;
+            audit::record(
+                &mut tx,
+                task.space_id,
+                user_id,
+                "task.webhook.trigger",
+                &task.id.to_string(),
+                Some(serde_json::json!({"run_id": run.id.to_string()})),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn list_artifacts(
@@ -9496,11 +9789,20 @@ impl Backend for PgBackend {
             .into_iter()
             .map(prompt_view)
             .collect::<Vec<_>>();
+        let webhooks: HashMap<Uuid, lanting_store::TaskWebhookRow> =
+            task_webhooks::list_active_for_space(&mut tx, space_id)
+                .await?
+                .into_iter()
+                .map(|webhook| (webhook.task_id, webhook))
+                .collect();
         let tasks = tasks::list(&mut tx, space_id)
             .await?
             .into_iter()
             .filter(|task| task.user_id == Some(user_id))
-            .map(task_view)
+            .map(|task| {
+                let webhook = webhooks.get(&task.id);
+                task_view(task, webhook)
+            })
             .collect::<Vec<_>>();
         let artifacts = artifacts::list_for_space(&mut tx, space_id)
             .await?

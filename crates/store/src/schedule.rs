@@ -20,6 +20,8 @@ pub enum ScheduleKind {
     Weekly,
     /// Execute monthly on a selected day, clamped to the month's final day.
     Monthly,
+    /// Execute only when an authenticated webhook call arrives.
+    Webhook,
 }
 
 impl ScheduleKind {
@@ -32,6 +34,7 @@ impl ScheduleKind {
             "weekdays" => Some(Self::Weekdays),
             "weekly" => Some(Self::Weekly),
             "monthly" => Some(Self::Monthly),
+            "webhook" => Some(Self::Webhook),
             _ => None,
         }
     }
@@ -45,6 +48,7 @@ impl ScheduleKind {
             Self::Weekdays => "weekdays",
             Self::Weekly => "weekly",
             Self::Monthly => "monthly",
+            Self::Webhook => "webhook",
         }
     }
 }
@@ -113,6 +117,16 @@ pub fn validate_schedule(spec: &ScheduleSpec) -> Result<(), String> {
                 return Err("monthly tasks require day_of_month between 1 and 31".to_owned());
             }
         }
+        ScheduleKind::Webhook => {
+            if spec.interval_minutes.is_some()
+                || spec.run_time.is_some()
+                || !spec.weekdays.is_empty()
+                || spec.day_of_month.is_some()
+                || spec.run_at.is_some()
+            {
+                return Err("webhook tasks do not accept schedule fields".to_owned());
+            }
+        }
     }
     Ok(())
 }
@@ -144,6 +158,7 @@ pub fn next_run_after(
             }))
         }
         ScheduleKind::Monthly => Ok(next_monthly(spec, after)),
+        ScheduleKind::Webhook => Ok(None),
     }
 }
 
@@ -255,5 +270,16 @@ mod tests {
             .with_timezone(&Utc);
         let next = next_run_after(&monthly, after).unwrap().unwrap();
         assert_eq!(next.to_rfc3339(), "2026-02-28T08:00:00+00:00");
+    }
+
+    #[test]
+    fn webhook_tasks_have_no_next_run_and_reject_schedule_fields() {
+        let webhook = spec(ScheduleKind::Webhook, "UTC");
+        validate_schedule(&webhook).unwrap();
+        assert!(next_run_after(&webhook, Utc::now()).unwrap().is_none());
+
+        let mut invalid = webhook;
+        invalid.interval_minutes = Some(60);
+        assert!(validate_schedule(&invalid).is_err());
     }
 }

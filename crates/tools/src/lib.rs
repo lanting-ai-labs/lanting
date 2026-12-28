@@ -1207,6 +1207,12 @@ fn parse_schedule_task_args(args: &Value) -> Result<ParsedScheduleTask, ToolErro
     let kind = ScheduleKind::from_db(kind_raw).ok_or_else(|| {
         ToolError::InvalidArguments(format!("unknown schedule_kind `{kind_raw}`"))
     })?;
+    if kind == ScheduleKind::Webhook {
+        return Err(ToolError::InvalidArguments(
+            "webhook tasks must be created in Settings and triggered by their webhook URL"
+                .to_owned(),
+        ));
+    }
     let timezone = match args.get("timezone") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
@@ -1495,6 +1501,11 @@ fn parse_task_patch(args: &Value) -> Result<ParsedTaskPatch, ToolError> {
         return Err(ToolError::InvalidArguments(format!(
             "unknown schedule_kind `{kind}`"
         )));
+    }
+    if schedule_kind.as_deref() == Some("webhook") {
+        return Err(ToolError::InvalidArguments(
+            "webhook tasks must be managed in Settings".to_owned(),
+        ));
     }
     let timezone = optional_text(args, "timezone")?;
     if let Some(timezone) = timezone.as_deref() {
