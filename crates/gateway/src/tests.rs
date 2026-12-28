@@ -208,6 +208,7 @@ pub(crate) struct MockBackend {
     prompts: Mutex<Vec<PromptView>>,
     tasks: Mutex<Vec<ScheduledTaskView>>,
     task_webhooks: Mutex<HashMap<Uuid, MockTaskWebhook>>,
+    task_shares: Mutex<Vec<MockTaskShare>>,
     pulses: Mutex<Vec<PulseDigestView>>,
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
@@ -264,6 +265,13 @@ struct MockTaskWebhook {
     last_triggered_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug)]
+struct MockTaskShare {
+    view: TaskShareView,
+    token_hash: String,
+    task_id: Uuid,
+}
+
 impl Default for MockBackend {
     fn default() -> Self {
         Self {
@@ -303,6 +311,7 @@ impl Default for MockBackend {
             prompts: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             task_webhooks: Mutex::new(HashMap::new()),
+            task_shares: Mutex::new(Vec::new()),
             pulses: Mutex::new(Vec::new()),
             notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
@@ -2253,6 +2262,188 @@ impl Backend for MockBackend {
             created_at: timestamp(),
         });
         Ok(true)
+    }
+
+    async fn create_task_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        task_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<TaskShareView, StoreError> {
+        if !self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|task| task.id == task_id)
+        {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        let view = TaskShareView {
+            id: Uuid::new_v4(),
+            task_id,
+            expires_at,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.task_shares.lock().unwrap().push(MockTaskShare {
+            view: view.clone(),
+            token_hash: token_hash.to_owned(),
+            task_id,
+        });
+        Ok(view)
+    }
+
+    async fn list_task_shares(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<Vec<TaskShareView>, StoreError> {
+        if !self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|task| task.id == task_id)
+        {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        Ok(self
+            .task_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|share| share.task_id == task_id)
+            .map(|share| share.view.clone())
+            .collect())
+    }
+
+    async fn revoke_task_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<TaskShareView, StoreError> {
+        let mut shares = self.task_shares.lock().unwrap();
+        let share = shares
+            .iter_mut()
+            .find(|share| share.view.id == share_id)
+            .ok_or_else(|| StoreError::not_found("task_share", share_id))?;
+        share.view.revoked_at = Some(timestamp());
+        Ok(share.view.clone())
+    }
+
+    async fn public_task_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicTaskShareView>, StoreError> {
+        let Some(share) = self
+            .task_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|share| {
+                share.token_hash == token_hash
+                    && share.view.revoked_at.is_none()
+                    && share
+                        .view
+                        .expires_at
+                        .is_none_or(|expires_at| expires_at > Utc::now())
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let task = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|task| task.id == share.task_id)
+            .cloned();
+        let Some(task) = task else {
+            return Ok(None);
+        };
+        Ok(Some(PublicTaskShareView {
+            id: share.view.id,
+            name: task.name,
+            prompt: task.prompt,
+            model: task.model,
+            schedule_kind: task.schedule_kind,
+            interval_minutes: task.interval_minutes,
+            timezone: task.timezone,
+            run_time: task.run_time,
+            weekdays: task.weekdays,
+            day_of_month: task.day_of_month,
+            run_at: task.run_at,
+            expires_at: share.view.expires_at,
+            created_at: share.view.created_at,
+        }))
+    }
+
+    async fn import_task_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let share = self
+            .task_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|share| {
+                share.token_hash == token_hash
+                    && share.view.revoked_at.is_none()
+                    && share
+                        .view
+                        .expires_at
+                        .is_none_or(|expires_at| expires_at > Utc::now())
+            })
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("task_share", "token"))?;
+        let source = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|task| task.id == share.task_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("task_share", share.view.id))?;
+        let imported = ScheduledTaskView {
+            id: Uuid::new_v4(),
+            name: source.name,
+            prompt: source.prompt,
+            model: source.model,
+            project_id: None,
+            session_id: None,
+            interval_minutes: source.interval_minutes,
+            schedule_kind: source.schedule_kind.clone(),
+            timezone: source.timezone,
+            run_time: source.run_time,
+            weekdays: source.weekdays,
+            day_of_month: source.day_of_month,
+            run_at: source.run_at,
+            enabled: source.enabled,
+            last_run_at: None,
+            next_run_at: if source.schedule_kind == "webhook" {
+                None
+            } else {
+                source.next_run_at
+            },
+            last_run_id: None,
+            webhook_configured: false,
+            webhook_last_triggered_at: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.tasks.lock().unwrap().push(imported.clone());
+        Ok(imported)
     }
 
     async fn list_artifacts(
@@ -13572,6 +13763,143 @@ async fn webhook_tasks_create_rotate_trigger_and_revoke() {
         .await
         .unwrap();
     assert_eq!(after_revoke.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn task_shares_publish_import_and_revoke_a_task_template() {
+    let app = router(Role::Owner, MockBackend::default());
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Daily brief",
+                "prompt": "Summarize the workspace",
+                "interval_minutes": 60
+            })),
+        ))
+        .await
+        .unwrap();
+    let task = body_json(created).await;
+    let task_id = task["id"].as_str().unwrap().to_owned();
+
+    let shared = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/tasks/{task_id}/shares"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(shared.status(), StatusCode::CREATED);
+    let shared = body_json(shared).await;
+    let share_id = shared["share"]["id"].as_str().unwrap().to_owned();
+    let token = shared["token"].as_str().unwrap().to_owned();
+    assert_eq!(shared["path"], json!(format!("/task-shares/{token}")));
+
+    let listed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/tasks/{task_id}/shares"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let html = app
+        .clone()
+        .oneshot(request("GET", &format!("/task-shares/{token}"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(html.status(), StatusCode::OK);
+    let html = body_text(html).await;
+    assert!(html.contains("Daily brief"));
+    assert!(html.contains("Summarize the workspace"));
+    assert!(html.contains(&token));
+
+    let public_json = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/task-shares/{token}/json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let profile = body_json(public_json).await;
+    assert_eq!(profile["name"], json!("Daily brief"));
+    assert_eq!(profile["schedule_kind"], json!("interval"));
+    assert_eq!(profile["interval_minutes"], json!(60));
+    assert!(profile.get("user_id").is_none());
+
+    let imported = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/task-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(imported.status(), StatusCode::CREATED);
+    let imported = body_json(imported).await;
+    assert_ne!(imported["id"], json!(task_id));
+    assert_eq!(imported["name"], json!("Daily brief"));
+    assert_eq!(imported["schedule_kind"], json!("interval"));
+    assert_eq!(imported["interval_minutes"], json!(60));
+    assert!(imported["next_run_at"].is_string());
+
+    let tasks = app
+        .clone()
+        .oneshot(request("GET", "/tasks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(tasks).await.as_array().unwrap().len(), 2);
+
+    let revoked = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/task-shares/{share_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(body_json(revoked).await["revoked_at"].is_string());
+
+    let after_revoke = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/task-shares/{token}/json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::NOT_FOUND);
+
+    let import_after_revoke = app
+        .oneshot(request(
+            "POST",
+            &format!("/task-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(import_after_revoke.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

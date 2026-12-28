@@ -46,6 +46,7 @@ import {
   getUsage,
   importArtifactShare,
   importProjectShare,
+  importTaskShare,
   listAgents,
   listArtifacts,
   listArtifactComments,
@@ -193,6 +194,12 @@ function projectShareTokenFromInput(raw: string): string | null {
 function artifactShareTokenFromInput(raw: string): string | null {
   const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
   if (!/(?:^|\/)artifact-shares\//i.test(path)) return null;
+  return shareTokenFromInput(raw);
+}
+
+function taskShareTokenFromInput(raw: string): string | null {
+  const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
+  if (!/(?:^|\/)task-shares\//i.test(path)) return null;
   return shareTokenFromInput(raw);
 }
 
@@ -3518,6 +3525,13 @@ export function App() {
         searchQuery.set("");
         showArchived.set(false);
         await loadSessions();
+        return true;
+      }
+      if (taskShareTokenFromInput(input)) {
+        const imported = await importTaskShare(token);
+        settingsInitialTab.set("tasks");
+        settingsOpen.set(true);
+        statusText.set(`已导入定时任务“${imported.name}”`);
         return true;
       }
       const imported = await forkSessionShare(token);

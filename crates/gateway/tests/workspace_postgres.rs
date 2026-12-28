@@ -2129,3 +2129,160 @@ async fn workspace_search_aggregates_chats_projects_pages_files_and_knowledge() 
     assert_eq!(results.knowledge[0].document_name, "Needle guide");
     assert_eq!(results.knowledge[0].content, "the needle chunk");
 }
+
+#[tokio::test]
+async fn task_share_imports_scheduled_and_webhook_templates_into_another_space() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("task-share-{tenant}"), "Task Share Test")
+        .await
+        .expect("create tenant");
+    let source_space = spaces::create(&mut tx, "Source")
+        .await
+        .expect("create source space");
+    let target_space = spaces::create(&mut tx, "Target")
+        .await
+        .expect("create target space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("task-share-{}@example.invalid", Uuid::new_v4()),
+        "Task Share User",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store.clone());
+    let scheduled = backend
+        .create_task(
+            tenant,
+            source_space.id,
+            user.id,
+            NewTaskInput {
+                name: "Shared brief".to_owned(),
+                prompt: "Summarize the workspace".to_owned(),
+                model: Some("mock-model".to_owned()),
+                project_id: None,
+                session_id: None,
+                schedule_kind: "interval".to_owned(),
+                interval_minutes: Some(60),
+                timezone: "UTC".to_owned(),
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create scheduled task");
+    let scheduled_hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let scheduled_share = backend
+        .create_task_share(
+            tenant,
+            source_space.id,
+            user.id,
+            scheduled.id,
+            &scheduled_hash,
+            None,
+        )
+        .await
+        .expect("share scheduled task");
+    let public = backend
+        .public_task_share(&scheduled_hash)
+        .await
+        .expect("load public task share")
+        .expect("public task share");
+    assert_eq!(public.name, "Shared brief");
+    assert_eq!(public.schedule_kind, "interval");
+    assert_eq!(public.interval_minutes, Some(60));
+
+    let imported = backend
+        .import_task_share(tenant, target_space.id, user.id, &scheduled_hash)
+        .await
+        .expect("import scheduled task");
+    assert_ne!(imported.id, scheduled.id);
+    assert_eq!(imported.name, "Shared brief");
+    assert_eq!(imported.schedule_kind, "interval");
+    assert!(imported.next_run_at.is_some());
+    assert!(!imported.webhook_configured);
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin target check");
+    let imported_row = tasks::get(&mut tx, imported.id)
+        .await
+        .expect("load imported task");
+    assert_eq!(imported_row.space_id, target_space.id);
+    tx.commit().await.expect("commit target check");
+
+    let webhook_task = backend
+        .create_task(
+            tenant,
+            source_space.id,
+            user.id,
+            NewTaskInput {
+                name: "Shared webhook".to_owned(),
+                prompt: "Handle the event".to_owned(),
+                model: None,
+                project_id: None,
+                session_id: None,
+                schedule_kind: "webhook".to_owned(),
+                interval_minutes: None,
+                timezone: "UTC".to_owned(),
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create webhook task");
+    let webhook_hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    backend
+        .create_task_share(
+            tenant,
+            source_space.id,
+            user.id,
+            webhook_task.id,
+            &webhook_hash,
+            None,
+        )
+        .await
+        .expect("share webhook task");
+    let imported_webhook = backend
+        .import_task_share(tenant, target_space.id, user.id, &webhook_hash)
+        .await
+        .expect("import webhook task");
+    assert_eq!(imported_webhook.schedule_kind, "webhook");
+    assert!(imported_webhook.next_run_at.is_none());
+    assert!(!imported_webhook.webhook_configured);
+
+    let revoked = backend
+        .revoke_task_share(tenant, source_space.id, scheduled_share.id)
+        .await
+        .expect("revoke task share");
+    assert!(revoked.revoked_at.is_some());
+    assert!(
+        backend
+            .public_task_share(&scheduled_hash)
+            .await
+            .expect("load revoked public share")
+            .is_none()
+    );
+    assert!(
+        backend
+            .import_task_share(tenant, target_space.id, user.id, &scheduled_hash)
+            .await
+            .is_err()
+    );
+}

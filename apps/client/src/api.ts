@@ -826,6 +826,36 @@ export interface CreatedTaskWebhook {
   path: string;
 }
 
+export interface TaskShare {
+  id: string;
+  task_id: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedTaskShare {
+  share: TaskShare;
+  token: string;
+  path: string;
+}
+
+export interface PublicTaskShare {
+  id: string;
+  name: string;
+  prompt: string;
+  model?: string | null;
+  schedule_kind: ScheduledTask["schedule_kind"];
+  interval_minutes?: number | null;
+  timezone: string;
+  run_time?: string | null;
+  weekdays: number[];
+  day_of_month?: number | null;
+  run_at?: string | null;
+  expires_at?: string | null;
+  created_at?: string;
+}
+
 export interface CreateScheduledTaskInput {
   name: string;
   prompt: string;
@@ -2325,6 +2355,59 @@ export function revokeTaskWebhook(
     "DELETE",
     `/tasks/${encodeURIComponent(taskId)}/webhook`,
     undefined,
+    options,
+  );
+}
+
+/** Create a revocable public share link for a task template. */
+export function createTaskShare(
+  taskId: string,
+  expiresInHours?: number,
+  options: ApiOptions = {},
+): Promise<CreatedTaskShare> {
+  return request<CreatedTaskShare>(
+    "POST",
+    `/tasks/${encodeURIComponent(taskId)}/shares`,
+    definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** List share metadata for one task. */
+export function listTaskShares(
+  taskId: string,
+  options: ApiOptions = {},
+): Promise<TaskShare[]> {
+  return request<TaskShare[]>(
+    "GET",
+    `/tasks/${encodeURIComponent(taskId)}/shares`,
+    undefined,
+    options,
+  );
+}
+
+/** Revoke one task share link. */
+export function revokeTaskShare(
+  shareId: string,
+  options: ApiOptions = {},
+): Promise<TaskShare> {
+  return request<TaskShare>(
+    "DELETE",
+    `/task-shares/${encodeURIComponent(shareId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Import a shared task template into the caller's active space. */
+export function importTaskShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<ScheduledTask> {
+  return request<ScheduledTask>(
+    "POST",
+    `/task-shares/${encodeURIComponent(token)}/import`,
+    {},
     options,
   );
 }

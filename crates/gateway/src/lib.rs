@@ -55,7 +55,7 @@ pub use state::{
     BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
     ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
     ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
-    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView,
+    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
     CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportedArtifactShareView,
     InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
     MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
@@ -63,14 +63,14 @@ pub use state::{
     NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
     NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView, ProjectPatch,
     ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
-    PulseItemView, RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
-    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
-    ScimUserView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    TaskWebhookView, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
-    UserFileView, WorkspaceSearchView,
+    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PublicTaskShareView,
+    PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow,
+    SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView,
+    ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView,
+    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageDayView,
+    UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -215,6 +215,12 @@ async fn scope_request_actor(
 /// POST   /tasks/{id}/webhook
 /// DELETE /tasks/{id}/webhook
 /// POST   /task-webhooks/{token}
+/// POST   /tasks/{id}/shares
+/// GET    /tasks/{id}/shares
+/// GET    /task-shares/{token}
+/// GET    /task-shares/{token}/json
+/// POST   /task-shares/{token}/import
+/// DELETE /task-shares/{id}
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -385,6 +391,22 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::create_task_webhook).delete(routes::revoke_task_webhook),
         )
         .route("/task-webhooks/{token}", post(routes::trigger_task_webhook))
+        .route(
+            "/tasks/{id}/shares",
+            get(routes::list_task_shares).post(routes::create_task_share),
+        )
+        .route(
+            "/task-shares/{id}",
+            get(routes::public_task_share).delete(routes::revoke_task_share),
+        )
+        .route(
+            "/task-shares/{token}/json",
+            get(routes::public_task_share_json),
+        )
+        .route(
+            "/task-shares/{token}/import",
+            post(routes::import_task_share),
+        )
         .route("/pulse", get(routes::list_pulse))
         .route("/pulse/generate", post(routes::generate_pulse))
         .route("/pulse/{id}/read", post(routes::mark_pulse_read))

@@ -1,12 +1,46 @@
 import { expect, open, test } from "nsh/test";
+import type { StubRequest, StubResponse } from "nsh/test";
 
 import { MODELS, PROJECT_ALPHA, SESSION_ALPHA, USAGE_SUMMARY } from "./src/api-fixtures";
-import type { ScheduledTask } from "./src/api";
+import type { ScheduledTask, TaskShare } from "./src/api";
 
 const BASE = "https://api.lanting.example";
 const SPACE_ID = "00000000-0000-0000-0000-0000000008f1";
 const USER_ID = "00000000-0000-0000-0000-0000000008f2";
 const TASK_ID = "00000000-0000-0000-0000-0000000008a1";
+const SHARE_ID = "00000000-0000-0000-0000-0000000008b1";
+const IMPORTED_ID = "00000000-0000-0000-0000-0000000008a2";
+const SHARE_TOKEN = "c".repeat(64);
+
+type Routes = Record<
+  string,
+  StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
+>;
+
+function workspace(overrides: Routes = {}): Routes {
+  return {
+    [`GET ${BASE}/auth/config`]: {
+      body: { mode: "dev", features: { experimental: true } },
+    },
+    [`GET ${BASE}/me`]: {
+      body: {
+        user_id: USER_ID,
+        email: "member@example.invalid",
+        display_name: "Member",
+        tenant_id: "00000000-0000-0000-0000-0000000008f0",
+        memberships: [{ space_id: SPACE_ID, space_name: "General", role: "owner" }],
+        preferences: {},
+      },
+    },
+    [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+    [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
+    [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/feedback`]: { body: [] },
+    [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
+    [`GET ${BASE}/models`]: { body: MODELS },
+    [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+    ...overrides,
+  };
+}
 
 function task(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
   return {
@@ -300,4 +334,110 @@ test("可以创建 Webhook 任务、复制并轮换 URL", async () => {
             request.method === "POST" && request.url === `${BASE}/tasks/${TASK_ID}/webhook`,
         ).length >= 2,
   );
+});
+
+test("可以生成、复制并撤销任务分享链接", async () => {
+  let shares: TaskShare[] = [];
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/tasks`]: { body: [task()] },
+      [`GET ${BASE}/tasks/${TASK_ID}/shares`]: () => ({ body: shares }),
+      [`POST ${BASE}/tasks/${TASK_ID}/shares`]: () => {
+        const share: TaskShare = {
+          id: SHARE_ID,
+          task_id: TASK_ID,
+          expires_at: null,
+          revoked_at: null,
+          created_at: "2023-11-14T22:13:20Z",
+        };
+        shares = [share];
+        return {
+          status: 201,
+          body: {
+            share,
+            token: SHARE_TOKEN,
+            path: `/task-shares/${SHARE_TOKEN}`,
+          },
+        };
+      },
+      [`DELETE ${BASE}/task-shares/${SHARE_ID}`]: () => {
+        const revoked: TaskShare = {
+          ...(shares[0] ?? { id: SHARE_ID, task_id: TASK_ID }),
+          revoked_at: "2023-11-15T22:13:20Z",
+        };
+        shares = [revoked];
+        return { body: revoked };
+      },
+    }),
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-tasks");
+  await app.press("id:settings-tab-tasks");
+  await app.waitFor(`id:task-row-${TASK_ID}`);
+  await app.press(`id:task-share-${TASK_ID}`);
+  await app.waitFor("id:task-share-dialog");
+  await app.press("id:task-share-create");
+  await app.waitFor("id:task-share-link");
+  await app.press("id:task-share-copy");
+  expect(app.clipboard()).toContain(`${BASE}/task-shares/${SHARE_TOKEN}`);
+  await app.press(`id:task-share-revoke-${SHARE_ID}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/task-shares/${SHARE_ID}`,
+      ),
+  );
+});
+
+test("可以通过分享链接导入任务并打开任务面板", async () => {
+  let imported = false;
+  const importedTask = task({ id: IMPORTED_ID, name: "Imported brief" });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/tasks`]: () => ({
+        body: imported ? [importedTask] : [],
+      }),
+      [`POST ${BASE}/task-shares/${SHARE_TOKEN}/import`]: () => {
+        imported = true;
+        return { status: 201, body: importedTask };
+      },
+    }),
+  });
+
+  await app.press("id:import-share");
+  await app.waitFor("id:import-share-dialog");
+  await app.type(
+    "id:import-share-input",
+    `${BASE}/task-shares/${SHARE_TOKEN}`,
+  );
+  await app.press("id:import-share-confirm");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/task-shares/${SHARE_TOKEN}/import`,
+      ),
+  );
+  await app.waitFor("id:settings-dialog");
+  await app.waitFor(`id:task-row-${IMPORTED_ID}`);
 });

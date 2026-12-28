@@ -47,8 +47,8 @@ use lanting_store::{
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
     identities, integrations, invitations, media, memberships, memories, messages, notifications,
     pats, project_members, project_shares, projects, prompts, pulse, runs, saml, schedule,
-    scim_users, session_drafts, sessions, shares, spaces, task_webhooks, tasks, usage, user_files,
-    users,
+    scim_users, session_drafts, sessions, shares, spaces, task_shares, task_webhooks, tasks, usage,
+    user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -515,6 +515,63 @@ pub struct CreatedTaskWebhookView {
     pub token: String,
     /// Relative public webhook path.
     pub path: String,
+}
+
+/// Metadata of a revocable public task share link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Shared task.
+    pub task_id: Uuid,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A task share plus its one-time plaintext token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedTaskShareView {
+    /// Share metadata.
+    pub share: TaskShareView,
+    /// Plaintext bearer token; returned only once.
+    pub token: String,
+    /// Relative public path.
+    pub path: String,
+}
+
+/// A privacy-filtered public snapshot of a scheduled task template.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicTaskShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Task name.
+    pub name: String,
+    /// Prompt sent on each execution.
+    pub prompt: String,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Schedule kind.
+    pub schedule_kind: String,
+    /// Recurrence interval in minutes.
+    pub interval_minutes: Option<i32>,
+    /// IANA timezone.
+    pub timezone: String,
+    /// Local wall-clock time in `HH:MM` format.
+    pub run_time: Option<String>,
+    /// ISO weekdays for weekly schedules.
+    pub weekdays: Vec<u8>,
+    /// Monthly day.
+    pub day_of_month: Option<u8>,
+    /// Absolute one-time run instant.
+    pub run_at: Option<DateTime<Utc>>,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
 }
 
 /// Fields required to create a scheduled task.
@@ -2461,6 +2518,48 @@ pub trait Backend: Send + Sync {
         payload: &serde_json::Value,
     ) -> Result<bool, StoreError>;
 
+    /// Creates a revocable public share link for a task template.
+    async fn create_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        task_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<TaskShareView, StoreError>;
+
+    /// Lists share links for one task.
+    async fn list_task_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<Vec<TaskShareView>, StoreError>;
+
+    /// Revokes one task share link.
+    async fn revoke_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<TaskShareView, StoreError>;
+
+    /// Resolves a public task template snapshot.
+    async fn public_task_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicTaskShareView>, StoreError>;
+
+    /// Imports a shared task template into the caller's current space.
+    async fn import_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ScheduledTaskView, StoreError>;
+
     /// Lists artifacts of one session.
     async fn list_artifacts(
         &self,
@@ -4243,6 +4342,41 @@ fn task_webhook_view(row: &lanting_store::TaskWebhookRow) -> TaskWebhookView {
         configured: row.revoked_at.is_none(),
         created_at: Some(row.created_at),
         last_triggered_at: row.last_triggered_at,
+    }
+}
+
+fn task_share_view(row: lanting_store::TaskShareRow) -> TaskShareView {
+    TaskShareView {
+        id: row.id,
+        task_id: row.task_id,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
+        created_at: row.created_at,
+    }
+}
+
+fn public_task_share_view(
+    share: &lanting_store::TaskShareRow,
+    task: &lanting_store::ScheduledTaskRow,
+) -> PublicTaskShareView {
+    PublicTaskShareView {
+        id: share.id,
+        name: task.name.clone(),
+        prompt: task.prompt.clone(),
+        model: task.model.clone(),
+        schedule_kind: task.schedule_kind.clone(),
+        interval_minutes: task.interval_minutes,
+        timezone: task.timezone.clone(),
+        run_time: task.run_time.map(|time| time.format("%H:%M").to_string()),
+        weekdays: task
+            .weekdays
+            .iter()
+            .filter_map(|day| u8::try_from(*day).ok())
+            .collect(),
+        day_of_month: task.day_of_month.and_then(|day| u8::try_from(day).ok()),
+        run_at: task.run_at,
+        expires_at: share.expires_at,
+        created_at: share.created_at,
     }
 }
 
@@ -6706,6 +6840,142 @@ impl Backend for PgBackend {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn create_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        task_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<TaskShareView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = task_shares::create(
+            &mut tx,
+            task_shares::NewTaskShare {
+                space_id,
+                task_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task_share_view(row))
+    }
+
+    async fn list_task_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        task_id: Uuid,
+    ) -> Result<Vec<TaskShareView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let task = tasks::get(&mut tx, task_id).await?;
+        if task.space_id != space_id {
+            return Err(StoreError::not_found("scheduled_task", task_id));
+        }
+        let rows = task_shares::list_for_task(&mut tx, space_id, task_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(task_share_view).collect())
+    }
+
+    async fn revoke_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<TaskShareView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = task_shares::revoke(&mut tx, space_id, share_id).await?;
+        tx.commit().await?;
+        Ok(task_share_view(row))
+    }
+
+    async fn public_task_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicTaskShareView>, StoreError> {
+        let Some(share) = self.store.lookup_task_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(share.tenant_id).await?;
+        let Some(task) = task_shares::snapshot(&mut tx, share.space_id, share.task_id).await?
+        else {
+            return Ok(None);
+        };
+        tx.commit().await?;
+        Ok(Some(public_task_share_view(&share, &task)))
+    }
+
+    async fn import_task_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ScheduledTaskView, StoreError> {
+        let share = self
+            .store
+            .lookup_task_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("task_share", "token"))?;
+        let mut source = self.store.begin_tenant(share.tenant_id).await?;
+        let task = task_shares::snapshot(&mut source, share.space_id, share.task_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("task_share", share.id))?;
+        source.commit().await?;
+
+        let kind = schedule::ScheduleKind::from_db(&task.schedule_kind).ok_or_else(|| {
+            StoreError::Conflict(format!("unknown schedule_kind `{}`", task.schedule_kind))
+        })?;
+        let schedule = schedule::ScheduleSpec {
+            kind,
+            timezone: task.timezone.clone(),
+            interval_minutes: task.interval_minutes,
+            run_time: task.run_time,
+            weekdays: task
+                .weekdays
+                .iter()
+                .filter_map(|day| u8::try_from(*day).ok())
+                .collect(),
+            day_of_month: task.day_of_month.and_then(|day| u8::try_from(day).ok()),
+            run_at: task.run_at,
+        };
+        let enabled = if kind == schedule::ScheduleKind::Webhook {
+            true
+        } else {
+            schedule::next_run_after(&schedule, Utc::now())
+                .map_err(StoreError::Conflict)?
+                .is_some()
+        };
+
+        let mut target = self.begin(tenant_id).await?;
+        let settings = integrations::get_space_settings(&mut target, space_id).await?;
+        let model = task
+            .model
+            .clone()
+            .filter(|model| model_is_allowed(&settings.allowed_models, model));
+        let row = tasks::create(
+            &mut target,
+            tasks::NewTask {
+                space_id,
+                project_id: None,
+                session_id: None,
+                user_id: Some(user_id),
+                name: &task.name,
+                prompt: &task.prompt,
+                model: model.as_deref(),
+                schedule,
+                enabled,
+            },
+        )
+        .await?;
+        target.commit().await?;
+        Ok(task_view(row, None))
     }
 
     async fn list_artifacts(

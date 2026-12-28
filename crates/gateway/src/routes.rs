@@ -109,19 +109,20 @@ use crate::state::{
     ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView,
     BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
     ComputerView, CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
-    CreatedProjectShareView, CreatedSessionShareView, CreatedTaskWebhookView, CredentialView,
-    DocumentView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
-    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView,
+    CredentialView, DocumentView, ImportedArtifactShareView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
     ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PulseDigestView,
-    RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput, SamlLoginCompletion,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    TaskWebhookView, UsageBreakdownView, UsageView, UserFileView, WorkspaceSearchView,
+    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicTaskShareView,
+    PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
+    SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
+    WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -2933,6 +2934,228 @@ pub async fn trigger_task_webhook(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"accepted": true})),
     ))
+}
+
+/// Request body of `POST /tasks/{id}/shares`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateTaskShareRequest {
+    /// Optional lifetime in hours.
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// `POST /tasks/{id}/shares` — create a revocable public task template link.
+pub async fn create_task_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+    Json(body): Json<CreateTaskShareRequest>,
+) -> Result<(StatusCode, Json<CreatedTaskShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let expires_at = share_expiry(body.expires_in_hours)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let share = state
+        .backend
+        .create_task_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            task_id,
+            &hash_share_token(&token),
+            expires_at,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "task.share.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedTaskShareView {
+            share,
+            path: format!("/task-shares/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `GET /tasks/{id}/shares` — share metadata for one task.
+pub async fn list_task_shares(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Vec<TaskShareView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_task_shares(principal.tenant_id, principal.space_id, task_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /task-shares/{id}` — revoke a task share link.
+pub async fn revoke_task_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(share_id): Path<Uuid>,
+) -> Result<Json<TaskShareView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let share = state
+        .backend
+        .revoke_task_share(principal.tenant_id, principal.space_id, share_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "task.share.revoke",
+        )
+        .await;
+    Ok(Json(share))
+}
+
+async fn resolve_public_task_share(
+    state: &AppState,
+    token: &str,
+) -> Result<PublicTaskShareView, ApiError> {
+    if !valid_share_token(token) {
+        return Err(ApiError::not_found("Task share not found"));
+    }
+    state
+        .backend
+        .public_task_share(&hash_share_token(token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Task share not found"))
+}
+
+/// `GET /task-shares/{token}` — public HTML snapshot of a task template.
+pub async fn public_task_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_task_share(&state, &token).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_task_share(&profile, &token)),
+    )
+        .into_response())
+}
+
+/// `GET /task-shares/{token}/json` — public task template JSON.
+pub async fn public_task_share_json(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_task_share(&state, &token).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(profile)).into_response())
+}
+
+/// `POST /task-shares/{token}/import` — imports a task template into the
+/// authenticated caller's active space.
+pub async fn import_task_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(token): Path<String>,
+) -> Result<(StatusCode, Json<ScheduledTaskView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Task share not found"));
+    }
+    let task = state
+        .backend
+        .import_task_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &hash_share_token(&token),
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "task.share.import",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+fn task_schedule_text(profile: &PublicTaskShareView) -> String {
+    match profile.schedule_kind.as_str() {
+        "webhook" => "Webhook triggered".to_owned(),
+        "interval" => format!("Every {} minutes", profile.interval_minutes.unwrap_or(60)),
+        "once" => profile
+            .run_at
+            .map(|run_at| format!("Once at {}", run_at.to_rfc3339()))
+            .unwrap_or_else(|| "Once".to_owned()),
+        "daily" => format!(
+            "Daily at {} ({})",
+            profile.run_time.as_deref().unwrap_or("09:00"),
+            profile.timezone
+        ),
+        "weekdays" => format!(
+            "Weekdays at {} ({})",
+            profile.run_time.as_deref().unwrap_or("09:00"),
+            profile.timezone
+        ),
+        "weekly" => format!(
+            "Weekly on {:?} at {} ({})",
+            profile.weekdays,
+            profile.run_time.as_deref().unwrap_or("09:00"),
+            profile.timezone
+        ),
+        "monthly" => format!(
+            "Monthly on day {} at {} ({})",
+            profile.day_of_month.unwrap_or(1),
+            profile.run_time.as_deref().unwrap_or("09:00"),
+            profile.timezone
+        ),
+        other => other.to_owned(),
+    }
+}
+
+fn render_public_task_share(profile: &PublicTaskShareView, token: &str) -> String {
+    let model = profile
+        .model
+        .as_deref()
+        .filter(|model| !model.trim().is_empty())
+        .map(|model| {
+            format!(
+                "<section><h2>Model</h2><p>{}</p></section>",
+                escape_html(model)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex,nofollow\"><title>{name} · Lanting Tasks</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:820px;margin:0 auto;padding:40px 20px 72px}}.eyebrow{{color:#6b7280;font-size:13px;text-transform:uppercase;letter-spacing:.04em}}\
+         h1{{font-size:32px;margin:8px 0 12px}}section{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         h2{{font-size:14px;margin:0 0 10px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;background:#111827;color:#f9fafb;padding:16px;border-radius:8px;font:14px/1.55 ui-monospace,monospace}}\
+         footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
+         <p class=\"eyebrow\">Lanting Tasks · {schedule}</p><h1>{name}</h1>\
+         <section><h2>Prompt</h2><pre>{prompt}</pre></section>{model}\
+         <section><h2>Import task</h2><p>Open Lanting, choose Import, and paste this page URL.</p><pre>{token}</pre></section>\
+         <footer>Shared from Lanting. Only this task template is included; account details, run history and webhook secrets remain private.</footer>\
+         </main></body></html>",
+        name = escape_html(&profile.name),
+        schedule = escape_html(&task_schedule_text(profile)),
+        prompt = escape_html(&profile.prompt),
+        model = model,
+        token = escape_html(token),
+    )
 }
 
 /// Query of `GET /pulse`.

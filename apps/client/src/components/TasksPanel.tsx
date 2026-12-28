@@ -14,6 +14,7 @@ import {
 import type { ScheduledTask } from "../api";
 import { API_BASE_URL } from "../config";
 import { describeError } from "../format";
+import { TaskSharePanel } from "./TaskSharePanel";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -108,6 +109,7 @@ export function TasksPanel() {
   const model = signal("");
   const editingId = signal<string | null>(null);
   const webhookLink = signal<{ taskId: string; url: string } | null>(null);
+  const sharingTask = signal<ScheduledTask | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
 
@@ -342,6 +344,7 @@ export function TasksPanel() {
       await deleteTask(task.id);
       tasks.update((list) => list.filter((item) => item.id !== task.id));
       if (webhookLink()?.taskId === task.id) webhookLink.set(null);
+      if (sharingTask()?.id === task.id) sharingTask.set(null);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -350,6 +353,7 @@ export function TasksPanel() {
   void load();
 
   return (
+    <View class="flex-1">
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">
@@ -644,6 +648,13 @@ export function TasksPanel() {
                   <Text class="text-xs text-foreground">编辑</Text>
                 </Button>
                 <Button
+                  testID={`task-share-${task().id}`}
+                  onPress={() => sharingTask.set(task())}
+                  class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">分享</Text>
+                </Button>
+                <Button
                   testID={`task-delete-${task().id}`}
                   onPress={() => {
                     void remove(task());
@@ -658,5 +669,14 @@ export function TasksPanel() {
         </Each>
       </View>
     </Scroll>
+    <If when={sharingTask()}>
+      {(task) => (
+        <TaskSharePanel
+          task={task()}
+          onClose={() => sharingTask.set(null)}
+        />
+      )}
+    </If>
+    </View>
   );
 }
