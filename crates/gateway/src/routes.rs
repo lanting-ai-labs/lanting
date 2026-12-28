@@ -92,16 +92,17 @@ use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input}
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactPatch, ArtifactVersionView,
-    ArtifactView, AuditEventView, CitationView, CollectionView, ComputerView,
-    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    ArtifactView, AuditEventView, CitationView, CollectionView, ComplianceExportView,
+    ComplianceSearchFilter, ComputerView, CreatedInvitationView, CreatedSessionShareView,
+    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NotificationView, PatView, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
+    PulseDigestView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -674,6 +675,264 @@ fn csv_escape(value: &str) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// Query parameters of the workspace compliance search and export.
+#[derive(Debug, Default, Deserialize)]
+pub struct ComplianceQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<lanting_types::UserId>,
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+fn compliance_filter(query: &ComplianceQuery) -> Result<ComplianceSearchFilter, ApiError> {
+    let keyword = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if keyword
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > MAX_QUERY_CHARS)
+    {
+        return Err(ApiError::bad_request(
+            "query_too_long",
+            format!("compliance query must be at most {MAX_QUERY_CHARS} characters"),
+        ));
+    }
+    let from = query
+        .from
+        .as_deref()
+        .map(|raw| parse_timestamp("from", raw))
+        .transpose()?;
+    let to = query
+        .to
+        .as_deref()
+        .map(|raw| parse_timestamp("to", raw))
+        .transpose()?;
+    if from.is_some() && to.is_some() && from >= to {
+        return Err(ApiError::bad_request(
+            "invalid_range",
+            "`from` must be before `to`",
+        ));
+    }
+    Ok(ComplianceSearchFilter {
+        query: keyword,
+        from,
+        to,
+        user_id: query.user_id,
+        session_id: query.session_id,
+        limit: query.limit.unwrap_or(100).clamp(1, 200),
+    })
+}
+
+/// `GET /compliance/conversations` — search workspace conversations for
+/// compliance and eDiscovery.
+pub async fn search_compliance_conversations(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<ComplianceQuery>,
+) -> Result<Json<ComplianceExportView>, ApiError> {
+    authorize(&state, principal, Action::ReadAudit)?;
+    let filter = compliance_filter(&query)?;
+    Ok(Json(
+        state
+            .backend
+            .search_compliance(principal.tenant_id, principal.space_id, filter)
+            .await?,
+    ))
+}
+
+/// `GET /compliance/export` — exports matching conversations as JSON, JSONL
+/// or a normalized message CSV.
+pub async fn export_compliance(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<ComplianceQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, principal, Action::ReadAudit)?;
+    let filter = compliance_filter(&query)?;
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("jsonl")
+        .trim()
+        .to_ascii_lowercase();
+    let result = state
+        .backend
+        .search_compliance(principal.tenant_id, principal.space_id, filter)
+        .await?;
+    let (content_type, extension, body) = match format.as_str() {
+        "json" => (
+            "application/json; charset=utf-8",
+            "json",
+            serde_json::to_string_pretty(&result)
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        ),
+        "jsonl" => (
+            "application/x-ndjson; charset=utf-8",
+            "jsonl",
+            render_compliance_jsonl(&result)?,
+        ),
+        "csv" => (
+            "text/csv; charset=utf-8",
+            "csv",
+            render_compliance_csv(&result)?,
+        ),
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_export_format",
+                "format must be json, jsonl or csv",
+            ));
+        }
+    };
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "compliance.export",
+        )
+        .await;
+    let disposition = format!("attachment; filename=\"compliance-export.{extension}\"");
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn render_compliance_jsonl(result: &ComplianceExportView) -> Result<String, ApiError> {
+    let mut out = String::new();
+    for conversation in &result.conversations {
+        out.push_str(
+            &serde_json::to_string(conversation)
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        );
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn render_compliance_csv(result: &ComplianceExportView) -> Result<String, ApiError> {
+    let mut out = String::from(
+        "conversation_id,conversation_title,temporary,group_chat,branched,\
+         conversation_created_by_user_id,conversation_created_by_email,\
+         conversation_created_at,conversation_updated_at,message_id,\
+         message_created_at,role,author_user_id,author_email,text,parts_json\n",
+    );
+    for conversation in &result.conversations {
+        if conversation.messages.is_empty() {
+            let row = [
+                conversation.id.to_string(),
+                conversation.title.clone(),
+                conversation.temporary.to_string(),
+                conversation.group_chat.to_string(),
+                conversation.branched.to_string(),
+                conversation
+                    .created_by_user_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                conversation.created_by_email.clone().unwrap_or_default(),
+                conversation.created_at.to_rfc3339(),
+                conversation.updated_at.to_rfc3339(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "[]".to_owned(),
+            ];
+            out.push_str(
+                &row.iter()
+                    .map(|value| compliance_csv_cell(value))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push('\n');
+            continue;
+        }
+        for message in &conversation.messages {
+            let parts_json = serde_json::to_string(&message.parts)
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            let row = [
+                conversation.id.to_string(),
+                conversation.title.clone(),
+                conversation.temporary.to_string(),
+                conversation.group_chat.to_string(),
+                conversation.branched.to_string(),
+                conversation
+                    .created_by_user_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                conversation.created_by_email.clone().unwrap_or_default(),
+                conversation.created_at.to_rfc3339(),
+                conversation.updated_at.to_rfc3339(),
+                message.id.to_string(),
+                message.created_at.to_rfc3339(),
+                serde_json::to_value(message.role)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                message
+                    .created_by_user_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                message.created_by_email.clone().unwrap_or_default(),
+                compliance_parts_text(&message.parts),
+                parts_json,
+            ];
+            out.push_str(
+                &row.iter()
+                    .map(|value| compliance_csv_cell(value))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn compliance_csv_cell(value: &str) -> String {
+    let protected = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    csv_escape(&protected)
+}
+
+fn compliance_parts_text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text { text } | Part::Reasoning { text } => text.clone(),
+            Part::ToolCall { name, args, .. } => format!("{name} {args}"),
+            Part::ToolResult { content, .. } => content.clone(),
+            Part::Attachment { text, name, .. } => format!("{name}\n{text}"),
+            Part::Image { url } | Part::Video { url } => url.clone(),
+            Part::File { name, url, .. } => format!("{name} {url}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `POST /mcp` — minimal streamable-HTTP JSON-RPC endpoint exposing platform
@@ -3180,7 +3439,7 @@ pub async fn delete_project(
 
     state
         .backend
-        .delete_project(principal.tenant_id, project_id)
+        .delete_project(principal.tenant_id, principal.space_id, project_id)
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -3950,7 +4209,7 @@ pub async fn delete_memory(
     authorize(&state, principal, Action::WriteMemory)?;
     state
         .backend
-        .delete_memory(principal.tenant_id, memory_id)
+        .delete_memory(principal.tenant_id, principal.space_id, memory_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4637,10 +4896,17 @@ pub async fn get_space_settings(
 /// Request body of `PATCH /space/settings`.
 #[derive(Debug, Deserialize)]
 pub struct UpdateSpaceSettingsRequest {
-    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
     /// Retention days; `null` clears the policy, omitting keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub retention_days: Option<Option<i32>>,
+    /// Enables or disables the legal hold when present.
+    #[serde(default)]
+    pub legal_hold: Option<bool>,
+    /// Human-readable legal hold reason.
+    #[serde(default)]
+    pub legal_hold_reason: Option<String>,
 }
 
 /// `PATCH /space/settings`.
@@ -4650,15 +4916,18 @@ pub async fn update_space_settings(
     Json(body): Json<UpdateSpaceSettingsRequest>,
 ) -> Result<Json<SpaceSettingsView>, ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
-    let allowed = normalize_names(body.allowed_models);
-    for model in &allowed {
-        if !lanting_provider::known_models().iter().any(|candidate| {
-            candidate.id == *model || format!("{}:{}", candidate.provider, candidate.id) == *model
-        }) {
-            return Err(ApiError::bad_request(
-                "unknown_model",
-                format!("unknown model {model}"),
-            ));
+    let allowed = body.allowed_models.map(normalize_names);
+    if let Some(allowed) = &allowed {
+        for model in allowed {
+            if !lanting_provider::known_models().iter().any(|candidate| {
+                candidate.id == *model
+                    || format!("{}:{}", candidate.provider, candidate.id) == *model
+            }) {
+                return Err(ApiError::bad_request(
+                    "unknown_model",
+                    format!("unknown model {model}"),
+                ));
+            }
         }
     }
     if let Some(Some(days)) = body.retention_days
@@ -4669,6 +4938,27 @@ pub async fn update_space_settings(
             "retention_days must be between 1 and 3650, or null",
         ));
     }
+    let legal_hold_reason = body
+        .legal_hold_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if legal_hold_reason.is_some_and(|reason| reason.chars().count() > 1000) {
+        return Err(ApiError::bad_request(
+            "invalid_legal_hold_reason",
+            "legal_hold_reason must be at most 1000 characters",
+        ));
+    }
+    if body.legal_hold.is_none() && legal_hold_reason.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_legal_hold",
+            "legal_hold must be provided with legal_hold_reason",
+        ));
+    }
+    let previous = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
     let view = state
         .backend
         .update_space_settings(
@@ -4676,8 +4966,35 @@ pub async fn update_space_settings(
             principal.space_id,
             allowed,
             body.retention_days,
+            body.legal_hold,
+            legal_hold_reason,
         )
         .await?;
+    if let Some(enabled) = body.legal_hold {
+        let changed = enabled != previous.legal_hold
+            || (enabled
+                && legal_hold_reason.is_some_and(|reason| reason != previous.legal_hold_reason));
+        if changed {
+            let action = if enabled != previous.legal_hold {
+                if enabled {
+                    "compliance.legal_hold.enable"
+                } else {
+                    "compliance.legal_hold.disable"
+                }
+            } else {
+                "compliance.legal_hold.update"
+            };
+            let _ = state
+                .backend
+                .record_audit(
+                    principal.tenant_id,
+                    principal.space_id,
+                    principal.user_id,
+                    action,
+                )
+                .await;
+        }
+    }
     Ok(Json(view))
 }
 
@@ -5714,5 +6031,17 @@ mod attachment_tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "unsupported_attachment_type");
+    }
+}
+
+#[cfg(test)]
+mod compliance_export_tests {
+    use super::compliance_csv_cell;
+
+    #[test]
+    fn compliance_csv_cells_are_protected_from_spreadsheet_formulas() {
+        assert_eq!(compliance_csv_cell("=SUM(1,1)"), "\"'=SUM(1,1)\"");
+        assert_eq!(compliance_csv_cell("@cmd"), "'@cmd");
+        assert_eq!(compliance_csv_cell("ordinary"), "ordinary");
     }
 }

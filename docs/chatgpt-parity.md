@@ -53,6 +53,7 @@
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
 | SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
+| 合规保全与 eDiscovery | Legal hold / Compliance API | `space_settings.legal_hold_enabled` 支持带原因的保全开关；保全期间禁止删除会话、项目、知识文档、画布、记忆、提示词、Agent、定时任务、空间或账号，并暂停临时会话与保留期清理；`GET /compliance/conversations` 支持关键词、时间、成员、会话过滤，`GET /compliance/export` 导出完整会话为 JSON、JSONL 或防止公式注入的 CSV；仅 owner/admin 可访问并记录 `compliance.export` 审计 | 本轮补齐 |
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
 
@@ -85,6 +86,13 @@
   `GET/PUT/PATCH /scim/v2/Groups/{id}` 将 Owner、Admin、Member、Viewer 固定角色组同步为
   空间成员角色。SCIM 只接受带 `scim` scope 的 owner/admin PAT，响应类型为
   `application/scim+json`。
+- `GET /compliance/conversations?q=&from=&to=&user_id=&session_id=&limit=`：跨会话合规检索，
+  包含临时会话、隐藏分支、完整消息 parts、作者身份与当前 Legal Hold 状态；仅 owner/admin 可读。
+- `GET /compliance/export?format=json|jsonl|csv&q=&from=&to=&user_id=&session_id=&limit=`：
+  导出匹配会话。JSONL 每行一个会话，CSV 每个消息一行并包含完整 parts JSON；对以 `= + - @`
+  开头的单元格加前缀防止电子表格公式注入，导出动作写入审计日志。
+- `PATCH /space/settings` 新增 `legal_hold` 与 `legal_hold_reason`：保全状态变化记录
+  `compliance.legal_hold.enable|disable|update` 审计；Legal Hold 会覆盖保留策略并阻止所有内容删除入口。
 - 客户端系统通知：请求 `notifications` 能力后使用 NSH `Notifications.show`/`setBadge`/`on("press")`，
   新通知到达时弹出系统通知并更新角标，点击通知打开对应会话，登出时 `closeAll`。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：

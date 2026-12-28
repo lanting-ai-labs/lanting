@@ -18,8 +18,8 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, credentials, events, identities, invitations, memberships, messages, runs, scim_users,
-    sessions, spaces, tenants, usage, users,
+    Store, compliance, credentials, events, identities, integrations, invitations, memberships,
+    messages, runs, scim_users, sessions, spaces, tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use sqlx::PgPool;
@@ -684,6 +684,12 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
     )
     .await
     .expect("create SCIM user");
+    integrations::update_legal_hold(&mut tx, a.space, true, "tenant a case")
+        .await
+        .expect("enable legal hold");
+    integrations::update_retention_days(&mut tx, a.space, Some(30))
+        .await
+        .expect("set retention while held");
     invitations::create(
         &mut tx,
         invitations::NewInvitation {
@@ -737,6 +743,32 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             .len(),
         1
     );
+    assert!(
+        integrations::is_legal_hold_enabled(&mut tx, a.space)
+            .await
+            .expect("read legal hold")
+    );
+    assert!(
+        integrations::retention_policies(&mut tx)
+            .await
+            .expect("list retention policies")
+            .is_empty(),
+        "legal hold must suppress retention cleanup"
+    );
+    assert_eq!(
+        compliance::search(
+            &mut tx,
+            a.space,
+            &compliance::ComplianceFilter {
+                limit: 100,
+                ..compliance::ComplianceFilter::default()
+            },
+        )
+        .await
+        .expect("search compliance")
+        .len(),
+        1
+    );
     tx.commit().await.expect("commit tenant a read");
 
     let mut tx = db
@@ -761,6 +793,24 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             .await
             .expect("list foreign SCIM users")
             .is_empty()
+    );
+    assert!(
+        !integrations::is_legal_hold_enabled(&mut tx, a.space)
+            .await
+            .expect("read foreign legal hold")
+    );
+    assert!(
+        compliance::search(
+            &mut tx,
+            a.space,
+            &compliance::ComplianceFilter {
+                limit: 100,
+                ..compliance::ComplianceFilter::default()
+            },
+        )
+        .await
+        .expect("search foreign compliance")
+        .is_empty()
     );
     tx.commit().await.expect("commit tenant b");
 }

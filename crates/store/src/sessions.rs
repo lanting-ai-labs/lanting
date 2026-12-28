@@ -379,10 +379,17 @@ pub async fn purge_temporary(
 ) -> Result<u64> {
     let tenant_id = tx.tenant_id();
     let deleted = sqlx::query(
-        "DELETE FROM sessions
-          WHERE tenant_id = $1
-            AND temporary
-            AND updated_at < $2",
+        "DELETE FROM sessions AS s
+          WHERE s.tenant_id = $1
+            AND s.temporary
+            AND s.updated_at < $2
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM space_settings AS settings
+                 WHERE settings.tenant_id = s.tenant_id
+                   AND settings.space_id = s.space_id
+                   AND settings.legal_hold_enabled
+            )",
     )
     .bind(tenant_id.into_inner())
     .bind(before)
@@ -401,11 +408,18 @@ pub async fn purge_older_than(
 ) -> Result<u64> {
     let tenant_id = tx.tenant_id();
     let deleted = sqlx::query(
-        "DELETE FROM sessions
-          WHERE tenant_id = $1
-            AND space_id = $2
-            AND NOT temporary
-            AND updated_at < $3",
+        "DELETE FROM sessions AS s
+          WHERE s.tenant_id = $1
+            AND s.space_id = $2
+            AND NOT s.temporary
+            AND s.updated_at < $3
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM space_settings AS settings
+                 WHERE settings.tenant_id = s.tenant_id
+                   AND settings.space_id = s.space_id
+                   AND settings.legal_hold_enabled
+            )",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())

@@ -5,8 +5,8 @@ use std::time::Duration;
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
-    AgentPatch, Backend, PgBackend, PgPrincipalResolver, ScimTokenAuth, ScimUserUpdate,
-    SessionFilter,
+    AgentPatch, Backend, ComplianceSearchFilter, PgBackend, PgPrincipalResolver, ScimTokenAuth,
+    ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, identities, memberships, messages, sessions, spaces, tenants, users,
@@ -173,6 +173,46 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
     assert_eq!(me.preferences, json!({}));
+
+    let held = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            Some(true),
+            Some("Case 2026-42"),
+        )
+        .await
+        .expect("enable legal hold");
+    assert!(held.legal_hold);
+    assert_eq!(held.legal_hold_reason, "Case 2026-42");
+    let blocked = backend
+        .delete_session(tenant, session.id)
+        .await
+        .expect_err("legal hold blocks session deletion");
+    assert!(blocked.is_conflict());
+    let compliance = backend
+        .search_compliance(
+            tenant,
+            space.id,
+            ComplianceSearchFilter {
+                query: Some("first".to_owned()),
+                limit: 100,
+                ..ComplianceSearchFilter::default()
+            },
+        )
+        .await
+        .expect("search compliance");
+    assert!(compliance.legal_hold);
+    assert_eq!(compliance.total_results, 1);
+    assert_eq!(compliance.conversations[0].messages.len(), 3);
+    let released = backend
+        .update_space_settings(tenant, space.id, None, None, Some(false), None)
+        .await
+        .expect("release legal hold");
+    assert!(!released.legal_hold);
+    assert_eq!(released.legal_hold_reason, "");
 
     let scim_pat = backend
         .create_pat(

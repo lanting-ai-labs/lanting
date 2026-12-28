@@ -417,6 +417,9 @@ export interface Skill {
 export interface SpaceSettings {
   allowed_models: string[];
   retention_days?: number | null;
+  legal_hold?: boolean;
+  legal_hold_reason?: string;
+  legal_hold_updated_at?: string | null;
   updated_at?: string;
 }
 
@@ -1116,6 +1119,16 @@ export interface AuditExportOptions extends ApiOptions {
   limit?: number;
 }
 
+export interface ComplianceExportOptions extends ApiOptions {
+  format?: "json" | "jsonl" | "csv";
+  q?: string;
+  from?: string;
+  to?: string;
+  user_id?: string;
+  session_id?: string;
+  limit?: number;
+}
+
 /** Export audit events as JSON or CSV text. */
 export function exportAuditEvents(options: AuditExportOptions = {}): Promise<string> {
   return requestText(
@@ -1125,6 +1138,24 @@ export function exportAuditEvents(options: AuditExportOptions = {}): Promise<str
       ["to", options.to],
       ["action", options.action],
       ["limit", options.limit ?? 1000],
+    ]),
+    options,
+  );
+}
+
+/** Export matching workspace conversations for compliance or eDiscovery. */
+export function exportComplianceData(
+  options: ComplianceExportOptions = {},
+): Promise<string> {
+  return requestText(
+    withQuery("/compliance/export", [
+      ["format", options.format ?? "jsonl"],
+      ["q", options.q],
+      ["from", options.from],
+      ["to", options.to],
+      ["user_id", options.user_id],
+      ["session_id", options.session_id],
+      ["limit", options.limit ?? 100],
     ]),
     options,
   );
@@ -2330,18 +2361,30 @@ export function getSpaceSettings(options: ApiOptions = {}): Promise<SpaceSetting
   return request<SpaceSettings>("GET", "/space/settings", undefined, options);
 }
 
-/** Replace the space model allowlist. */
+export interface SpacePolicyUpdate {
+  retentionDays?: number | null;
+  legalHold?: boolean;
+  legalHoldReason?: string;
+}
+
+/** Update the space model allowlist, retention and legal hold policy. */
 export function updateSpaceSettings(
-  allowedModels: string[],
-  retentionDays?: number | null,
+  allowedModels?: string[],
+  policy: SpacePolicyUpdate = {},
   options: ApiOptions = {},
 ): Promise<SpaceSettings> {
   return request<SpaceSettings>(
     "PATCH",
     "/space/settings",
     {
-      allowed_models: allowedModels,
-      ...(retentionDays !== undefined ? { retention_days: retentionDays } : {}),
+      ...(allowedModels !== undefined ? { allowed_models: allowedModels } : {}),
+      ...(policy.retentionDays !== undefined
+        ? { retention_days: policy.retentionDays }
+        : {}),
+      ...(policy.legalHold !== undefined ? { legal_hold: policy.legalHold } : {}),
+      ...(policy.legalHoldReason !== undefined
+        ? { legal_hold_reason: policy.legalHoldReason }
+        : {}),
     },
     options,
   );

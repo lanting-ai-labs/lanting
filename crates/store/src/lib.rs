@@ -75,6 +75,7 @@ pub mod artifacts;
 pub mod audit;
 pub mod chunks;
 pub mod collections;
+pub mod compliance;
 pub mod computers;
 pub mod credentials;
 pub mod crypto;

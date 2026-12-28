@@ -81,7 +81,7 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
-（按文件名顺序，当前至 `0030_scim_directory.sql`）→
+（按文件名顺序，当前至 `0031_legal_hold.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 
@@ -362,6 +362,9 @@ Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后
 企业目录可通过 SCIM 2.0 `/scim/v2` 同步用户与 Owner/Admin/Member/Viewer 角色组；
 在设置中创建带 `scim` scope 的 owner/admin PAT 即可接入身份提供商，停用用户会立即
 撤销空间访问与已有 PAT。
+企业合规可在设置 → 策略中启用 Legal Hold 并填写保全原因；保全期间保留策略与内容
+删除入口会暂停。审计页可按关键词通过 `/compliance/export` 导出 JSONL 或 CSV 会话证据，
+支持按时间、成员和会话过滤。
 完整差异矩阵见
 [`docs/chatgpt-parity.md`](docs/chatgpt-parity.md)。
 

@@ -498,7 +498,8 @@ pub async fn get_space_settings(
          VALUES ($1, $2)
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET tenant_id = EXCLUDED.tenant_id
-         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
+         RETURNING tenant_id, space_id, allowed_models, retention_days,
+                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -519,7 +520,8 @@ pub async fn update_allowed_models(
          VALUES ($1, $2, $3, now())
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET allowed_models = EXCLUDED.allowed_models, updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
+         RETURNING tenant_id, space_id, allowed_models, retention_days,
+                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -541,7 +543,8 @@ pub async fn update_retention_days(
          VALUES ($1, $2, $3, now())
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET retention_days = EXCLUDED.retention_days, updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days, updated_at",
+         RETURNING tenant_id, space_id, allowed_models, retention_days,
+                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -551,13 +554,60 @@ pub async fn update_retention_days(
     Ok(row)
 }
 
+/// Enables or disables the legal hold of a space.
+pub async fn update_legal_hold(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    enabled: bool,
+    reason: &str,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, legal_hold_enabled, legal_hold_reason,
+              legal_hold_updated_at, updated_at)
+         VALUES ($1, $2, $3, CASE WHEN $3 THEN $4 ELSE '' END, now(), now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET legal_hold_enabled = EXCLUDED.legal_hold_enabled,
+                legal_hold_reason = EXCLUDED.legal_hold_reason,
+                legal_hold_updated_at = now(),
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, retention_days,
+                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(enabled)
+    .bind(reason.trim())
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Returns whether deletions and retention cleanup are paused for a space.
+pub async fn is_legal_hold_enabled(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    let enabled = sqlx::query_scalar(
+        "SELECT legal_hold_enabled
+           FROM space_settings
+          WHERE tenant_id = $1 AND space_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(enabled.unwrap_or(false))
+}
+
 /// Lists spaces that have a retention policy, with their retention days.
 pub async fn retention_policies(tx: &mut TenantTx<'_>) -> Result<Vec<(SpaceId, i32)>> {
     let tenant_id = tx.tenant_id();
     let rows: Vec<(Uuid, i32)> = sqlx::query_as(
         "SELECT space_id, retention_days
            FROM space_settings
-          WHERE tenant_id = $1 AND retention_days IS NOT NULL
+          WHERE tenant_id = $1
+            AND retention_days IS NOT NULL
+            AND NOT legal_hold_enabled
           ORDER BY space_id",
     )
     .bind(tenant_id.into_inner())

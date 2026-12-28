@@ -117,15 +117,19 @@ pub async fn rename(
 ///
 /// Returns [`StoreError::NotFound`] when the collection does not exist in this
 /// tenant.
-pub async fn delete(tx: &mut TenantTx<'_>, id: CollectionId) -> Result<()> {
+pub async fn delete(tx: &mut TenantTx<'_>, space_id: SpaceId, id: CollectionId) -> Result<()> {
     let tenant_id = tx.tenant_id();
 
-    let deleted = sqlx::query("DELETE FROM collections WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant_id.into_inner())
-        .bind(id.into_inner())
-        .execute(tx.conn())
-        .await?
-        .rows_affected();
+    let deleted = sqlx::query(
+        "DELETE FROM collections
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id.into_inner())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
 
     if deleted == 0 {
         return Err(StoreError::not_found("collection", id));

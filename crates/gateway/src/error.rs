@@ -66,7 +66,13 @@ impl From<StoreError> for ApiError {
         if err.is_not_found() {
             Self::not_found(err.to_string())
         } else if err.is_conflict() {
-            Self::new(StatusCode::CONFLICT, "conflict", err.to_string())
+            let message = err.to_string();
+            let code = if message.contains("legal hold is active") {
+                "legal_hold"
+            } else {
+                "conflict"
+            };
+            Self::new(StatusCode::CONFLICT, code, message)
         } else {
             tracing::error!(error = %err, "storage failure while serving a request");
             Self::internal("storage failure")

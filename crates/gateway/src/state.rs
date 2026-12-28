@@ -34,9 +34,10 @@ use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
-    approvals, artifacts, audit, collections, credentials, documents, events, feedback, identities,
-    integrations, invitations, media, memberships, memories, messages, notifications, pats,
-    projects, prompts, pulse, runs, scim_users, sessions, shares, spaces, tasks, usage, users,
+    approvals, artifacts, audit, collections, compliance, credentials, documents, events, feedback,
+    identities, integrations, invitations, media, memberships, memories, messages, notifications,
+    pats, projects, prompts, pulse, runs, scim_users, sessions, shares, spaces, tasks, usage,
+    users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -204,6 +205,107 @@ pub struct SessionExportData {
     pub session: SessionView,
     /// Every message in chronological order.
     pub messages: Vec<Message>,
+}
+
+/// One message in a compliance export.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceMessageView {
+    /// Message identifier.
+    pub id: MessageId,
+    /// Author role.
+    pub role: Role,
+    /// Ordered content parts, including tool and attachment content.
+    pub parts: Vec<Part>,
+    /// Producing run, when applicable.
+    pub run_id: Option<RunId>,
+    /// Local author identifier, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Author email, when the account still exists.
+    pub created_by_email: Option<String>,
+    /// Author display name, when the account still exists.
+    pub created_by_display_name: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One conversation in a compliance search or export.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceConversationView {
+    /// Session identifier.
+    pub id: SessionId,
+    /// Conversation title.
+    pub title: String,
+    /// Project the conversation belongs to.
+    pub project_id: Option<ProjectId>,
+    /// Whether this is a temporary conversation.
+    pub temporary: bool,
+    /// Whether this is a group conversation.
+    pub group_chat: bool,
+    /// Whether this is a hidden branch.
+    pub branched: bool,
+    /// Creator identifier.
+    pub created_by_user_id: Option<UserId>,
+    /// Creator email.
+    pub created_by_email: Option<String>,
+    /// Creator display name.
+    pub created_by_display_name: Option<String>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+    /// Full chronological transcript.
+    pub messages: Vec<ComplianceMessageView>,
+}
+
+/// Filters echoed by a compliance result.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceFilterView {
+    /// Keyword query.
+    pub query: Option<String>,
+    /// Inclusive lower bound.
+    pub from: Option<DateTime<Utc>>,
+    /// Exclusive upper bound.
+    pub to: Option<DateTime<Utc>>,
+    /// Creator or message author.
+    pub user_id: Option<UserId>,
+    /// Exact conversation identifier.
+    pub session_id: Option<SessionId>,
+}
+
+/// A workspace compliance search result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceExportView {
+    /// Time the result was assembled.
+    pub exported_at: DateTime<Utc>,
+    /// Workspace tenant.
+    pub tenant_id: TenantId,
+    /// Searched space.
+    pub space_id: SpaceId,
+    /// Whether legal hold was active while the export ran.
+    pub legal_hold: bool,
+    /// Filters applied to the search.
+    pub filters: ComplianceFilterView,
+    /// Number of matching conversations.
+    pub total_results: usize,
+    /// Matching conversations and complete transcripts.
+    pub conversations: Vec<ComplianceConversationView>,
+}
+
+/// Internal filters accepted by the compliance backend.
+#[derive(Clone, Debug, Default)]
+pub struct ComplianceSearchFilter {
+    /// Keyword query.
+    pub query: Option<String>,
+    /// Inclusive lower bound.
+    pub from: Option<DateTime<Utc>>,
+    /// Exclusive upper bound.
+    pub to: Option<DateTime<Utc>>,
+    /// Creator or message author.
+    pub user_id: Option<UserId>,
+    /// Exact conversation identifier.
+    pub session_id: Option<SessionId>,
+    /// Maximum conversations.
+    pub limit: i64,
 }
 
 /// A newly forked conversation and the run started in it.
@@ -767,6 +869,9 @@ pub struct NewSkillInput {
 pub struct SpaceSettingsView {
     pub allowed_models: Vec<String>,
     pub retention_days: Option<i32>,
+    pub legal_hold: bool,
+    pub legal_hold_reason: String,
+    pub legal_hold_updated_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -1256,6 +1361,14 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
     ) -> Result<SessionExportData, StoreError>;
 
+    /// Searches workspace conversations for compliance and eDiscovery.
+    async fn search_compliance(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        filter: ComplianceSearchFilter,
+    ) -> Result<ComplianceExportView, StoreError>;
+
     /// Creates a queued run and stores its user message.
     ///
     /// The model the run executes against is chosen by the backend (see
@@ -1612,6 +1725,7 @@ pub trait Backend: Send + Sync {
     async fn delete_project(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         project_id: ProjectId,
     ) -> Result<(), StoreError>;
 
@@ -1823,6 +1937,7 @@ pub trait Backend: Send + Sync {
     async fn delete_memory(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError>;
 
@@ -1942,8 +2057,10 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        allowed_models: Vec<String>,
+        allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        legal_hold: Option<bool>,
+        legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError>;
 
     /// Records one authorized action in the audit trail.
@@ -2815,8 +2932,23 @@ fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
     SpaceSettingsView {
         allowed_models: row.allowed_models,
         retention_days: row.retention_days,
+        legal_hold: row.legal_hold_enabled,
+        legal_hold_reason: row.legal_hold_reason,
+        legal_hold_updated_at: row.legal_hold_updated_at,
         updated_at: row.updated_at,
     }
+}
+
+async fn ensure_deletions_allowed(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+) -> Result<(), StoreError> {
+    if integrations::is_legal_hold_enabled(tx, space_id).await? {
+        return Err(StoreError::Conflict(
+            "legal hold is active; disable it before deleting workspace data".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn membership_view(row: MembershipRow) -> MembershipView {
@@ -3012,6 +3144,8 @@ impl Backend for PgBackend {
         session_id: SessionId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        ensure_deletions_allowed(&mut tx, session.space_id).await?;
         sessions::delete(&mut tx, session_id).await?;
         tx.commit().await?;
 
@@ -3139,6 +3273,75 @@ impl Backend for PgBackend {
         Ok(SessionExportData {
             session: session_view(session),
             messages: rows.into_iter().map(message_view).collect(),
+        })
+    }
+
+    async fn search_compliance(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        filter: ComplianceSearchFilter,
+    ) -> Result<ComplianceExportView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = compliance::search(
+            &mut tx,
+            space_id,
+            &compliance::ComplianceFilter {
+                query: filter.query.clone(),
+                from: filter.from,
+                to: filter.to,
+                user_id: filter.user_id,
+                session_id: filter.session_id,
+                limit: filter.limit,
+            },
+        )
+        .await?;
+        let legal_hold = integrations::is_legal_hold_enabled(&mut tx, space_id).await?;
+        tx.commit().await?;
+        let conversations = rows
+            .into_iter()
+            .map(|conversation| ComplianceConversationView {
+                id: conversation.session.id,
+                title: conversation.session.title,
+                project_id: conversation.session.project_id,
+                temporary: conversation.session.temporary,
+                group_chat: conversation.session.group_chat,
+                branched: conversation.session.parent_session_id.is_some(),
+                created_by_user_id: conversation.session.created_by_user_id,
+                created_by_email: conversation.created_by_email,
+                created_by_display_name: conversation.created_by_display_name,
+                created_at: conversation.session.created_at,
+                updated_at: conversation.session.updated_at,
+                messages: conversation
+                    .messages
+                    .into_iter()
+                    .map(|message| ComplianceMessageView {
+                        id: message.message.id,
+                        role: message.message.role,
+                        parts: message.message.parts,
+                        run_id: message.message.run_id,
+                        created_by_user_id: message.message.created_by_user_id,
+                        created_by_email: message.created_by_email,
+                        created_by_display_name: message.created_by_display_name,
+                        created_at: message.message.created_at,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        Ok(ComplianceExportView {
+            exported_at: Utc::now(),
+            tenant_id,
+            space_id,
+            legal_hold,
+            filters: ComplianceFilterView {
+                query: filter.query,
+                from: filter.from,
+                to: filter.to,
+                user_id: filter.user_id,
+                session_id: filter.session_id,
+            },
+            total_results: conversations.len(),
+            conversations,
         })
     }
 
@@ -3568,6 +3771,7 @@ impl Backend for PgBackend {
         if existing.space_id != space_id {
             return Err(StoreError::not_found("scheduled_task", task_id));
         }
+        ensure_deletions_allowed(&mut tx, space_id).await?;
         tasks::delete(&mut tx, task_id).await?;
         tx.commit().await?;
         Ok(())
@@ -3838,6 +4042,7 @@ impl Backend for PgBackend {
         if existing.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
         }
+        ensure_deletions_allowed(&mut tx, space_id).await?;
         artifacts::delete(&mut tx, space_id, artifact_id).await?;
         tx.commit().await?;
         Ok(())
@@ -4040,6 +4245,7 @@ impl Backend for PgBackend {
         prompt_id: Uuid,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
         prompts::delete(&mut tx, space_id, user_id, prompt_id).await?;
         tx.commit().await?;
         Ok(())
@@ -4156,9 +4362,15 @@ impl Backend for PgBackend {
     async fn delete_project(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         project_id: ProjectId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let project = projects::get(&mut tx, project_id).await?;
+        if project.space_id != space_id {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        ensure_deletions_allowed(&mut tx, project.space_id).await?;
         projects::delete(&mut tx, project_id).await?;
         tx.commit().await?;
 
@@ -4370,11 +4582,12 @@ impl Backend for PgBackend {
     async fn delete_collection(
         &self,
         tenant_id: TenantId,
-        _space_id: SpaceId,
+        space_id: SpaceId,
         collection_id: CollectionId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        collections::delete(&mut tx, collection_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
+        collections::delete(&mut tx, space_id, collection_id).await?;
         tx.commit().await?;
 
         Ok(())
@@ -4429,11 +4642,12 @@ impl Backend for PgBackend {
     async fn delete_document(
         &self,
         tenant_id: TenantId,
-        _space_id: SpaceId,
+        space_id: SpaceId,
         document_id: DocumentId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        documents::delete(&mut tx, document_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
+        documents::delete(&mut tx, space_id, document_id).await?;
         tx.commit().await?;
 
         Ok(())
@@ -4612,10 +4826,12 @@ impl Backend for PgBackend {
     async fn delete_memory(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        memories::delete(&mut tx, memory_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
+        memories::delete(&mut tx, space_id, memory_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -4689,6 +4905,7 @@ impl Backend for PgBackend {
         agent_id: AgentId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
         agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(())
@@ -5026,14 +5243,34 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        allowed_models: Vec<String>,
+        allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        legal_hold: Option<bool>,
+        legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
+        let mut row = integrations::get_space_settings(&mut tx, space_id).await?;
+        if let Some(allowed_models) = allowed_models {
+            row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
+        }
         let row = match retention_days {
             Some(retention_days) => {
                 integrations::update_retention_days(&mut tx, space_id, retention_days).await?
+            }
+            None => row,
+        };
+        let row = match legal_hold {
+            Some(enabled) => {
+                let reason = legal_hold_reason
+                    .unwrap_or(&row.legal_hold_reason)
+                    .to_owned();
+                if row.legal_hold_enabled == enabled
+                    && (!enabled || row.legal_hold_reason == reason)
+                {
+                    row
+                } else {
+                    integrations::update_legal_hold(&mut tx, space_id, enabled, &reason).await?
+                }
             }
             None => row,
         };
@@ -5455,6 +5692,7 @@ impl Backend for PgBackend {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let memberships = memberships::list_for_user(&mut tx, user_id).await?;
         for membership in &memberships {
+            ensure_deletions_allowed(&mut tx, membership.space_id).await?;
             if membership.role == lanting_authz::Role::Owner
                 && memberships::owner_count(&mut tx, membership.space_id).await? <= 1
             {
@@ -5507,6 +5745,7 @@ impl Backend for PgBackend {
 
     async fn delete_space(&self, tenant_id: TenantId, space_id: SpaceId) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
+        ensure_deletions_allowed(&mut tx, space_id).await?;
         spaces::delete(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(())

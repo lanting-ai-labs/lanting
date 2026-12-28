@@ -192,6 +192,9 @@ impl Default for MockBackend {
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
                 retention_days: None,
+                legal_hold: false,
+                legal_hold_reason: String::new(),
+                legal_hold_updated_at: None,
                 updated_at: timestamp(),
             }),
             pats: Mutex::new(Vec::new()),
@@ -261,6 +264,15 @@ impl MockBackend {
             }
         }
         users
+    }
+
+    fn ensure_deletions_allowed(&self) -> Result<(), StoreError> {
+        if self.space_settings.lock().unwrap().legal_hold {
+            return Err(StoreError::Conflict(
+                "legal hold is active; disable it before deleting workspace data".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn with_session(self, id: SessionId) -> Self {
@@ -532,6 +544,7 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut sessions = self.sessions.lock().unwrap();
         let before = sessions.len();
         sessions.retain(|session| session.id != session_id);
@@ -666,6 +679,94 @@ impl Backend for MockBackend {
             .cloned()
             .collect();
         Ok(SessionExportData { session, messages })
+    }
+
+    async fn search_compliance(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        filter: ComplianceSearchFilter,
+    ) -> Result<ComplianceExportView, StoreError> {
+        let needle = filter.query.as_ref().map(|value| value.to_lowercase());
+        let messages = self.messages.lock().unwrap().clone();
+        let mut sessions = self.sessions.lock().unwrap().clone();
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.to_string().cmp(&left.id.to_string()))
+        });
+        let conversations = sessions
+            .into_iter()
+            .filter(|session| {
+                filter
+                    .session_id
+                    .is_none_or(|session_id| session.id == session_id)
+            })
+            .filter(|session| filter.from.is_none_or(|from| session.updated_at >= from))
+            .filter(|session| filter.to.is_none_or(|to| session.updated_at < to))
+            .filter(|session| {
+                if filter.user_id.is_some() {
+                    return false;
+                }
+                let Some(needle) = &needle else {
+                    return true;
+                };
+                session.title.to_lowercase().contains(needle)
+                    || messages
+                        .iter()
+                        .filter(|message| message.session_id == session.id)
+                        .any(|message| {
+                            serde_json::to_string(&message.parts)
+                                .unwrap_or_default()
+                                .to_lowercase()
+                                .contains(needle)
+                        })
+            })
+            .take(filter.limit.clamp(1, 200) as usize)
+            .map(|session| ComplianceConversationView {
+                id: session.id,
+                title: session.title,
+                project_id: session.project_id,
+                temporary: session.temporary,
+                group_chat: session.group_chat,
+                branched: false,
+                created_by_user_id: None,
+                created_by_email: None,
+                created_by_display_name: None,
+                created_at: session.created_at,
+                updated_at: session.updated_at,
+                messages: messages
+                    .iter()
+                    .filter(|message| message.session_id == session.id)
+                    .map(|message| ComplianceMessageView {
+                        id: message.id,
+                        role: message.role,
+                        parts: message.parts.clone(),
+                        run_id: message.run_id,
+                        created_by_user_id: None,
+                        created_by_email: None,
+                        created_by_display_name: None,
+                        created_at: message.created_at,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        Ok(ComplianceExportView {
+            exported_at: timestamp(),
+            tenant_id: tenant_id(),
+            space_id: space_id(),
+            legal_hold: self.space_settings.lock().unwrap().legal_hold,
+            filters: ComplianceFilterView {
+                query: filter.query,
+                from: filter.from,
+                to: filter.to,
+                user_id: filter.user_id,
+                session_id: filter.session_id,
+            },
+            total_results: conversations.len(),
+            conversations,
+        })
     }
 
     async fn search_sessions(
@@ -1161,6 +1262,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         task_id: Uuid,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut tasks = self.tasks.lock().unwrap();
         let before = tasks.len();
         tasks.retain(|task| task.id != task_id);
@@ -1488,6 +1590,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut artifacts = self.artifacts.lock().unwrap();
         let before = artifacts.len();
         artifacts.retain(|artifact| artifact.id != artifact_id);
@@ -1595,6 +1698,7 @@ impl Backend for MockBackend {
         _user_id: UserId,
         prompt_id: Uuid,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut prompts = self.prompts.lock().unwrap();
         let before = prompts.len();
         prompts.retain(|prompt| prompt.id != prompt_id);
@@ -1725,8 +1829,10 @@ impl Backend for MockBackend {
     async fn delete_project(
         &self,
         _tenant_id: TenantId,
+        _space_id: SpaceId,
         project_id: ProjectId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut projects = self.projects.lock().unwrap();
         let before = projects.len();
         projects.retain(|project| project.id != project_id);
@@ -1899,6 +2005,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         collection_id: CollectionId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut collections = self.collections.lock().unwrap();
         let before = collections.len();
         collections.retain(|collection| collection.id != collection_id);
@@ -1966,6 +2073,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         document_id: DocumentId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut documents = self.documents.lock().unwrap();
         let before = documents.len();
         documents.retain(|document| document.id != document_id);
@@ -2166,8 +2274,10 @@ impl Backend for MockBackend {
     async fn delete_memory(
         &self,
         _tenant_id: TenantId,
+        _space_id: SpaceId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut memories = self.memories.lock().unwrap();
         let before = memories.len();
         memories.retain(|memory| memory.id != memory_id);
@@ -2250,6 +2360,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         agent_id: lanting_store::AgentId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut agents = self.agents.lock().unwrap();
         let before = agents.len();
         agents.retain(|agent| agent.id != agent_id);
@@ -2474,15 +2585,34 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
-        allowed_models: Vec<String>,
+        allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        legal_hold: Option<bool>,
+        legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
-        let previous_retention = self.space_settings.lock().unwrap().retention_days;
+        let previous = self.space_settings.lock().unwrap().clone();
+        let legal_hold_next = legal_hold.unwrap_or(previous.legal_hold);
+        let legal_hold_reason_next = match legal_hold {
+            Some(true) => legal_hold_reason
+                .unwrap_or(&previous.legal_hold_reason)
+                .to_owned(),
+            Some(false) => String::new(),
+            None => previous.legal_hold_reason.clone(),
+        };
+        let legal_hold_changed = legal_hold_next != previous.legal_hold
+            || (legal_hold_next && legal_hold_reason_next != previous.legal_hold_reason);
         let view = SpaceSettingsView {
-            allowed_models,
+            allowed_models: allowed_models.unwrap_or(previous.allowed_models),
             retention_days: match retention_days {
                 Some(value) => value,
-                None => previous_retention,
+                None => previous.retention_days,
+            },
+            legal_hold: legal_hold_next,
+            legal_hold_reason: legal_hold_reason_next,
+            legal_hold_updated_at: if legal_hold_changed {
+                Some(timestamp())
+            } else {
+                previous.legal_hold_updated_at
             },
             updated_at: timestamp(),
         };
@@ -2787,6 +2917,7 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _user_id: UserId,
     ) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         Ok(())
     }
 
@@ -2834,6 +2965,7 @@ impl Backend for MockBackend {
     }
 
     async fn delete_space(&self, _tenant_id: TenantId, id: SpaceId) -> Result<(), StoreError> {
+        self.ensure_deletions_allowed()?;
         let mut spaces = self.spaces.lock().unwrap();
         let before = spaces.len();
         spaces.retain(|space| space.space_id != id);
@@ -6248,6 +6380,164 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
                 "input": {"type": "text", "text": "hello"},
                 "model": "anthropic:claude-sonnet-4-5"
             })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn legal_hold_protects_data_and_compliance_export_supports_formats() {
+    let message_id = MessageId::new(Uuid::from_u128(0x9a11));
+    let backend = MockBackend::default()
+        .with_session(session_id())
+        .with_messages(vec![Message {
+            id: message_id,
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "privileged investigation needle".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        }]);
+    let app = router(Role::Owner, backend);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "legal_hold": true,
+                "legal_hold_reason": "Case 2026-42"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = body_json(response).await;
+    assert_eq!(settings["legal_hold"], true);
+    assert_eq!(settings["legal_hold_reason"], "Case 2026-42");
+    assert!(settings["legal_hold_updated_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["code"], "legal_hold");
+
+    let response = app
+        .clone()
+        .oneshot(request("DELETE", "/me", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["code"], "legal_hold");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/compliance/conversations?q=needle&limit=10",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = body_json(response).await;
+    assert_eq!(result["legal_hold"], true);
+    assert_eq!(result["total_results"], 1);
+    assert_eq!(
+        result["conversations"][0]["messages"][0]["id"],
+        message_id.to_string()
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/compliance/export?format=jsonl&q=needle",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/x-ndjson; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let jsonl = String::from_utf8(body.to_vec()).unwrap();
+    assert!(jsonl.contains(&session_id().to_string()));
+    assert!(jsonl.contains("privileged investigation needle"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/compliance/export?format=csv&q=needle",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/csv; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let csv = String::from_utf8(body.to_vec()).unwrap();
+    assert!(csv.contains("conversation_id,conversation_title"));
+    assert!(csv.contains("privileged investigation needle"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"legal_hold": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["legal_hold"], false);
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/sessions/{}", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn compliance_search_requires_an_audit_reader() {
+    let response = router(Role::Member, MockBackend::default())
+        .oneshot(request(
+            "GET",
+            "/compliance/conversations",
+            Some(TOKEN),
+            None,
         ))
         .await
         .unwrap();

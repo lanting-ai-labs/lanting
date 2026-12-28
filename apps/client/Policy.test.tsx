@@ -52,7 +52,14 @@ test("策略面板可以设置会话保留天数", async () => {
     },
     network: workspace({
       [`GET ${BASE}/space/settings`]: {
-        body: { allowed_models: [], retention_days: 30, updated_at: "2026-01-01T00:00:00Z" },
+        body: {
+          allowed_models: [],
+          retention_days: 30,
+          legal_hold: false,
+          legal_hold_reason: "",
+          legal_hold_updated_at: null,
+          updated_at: "2026-01-01T00:00:00Z",
+        },
       },
       [`PATCH ${BASE}/space/settings`]: (request) => {
         const body = JSON.parse(request.body ?? "{}");
@@ -60,6 +67,11 @@ test("策略面板可以设置会话保留天数", async () => {
           body: {
             allowed_models: body.allowed_models ?? [],
             retention_days: body.retention_days ?? null,
+            legal_hold: body.legal_hold ?? false,
+            legal_hold_reason: body.legal_hold ? (body.legal_hold_reason ?? "") : "",
+            legal_hold_updated_at: body.legal_hold
+              ? "2026-01-01T00:00:00Z"
+              : null,
             updated_at: "2026-01-01T00:00:00Z",
           },
         };
@@ -73,6 +85,8 @@ test("策略面板可以设置会话保留天数", async () => {
   await app.waitFor("id:policy-retention-days");
   await app.clear("id:policy-retention-days");
   await app.type("id:policy-retention-days", "14");
+  await app.press("id:policy-legal-hold");
+  await app.type("id:policy-legal-hold-reason", "Case 2026-42");
   await app.press("id:policy-save");
   await app.waitUntil(() =>
     app
@@ -89,4 +103,6 @@ test("策略面板可以设置会话保留天数", async () => {
         request.method === "PATCH" && request.url === `${BASE}/space/settings`,
     );
   expect(JSON.parse(patch?.body ?? "{}").retention_days).toBe(14);
+  expect(JSON.parse(patch?.body ?? "{}").legal_hold).toBe(true);
+  expect(JSON.parse(patch?.body ?? "{}").legal_hold_reason).toBe("Case 2026-42");
 });

@@ -130,6 +130,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
   - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
+  - `GET /compliance/conversations?q=&from=&to=&user_id=&session_id=&limit=` → 跨会话合规检索（owner/admin）
+  - `GET /compliance/export?format=json|jsonl|csv&q=` → 合规会话证据导出并记录审计（owner/admin）
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
@@ -146,6 +148,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息。
 - 设置 → 个人可切换“引用已保存的记忆”和“引用历史对话”；关闭后对应记忆或其他会话片段不再注入该用户的 run 上下文，未知偏好字段保持原样。
 - 设置 → 个人“数据控制”支持导出并复制当前账号数据（不含凭据、PAT、MCP/OAuth 密钥），以及二次确认删除账号；删除成功后复用登出流程清理本地会话。
+- 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
 - 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；列表显示 OAuth 连接状态，支持“连接 OAuth”（打开系统浏览器完成授权）、“刷新”和“断开 OAuth”。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
 - TopBar “Pulse” 打开每日摘要面板：列出最近会话、长期记忆与待办任务卡片，支持“生成今日 Pulse”和“标记已读”。

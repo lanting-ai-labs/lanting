@@ -114,6 +114,33 @@ test("owner 可以导出并复制审计事件", async () => {
   await app.waitFor("id:audit-export-message");
 });
 
+test("owner 可以按关键词导出合规会话", async () => {
+  const app = await openApp("owner", {
+    [`GET ${BASE}/audit-events?limit=200`]: { body: [AUDIT_EVENT] },
+    [`GET ${BASE}/compliance/export?format=jsonl&q=needle&limit=100`]: {
+      body: '{"id":"conversation-1","messages":[]}\n',
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-audit");
+  await app.press("id:settings-tab-audit");
+  await app.waitFor("id:compliance-query-input");
+  await app.type("id:compliance-query-input", "needle");
+  await app.press("id:compliance-export");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url ===
+            `${BASE}/compliance/export?format=jsonl&q=needle&limit=100`,
+      ),
+  );
+  await app.waitFor("id:compliance-export-message");
+});
+
 test("member 不显示审计入口", async () => {
   const app = await openApp("member");
 

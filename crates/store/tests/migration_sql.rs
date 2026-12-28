@@ -43,6 +43,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0017_artifacts.sql"),
     "\n",
     include_str!("../migrations/0030_scim_directory.sql"),
+    "\n",
+    include_str!("../migrations/0031_legal_hold.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

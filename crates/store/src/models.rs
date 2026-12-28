@@ -1423,6 +1423,12 @@ pub struct SpaceSettingsRow {
     pub allowed_models: Vec<String>,
     /// Conversation retention in days; `None` keeps conversations forever.
     pub retention_days: Option<i32>,
+    /// Whether workspace data is protected from deletion and retention.
+    pub legal_hold_enabled: bool,
+    /// Human-readable reason for the active or most recent legal hold.
+    pub legal_hold_reason: String,
+    /// When the legal hold was last changed.
+    pub legal_hold_updated_at: Option<DateTime<Utc>>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }
@@ -1432,6 +1438,9 @@ pg_row!(SpaceSettingsRow, |row| {
     space_id: SpaceId::new(row.try_get("space_id")?),
     allowed_models: row.try_get("allowed_models")?,
     retention_days: row.try_get("retention_days")?,
+    legal_hold_enabled: row.try_get("legal_hold_enabled")?,
+    legal_hold_reason: row.try_get("legal_hold_reason")?,
+    legal_hold_updated_at: row.try_get("legal_hold_updated_at")?,
     updated_at: row.try_get("updated_at")?,
 });
 

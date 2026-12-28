@@ -34,18 +34,19 @@ pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AgentPatch, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
     ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView,
-    CollectionView, ComputerView, CreateSessionInput, CreatedInvitationView,
-    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NotificationView, PatView, PgBackend, PgPrincipalResolver,
-    ProjectPatch, ProjectView, PromptView, PublicSessionShareView, PublicShareMessage,
-    PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
-    ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
+    CollectionView, ComplianceConversationView, ComplianceExportView, ComplianceFilterView,
+    ComplianceMessageView, ComplianceSearchFilter, ComputerView, CreateSessionInput,
+    CreatedInvitationView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
+    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NotificationView, PatView,
+    PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicSessionShareView,
+    PublicShareMessage, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -203,6 +204,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/audit-events", get(routes::list_audit_events))
         .route("/audit-events/export", get(routes::export_audit_events))
+        .route(
+            "/compliance/conversations",
+            get(routes::search_compliance_conversations),
+        )
+        .route("/compliance/export", get(routes::export_compliance))
         .route("/mcp", post(routes::mcp_rpc))
         .route(
             "/projects",

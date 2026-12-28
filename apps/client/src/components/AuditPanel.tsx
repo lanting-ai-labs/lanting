@@ -1,7 +1,7 @@
 import { Clipboard, List, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
-import { exportAuditEvents, listAuditEvents } from "../api";
+import { exportAuditEvents, exportComplianceData, listAuditEvents } from "../api";
 import type { AuditEvent } from "../api";
 import { describeError } from "../format";
 
@@ -12,6 +12,10 @@ export function AuditPanel() {
   const action = signal("");
   const exporting = signal(false);
   const exportMessage = signal<string | null>(null);
+  const complianceFormat = signal<"jsonl" | "csv">("jsonl");
+  const complianceQuery = signal("");
+  const complianceExporting = signal(false);
+  const complianceMessage = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
     try {
@@ -40,8 +44,78 @@ export function AuditPanel() {
     }
   };
 
+  const exportCompliance = async (): Promise<void> => {
+    complianceMessage.set(null);
+    complianceExporting.set(true);
+    try {
+      const text = await exportComplianceData({
+        format: complianceFormat(),
+        q: complianceQuery().trim() || undefined,
+      });
+      const result = await Clipboard.writeText(text);
+      complianceMessage.set(
+        result === "failed" ? "导出完成，但复制失败" : "合规数据已导出并复制",
+      );
+    } catch (error) {
+      complianceMessage.set(describeError(error));
+    } finally {
+      complianceExporting.set(false);
+    }
+  };
+
   return (
     <View style={{ flex: 1 }}>
+      <View class="flex-row flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        <Text class="text-sm font-medium text-foreground">合规导出</Text>
+        <Button
+          testID="compliance-format-jsonl"
+          onPress={() => complianceFormat.set("jsonl")}
+          class={
+            complianceFormat() === "jsonl"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+              : "rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-xs text-foreground">JSONL</Text>
+        </Button>
+        <Button
+          testID="compliance-format-csv"
+          onPress={() => complianceFormat.set("csv")}
+          class={
+            complianceFormat() === "csv"
+              ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+              : "rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          }
+        >
+          <Text class="text-xs text-foreground">CSV</Text>
+        </Button>
+        <Input
+          testID="compliance-query-input"
+          value={complianceQuery()}
+          onChange={({ value }) => complianceQuery.set(value)}
+          placeholder="关键词（可选）"
+          style={{ width: 180, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 8 }}
+        />
+        <Button
+          testID="compliance-export"
+          disabled={complianceExporting()}
+          onPress={() => {
+            void exportCompliance();
+          }}
+          class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+        >
+          <Text class="text-xs text-foreground">
+            {complianceExporting() ? "导出中…" : "导出并复制"}
+          </Text>
+        </Button>
+        <If when={complianceMessage()}>
+          {(value) => (
+            <Text testID="compliance-export-message" class="text-xs text-muted-foreground">
+              {value()}
+            </Text>
+          )}
+        </If>
+      </View>
       <View class="flex-row flex-wrap items-center gap-2 border-b border-border px-3 py-2">
         <Button
           testID="audit-format-json"

@@ -14,6 +14,8 @@ export function PolicyPanel() {
   const models = signal<ModelInfo[]>([]);
   const selected = signal<string[]>([]);
   const retentionDays = signal("");
+  const legalHold = signal(false);
+  const legalHoldReason = signal("");
   const message = signal<string | null>(null);
   const saved = signal(false);
   const busy = signal(false);
@@ -27,6 +29,8 @@ export function PolicyPanel() {
       retentionDays.set(
         settings.retention_days ? String(settings.retention_days) : "",
       );
+      legalHold.set(settings.legal_hold ?? false);
+      legalHoldReason.set(settings.legal_hold_reason ?? "");
     } catch (error) {
       message.set(describeError(error));
     }
@@ -57,11 +61,17 @@ export function PolicyPanel() {
     }
     busy.set(true);
     try {
-      const settings = await updateSpaceSettings(selected(), retention);
+      const settings = await updateSpaceSettings(selected(), {
+        retentionDays: retention,
+        legalHold: legalHold(),
+        legalHoldReason: legalHoldReason().trim() || undefined,
+      });
       selected.set(settings.allowed_models);
       retentionDays.set(
         settings.retention_days ? String(settings.retention_days) : "",
       );
+      legalHold.set(settings.legal_hold ?? false);
+      legalHoldReason.set(settings.legal_hold_reason ?? "");
       saved.set(true);
     } catch (error) {
       message.set(describeError(error));
@@ -114,21 +124,6 @@ export function PolicyPanel() {
             );
           }}
         </Each>
-        <Button
-          testID="policy-save"
-          onPress={() => {
-            void save();
-          }}
-          disabled={busy()}
-          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
-        >
-          <Text class="text-sm text-primary-foreground">保存策略</Text>
-        </Button>
-        <If when={saved()}>
-          <Text testID="policy-saved" class="text-xs text-primary">
-            已保存
-          </Text>
-        </If>
       </View>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">会话保留策略</Text>
@@ -151,6 +146,53 @@ export function PolicyPanel() {
           }}
         />
       </View>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">Legal Hold</Text>
+        <Checkbox
+          testID="policy-legal-hold"
+          checked={legalHold()}
+          onChange={({ checked }) => {
+            saved.set(false);
+            legalHold.set(checked);
+          }}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-sm text-foreground">启用合规保全</Text>
+        </Checkbox>
+        <Input
+          testID="policy-legal-hold-reason"
+          value={legalHoldReason()}
+          onChange={({ value }) => {
+            saved.set(false);
+            legalHoldReason.set(value);
+          }}
+          placeholder="保全原因（如诉讼编号或调查事项）"
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderWidth: 1,
+            borderColor: "#d0d7de",
+            borderRadius: 8,
+          }}
+        />
+      </View>
+      <Button
+        testID="policy-save"
+        onPress={() => {
+          void save();
+        }}
+        disabled={busy()}
+        class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+      >
+        <Text class="text-sm text-primary-foreground">保存策略</Text>
+      </Button>
+      <If when={saved()}>
+        <Text testID="policy-saved" class="text-xs text-primary">
+          已保存
+        </Text>
+      </If>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">应用更新</Text>
         <Button
