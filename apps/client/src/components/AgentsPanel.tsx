@@ -6,6 +6,8 @@ import {
   createAgentShare,
   deleteAgent,
   disconnectAgentActionOAuth,
+  favoriteAgentStoreListing,
+  getAgentStoreAnalytics,
   getAgentStoreListingForAgent,
   importAgentActions,
   installAgentShare,
@@ -21,6 +23,7 @@ import {
   restoreAgentVersion,
   revokeAgentShare,
   startAgentActionOAuth,
+  unfavoriteAgentStoreListing,
   unpublishAgentStoreListing,
   updateAgent,
 } from "../api";
@@ -30,6 +33,7 @@ import type {
   AgentActionAuthType,
   AgentActionInput,
   AgentShare,
+  AgentStoreAnalytics,
   AgentStoreCategory,
   AgentStoreListing,
   AgentTemplate,
@@ -116,12 +120,14 @@ export function AgentsPanel() {
   const storeQuery = signal("");
   const storeCategory = signal<AgentStoreCategory | "">("");
   const storeSort = signal<"popular" | "newest">("popular");
+  const storeFavoritesOnly = signal(false);
   const storeMessage = signal<string | null>(null);
   const storeBusy = signal(false);
   const storeEditorAgentId = signal<string | null>(null);
   const storeEditorCategory = signal<AgentStoreCategory>("other");
   const storeEditorTags = signal("");
   const storeEditorPublished = signal(false);
+  const storeAnalytics = signal<AgentStoreAnalytics | null>(null);
   const versions = signal<AgentVersion[]>([]);
   const versionAgentId = signal<string | null>(null);
   const shares = signal<AgentShare[]>([]);
@@ -182,6 +188,7 @@ export function AgentsPanel() {
     storeEditorCategory.set("other");
     storeEditorTags.set("");
     storeEditorPublished.set(false);
+    storeAnalytics.set(null);
   };
 
   const loadStore = async (): Promise<void> => {
@@ -191,6 +198,7 @@ export function AgentsPanel() {
         q: storeQuery().trim() || undefined,
         category: storeCategory() || undefined,
         sort: storeSort(),
+        favorites: storeFavoritesOnly() || undefined,
       });
       storeListings.set(listings);
     } catch (error) {
@@ -208,6 +216,11 @@ export function AgentsPanel() {
         ? ""
         : AGENT_STORE_CATEGORIES[index + 1];
     });
+  };
+
+  const toggleStoreFavoritesFilter = (): void => {
+    storeFavoritesOnly.update((value) => !value);
+    void loadStore();
   };
 
   const cycleStoreEditorCategory = (): void => {
@@ -239,6 +252,36 @@ export function AgentsPanel() {
     }
   };
 
+  const toggleStoreFavorite = async (
+    listing: AgentStoreListing,
+  ): Promise<void> => {
+    storeMessage.set(null);
+    storeBusy.set(true);
+    try {
+      const result = listing.favorited
+        ? await unfavoriteAgentStoreListing(listing.id)
+        : await favoriteAgentStoreListing(listing.id);
+      storeListings.update((items) =>
+        items
+          .map((item) =>
+            item.id === listing.id
+              ? { ...item, favorited: result.favorited }
+              : item,
+          )
+          .filter(
+            (item) => !storeFavoritesOnly() || item.favorited,
+          ),
+      );
+      storeMessage.set(
+        result.favorited ? `已收藏 ${listing.name}` : `已取消收藏 ${listing.name}`,
+      );
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
   const openStoreEditor = async (agent: Agent): Promise<void> => {
     storeMessage.set(null);
     storeBusy.set(true);
@@ -248,6 +291,11 @@ export function AgentsPanel() {
       storeEditorCategory.set(listing?.category ?? "other");
       storeEditorTags.set((listing?.tags ?? []).join(", "));
       storeEditorPublished.set(Boolean(listing?.published));
+      storeAnalytics.set(
+        listing?.published
+          ? await getAgentStoreAnalytics(agent.id, 7)
+          : null,
+      );
     } catch (error) {
       storeMessage.set(describeError(error));
     } finally {
@@ -273,6 +321,7 @@ export function AgentsPanel() {
         tags,
       });
       storeEditorPublished.set(listing.published);
+      storeAnalytics.set(await getAgentStoreAnalytics(agentId, 7));
       storeMessage.set(`已发布 ${listing.name} 到 Agent Store`);
       await loadStore();
     } catch (error) {
@@ -290,6 +339,7 @@ export function AgentsPanel() {
     try {
       await unpublishAgentStoreListing(agentId);
       storeEditorPublished.set(false);
+      storeAnalytics.set(null);
       storeMessage.set("已从 Agent Store 下架");
       await loadStore();
     } catch (error) {
@@ -1049,6 +1099,30 @@ export function AgentsPanel() {
                 <Text class="text-xs text-foreground">关闭</Text>
               </Button>
             </View>
+            <If when={storeAnalytics()}>
+              {(analytics) => (
+                <View class="gap-1 rounded-(--radius) bg-muted/40 p-2">
+                  <Text
+                    testID="agent-store-analytics-total"
+                    class="text-xs font-medium text-foreground"
+                  >
+                    累计 {analytics().installs_total} 次安装 ·{" "}
+                    {analytics().runs_total} 次运行
+                  </Text>
+                  <Each
+                    of={analytics().daily}
+                    key={(day) => day.day}
+                  >
+                    {(day) => (
+                      <Text class="text-[11px] text-muted-foreground">
+                        {day().day.slice(5)} · 安装 {day().installs} · 运行{" "}
+                        {day().runs}
+                      </Text>
+                    )}
+                  </Each>
+                </View>
+              )}
+            </If>
           </View>
         )}
       </If>
@@ -1113,6 +1187,19 @@ export function AgentsPanel() {
               排序：{storeSort() === "popular" ? "热门" : "最新"}
             </Text>
           </Button>
+          <Button
+            testID="agent-store-favorites-filter"
+            onPress={toggleStoreFavoritesFilter}
+            class={
+              storeFavoritesOnly()
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
+                : "rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+            }
+          >
+            <Text class="text-xs text-foreground">
+              {storeFavoritesOnly() ? "仅看收藏" : "全部"}
+            </Text>
+          </Button>
         </View>
         <If when={storeMessage()}>
           {(text) => (
@@ -1133,6 +1220,22 @@ export function AgentsPanel() {
                     {listing().version}
                   </Text>
                 </View>
+                <Button
+                  testID={`agent-store-favorite-${listing().id}`}
+                  disabled={storeBusy()}
+                  onPress={() => {
+                    void toggleStoreFavorite(listing());
+                  }}
+                  class={
+                    listing().favorited
+                      ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20 disabled:opacity-50"
+                      : "rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                  }
+                >
+                  <Text class="text-xs text-foreground">
+                    {listing().favorited ? "已收藏" : "收藏"}
+                  </Text>
+                </Button>
                 <Button
                   testID={`agent-store-install-${listing().id}`}
                   disabled={storeBusy() || listing().installed}

@@ -65,6 +65,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0040_agent_store.sql"),
     "\n",
     include_str!("../migrations/0041_user_files.sql"),
+    "\n",
+    include_str!("../migrations/0042_agent_store_analytics.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -103,6 +105,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "mcp_user_oauth",
     "agent_action_oauth_tokens",
     "user_files",
+    "agent_store_favorites",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -116,6 +119,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "agent_shares",
     "agent_action_oauth_states",
     "agent_listings",
+    "agent_listing_metrics",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -290,7 +294,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 40, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 42, "unexpected extra table in the migration");
 }
 
 #[test]

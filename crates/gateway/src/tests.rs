@@ -2,7 +2,7 @@
 //! in-memory [`Backend`] so the auth, authz, quota, SSE and M1 CRUD paths can
 //! be exercised end to end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
@@ -197,6 +197,8 @@ pub(crate) struct MockBackend {
     agent_shares: Mutex<Vec<(AgentShareView, String)>>,
     agent_store_listings: Mutex<Vec<(AgentStoreListingView, AgentView)>>,
     agent_store_installations: Mutex<HashMap<AgentListingId, AgentId>>,
+    agent_store_favorites: Mutex<HashSet<(UserId, AgentListingId)>>,
+    agent_store_metrics: Mutex<Vec<(AgentListingId, NaiveDate, i64, i64)>>,
     agent_action_oauth_connections: Mutex<HashMap<(AgentId, String, UserId), bool>>,
     agent_action_oauth_pending: Mutex<HashMap<String, (AgentId, String, UserId)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -261,6 +263,8 @@ impl Default for MockBackend {
             agent_shares: Mutex::new(Vec::new()),
             agent_store_listings: Mutex::new(Vec::new()),
             agent_store_installations: Mutex::new(HashMap::new()),
+            agent_store_favorites: Mutex::new(HashSet::new()),
+            agent_store_metrics: Mutex::new(Vec::new()),
             agent_action_oauth_connections: Mutex::new(HashMap::new()),
             agent_action_oauth_pending: Mutex::new(HashMap::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -363,18 +367,38 @@ impl MockBackend {
         }
     }
 
+    fn record_agent_store_metric(&self, listing_id: AgentListingId, installs: i64, runs: i64) {
+        let day = Utc::now().date_naive();
+        let mut metrics = self.agent_store_metrics.lock().unwrap();
+        if let Some((_, _, stored_installs, stored_runs)) = metrics
+            .iter_mut()
+            .find(|(id, stored_day, _, _)| *id == listing_id && *stored_day == day)
+        {
+            *stored_installs += installs;
+            *stored_runs += runs;
+        } else {
+            metrics.push((listing_id, day, installs, runs));
+        }
+    }
+
     fn record_agent_store_run(&self, agent_id: Option<AgentId>) {
         let Some(agent_id) = agent_id else {
             return;
         };
         let installations = self.agent_store_installations.lock().unwrap().clone();
         let mut listings = self.agent_store_listings.lock().unwrap();
+        let mut matched = Vec::new();
         for (listing, snapshot) in listings.iter_mut() {
             if snapshot.id == agent_id || installations.get(&listing.id).copied() == Some(agent_id)
             {
                 listing.run_count += 1;
                 listing.updated_at = timestamp();
+                matched.push(listing.id);
             }
+        }
+        drop(listings);
+        for listing_id in matched {
+            self.record_agent_store_metric(listing_id, 0, 1);
         }
     }
 
@@ -2959,6 +2983,21 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|(_, snapshot)| snapshot.id != agent_id);
+        let live_listings = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(listing, _)| listing.id)
+            .collect::<HashSet<_>>();
+        self.agent_store_favorites
+            .lock()
+            .unwrap()
+            .retain(|(_, listing_id)| live_listings.contains(listing_id));
+        self.agent_store_metrics
+            .lock()
+            .unwrap()
+            .retain(|(listing_id, _, _, _)| live_listings.contains(listing_id));
         self.agent_store_installations
             .lock()
             .unwrap()
@@ -3025,6 +3064,7 @@ impl Backend for MockBackend {
                 .unwrap_or(0),
             published: true,
             installed: false,
+            favorited: false,
             published_at: existing
                 .map(|index| listings[index].0.published_at)
                 .unwrap_or_else(timestamp),
@@ -3073,16 +3113,21 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
         filter: AgentStoreFilter,
     ) -> Result<Vec<AgentStoreListingView>, StoreError> {
         let query = filter.query.to_lowercase();
         let installations = self.agent_store_installations.lock().unwrap();
+        let favorites = self.agent_store_favorites.lock().unwrap();
         let mut listings = self
             .agent_store_listings
             .lock()
             .unwrap()
             .iter()
             .filter(|(listing, _)| listing.published)
+            .filter(|(listing, _)| {
+                !filter.favorites_only || favorites.contains(&(user_id, listing.id))
+            })
             .filter(|(listing, _)| {
                 filter
                     .category
@@ -3102,6 +3147,7 @@ impl Backend for MockBackend {
             .map(|(listing, _)| {
                 let mut listing = listing.clone();
                 listing.installed = installations.contains_key(&listing.id);
+                listing.favorited = favorites.contains(&(user_id, listing.id));
                 listing
             })
             .collect::<Vec<_>>();
@@ -3129,9 +3175,11 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
         listing_id: AgentListingId,
     ) -> Result<AgentStoreListingView, StoreError> {
         let installations = self.agent_store_installations.lock().unwrap();
+        let favorites = self.agent_store_favorites.lock().unwrap();
         let mut listing = self
             .agent_store_listings
             .lock()
@@ -3141,6 +3189,7 @@ impl Backend for MockBackend {
             .map(|(listing, _)| listing.clone())
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
         listing.installed = installations.contains_key(&listing_id);
+        listing.favorited = favorites.contains(&(user_id, listing_id));
         Ok(listing)
     }
 
@@ -3221,7 +3270,77 @@ impl Backend for MockBackend {
             listing.install_count += 1;
             listing.updated_at = timestamp();
         }
+        drop(listings);
+        self.record_agent_store_metric(listing_id, 1, 0);
         Ok(installed)
+    }
+
+    async fn set_agent_store_favorite(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+        favorite: bool,
+    ) -> Result<bool, StoreError> {
+        if !self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(listing, _)| listing.id == listing_id && listing.published)
+        {
+            return Err(StoreError::not_found("agent_listing", listing_id));
+        }
+        let mut favorites = self.agent_store_favorites.lock().unwrap();
+        if favorite {
+            favorites.insert((user_id, listing_id));
+        } else {
+            favorites.remove(&(user_id, listing_id));
+        }
+        Ok(favorite)
+    }
+
+    async fn get_agent_store_analytics(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: AgentId,
+        days: i64,
+    ) -> Result<AgentStoreAnalyticsView, StoreError> {
+        let days = days.clamp(1, 90);
+        let listing = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, snapshot)| snapshot.id == agent_id)
+            .map(|(listing, _)| listing.clone())
+            .ok_or_else(|| StoreError::not_found("agent_listing", agent_id))?;
+        let today = Utc::now().date_naive();
+        let since = today - chrono::Duration::days(days - 1);
+        let metrics = self.agent_store_metrics.lock().unwrap();
+        let daily = (0..days)
+            .map(|offset| {
+                let day = since + chrono::Duration::days(offset);
+                let (installs, runs) = metrics
+                    .iter()
+                    .find(|(id, stored_day, _, _)| *id == listing.id && *stored_day == day)
+                    .map(|(_, _, installs, runs)| (*installs, *runs))
+                    .unwrap_or((0, 0));
+                AgentStoreAnalyticsDayView {
+                    day,
+                    installs,
+                    runs,
+                }
+            })
+            .collect();
+        Ok(AgentStoreAnalyticsView {
+            listing_id: listing.id,
+            installs_total: listing.install_count,
+            runs_total: listing.run_count,
+            days,
+            daily,
+        })
     }
 
     async fn start_agent_action_oauth(
@@ -6470,6 +6589,33 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], json!(listing_id));
     assert_eq!(listed[0]["installed"], false);
+    assert_eq!(listed[0]["favorited"], false);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/agent-store/{listing_id}/favorite"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["favorited"], true);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/agent-store?favorites=true",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let favorites = body_json(response).await;
+    assert_eq!(favorites.as_array().unwrap().len(), 1);
+    assert_eq!(favorites[0]["favorited"], true);
 
     let response = app
         .clone()
@@ -6499,6 +6645,7 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
         .unwrap();
     let detail = body_json(response).await;
     assert_eq!(detail["installed"], true);
+    assert_eq!(detail["favorited"], true);
     assert_eq!(detail["install_count"], 1);
 
     let response = app
@@ -6512,6 +6659,45 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
         .await
         .unwrap();
     assert_eq!(body_json(response).await["id"], json!(installed_id));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agents/{agent_id}/store/analytics?days=7"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let analytics = body_json(response).await;
+    assert_eq!(analytics["listing_id"], json!(listing_id));
+    assert_eq!(analytics["installs_total"], 1);
+    assert_eq!(analytics["days"], 7);
+    assert_eq!(analytics["daily"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        analytics["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|day| day["installs"].as_i64().unwrap())
+            .sum::<i64>(),
+        1
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/agent-store/{listing_id}/favorite"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["favorited"], false);
 
     let response = app
         .clone()

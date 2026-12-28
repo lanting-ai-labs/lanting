@@ -459,6 +459,7 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
     run_count: 7,
     published: true,
     installed: false,
+    favorited: false,
     published_at: "2023-11-14T22:13:20Z",
     updated_at: "2023-11-14T22:13:20Z",
   };
@@ -478,6 +479,10 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
         },
       };
     },
+    [`PUT ${BASE}/agent-store/${listingId}/favorite`]: () => {
+      listing = { ...listing, favorited: true };
+      return { body: { favorited: true } };
+    },
   });
 
   await app.press("id:settings-button");
@@ -496,6 +501,17 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
           request.url === `${BASE}/agent-store?q=research&sort=newest`,
       ),
   );
+  await app.press(`id:agent-store-favorite-${listingId}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PUT" &&
+          request.url === `${BASE}/agent-store/${listingId}/favorite`,
+      ),
+  );
+  await app.waitFor("text:已收藏 Paper Scout");
   await app.press(`id:agent-store-install-${listingId}`);
   await app.waitUntil(() =>
     app
@@ -529,6 +545,7 @@ test("可以把 Agent 发布到 Agent Store 并下架", async () => {
     run_count: 0,
     published,
     installed: false,
+    favorited: false,
     published_at: "2023-11-14T22:13:20Z",
     updated_at: "2023-11-14T22:13:20Z",
   };
@@ -550,6 +567,18 @@ test("可以把 Agent 发布到 Agent Store 并下架", async () => {
           published: true,
         },
       };
+    },
+    [`GET ${BASE}/agents/${AGENT_ID}/store/analytics?days=7`]: {
+      body: {
+        listing_id: listingId,
+        installs_total: 2,
+        runs_total: 5,
+        days: 7,
+        daily: [
+          { day: "2023-11-14", installs: 1, runs: 2 },
+          { day: "2023-11-15", installs: 1, runs: 3 },
+        ],
+      },
     },
     [`DELETE ${BASE}/agents/${AGENT_ID}/store`]: () => {
       published = false;
@@ -583,6 +612,10 @@ test("可以把 Agent 发布到 Agent Store 并下架", async () => {
   const publishBody = JSON.parse(publishRequest?.body ?? "{}");
   expect(publishBody.category).toBe("other");
   expect(publishBody.tags).toEqual(["analysis", "papers"]);
+  await app.waitFor("id:agent-store-analytics-total");
+  expect(
+    app.texts().some((text) => text.includes("累计 2 次安装 · 5 次运行")),
+  ).toBe(true);
   await app.waitFor("id:agent-store-unpublish");
   await app.press("id:agent-store-unpublish");
   await app.waitUntil(() =>

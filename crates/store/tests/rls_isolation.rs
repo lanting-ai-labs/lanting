@@ -1178,6 +1178,17 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
     let listing = agent_store::publish(&mut tx, a.space, agent.id, owner.id, "research", &tags)
         .await
         .expect("publish Agent Store listing");
+    assert!(
+        agent_store::set_favorite(&mut tx, owner.id, listing.id, true)
+            .await
+            .expect("favorite listing")
+    );
+    assert!(
+        agent_store::list_favorite_ids(&mut tx, owner.id)
+            .await
+            .expect("list tenant a favorites")
+            .contains(&listing.id)
+    );
     tx.commit().await.expect("commit tenant a");
 
     let discovered = db
@@ -1188,6 +1199,7 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
             sort: agent_store::AgentListingSort::Popular,
             limit: 20,
             offset: 0,
+            favorite_ids: None,
         })
         .await
         .expect("discover catalog globally");
@@ -1217,6 +1229,12 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
         agent_store::installed_listing_ids(&mut tx, b.space)
             .await
             .expect("load tenant b installations")
+            .is_empty()
+    );
+    assert!(
+        agent_store::list_favorite_ids(&mut tx, owner.id)
+            .await
+            .expect("list tenant b favorites")
             .is_empty()
     );
     tx.commit().await.expect("commit tenant b");

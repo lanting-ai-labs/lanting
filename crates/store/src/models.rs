@@ -5,7 +5,7 @@
 //! [`sqlx::FromRow`] implementations (no `query!` macro, the workspace builds
 //! offline without a database).
 
-use chrono::{DateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use lanting_authz::Role as MembershipRole;
 use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
@@ -766,6 +766,23 @@ pub struct AgentListingRow {
     /// Last metadata update timestamp.
     pub updated_at: DateTime<Utc>,
 }
+
+/// One daily Agent Store metric row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentListingMetricRow {
+    /// UTC day.
+    pub day: NaiveDate,
+    /// Installations recorded that day.
+    pub installs: i64,
+    /// Runs of installed copies recorded that day.
+    pub runs: i64,
+}
+
+pg_row!(AgentListingMetricRow, |row| {
+    day: row.try_get("day")?,
+    installs: row.try_get("installs")?,
+    runs: row.try_get("runs")?,
+});
 
 /// A row of `user_files`.
 #[derive(Clone, Debug, PartialEq)]

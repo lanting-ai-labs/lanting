@@ -35,23 +35,24 @@ pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentActionView, AgentPatch, AgentShareView,
-    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactCollabEdit, ArtifactCollabResult, ArtifactPatch, ArtifactVersionView,
-    ArtifactView, AuditEventView, Backend, CitationView, CollectionView,
-    ComplianceConversationView, ComplianceExportView, ComplianceFilterView, ComplianceMessageView,
-    ComplianceSearchFilter, ComputerView, CreateSessionInput, CreatedAgentShareView,
-    CreatedInvitationView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectView,
-    PromptView, PublicAgentShareView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
-    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth,
-    ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
-    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
+    AgentStoreAnalyticsDayView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
+    AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit,
+    ArtifactCollabResult, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
+    Backend, CitationView, CollectionView, ComplianceConversationView, ComplianceExportView,
+    ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter, ComputerView,
+    CreateSessionInput, CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView,
+    CredentialView, DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, PgBackend,
+    PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
+    PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView, RunOptions,
+    RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
+    SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
+    UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -412,6 +413,10 @@ pub fn build_router(state: AppState) -> Router {
                     .put(routes::publish_agent_store_listing)
                     .delete(routes::unpublish_agent_store_listing),
             )
+            .route(
+                "/agents/{id}/store/analytics",
+                get(routes::get_agent_store_analytics),
+            )
             .route("/agent-store", get(routes::list_agent_store))
             .route(
                 "/agent-store/{id}",
@@ -420,6 +425,11 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/agent-store/{id}/install",
                 post(routes::install_agent_store_listing),
+            )
+            .route(
+                "/agent-store/{id}/favorite",
+                put(routes::favorite_agent_store_listing)
+                    .delete(routes::unfavorite_agent_store_listing),
             )
             .route(
                 "/agents/{id}/actions/{action_name}/oauth/start",

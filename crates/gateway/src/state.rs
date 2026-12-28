@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver};
 use lanting_computer::{
@@ -1022,10 +1022,38 @@ pub struct AgentStoreListingView {
     pub published: bool,
     /// Whether the caller's current space has installed the listing.
     pub installed: bool,
+    /// Whether the caller favorited the listing.
+    pub favorited: bool,
     /// First publication timestamp.
     pub published_at: DateTime<Utc>,
     /// Last listing update timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// One day of Agent Store creator analytics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStoreAnalyticsDayView {
+    /// UTC day.
+    pub day: NaiveDate,
+    /// Installations that day.
+    pub installs: i64,
+    /// Runs of installed copies that day.
+    pub runs: i64,
+}
+
+/// Creator analytics for one Agent Store listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStoreAnalyticsView {
+    /// Listing identifier.
+    pub listing_id: AgentListingId,
+    /// Lifetime installation count.
+    pub installs_total: i64,
+    /// Lifetime run count.
+    pub runs_total: i64,
+    /// Requested lookback window in days.
+    pub days: i64,
+    /// Daily series, oldest first, including zero-value days.
+    pub daily: Vec<AgentStoreAnalyticsDayView>,
 }
 
 /// Sort order for Agent Store queries.
@@ -1050,6 +1078,8 @@ pub struct AgentStoreFilter {
     pub limit: i64,
     /// Rows to skip.
     pub offset: i64,
+    /// Restrict results to the caller's favorites.
+    pub favorites_only: bool,
 }
 
 /// Metadata of a revocable Agent share link.
@@ -2492,6 +2522,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         filter: AgentStoreFilter,
     ) -> Result<Vec<AgentStoreListingView>, StoreError>;
 
@@ -2500,6 +2531,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         listing_id: AgentListingId,
     ) -> Result<AgentStoreListingView, StoreError>;
 
@@ -2511,6 +2543,24 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
         listing_id: AgentListingId,
     ) -> Result<AgentView, StoreError>;
+
+    /// Adds or removes one listing from the caller's favorites.
+    async fn set_agent_store_favorite(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+        favorite: bool,
+    ) -> Result<bool, StoreError>;
+
+    /// Loads daily creator analytics for one source Agent listing.
+    async fn get_agent_store_analytics(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+        days: i64,
+    ) -> Result<AgentStoreAnalyticsView, StoreError>;
 
     /// Starts an OAuth authorization-code flow for one Agent Action.
     async fn start_agent_action_oauth(
@@ -3628,7 +3678,11 @@ fn agent_share_view(row: lanting_store::AgentShareRow) -> AgentShareView {
     }
 }
 
-fn agent_store_listing_view(row: AgentListingRow, installed: bool) -> AgentStoreListingView {
+fn agent_store_listing_view(
+    row: AgentListingRow,
+    installed: bool,
+    favorited: bool,
+) -> AgentStoreListingView {
     AgentStoreListingView {
         id: row.id,
         name: row.name,
@@ -3646,6 +3700,7 @@ fn agent_store_listing_view(row: AgentListingRow, installed: bool) -> AgentStore
         run_count: row.run_count,
         published: row.published,
         installed,
+        favorited,
         published_at: row.published_at,
         updated_at: row.updated_at,
     }
@@ -6276,7 +6331,7 @@ impl Backend for PgBackend {
         let row =
             agent_store::publish(&mut tx, space_id, agent_id, user_id, category, tags).await?;
         tx.commit().await?;
-        Ok(agent_store_listing_view(row, false))
+        Ok(agent_store_listing_view(row, false, false))
     }
 
     async fn get_agent_store_listing(
@@ -6288,7 +6343,7 @@ impl Backend for PgBackend {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = agent_store::get_for_agent(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
-        Ok(row.map(|row| agent_store_listing_view(row, false)))
+        Ok(row.map(|row| agent_store_listing_view(row, false, false)))
     }
 
     async fn unpublish_agent_store_listing(
@@ -6300,18 +6355,26 @@ impl Backend for PgBackend {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = agent_store::unpublish(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
-        Ok(agent_store_listing_view(row, false))
+        Ok(agent_store_listing_view(row, false, false))
     }
 
     async fn list_agent_store(
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         filter: AgentStoreFilter,
     ) -> Result<Vec<AgentStoreListingView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
+        let favorite_ids = filter
+            .favorites_only
+            .then(|| favorites.iter().copied().collect::<Vec<_>>());
+        if filter.favorites_only && favorite_ids.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
         let sort = match filter.sort {
             AgentStoreSort::Popular => AgentListingSort::Popular,
             AgentStoreSort::Newest => AgentListingSort::Newest,
@@ -6324,13 +6387,15 @@ impl Backend for PgBackend {
                 sort,
                 limit: filter.limit,
                 offset: filter.offset,
+                favorite_ids: favorite_ids.as_deref(),
             })
             .await?;
         Ok(rows
             .into_iter()
             .map(|row| {
                 let is_installed = installed.contains(&row.id);
-                agent_store_listing_view(row, is_installed)
+                let is_favorited = favorites.contains(&row.id);
+                agent_store_listing_view(row, is_installed, is_favorited)
             })
             .collect())
     }
@@ -6339,6 +6404,7 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         listing_id: AgentListingId,
     ) -> Result<AgentStoreListingView, StoreError> {
         let row = self
@@ -6348,9 +6414,14 @@ impl Backend for PgBackend {
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
         let id = row.id;
-        Ok(agent_store_listing_view(row, installed.contains(&id)))
+        Ok(agent_store_listing_view(
+            row,
+            installed.contains(&id),
+            favorites.contains(&id),
+        ))
     }
 
     async fn install_agent_store_listing(
@@ -6420,6 +6491,62 @@ impl Backend for PgBackend {
         agent_store::record_install(&mut target, listing_id).await?;
         target.commit().await?;
         Ok(agent_view(row))
+    }
+
+    async fn set_agent_store_favorite(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+        favorite: bool,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let state = agent_store::set_favorite(&mut tx, user_id, listing_id, favorite).await?;
+        tx.commit().await?;
+        Ok(state)
+    }
+
+    async fn get_agent_store_analytics(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+        days: i64,
+    ) -> Result<AgentStoreAnalyticsView, StoreError> {
+        let days = days.clamp(1, 90);
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let listing = agent_store::get_for_agent(&mut tx, space_id, agent_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", agent_id))?;
+        tx.commit().await?;
+        let today = Utc::now().date_naive();
+        let since = today - Duration::days(days - 1);
+        let metrics = self
+            .store
+            .list_agent_listing_metrics(listing.id, since)
+            .await?;
+        let by_day = metrics
+            .into_iter()
+            .map(|row| (row.day, (row.installs, row.runs)))
+            .collect::<HashMap<_, _>>();
+        let daily = (0..days)
+            .map(|offset| {
+                let day = since + Duration::days(offset);
+                let (installs, runs) = by_day.get(&day).copied().unwrap_or((0, 0));
+                AgentStoreAnalyticsDayView {
+                    day,
+                    installs,
+                    runs,
+                }
+            })
+            .collect();
+        Ok(AgentStoreAnalyticsView {
+            listing_id: listing.id,
+            installs_total: listing.install_count,
+            runs_total: listing.run_count,
+            days,
+            daily,
+        })
     }
 
     async fn start_agent_action_oauth(

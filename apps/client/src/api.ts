@@ -584,8 +584,23 @@ export interface AgentStoreListing {
   run_count: number;
   published: boolean;
   installed: boolean;
+  favorited: boolean;
   published_at?: string;
   updated_at?: string;
+}
+
+export interface AgentStoreAnalyticsDay {
+  day: string;
+  installs: number;
+  runs: number;
+}
+
+export interface AgentStoreAnalytics {
+  listing_id: string;
+  installs_total: number;
+  runs_total: number;
+  days: number;
+  daily: AgentStoreAnalyticsDay[];
 }
 
 export interface AgentStoreQuery {
@@ -594,6 +609,7 @@ export interface AgentStoreQuery {
   sort?: "popular" | "newest";
   limit?: number;
   offset?: number;
+  favorites?: boolean;
 }
 
 export interface PromptTemplate {
@@ -2400,6 +2416,7 @@ export function listUserFiles(
       ["kind", query.kind],
       ["limit", query.limit],
       ["offset", query.offset],
+      ["favorites", query.favorites ? true : undefined],
     ]),
     undefined,
     options,
@@ -2918,6 +2935,46 @@ export function installAgentStoreListing(
     "POST",
     `/agent-store/${encodeURIComponent(listingId)}/install`,
     {},
+    options,
+  );
+}
+
+/** Add one listing to the caller's personal favorites. */
+export function favoriteAgentStoreListing(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<{ favorited: boolean }> {
+  return request<{ favorited: boolean }>(
+    "PUT",
+    `/agent-store/${encodeURIComponent(listingId)}/favorite`,
+    {},
+    options,
+  );
+}
+
+/** Remove one listing from the caller's personal favorites. */
+export function unfavoriteAgentStoreListing(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<{ favorited: boolean }> {
+  return request<{ favorited: boolean }>(
+    "DELETE",
+    `/agent-store/${encodeURIComponent(listingId)}/favorite`,
+    undefined,
+    options,
+  );
+}
+
+/** Load daily creator analytics for one published Agent. */
+export function getAgentStoreAnalytics(
+  agentId: string,
+  days = 30,
+  options: ApiOptions = {},
+): Promise<AgentStoreAnalytics> {
+  return request<AgentStoreAnalytics>(
+    "GET",
+    `/agents/${encodeURIComponent(agentId)}/store/analytics?days=${encodeURIComponent(String(days))}`,
+    undefined,
     options,
   );
 }

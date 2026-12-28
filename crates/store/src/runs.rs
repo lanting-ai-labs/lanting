@@ -56,19 +56,31 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewRun<'_>) -> Result<RunRow> {
 
     let row = row.ok_or_else(|| StoreError::not_found("session", new.session_id))?;
     if let Some(agent_id) = new.agent_id {
-        sqlx::query(
+        let listing_id = sqlx::query_scalar::<_, Uuid>(
             "UPDATE agent_listings AS listing
                 SET run_count = listing.run_count + 1,
                     updated_at = now()
                FROM agents AS agent
               WHERE agent.tenant_id = $1
                 AND agent.id = $2
-                AND listing.id = agent.catalog_listing_id",
+                AND listing.id = agent.catalog_listing_id
+             RETURNING listing.id",
         )
         .bind(tenant_id.into_inner())
         .bind(agent_id.into_inner())
-        .execute(tx.conn())
+        .fetch_optional(tx.conn())
         .await?;
+        if let Some(listing_id) = listing_id {
+            sqlx::query(
+                "INSERT INTO agent_listing_metrics (listing_id, day, installs, runs)
+                 VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 0, 1)
+                 ON CONFLICT (listing_id, day) DO UPDATE
+                    SET runs = agent_listing_metrics.runs + 1",
+            )
+            .bind(listing_id)
+            .execute(tx.conn())
+            .await?;
+        }
     }
     Ok(row)
 }

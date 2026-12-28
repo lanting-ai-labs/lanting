@@ -117,11 +117,11 @@ pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    AgentId, AgentListingId, AgentListingRow, AgentRow, AgentShareRow, AgentVersionRow, ApprovalId,
-    ApprovalRow, ApprovalStatus, ArtifactRow, ArtifactVersionRow, AuditEventRow, ChunkId,
-    CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState,
-    CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent, EventRow,
-    GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
+    AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow, AgentShareRow,
+    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow, ArtifactVersionRow,
+    AuditEventRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
+    ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
+    EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
     MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
     ProjectRow, PromptTemplateRow, PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow,
     ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,

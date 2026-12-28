@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 
+use chrono::NaiveDate;
 use lanting_types::{SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::agent_actions::StoredAgentAction;
 use crate::error::{Result, StoreError};
-use crate::models::{AgentId, AgentListingId, AgentListingRow, AgentRow};
+use crate::models::{AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow};
 use crate::tx::TenantTx;
 use crate::{Store, agents, users};
 
@@ -33,6 +34,8 @@ pub struct AgentListingFilter<'a> {
     pub limit: i64,
     /// Number of rows to skip.
     pub offset: i64,
+    /// Optional listing ids used by the personal favorites filter.
+    pub favorite_ids: Option<&'a [AgentListingId]>,
 }
 
 /// Publishes or refreshes one Agent Store listing.
@@ -261,7 +264,7 @@ pub async fn record_install(
     tx: &mut TenantTx<'_>,
     listing_id: AgentListingId,
 ) -> Result<AgentListingRow> {
-    sqlx::query_as::<_, AgentListingRow>(
+    let row = sqlx::query_as::<_, AgentListingRow>(
         "UPDATE agent_listings
             SET install_count = install_count + 1, updated_at = now()
           WHERE id = $1 AND published
@@ -270,7 +273,79 @@ pub async fn record_install(
     .bind(listing_id.into_inner())
     .fetch_optional(tx.conn())
     .await?
-    .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))
+    .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+    sqlx::query(
+        "INSERT INTO agent_listing_metrics (listing_id, day, installs, runs)
+         VALUES ($1, (now() AT TIME ZONE 'UTC')::date, 1, 0)
+         ON CONFLICT (listing_id, day) DO UPDATE
+            SET installs = agent_listing_metrics.installs + 1",
+    )
+    .bind(listing_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Adds or removes one personal favorite. Returns the resulting state.
+pub async fn set_favorite(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+    listing_id: AgentListingId,
+    favorite: bool,
+) -> Result<bool> {
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM agent_listings WHERE id = $1 AND published
+         )",
+    )
+    .bind(listing_id.into_inner())
+    .fetch_one(tx.conn())
+    .await?;
+    if !exists {
+        return Err(StoreError::not_found("agent_listing", listing_id));
+    }
+    let tenant_id = tx.tenant_id();
+    if favorite {
+        sqlx::query(
+            "INSERT INTO agent_store_favorites (tenant_id, user_id, listing_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, user_id, listing_id) DO NOTHING",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(listing_id.into_inner())
+        .execute(tx.conn())
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM agent_store_favorites
+              WHERE tenant_id = $1 AND user_id = $2 AND listing_id = $3",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(listing_id.into_inner())
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(favorite)
+}
+
+/// Lists the listing ids favorited by one user.
+pub async fn list_favorite_ids(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+) -> Result<HashSet<AgentListingId>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_scalar::<_, Uuid>(
+        "SELECT listing_id
+           FROM agent_store_favorites
+          WHERE tenant_id = $1 AND user_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows.into_iter().map(AgentListingId::new).collect())
 }
 
 fn listing_action_names(agent: &AgentRow) -> Vec<String> {
@@ -296,6 +371,9 @@ impl Store {
         let category = filter.category.unwrap_or_default();
         let limit = filter.limit.clamp(1, 50);
         let offset = filter.offset.max(0);
+        let favorite_ids = filter
+            .favorite_ids
+            .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
         let sql = match filter.sort {
             AgentListingSort::Popular => {
                 "SELECT *
@@ -306,6 +384,7 @@ impl Store {
                          OR creator_name ILIKE $1 ESCAPE '\\'
                          OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
                     AND ($2 = '' OR category = $2)
+                    AND ($5::uuid[] IS NULL OR id = ANY($5))
                   ORDER BY install_count DESC, run_count DESC, published_at DESC, id
                   LIMIT $3 OFFSET $4"
             }
@@ -318,6 +397,7 @@ impl Store {
                          OR creator_name ILIKE $1 ESCAPE '\\'
                          OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
                     AND ($2 = '' OR category = $2)
+                    AND ($5::uuid[] IS NULL OR id = ANY($5))
                   ORDER BY published_at DESC, install_count DESC, id
                   LIMIT $3 OFFSET $4"
             }
@@ -327,6 +407,7 @@ impl Store {
             .bind(category)
             .bind(limit)
             .bind(offset)
+            .bind(favorite_ids)
             .fetch_all(&self.pool)
             .await
             .map_err(Into::into)
@@ -354,6 +435,25 @@ impl Store {
         )
         .bind(listing_id.into_inner())
         .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Lists daily installation and run metrics for one listing.
+    pub async fn list_agent_listing_metrics(
+        &self,
+        listing_id: AgentListingId,
+        since: NaiveDate,
+    ) -> Result<Vec<AgentListingMetricRow>> {
+        sqlx::query_as::<_, AgentListingMetricRow>(
+            "SELECT day, installs, runs
+               FROM agent_listing_metrics
+              WHERE listing_id = $1 AND day >= $2
+              ORDER BY day",
+        )
+        .bind(listing_id.into_inner())
+        .bind(since)
+        .fetch_all(&self.pool)
         .await
         .map_err(Into::into)
     }

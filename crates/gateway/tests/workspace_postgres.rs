@@ -525,17 +525,51 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(listing.version, publishable.version);
     assert_eq!(listing.creator_name, "Owner");
     assert!(listing.published);
+    assert!(
+        backend
+            .set_agent_store_favorite(tenant, owner.id, listing.id, true)
+            .await
+            .expect("favorite Agent Store listing")
+    );
+    assert_eq!(
+        backend
+            .list_agent_store(
+                tenant,
+                space.id,
+                owner.id,
+                AgentStoreFilter {
+                    query: String::new(),
+                    category: None,
+                    sort: AgentStoreSort::Newest,
+                    limit: 20,
+                    offset: 0,
+                    favorites_only: true,
+                },
+            )
+            .await
+            .expect("list favorite listings")
+            .len(),
+        1
+    );
+    assert!(
+        !backend
+            .set_agent_store_favorite(tenant, owner.id, listing.id, false)
+            .await
+            .expect("unfavorite Agent Store listing")
+    );
 
     let catalog = backend
         .list_agent_store(
             store_tenant,
             store_space.id,
+            owner.id,
             AgentStoreFilter {
                 query: "papers".to_owned(),
                 category: Some("research".to_owned()),
                 sort: AgentStoreSort::Popular,
                 limit: 20,
                 offset: 0,
+                favorites_only: false,
             },
         )
         .await
@@ -590,12 +624,24 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("run installed Agent");
     let store_detail = backend
-        .get_public_agent_store_listing(store_tenant, store_space.id, listing.id)
+        .get_public_agent_store_listing(store_tenant, store_space.id, owner.id, listing.id)
         .await
         .expect("load installed listing");
     assert!(store_detail.installed);
     assert_eq!(store_detail.install_count, 1);
     assert_eq!(store_detail.run_count, 1);
+    let analytics = backend
+        .get_agent_store_analytics(tenant, space.id, agent.id, 7)
+        .await
+        .expect("load Agent Store analytics");
+    assert_eq!(analytics.installs_total, 1);
+    assert_eq!(analytics.runs_total, 1);
+    assert_eq!(analytics.daily.len(), 7);
+    assert_eq!(
+        analytics.daily.iter().map(|day| day.installs).sum::<i64>(),
+        1
+    );
+    assert_eq!(analytics.daily.iter().map(|day| day.runs).sum::<i64>(), 1);
 
     let unpublished = backend
         .unpublish_agent_store_listing(tenant, space.id, agent.id)
@@ -607,12 +653,14 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             .list_agent_store(
                 store_tenant,
                 store_space.id,
+                owner.id,
                 AgentStoreFilter {
                     query: String::new(),
                     category: None,
                     sort: AgentStoreSort::Newest,
                     limit: 20,
                     offset: 0,
+                    favorites_only: false,
                 },
             )
             .await
@@ -621,7 +669,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     );
     assert!(
         backend
-            .get_public_agent_store_listing(store_tenant, store_space.id, listing.id)
+            .get_public_agent_store_listing(store_tenant, store_space.id, owner.id, listing.id)
             .await
             .expect_err("unpublished listing is hidden")
             .is_not_found()

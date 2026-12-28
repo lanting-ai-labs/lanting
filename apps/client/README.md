@@ -169,7 +169,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
 - 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
 - Agents 页可生成、复制、查看和撤销 Agent 分享链接，也可粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
-- Agents 页新增 Agent Store：可按名称、描述、作者或标签搜索，按分类筛选并切换热门/最新排序，查看安装量与运行量后一键安装；每个 Agent 可配置分类和标签后发布、更新发布或下架。
+- Agents 页新增 Agent Store：可按名称、描述、作者或标签搜索，按分类筛选并切换热门/最新排序，收藏常用 Agent 或只看收藏，查看安装量与运行量后一键安装；每个 Agent 可配置分类和标签后发布、更新发布或下架，并在发布面板查看最近 7 日安装/运行趋势。
 - Agents 构建器可粘贴 OpenAPI 3 JSON 或 YAML（支持本地 `$ref`）并指定 Base URL，解析为 Actions；支持 Bearer、API Key 与 OAuth 2.1（Authorization/Token URL、Client ID/Secret、Scopes、Default/Basic token exchange），密钥输入后仅显示“已保存”状态，编辑时可留空保留旧值。已保存的 OAuth Action 在 Agent 列表显示当前账号连接状态，可打开授权页或断开当前账号，不影响其他成员。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。

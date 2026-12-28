@@ -126,6 +126,7 @@ flowchart LR
 | `0039_agent_action_oauth.sql` | `agent_action_oauth_tokens`：按 tenant/space/agent/action/user 保存加密 OAuth token 并强制 RLS；全局 `agent_action_oauth_states` 保存一次性 state hash、PKCE verifier、redirect URI 与 10 分钟过期时间 |
 | `0040_agent_store.sql` | 全局 `agent_listings` 保存跨租户可发现的公开 Agent 元数据、分类标签、安装量与运行量；`agents.catalog_listing_id` 关联已安装副本，完整定义仍在源租户 RLS 内读取 |
 | `0041_user_files.sql` | `user_files`：按 tenant/space/user 保存个人文件库元数据（名称、MIME、类型、大小、S3 key），带 RLS 与用户时间索引；二进制内容只存对象存储 |
+| `0042_agent_store_analytics.sql` | 全局 `agent_listing_metrics` 按 listing/UTC 日累计安装与运行量；`agent_store_favorites` 按 tenant/user/listing 保存个人收藏并强制 RLS |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -498,6 +499,8 @@ sequenceDiagram
 | `GET` | `/agent-store` | `?q=&category=&sort=&limit=&offset=` | 跨空间公开 Agent 目录 | `ReadAgent` |
 | `GET` | `/agent-store/{id}` | — | 目录详情与当前空间安装状态 | `ReadAgent` |
 | `POST` | `/agent-store/{id}/install` | — | 幂等安装目录 Agent 到当前空间 | `WriteAgent` |
+| `PUT` / `DELETE` | `/agent-store/{id}/favorite` | — | 收藏或取消收藏目录 Agent | `ReadAgent` |
+| `GET` | `/agents/{id}/store/analytics` | `?days=7..90` | 创建者按日安装/运行趋势与累计值 | `ReadAgent` |
 | `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
 | `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
 | `GET` / `POST` | `/agents/{id}/shares` | `{expires_in_hours?}` | 分享记录 / 一次性 token 与公开路径 | `ReadAgent` / `WriteAgent` |

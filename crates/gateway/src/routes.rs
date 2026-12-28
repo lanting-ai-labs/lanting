@@ -94,20 +94,20 @@ use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreFilter,
-    AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView,
-    ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView, CollectionView,
-    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
-    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectPatch,
-    ProjectView, PromptView, PublicAgentShareView, PublicSessionShareView, PulseDigestView,
-    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    UsageBreakdownView, UsageView, UserFileView,
+    AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
+    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
+    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView,
+    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
+    CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
+    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
+    MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
+    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -6290,6 +6290,8 @@ pub struct AgentStoreQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub offset: Option<i64>,
+    #[serde(default)]
+    pub favorites: Option<bool>,
 }
 
 /// `GET /agent-store` — searches the public Agent catalog.
@@ -6351,12 +6353,14 @@ pub async fn list_agent_store(
             .list_agent_store(
                 principal.tenant_id,
                 principal.space_id,
+                principal.user_id,
                 AgentStoreFilter {
                     query: search,
                     category,
                     sort,
                     limit,
                     offset,
+                    favorites_only: query.favorites.unwrap_or(false),
                 },
             )
             .await?,
@@ -6373,7 +6377,12 @@ pub async fn get_agent_store_listing_public(
     Ok(Json(
         state
             .backend
-            .get_public_agent_store_listing(principal.tenant_id, principal.space_id, listing_id)
+            .get_public_agent_store_listing(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                listing_id,
+            )
             .await?,
     ))
 }
@@ -6405,6 +6414,64 @@ pub async fn install_agent_store_listing(
         )
         .await;
     Ok((StatusCode::CREATED, Json(agent)))
+}
+
+/// `PUT /agent-store/{id}/favorite` — adds a listing to the caller's favorites.
+pub async fn favorite_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    state
+        .backend
+        .set_agent_store_favorite(principal.tenant_id, principal.user_id, listing_id, true)
+        .await?;
+    Ok(Json(serde_json::json!({"favorited": true})))
+}
+
+/// `DELETE /agent-store/{id}/favorite` — removes one personal favorite.
+pub async fn unfavorite_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    state
+        .backend
+        .set_agent_store_favorite(principal.tenant_id, principal.user_id, listing_id, false)
+        .await?;
+    Ok(Json(serde_json::json!({"favorited": false})))
+}
+
+/// Query of `GET /agents/{id}/store/analytics`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentStoreAnalyticsQuery {
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+/// `GET /agents/{id}/store/analytics` — daily installs and runs for a creator.
+pub async fn get_agent_store_analytics(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<AgentId>,
+    Query(query): Query<AgentStoreAnalyticsQuery>,
+) -> Result<Json<AgentStoreAnalyticsView>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    let days = query.days.unwrap_or(30);
+    if !(1..=90).contains(&days) {
+        return Err(ApiError::bad_request(
+            "invalid_agent_store_days",
+            "agent store analytics days must be between 1 and 90",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .get_agent_store_analytics(principal.tenant_id, principal.space_id, agent_id, days)
+            .await?,
+    ))
 }
 
 /// `GET /mcp-servers` — MCP registrations of the caller's space.
