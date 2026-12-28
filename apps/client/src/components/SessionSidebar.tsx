@@ -28,6 +28,7 @@ export interface SessionSidebarProps {
   onNewSession: () => void;
   onNewTemporarySession: () => void;
   onCreateGroupChat: (title: string, userIds: string[]) => Promise<boolean>;
+  onImportShare: (input: string) => Promise<boolean>;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePin: (session: Session) => Promise<void>;
   onToggleArchive: (session: Session) => Promise<void>;
@@ -56,6 +57,9 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const groupMembers = signal<Member[]>([]);
   const selectedMembers = signal<string[]>([]);
   const groupBusy = signal(false);
+  const importDialogOpen = signal(false);
+  const importInput = signal("");
+  const importBusy = signal(false);
 
   const projectItems = (): SelectItem[] => [
     { value: ALL_PROJECTS, title: "全部项目" },
@@ -146,6 +150,32 @@ export function SessionSidebar(props: SessionSidebarProps) {
     groupDialogOpen.set(false);
   };
 
+  const openImportDialog = (): void => {
+    importInput.set("");
+    importDialogOpen.set(true);
+  };
+
+  const closeImportDialog = (): void => {
+    if (importBusy()) return;
+    importDialogOpen.set(false);
+    importInput.set("");
+  };
+
+  const submitImport = async (): Promise<void> => {
+    const value = importInput().trim();
+    if (!value) return;
+    importBusy.set(true);
+    try {
+      const imported = await props.onImportShare(value);
+      if (imported) {
+        importDialogOpen.set(false);
+        importInput.set("");
+      }
+    } finally {
+      importBusy.set(false);
+    }
+  };
+
   const toggleGroupMember = (userId: string): void => {
     selectedMembers.update((list) =>
       list.includes(userId) ? list.filter((id) => id !== userId) : [...list, userId],
@@ -180,6 +210,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
             class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
           >
             <Text class="text-xs text-foreground">群聊</Text>
+          </Button>
+          <Button
+            testID="import-share"
+            onPress={openImportDialog}
+            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">导入</Text>
           </Button>
           <Button
             testID="new-session"
@@ -526,6 +563,53 @@ export function SessionSidebar(props: SessionSidebarProps) {
               class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
             >
               <Text class="text-sm text-primary-foreground">创建群聊</Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={importDialogOpen()}>
+        <Dialog
+          testID="import-share-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeImportDialog();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="导入分享会话"
+          class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <Text class="text-base font-semibold text-foreground">导入分享会话</Text>
+          <Input
+            testID="import-share-input"
+            value={importInput()}
+            onChange={({ value }) => importInput.set(value)}
+            placeholder="粘贴分享链接或 token"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="import-share-cancel"
+              onPress={closeImportDialog}
+              disabled={importBusy()}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="import-share-confirm"
+              onPress={() => {
+                void submitImport();
+              }}
+              disabled={importBusy() || importInput().trim().length === 0}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {importBusy() ? "导入中…" : "导入"}
+              </Text>
             </Button>
           </View>
         </Dialog>

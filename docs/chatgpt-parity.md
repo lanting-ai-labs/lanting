@@ -13,7 +13,7 @@
 | 复制消息 | 支持 | 每条用户/助手消息可复制到系统剪贴板 | 本轮补齐 |
 | 回答反馈 | 赞/踩与原因 | `message_feedback` 按用户持久化，支持赞、踩、取消 | 本轮补齐 |
 | 临时会话 | 不进历史、不用长期记忆 | `sessions.temporary`，隐藏于列表/搜索，跳过记忆与摘要，24 小时后清理 | 本轮补齐 |
-| 分享会话 | 只读公开链接、可撤销 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON，排除推理与工具，可撤销 | 本轮补齐 |
+| 分享会话 | 只读公开链接、可撤销、继续对话 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON 排除推理、工具与账号信息；登录用户可粘贴链接或 token 导入当前空间，只复制公开可见的用户/助手文本并生成可继续发送消息的新会话；撤销后公开访问与导入均立即失效 | 本轮补齐 |
 | 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
 | 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
 | PDF/Office 附件 | 原生解析 | 输入框直接选择 PDF/DOCX/PPTX/XLSX（≤8 MB），服务端用 `lanting-knowledge::extract_text` 同步提取并作为附件上下文；知识库仍提供持久化索引与引用 | 本轮补齐 |
@@ -69,6 +69,8 @@
 - `POST /sessions/{id}/shares`、`GET /sessions/{id}/shares`、`DELETE /shares/{id}`：
   创建、列出和撤销只读分享。
 - `GET /shares/{token}`、`GET /shares/{token}/json`：公开只读 HTML / JSON。
+- `POST /shares/{token}/fork`：把仍有效的公开分享复制到调用者当前空间的新会话；只复制公开
+  用户/助手文本，排除推理、工具、附件二进制与账号信息，并写入 `session.share.fork` 审计。
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
 - `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
   `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；

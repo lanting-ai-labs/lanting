@@ -1682,7 +1682,7 @@ pub async fn public_session_share(
     let view = resolve_public_share(&state, &token).await?;
     Ok((
         [(CACHE_CONTROL, "no-store")],
-        Html(render_public_share(&view)),
+        Html(render_public_share(&view, &token)),
     )
         .into_response())
 }
@@ -1694,6 +1694,39 @@ pub async fn public_session_share_json(
 ) -> Result<Response, ApiError> {
     let view = resolve_public_share(&state, &token).await?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(view)).into_response())
+}
+
+/// `POST /shares/{token}/fork` — copies a shared transcript into the caller's
+/// active space so the conversation can continue with a new run.
+pub async fn fork_session_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(token): Path<String>,
+) -> Result<(StatusCode, Json<SessionView>), ApiError> {
+    authorize(&state, principal, Action::CreateSession)?;
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("shared conversation not found"));
+    }
+    let session = state
+        .backend
+        .fork_session_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &hash_share_token(&token),
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("shared conversation not found"))?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "session.share.fork",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(session)))
 }
 
 /// `GET /media/{token}` — unauthenticated generated media by bearer token.
@@ -1956,7 +1989,7 @@ async fn resolve_public_share(
         .ok_or_else(|| ApiError::not_found("shared conversation not found"))
 }
 
-fn render_public_share(view: &PublicSessionShareView) -> String {
+fn render_public_share(view: &PublicSessionShareView, token: &str) -> String {
     let title = escape_html(&view.title);
     let mut body = String::new();
     for message in &view.messages {
@@ -1972,7 +2005,8 @@ fn render_public_share(view: &PublicSessionShareView) -> String {
         ));
     }
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>{title} · Lanting</title><style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}main{{max-width:860px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:28px;margin:0 0 28px}}article{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:14px 0}}article.user{{background:#eef4ff;border-color:#d6e4ff}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:0 0 10px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main><h1>{title}</h1>{body}<footer>Shared from Lanting. Tool calls, reasoning and account details are omitted.</footer></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>{title} · Lanting</title><style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}main{{max-width:860px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:28px;margin:0 0 28px}}article{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:14px 0}}article.user{{background:#eef4ff;border-color:#d6e4ff}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:0 0 10px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit}}.continue{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:16px 20px;margin:24px 0}}code{{display:block;overflow-wrap:anywhere;background:#f3f4f6;padding:10px;border-radius:6px;font:13px/1.4 ui-monospace,monospace}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main><h1>{title}</h1><section class=\"continue\"><h2>Continue this chat</h2><p>Open Lanting, choose Import share, and paste this token or URL.</p><code>{token}</code></section>{body}<footer>Shared from Lanting. Tool calls, reasoning and account details are omitted.</footer></main></body></html>",
+        token = escape_html(token),
     )
 }
 

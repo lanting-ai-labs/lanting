@@ -122,7 +122,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
   - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
-  - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}` → 只读分享链接管理
+  - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}`、`POST /shares/{token}/fork` → 只读分享链接管理与导入继续对话
   - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
   - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}` → 持久化画布
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
@@ -143,7 +143,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
 - 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。
-- 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。
+- 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴分享链接或 token，将公开文本复制到当前空间的新会话并继续对话。
 - 消息操作支持复制、用户消息编辑后 fork 新分支、助手消息重新生成，以及赞/踩反馈；原会话历史保持不动。
 - 输入框支持“文件”和“图片”：文本文件读取 UTF-8，PDF/DOCX/PPTX/XLSX（≤8 MB）以 base64 上传并由服务端同步提取，图片经系统选择器压缩后作为视觉输入；每个 run 最多 8 个附件。
 - 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。

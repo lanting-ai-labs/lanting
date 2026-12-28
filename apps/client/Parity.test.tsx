@@ -406,6 +406,76 @@ test("分享对话框生成、复制并撤销只读链接", async () => {
   await app.waitFor("text:/已撤销/");
 });
 
+test("可以粘贴分享链接导入会话并继续查看", async () => {
+  const token = "b".repeat(64);
+  const importedId = "00000000-0000-0000-0000-0000000007c2";
+  const imported = {
+    id: importedId,
+    title: "Imported conversation",
+    pinned: false,
+    archived: false,
+    temporary: false,
+    group_chat: false,
+    project_id: null,
+    created_at: "2023-11-14T22:13:20Z",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  let sessions = [SESSION_ALPHA];
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: () => ({ body: sessions }),
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: {
+        body: [],
+      },
+      [`POST ${BASE}/shares/${token}/fork`]: () => {
+        sessions = [imported];
+        return { status: 201, body: imported };
+      },
+      [`GET ${BASE}/sessions/${importedId}/messages?limit=200`]: {
+        body: [
+          {
+            id: "shared-1",
+            session_id: importedId,
+            role: "user",
+            parts: [{ type: "text", text: "shared question" }],
+          },
+          {
+            id: "shared-2",
+            session_id: importedId,
+            role: "assistant",
+            parts: [{ type: "text", text: "shared answer" }],
+          },
+        ],
+      },
+      [`GET ${BASE}/sessions/${importedId}/feedback`]: { body: [] },
+    }),
+  });
+
+  await app.press("id:import-share");
+  await app.waitFor("id:import-share-dialog");
+  await app.type("id:import-share-input", `${BASE}/shares/${token}`);
+  await app.press("id:import-share-confirm");
+  await app.waitFor(`id:session-title-${importedId}`);
+  await app.waitFor("text:shared answer");
+  expect(app.texts()).toContain("Imported conversation");
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/shares/${token}/fork`,
+      ),
+  ).toBe(true);
+});
+
 test("PDF 附件以 base64 文档发送", async () => {
   const app = await open("./App.tsx", {
     width: 1280,

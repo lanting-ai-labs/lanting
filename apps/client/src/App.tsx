@@ -29,6 +29,7 @@ import {
   deleteProject,
   deleteSession,
   exportSession,
+  forkSessionShare,
   getAuthConfig,
   getMe,
   getRunTree,
@@ -123,6 +124,14 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
+
+function shareTokenFromInput(raw: string): string | null {
+  const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
+  const parts = path.split("/").filter(Boolean);
+  let candidate = parts[parts.length - 1] ?? "";
+  if (candidate === "json") candidate = parts[parts.length - 2] ?? "";
+  return /^[0-9a-f]{32,128}$/i.test(candidate) ? candidate : null;
+}
 
 async function fileToDataUrl(file: File, fallbackMime: string): Promise<string> {
   const mime = file.type || fallbackMime || "image/jpeg";
@@ -2445,6 +2454,27 @@ export function App() {
     if (narrow()) section.set("chat");
   };
 
+  const importSharedConversation = async (input: string): Promise<boolean> => {
+    const token = shareTokenFromInput(input);
+    if (!token) {
+      errorText.set("分享链接或 token 无效");
+      return false;
+    }
+    errorText.set(null);
+    try {
+      const imported = await forkSessionShare(token);
+      searchQuery.set("");
+      activeProjectId.set(null);
+      showArchived.set(false);
+      await loadSessions();
+      selectSession(imported.id);
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
   const handleSearchChange = (value: string): void => {
     searchQuery.set(value);
     errorText.set(null);
@@ -2633,6 +2663,7 @@ export function App() {
               void newTemporarySession();
             }}
             onCreateGroupChat={createGroupChat}
+            onImportShare={importSharedConversation}
             onRenameSession={renameSession}
             onTogglePin={togglePin}
             onToggleArchive={toggleArchive}

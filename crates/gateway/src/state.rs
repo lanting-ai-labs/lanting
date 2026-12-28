@@ -1593,6 +1593,15 @@ pub trait Backend: Send + Sync {
         token_hash: &str,
     ) -> Result<Option<PublicSessionShareView>, StoreError>;
 
+    /// Copies a public transcript into the caller's space as a new session.
+    async fn fork_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<Option<SessionView>, StoreError>;
+
     /// Resolves a generated media blob by its token hash.
     async fn generated_media(
         &self,
@@ -3965,6 +3974,50 @@ impl Backend for PgBackend {
             created_at: session.created_at,
             messages,
         }))
+    }
+
+    async fn fork_session_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<Option<SessionView>, StoreError> {
+        let Some(shared) = self.public_session_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id,
+                project_id: None,
+                title: &shared.title,
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user_id),
+            },
+        )
+        .await?;
+        for message in shared.messages {
+            let role = if message.role == "user" {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            messages::insert(
+                &mut tx,
+                messages::NewMessage {
+                    session_id: session.id,
+                    role,
+                    parts: &[Part::Text { text: message.text }],
+                    run_id: None,
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(session_view(session)))
     }
 
     async fn generated_media(

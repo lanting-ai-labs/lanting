@@ -2304,6 +2304,19 @@ export function deleteMemory(memoryId: string, options: ApiOptions = {}): Promis
   );
 }
 
+/** Copy a public conversation into the current space so it can continue. */
+export function forkSessionShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<Session> {
+  return request<Session>(
+    "POST",
+    `/shares/${encodeURIComponent(token)}/fork`,
+    {},
+    options,
+  );
+}
+
 /** List configured agents. */
 export function listAgents(options: ApiOptions = {}): Promise<Agent[]> {
   return request<Agent[]>("GET", "/agents", undefined, options);

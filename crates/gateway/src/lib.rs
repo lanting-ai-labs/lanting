@@ -295,6 +295,7 @@ pub fn build_router(state: AppState) -> Router {
             "/shares/{token}/json",
             get(routes::public_session_share_json),
         )
+        .route("/shares/{token}/fork", post(routes::fork_session_share))
         .route("/media/{token}", get(routes::public_generated_media))
         .route("/media", get(routes::list_generated_media))
         .route(

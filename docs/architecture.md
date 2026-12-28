@@ -441,6 +441,7 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/shares` | `{expires_in_hours?}` | share metadata / 一次性 token | `ReadSession` / `WriteSession` |
 | `GET` / `DELETE` | `/shares/{id}` | — | 公开只读 HTML / 撤销结果 | public / `WriteSession` |
 | `GET` | `/shares/{token}/json` | — | 隐私过滤后的公开 JSON | public |
+| `POST` | `/shares/{token}/fork` | — | 导入当前空间的可继续会话（201） | `CreateSession` |
 | `GET` | `/media/{token}` | — | 令牌保护的生成媒体字节（`Content-Type` 来自入库 MIME，`nosniff`） | public |
 | `GET` | `/media` | `?session_id=&limit=` | 空间媒体库列表（每项带新签发 `/media/{token}` URL） | `ReadSession` |
 | `GET` / `POST` | `/prompts` | `{title, body}` | 当前用户的提示词列表 / 新提示词（201） | `ReadSession` |

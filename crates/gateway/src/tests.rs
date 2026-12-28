@@ -1205,6 +1205,46 @@ impl Backend for MockBackend {
         }))
     }
 
+    async fn fork_session_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        token_hash: &str,
+    ) -> Result<Option<SessionView>, StoreError> {
+        let Some(shared) = self.public_session_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let session = SessionView {
+            id: SessionId::new(Uuid::new_v4()),
+            title: shared.title,
+            pinned: false,
+            archived: false,
+            temporary: false,
+            group_chat: false,
+            project_id: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.sessions.lock().unwrap().push(session.clone());
+        let mut messages = self.messages.lock().unwrap();
+        for message in shared.messages {
+            messages.push(Message {
+                id: MessageId::new(Uuid::new_v4()),
+                session_id: session.id,
+                role: if message.role == "user" {
+                    lanting_types::Role::User
+                } else {
+                    lanting_types::Role::Assistant
+                },
+                parts: vec![Part::Text { text: message.text }],
+                run_id: None,
+                created_at: message.created_at,
+            });
+        }
+        Ok(Some(session))
+    }
+
     async fn generated_media(
         &self,
         token_hash: &str,
@@ -7688,6 +7728,7 @@ async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
     let html = body_text(page).await;
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(html.contains("public answer"));
+    assert!(html.contains("Continue this chat"));
     assert!(!html.contains("private reasoning"));
     assert!(!html.contains("<script>alert(1)</script>"));
 
@@ -7699,6 +7740,38 @@ async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
     assert_eq!(json_response.status(), StatusCode::OK);
     let json_body = body_json(json_response).await;
     assert_eq!(json_body["messages"].as_array().unwrap().len(), 2);
+
+    let forked = app
+        .clone()
+        .oneshot(request("POST", &format!("{path}/fork"), Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(forked.status(), StatusCode::CREATED);
+    let forked = body_json(forked).await;
+    let forked_id = forked["id"].as_str().unwrap();
+    assert_ne!(forked_id, session_id().to_string());
+    assert_eq!(forked["title"], json!("seeded"));
+    let forked_messages = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{forked_id}/messages?limit=200"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let forked_messages = body_json(forked_messages).await;
+    assert_eq!(forked_messages.as_array().unwrap().len(), 2);
+    assert_eq!(
+        forked_messages[0]["parts"][0]["text"],
+        json!("<script>alert(1)</script>")
+    );
+    assert_eq!(
+        forked_messages[1]["parts"][0]["text"],
+        json!("public answer")
+    );
+    assert!(!forked_messages.to_string().contains("private reasoning"));
 
     let revoked = app
         .clone()
@@ -7713,7 +7786,13 @@ async fn public_share_renders_escaped_read_only_html_and_can_be_revoked() {
     assert_eq!(revoked.status(), StatusCode::OK);
 
     let gone = app
+        .clone()
         .oneshot(request("GET", &path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    let gone = app
+        .oneshot(request("POST", &format!("{path}/fork"), Some(TOKEN), None))
         .await
         .unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
