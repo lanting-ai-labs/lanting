@@ -153,6 +153,7 @@ import { PulsePanel } from "./components/PulsePanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { SpacePanel } from "./components/SpacePanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
@@ -358,6 +359,7 @@ export function App() {
   const pulseOpen = signal(false);
   const notifications = signal<NotificationItem[]>([]);
   const notificationsOpen = signal(false);
+  const spaceOpen = signal(false);
   const systemNotificationPermission = signal("default");
 
   const messages = signal<ChatMessage[]>([]);
@@ -2948,6 +2950,7 @@ export function App() {
       branchFamily.set([]);
       activeProjectId.set(null);
       closeProjectShareDialog();
+      spaceOpen.set(false);
       pendingAttachments.set([]);
       editMessage.set(null);
       clearMessages();
@@ -2963,6 +2966,7 @@ export function App() {
     seenNotificationIds = null;
     notifications.set([]);
     notificationsOpen.set(false);
+    spaceOpen.set(false);
     void Notifications.closeAll().catch(() => {});
     void Notifications.setBadge(0).catch(() => {});
     await clearOidcSession();
@@ -3242,6 +3246,26 @@ export function App() {
     if (narrow()) section.set("chat");
   };
 
+  const openArtifactFromSpace = (artifact: Artifact): void => {
+    spaceOpen.set(false);
+    if (activeSessionId() !== artifact.session_id) {
+      if (running()) stop();
+      selectSession(artifact.session_id);
+    }
+    resetCollab();
+    canvasOpen.set(true);
+    artifactMessage.set(null);
+    selectArtifact(artifact);
+    void refreshArtifacts(artifact.session_id, true);
+  };
+
+  const newPageFromSpace = (): void => {
+    if (!activeSessionId()) return;
+    spaceOpen.set(false);
+    openCanvas();
+    newArtifactDraft();
+  };
+
   const importSharedConversation = async (input: string): Promise<boolean> => {
     const token = shareTokenFromInput(input);
     if (!token) {
@@ -3481,6 +3505,7 @@ export function App() {
             onNewTemporarySession={() => {
               void newTemporarySession();
             }}
+            onOpenSpace={() => spaceOpen.set(true)}
             onCreateGroupChat={createGroupChat}
             onImportShare={importSharedConversation}
             onRenameSession={renameSession}
@@ -4821,6 +4846,14 @@ export function App() {
       </If>
       <If when={pulseOpen()}>
         <PulsePanel onClose={() => pulseOpen.set(false)} />
+      </If>
+      <If when={spaceOpen()}>
+        <SpacePanel
+          canCreatePage={() => activeSessionId() !== null}
+          onCreatePage={newPageFromSpace}
+          onOpenArtifact={openArtifactFromSpace}
+          onClose={() => spaceOpen.set(false)}
+        />
       </If>
       <If when={notificationsOpen()}>
         <NotificationsPanel

@@ -393,6 +393,7 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(routes::update_artifact)
                 .delete(routes::delete_artifact),
         )
+        .route("/artifacts", get(routes::list_space_artifacts))
         .route(
             "/artifacts/{id}/versions",
             get(routes::list_artifact_versions),

@@ -2225,6 +2225,20 @@ export async function listArtifacts(
   return Array.isArray(data) ? data : (data?.artifacts ?? []);
 }
 
+/** List recent canvas pages across the caller's space. */
+export async function listSpaceArtifacts(
+  limit = 100,
+  options: ApiOptions = {},
+): Promise<Artifact[]> {
+  const data = await request<Artifact[] | { artifacts?: Artifact[] }>(
+    "GET",
+    withQuery("/artifacts", [["limit", limit]]),
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.artifacts ?? []);
+}
+
 /** Save a new canvas artifact. */
 export function createArtifact(
   sessionId: string,

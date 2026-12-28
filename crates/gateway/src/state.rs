@@ -2311,6 +2311,14 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
     ) -> Result<Vec<ArtifactView>, StoreError>;
 
+    /// Lists recent artifacts across all accessible sessions of a space.
+    async fn list_space_artifacts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<ArtifactView>, StoreError>;
+
     /// Loads one artifact in the caller's space.
     async fn get_artifact(
         &self,
@@ -6011,6 +6019,22 @@ impl Backend for PgBackend {
         let rows = artifacts::list_for_session(&mut tx, space_id, session_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(artifact_view).collect())
+    }
+
+    async fn list_space_artifacts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<ArtifactView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = artifacts::list_for_space(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .take(limit.clamp(1, 200) as usize)
+            .map(artifact_view)
+            .collect())
     }
 
     async fn get_artifact(

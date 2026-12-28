@@ -31,6 +31,7 @@ export interface SessionSidebarProps {
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onNewTemporarySession: () => void;
+  onOpenSpace?: () => void;
   onCreateGroupChat: (title: string, userIds: string[]) => Promise<boolean>;
   onImportShare: (input: string) => Promise<boolean>;
   onRenameSession: (id: string, title: string) => Promise<void>;
@@ -237,6 +238,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
       <View class="flex-row items-center justify-between px-3 py-3">
         <Text class="text-base font-semibold text-foreground">会话</Text>
         <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onOpenSpace)}>
+            <Button
+              testID="open-space"
+              onPress={props.onOpenSpace}
+              class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">Space</Text>
+            </Button>
+          </If>
           <Button
             testID="new-temporary-session"
             onPress={props.onNewTemporarySession}

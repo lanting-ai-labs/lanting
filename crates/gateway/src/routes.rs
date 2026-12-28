@@ -3022,6 +3022,30 @@ pub async fn list_artifacts(
     ))
 }
 
+/// Query of `GET /artifacts`.
+#[derive(Debug, Deserialize)]
+pub struct ArtifactListQuery {
+    /// Maximum number of recent artifacts to return.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /artifacts` — recent canvas pages across the caller's space.
+pub async fn list_space_artifacts(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<ArtifactListQuery>,
+) -> Result<Json<Vec<ArtifactView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let limit = query.limit.unwrap_or(100);
+    Ok(Json(
+        state
+            .backend
+            .list_space_artifacts(principal.tenant_id, principal.space_id, limit)
+            .await?,
+    ))
+}
+
 /// Request body of `POST /sessions/{id}/artifacts`.
 #[derive(Debug, Deserialize)]
 pub struct CreateArtifactRequest {

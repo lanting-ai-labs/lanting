@@ -1863,6 +1863,22 @@ impl Backend for MockBackend {
             .collect())
     }
 
+    async fn list_space_artifacts(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        limit: i64,
+    ) -> Result<Vec<ArtifactView>, StoreError> {
+        Ok(self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit.clamp(1, 200) as usize)
+            .cloned()
+            .collect())
+    }
+
     async fn get_artifact(
         &self,
         _tenant_id: TenantId,
@@ -12977,6 +12993,49 @@ async fn artifacts_can_be_saved_versioned_and_deleted() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn space_artifact_list_returns_pages_and_honours_limit() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    for title in ["First page", "Second page"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("/sessions/{}/artifacts", session_id()),
+                Some(TOKEN),
+                Some(json!({
+                    "title": title,
+                    "kind": "document",
+                    "language": "markdown",
+                    "content": "body"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/artifacts", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 2);
+
+    let response = app
+        .oneshot(request("GET", "/artifacts?limit=1", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let limited = body_json(response).await;
+    assert_eq!(limited.as_array().unwrap().len(), 1);
+    assert_eq!(limited[0]["title"], json!("First page"));
 }
 
 #[tokio::test]
