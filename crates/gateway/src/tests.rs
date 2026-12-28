@@ -3222,6 +3222,23 @@ impl Backend for MockBackend {
         Ok(listing)
     }
 
+    async fn get_public_agent_store_listing_anonymous(
+        &self,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let mut listing = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(listing, _)| listing.id == listing_id && listing.published)
+            .map(|(listing, _)| listing.clone())
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        listing.installed = false;
+        listing.favorited = false;
+        Ok(listing)
+    }
+
     async fn install_agent_store_listing(
         &self,
         _tenant_id: TenantId,
@@ -6786,6 +6803,51 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
         .clone()
         .oneshot(request(
             "GET",
+            &format!("/agent-store/{listing_id}/public"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html"))
+    );
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("researcher"));
+    assert!(html.contains("research"));
+    assert!(!html.contains("private instructions"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-store/{listing_id}/public.json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let public = body_json(response).await;
+    assert_eq!(public["name"], json!("researcher"));
+    assert_eq!(public["installed"], false);
+    assert_eq!(public["favorited"], false);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
             "/agent-store?q=papers&category=research&sort=popular",
             Some(TOKEN),
             None,
@@ -6935,6 +6997,18 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await["published"], false);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-store/{listing_id}/public"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = app
         .oneshot(request("GET", "/agent-store", Some(TOKEN), None))

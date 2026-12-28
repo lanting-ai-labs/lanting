@@ -2947,6 +2947,12 @@ export function listAgentStore(
   );
 }
 
+/** Build the anonymous shareable Agent Store page URL. */
+export function agentStorePublicUrl(listingId: string): string {
+  const base = API_BASE_URL.replace(/\/+$/, "");
+  return `${base}/agent-store/${encodeURIComponent(listingId)}/public`;
+}
+
 /** Load one published Agent Store listing. */
 export function getAgentStoreListing(
   listingId: string,

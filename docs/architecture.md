@@ -504,6 +504,8 @@ sequenceDiagram
 | `GET` / `PUT` / `DELETE` | `/agents/{id}/store` | `{category, tags?}` | 管理源 Agent 的 Store 发布状态 | `ReadAgent` / `WriteAgent` |
 | `GET` | `/agent-store` | `?q=&category=&sort=&limit=&offset=` | 跨空间公开 Agent 目录 | `ReadAgent` |
 | `GET` | `/agent-store/{id}` | — | 目录详情与当前空间安装状态 | `ReadAgent` |
+| `GET` | `/agent-store/{id}/public` | — | 免登录公开 HTML 详情页 | public |
+| `GET` | `/agent-store/{id}/public.json` | — | 免登录公开 JSON 元数据 | public |
 | `POST` | `/agent-store/{id}/install` | — | 幂等安装目录 Agent 到当前空间 | `WriteAgent` |
 | `PUT` / `DELETE` | `/agent-store/{id}/favorite` | — | 收藏或取消收藏目录 Agent | `ReadAgent` |
 | `GET` | `/agents/{id}/store/analytics` | `?days=7..90` | 创建者按日安装/运行趋势与累计值 | `ReadAgent` |

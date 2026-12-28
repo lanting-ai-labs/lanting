@@ -2582,6 +2582,12 @@ pub trait Backend: Send + Sync {
         listing_id: AgentListingId,
     ) -> Result<AgentStoreListingView, StoreError>;
 
+    /// Loads one published Agent Store listing without caller context.
+    async fn get_public_agent_store_listing_anonymous(
+        &self,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError>;
+
     /// Installs one published listing into the caller's current space.
     async fn install_agent_store_listing(
         &self,
@@ -6781,6 +6787,18 @@ impl Backend for PgBackend {
             installed.contains(&id),
             favorites.contains(&id),
         ))
+    }
+
+    async fn get_public_agent_store_listing_anonymous(
+        &self,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let row = self
+            .store
+            .get_published_agent_listing(listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        Ok(agent_store_listing_view(row, false, false))
     }
 
     async fn install_agent_store_listing(

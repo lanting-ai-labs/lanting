@@ -34,7 +34,7 @@
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
 | 回复风格与朗读声音 | Personalization | 用户偏好支持 `response_style`（默认/友好/直接/高效/犀利）并按轮注入 system prompt；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读，设置 → 个人可持久化选择 | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；Agent Builder 支持输入自然语言用途，调用所选模型生成名称、描述、系统提示与最多 6 条开场白草稿并回填表单继续编辑，`mock-model` 提供离线确定性草稿；支持专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
-| GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；创建者可维护公开名称、网站与 DNS TXT 验证域名，Store 列表显示已验证发布者；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
+| GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；创建者可维护公开名称、网站与 DNS TXT 验证域名，Store 列表显示已验证发布者；每个上架 Agent 拥有免登录 HTML/JSON 公开页、SEO/Open Graph 元数据和客户端复制/打开入口；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
 | GPT Actions | Custom GPT Actions / OpenAPI | Agent Builder 可粘贴 OpenAPI 3 JSON 或 YAML 并覆盖 Base URL，展开 `components.parameters` / `requestBodies` / `schemas` 等本地 `$ref`，解析最多 20 个 operation 为 `action:<operationId>` 工具；支持 path/query/header 参数、JSON request body、Bearer、Header/Query API Key 与 OAuth 2.1（PKCE S256、Default/Basic token exchange）；静态密钥与 OAuth client secret 加密存储，access/refresh token 按用户隔离并自动刷新，API 只暴露 `has_*secret` 与 `oauth_connected`；GET/HEAD 自动执行，写操作走审批；Actions 随不可变版本保存/恢复，分享安装时剥离密钥 | 本轮补齐 |
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
@@ -146,6 +146,9 @@
   部署凭据生成可编辑 Agent 草稿 `{name, description, system_prompt, conversation_starters, model}`；
   校验字段长度与开场白数量，支持 OpenAI、Anthropic、Gemini 与 OpenAI-compatible 提供方；
   `mock-model` 返回离线确定性草稿；仅 `member` 及以上角色可调用。
+- `GET /agent-store/{id}/public` 与 `/public.json`：免登录公开 Agent Store 详情页和元数据，
+  展示名称、描述、发布者/已验证域名、分类、标签、安装/运行量、开场白与能力列表；不包含系统
+  提示、知识集合或 Action 密钥；下架后立即返回 404，并带 Open Graph/SEO 元数据。
 - `GET/PUT /me/builder-profile` 与 `POST /me/builder-profile/verify`：维护公开发布者名称与网站，
   通过 DNS TXT（默认 Cloudflare DoH，可用 `LANTING_DOH_URL` 覆盖）验证域名；验证结果与网站
   快照同步到创建者的 Agent Store 条目，公开目录显示域名和已验证标识。

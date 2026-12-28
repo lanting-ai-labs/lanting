@@ -599,6 +599,11 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
   );
   await app.waitFor("text:已安装 Paper Scout");
   expect(app.texts().some((text) => text.includes("已验证"))).toBe(true);
+  const publicUrl = `${BASE}/agent-store/${listingId}/public`;
+  await app.press(`id:agent-store-copy-${listingId}`);
+  expect(Boolean(app.clipboard()?.includes(publicUrl))).toBe(true);
+  await app.press(`id:agent-store-open-${listingId}`);
+  expect(app.openedUrls()).toContain(publicUrl);
 });
 
 test("可以把 Agent 发布到 Agent Store 并下架", async () => {

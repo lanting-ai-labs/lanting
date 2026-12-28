@@ -2,6 +2,7 @@ import { Clipboard, Scroll, openUrl, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
 
 import {
+  agentStorePublicUrl,
   createAgent,
   createAgentShare,
   deleteAgent,
@@ -285,6 +286,18 @@ export function AgentsPanel() {
       storeMessage.set(describeError(error));
     } finally {
       storeBusy.set(false);
+    }
+  };
+
+  const copyStoreLink = async (listing: AgentStoreListing): Promise<void> => {
+    const url = agentStorePublicUrl(listing.id);
+    try {
+      const result = await Clipboard.writeText(url);
+      storeMessage.set(
+        result === "failed" ? "复制失败" : `已复制 ${listing.name} 的公开链接`,
+      );
+    } catch (error) {
+      storeMessage.set(describeError(error));
     }
   };
 
@@ -1329,6 +1342,26 @@ export function AgentsPanel() {
                   ? ` · ${listing().actions.length} 个 Actions`
                   : ""}
               </Text>
+              <View class="flex-row items-center gap-2">
+                <Button
+                  testID={`agent-store-copy-${listing().id}`}
+                  onPress={() => {
+                    void copyStoreLink(listing());
+                  }}
+                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">复制链接</Text>
+                </Button>
+                <Button
+                  testID={`agent-store-open-${listing().id}`}
+                  onPress={() => {
+                    void openUrl(agentStorePublicUrl(listing().id)).catch(() => {});
+                  }}
+                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">打开公开页</Text>
+                </Button>
+              </View>
             </View>
           )}
         </Each>

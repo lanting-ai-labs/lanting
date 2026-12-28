@@ -6528,6 +6528,130 @@ pub async fn get_agent_store_listing_public(
     ))
 }
 
+/// `GET /agent-store/{id}/public` — anonymous shareable Agent Store page.
+pub async fn public_agent_store_page(
+    State(state): State<AppState>,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Response, ApiError> {
+    let listing = state
+        .backend
+        .get_public_agent_store_listing_anonymous(listing_id)
+        .await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_agent_store_page(&listing)),
+    )
+        .into_response())
+}
+
+/// `GET /agent-store/{id}/public.json` — anonymous public Store metadata.
+pub async fn public_agent_store_json(
+    State(state): State<AppState>,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Response, ApiError> {
+    let listing = state
+        .backend
+        .get_public_agent_store_listing_anonymous(listing_id)
+        .await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(listing)).into_response())
+}
+
+fn render_public_agent_store_page(listing: &AgentStoreListingView) -> String {
+    let name = escape_html(&listing.name);
+    let description = escape_html(&listing.description);
+    let creator = escape_html(&listing.creator_name);
+    let category = escape_html(&listing.category);
+    let verified = if listing.creator_domain_verified {
+        " · Verified publisher"
+    } else {
+        ""
+    };
+    let website = listing
+        .creator_website
+        .as_deref()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(|url| {
+            format!(
+                " · <a href=\"{}\" rel=\"nofollow noopener\">{}</a>",
+                escape_html(url),
+                escape_html(listing.creator_domain.as_deref().unwrap_or(url))
+            )
+        })
+        .unwrap_or_default();
+    let tags = if listing.tags.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Tags</h2><p>{}</p></section>",
+            listing
+                .tags
+                .iter()
+                .map(|tag| escape_html(tag))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        )
+    };
+    let starters = if listing.conversation_starters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Conversation starters</h2><ul>{}</ul></section>",
+            listing
+                .conversation_starters
+                .iter()
+                .map(|starter| format!("<li>{}</li>", escape_html(starter)))
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+    let capabilities = listing
+        .tools
+        .iter()
+        .map(|tool| escape_html(tool))
+        .chain(
+            listing
+                .skills
+                .iter()
+                .map(|skill| format!("skill:{}", escape_html(skill))),
+        )
+        .chain(
+            listing
+                .actions
+                .iter()
+                .map(|action| format!("action:{}", escape_html(action))),
+        )
+        .collect::<Vec<_>>();
+    let capabilities = if capabilities.is_empty() {
+        "Standard chat".to_owned()
+    } else {
+        capabilities.join(" · ")
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"index,follow\">\
+         <meta name=\"description\" content=\"{description}\">\
+         <meta property=\"og:type\" content=\"website\">\
+         <meta property=\"og:title\" content=\"{name} · Lanting\">\
+         <meta property=\"og:description\" content=\"{description}\">\
+         <title>{name} · Lanting Agent Store</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:760px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:32px;margin:8px 0 12px}}\
+         .eyebrow{{color:#6b7280;font-size:13px;text-transform:uppercase;letter-spacing:.04em}}\
+         .meta{{color:#6b7280;font-size:14px}}section{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         h2{{font-size:14px;margin:0 0 10px}}p{{margin:8px 0}}ul{{margin:0;padding-left:20px}}\
+         a{{color:#2563eb}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
+         <p class=\"eyebrow\">Lanting Agent Store · v{version}</p><h1>{name}</h1><p>{description}</p>\
+         <p class=\"meta\">By {creator}{verified}{website} · {category} · {installs} installs · {runs} runs</p>\
+         {starters}{tags}<section><h2>Capabilities</h2><p>{capabilities}</p></section>\
+         <footer>Published on Lanting Agent Store. Private instructions and knowledge remain hidden.</footer>\
+         </main></body></html>",
+        version = listing.version,
+        installs = listing.install_count,
+        runs = listing.run_count,
+    )
+}
+
 /// `POST /agent-store/{id}/install` — installs a published listing into the
 /// caller's current space. Repeated installs return the existing copy.
 pub async fn install_agent_store_listing(

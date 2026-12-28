@@ -442,6 +442,14 @@ pub fn build_router(state: AppState) -> Router {
                 get(routes::get_agent_store_listing_public),
             )
             .route(
+                "/agent-store/{id}/public",
+                get(routes::public_agent_store_page),
+            )
+            .route(
+                "/agent-store/{id}/public.json",
+                get(routes::public_agent_store_json),
+            )
+            .route(
                 "/agent-store/{id}/install",
                 post(routes::install_agent_store_listing),
             )
