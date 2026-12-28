@@ -599,7 +599,8 @@ pub async fn get_space_settings(
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET tenant_id = EXCLUDED.tenant_id
          RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
+                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -621,7 +622,8 @@ pub async fn update_allowed_models(
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET allowed_models = EXCLUDED.allowed_models, updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
+                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -644,11 +646,38 @@ pub async fn update_retention_days(
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET retention_days = EXCLUDED.retention_days, updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
+                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
     .bind(retention_days)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Sets or clears the per-space daily run quota.
+pub async fn update_run_quota(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    run_quota_per_day: Option<i32>,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, run_quota_per_day, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET run_quota_per_day = EXCLUDED.run_quota_per_day,
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, retention_days,
+                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(run_quota_per_day)
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
@@ -673,7 +702,8 @@ pub async fn update_legal_hold(
                 legal_hold_updated_at = now(),
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   legal_hold_enabled, legal_hold_reason, legal_hold_updated_at, updated_at",
+                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())

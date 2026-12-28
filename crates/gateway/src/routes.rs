@@ -3561,7 +3561,15 @@ async fn resolve_run_model(
 
 /// Refuses the run when the space already used its daily quota.
 async fn enforce_quota(state: &AppState, principal: Principal) -> Result<(), ApiError> {
-    if state.quota.is_unlimited() {
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    let quota = settings
+        .run_quota_per_day
+        .map(|limit| Quota::new(u64::try_from(limit).unwrap_or_default()))
+        .unwrap_or(state.quota);
+    if quota.is_unlimited() {
         return Ok(());
     }
 
@@ -3571,13 +3579,13 @@ async fn enforce_quota(state: &AppState, principal: Principal) -> Result<(), Api
         .count_runs_between(principal.tenant_id, principal.space_id, from, to)
         .await?;
 
-    if state.quota.exceeded(runs_today) {
+    if quota.exceeded(runs_today) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "quota_exceeded",
             format!(
                 "daily run quota of {} runs reached",
-                state.quota.max_runs_per_day()
+                quota.max_runs_per_day()
             ),
         ));
     }
@@ -7439,6 +7447,9 @@ pub struct UpdateSpaceSettingsRequest {
     /// Retention days; `null` clears the policy, omitting keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub retention_days: Option<Option<i32>>,
+    /// Daily run quota; `null` inherits the deployment default, omitting keeps it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub run_quota_per_day: Option<Option<i32>>,
     /// Enables or disables the legal hold when present.
     #[serde(default)]
     pub legal_hold: Option<bool>,
@@ -7476,6 +7487,14 @@ pub async fn update_space_settings(
             "retention_days must be between 1 and 3650, or null",
         ));
     }
+    if let Some(Some(limit)) = body.run_quota_per_day
+        && !(1..=1_000_000).contains(&limit)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_run_quota_per_day",
+            "run_quota_per_day must be between 1 and 1000000, or null",
+        ));
+    }
     let legal_hold_reason = body
         .legal_hold_reason
         .as_deref()
@@ -7504,6 +7523,7 @@ pub async fn update_space_settings(
             principal.space_id,
             allowed,
             body.retention_days,
+            body.run_quota_per_day,
             body.legal_hold,
             legal_hold_reason,
         )

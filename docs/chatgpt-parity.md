@@ -30,6 +30,7 @@
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
+| 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
 | 回复风格与朗读声音 | Personalization | 用户偏好支持 `response_style`（默认/友好/直接/高效/犀利）并按轮注入 system prompt；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读，设置 → 个人可持久化选择 | 本轮补齐 |
@@ -124,6 +125,9 @@
   返回附件下载响应；CSV 对逗号、引号与换行做 RFC 4180 转义。
 - `PATCH /space/settings` 新增 `retention_days`（1–3650 或 `null`）：设置/清空空间会话保留策略，
   worker 每 10 分钟清理一次过期非临时会话。
+- `PATCH /space/settings` 新增 `run_quota_per_day`（1–1,000,000 或 `null`）：覆盖部署级
+  `LANTING_QUOTA_MAX_RUNS_PER_DAY`，`null` 恢复继承；网关创建 run 与 worker 领取队列均按
+  当前空间配额校验，超限返回 `429 quota_exceeded`。
 - `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 新增 `agent_id` 与
   `reasoning_effort`；`POST /sessions/{id}/runs` 与 `/branches` 还接受
   `mode: "chat" | "search" | "study" | "code" | "shopping"`，非 `chat` 模式写入 run 预算并启用对应系统提示；

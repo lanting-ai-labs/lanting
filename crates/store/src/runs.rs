@@ -178,6 +178,7 @@ WITH queued AS (
     SELECT r.id,
            r.space_id,
            r.created_at,
+           COALESCE(s.run_quota_per_day::bigint, $4::bigint) AS quota_per_day,
            (
                SELECT COUNT(DISTINCT u.run_id)::bigint
                  FROM usage_records AS u
@@ -187,6 +188,8 @@ WITH queued AS (
                   AND u.created_at < $3
            ) AS used_today
       FROM runs AS r
+      LEFT JOIN space_settings AS s
+        ON s.tenant_id = r.tenant_id AND s.space_id = r.space_id
      WHERE r.tenant_id = $1
        AND r.status = 'queued'
      ORDER BY r.created_at, r.id
@@ -195,7 +198,7 @@ WITH queued AS (
 eligible AS (
     SELECT id
       FROM queued
-     WHERE $4::bigint = 0 OR used_today < $4
+     WHERE quota_per_day = 0 OR used_today < quota_per_day
      ORDER BY created_at, id
      LIMIT 1
 )
@@ -342,6 +345,7 @@ mod tests {
     fn quota_claim_counts_usage_for_each_candidates_own_space() {
         assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("u.space_id = r.space_id"));
         assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("FOR UPDATE OF r SKIP LOCKED"));
-        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("used_today < $4"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("used_today < quota_per_day"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("s.run_quota_per_day"));
     }
 }

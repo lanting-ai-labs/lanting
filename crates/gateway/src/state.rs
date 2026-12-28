@@ -1235,6 +1235,7 @@ pub struct NewSkillInput {
 pub struct SpaceSettingsView {
     pub allowed_models: Vec<String>,
     pub retention_days: Option<i32>,
+    pub run_quota_per_day: Option<i32>,
     pub legal_hold: bool,
     pub legal_hold_reason: String,
     pub legal_hold_updated_at: Option<DateTime<Utc>>,
@@ -2737,12 +2738,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<SpaceSettingsView, StoreError>;
 
     /// Replaces the space model policy.
+    #[allow(clippy::too_many_arguments)]
     async fn update_space_settings(
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError>;
@@ -4224,6 +4227,7 @@ fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
     SpaceSettingsView {
         allowed_models: row.allowed_models,
         retention_days: row.retention_days,
+        run_quota_per_day: row.run_quota_per_day,
         legal_hold: row.legal_hold_enabled,
         legal_hold_reason: row.legal_hold_reason,
         legal_hold_updated_at: row.legal_hold_updated_at,
@@ -7584,6 +7588,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
@@ -7595,6 +7600,12 @@ impl Backend for PgBackend {
         let row = match retention_days {
             Some(retention_days) => {
                 integrations::update_retention_days(&mut tx, space_id, retention_days).await?
+            }
+            None => row,
+        };
+        let row = match run_quota_per_day {
+            Some(run_quota_per_day) => {
+                integrations::update_run_quota(&mut tx, space_id, run_quota_per_day).await?
             }
             None => row,
         };

@@ -128,6 +128,7 @@ flowchart LR
 | `0041_user_files.sql` | `user_files`：按 tenant/space/user 保存个人文件库元数据（名称、MIME、类型、大小、S3 key），带 RLS 与用户时间索引；二进制内容只存对象存储 |
 | `0042_agent_store_analytics.sql` | 全局 `agent_listing_metrics` 按 listing/UTC 日累计安装与运行量；`agent_store_favorites` 按 tenant/user/listing 保存个人收藏并强制 RLS |
 | `0043_builder_profiles.sql` | 全局 `builder_profiles` 保存发布者公开名称、网站、DNS 验证 token/时间；`agent_listings` 增加网站、域名和已验证标记快照 |
+| `0044_space_run_quota.sql` | `space_settings.run_quota_per_day`：空间级每日 run 配额，NULL 继承部署默认，非空限制在 1–1,000,000 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。

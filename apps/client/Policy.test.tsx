@@ -55,6 +55,7 @@ test("策略面板可以设置会话保留天数", async () => {
         body: {
           allowed_models: [],
           retention_days: 30,
+          run_quota_per_day: 100,
           legal_hold: false,
           legal_hold_reason: "",
           legal_hold_updated_at: null,
@@ -67,6 +68,7 @@ test("策略面板可以设置会话保留天数", async () => {
           body: {
             allowed_models: body.allowed_models ?? [],
             retention_days: body.retention_days ?? null,
+            run_quota_per_day: body.run_quota_per_day ?? null,
             legal_hold: body.legal_hold ?? false,
             legal_hold_reason: body.legal_hold ? (body.legal_hold_reason ?? "") : "",
             legal_hold_updated_at: body.legal_hold
@@ -83,6 +85,9 @@ test("策略面板可以设置会话保留天数", async () => {
   await app.waitFor("id:settings-tab-policy");
   await app.press("id:settings-tab-policy");
   await app.waitFor("id:policy-retention-days");
+  await app.waitFor("id:policy-run-quota");
+  await app.clear("id:policy-run-quota");
+  await app.type("id:policy-run-quota", "25");
   await app.clear("id:policy-retention-days");
   await app.type("id:policy-retention-days", "14");
   await app.press("id:policy-legal-hold");
@@ -103,6 +108,7 @@ test("策略面板可以设置会话保留天数", async () => {
         request.method === "PATCH" && request.url === `${BASE}/space/settings`,
     );
   expect(JSON.parse(patch?.body ?? "{}").retention_days).toBe(14);
+  expect(JSON.parse(patch?.body ?? "{}").run_quota_per_day).toBe(25);
   expect(JSON.parse(patch?.body ?? "{}").legal_hold).toBe(true);
   expect(JSON.parse(patch?.body ?? "{}").legal_hold_reason).toBe("Case 2026-42");
 });

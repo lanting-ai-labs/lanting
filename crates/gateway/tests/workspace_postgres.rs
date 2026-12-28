@@ -361,6 +361,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             space.id,
             None,
             None,
+            None,
             Some(true),
             Some("Case 2026-42"),
         )
@@ -389,11 +390,21 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(compliance.total_results, 1);
     assert_eq!(compliance.conversations[0].messages.len(), 3);
     let released = backend
-        .update_space_settings(tenant, space.id, None, None, Some(false), None)
+        .update_space_settings(tenant, space.id, None, None, None, Some(false), None)
         .await
         .expect("release legal hold");
     assert!(!released.legal_hold);
     assert_eq!(released.legal_hold_reason, "");
+    let limited = backend
+        .update_space_settings(tenant, space.id, None, None, Some(Some(25)), None, None)
+        .await
+        .expect("set per-space run quota");
+    assert_eq!(limited.run_quota_per_day, Some(25));
+    let inherited = backend
+        .update_space_settings(tenant, space.id, None, None, Some(None), None, None)
+        .await
+        .expect("clear per-space run quota");
+    assert_eq!(inherited.run_quota_per_day, None);
 
     let scim_pat = backend
         .create_pat(

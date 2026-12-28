@@ -14,6 +14,7 @@ export function PolicyPanel() {
   const models = signal<ModelInfo[]>([]);
   const selected = signal<string[]>([]);
   const retentionDays = signal("");
+  const runQuotaPerDay = signal("");
   const legalHold = signal(false);
   const legalHoldReason = signal("");
   const message = signal<string | null>(null);
@@ -28,6 +29,9 @@ export function PolicyPanel() {
       selected.set(settings.allowed_models);
       retentionDays.set(
         settings.retention_days ? String(settings.retention_days) : "",
+      );
+      runQuotaPerDay.set(
+        settings.run_quota_per_day ? String(settings.run_quota_per_day) : "",
       );
       legalHold.set(settings.legal_hold ?? false);
       legalHoldReason.set(settings.legal_hold_reason ?? "");
@@ -59,16 +63,29 @@ export function PolicyPanel() {
       message.set("保留天数需为 1–3650 的整数，留空表示永久保留");
       return;
     }
+    const rawQuota = runQuotaPerDay().trim();
+    const quota = rawQuota ? Number(rawQuota) : null;
+    if (
+      quota !== null &&
+      (!Number.isInteger(quota) || quota < 1 || quota > 1_000_000)
+    ) {
+      message.set("每日运行配额需为 1–1000000 的整数，留空沿用部署默认");
+      return;
+    }
     busy.set(true);
     try {
       const settings = await updateSpaceSettings(selected(), {
         retentionDays: retention,
+        runQuotaPerDay: quota,
         legalHold: legalHold(),
         legalHoldReason: legalHoldReason().trim() || undefined,
       });
       selected.set(settings.allowed_models);
       retentionDays.set(
         settings.retention_days ? String(settings.retention_days) : "",
+      );
+      runQuotaPerDay.set(
+        settings.run_quota_per_day ? String(settings.run_quota_per_day) : "",
       );
       legalHold.set(settings.legal_hold ?? false);
       legalHoldReason.set(settings.legal_hold_reason ?? "");
@@ -124,6 +141,27 @@ export function PolicyPanel() {
             );
           }}
         </Each>
+      </View>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">每日运行配额</Text>
+        <Input
+          testID="policy-run-quota"
+          value={runQuotaPerDay()}
+          onChange={({ value }) => {
+            saved.set(false);
+            runQuotaPerDay.set(value);
+          }}
+          placeholder="每日 run 上限（1–1000000，留空继承部署默认）"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderWidth: 1,
+            borderColor: "#d0d7de",
+            borderRadius: 8,
+          }}
+        />
       </View>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">会话保留策略</Text>

@@ -556,6 +556,7 @@ export interface Skill {
 export interface SpaceSettings {
   allowed_models: string[];
   retention_days?: number | null;
+  run_quota_per_day?: number | null;
   legal_hold?: boolean;
   legal_hold_reason?: string;
   legal_hold_updated_at?: string | null;
@@ -2886,6 +2887,7 @@ export function getSpaceSettings(options: ApiOptions = {}): Promise<SpaceSetting
 
 export interface SpacePolicyUpdate {
   retentionDays?: number | null;
+  runQuotaPerDay?: number | null;
   legalHold?: boolean;
   legalHoldReason?: string;
 }
@@ -2903,6 +2905,9 @@ export function updateSpaceSettings(
       ...(allowedModels !== undefined ? { allowed_models: allowedModels } : {}),
       ...(policy.retentionDays !== undefined
         ? { retention_days: policy.retentionDays }
+        : {}),
+      ...(policy.runQuotaPerDay !== undefined
+        ? { run_quota_per_day: policy.runQuotaPerDay }
         : {}),
       ...(policy.legalHold !== undefined ? { legal_hold: policy.legalHold } : {}),
       ...(policy.legalHoldReason !== undefined

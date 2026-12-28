@@ -69,6 +69,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0042_agent_store_analytics.sql"),
     "\n",
     include_str!("../migrations/0043_builder_profiles.sql"),
+    "\n",
+    include_str!("../migrations/0044_space_run_quota.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

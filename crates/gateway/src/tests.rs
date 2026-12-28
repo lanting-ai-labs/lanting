@@ -286,6 +286,7 @@ impl Default for MockBackend {
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
                 retention_days: None,
+                run_quota_per_day: None,
                 legal_hold: false,
                 legal_hold_reason: String::new(),
                 legal_hold_updated_at: None,
@@ -3790,6 +3791,7 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
+        run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
@@ -3809,6 +3811,10 @@ impl Backend for MockBackend {
             retention_days: match retention_days {
                 Some(value) => value,
                 None => previous.retention_days,
+            },
+            run_quota_per_day: match run_quota_per_day {
+                Some(value) => value,
+                None => previous.run_quota_per_day,
             },
             legal_hold: legal_hold_next,
             legal_hold_reason: legal_hold_reason_next,
@@ -6306,6 +6312,82 @@ async fn the_default_quota_is_unlimited() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn space_run_quota_overrides_and_clears_the_deployment_default() {
+    let app = build_router(state_with_quota(
+        Role::Owner,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_runs_today(2),
+        Quota::new(10),
+    ));
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"run_quota_per_day": 2})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["run_quota_per_day"], json!(2));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(response).await["code"], json!("quota_exceeded"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"run_quota_per_day": null})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["run_quota_per_day"].is_null());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"run_quota_per_day": 0})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_run_quota_per_day")
+    );
 }
 
 // ---------------------------------------------------------------------------
