@@ -45,6 +45,12 @@ pub struct RunRecord {
     pub project_instructions: String,
     /// Per-user custom instructions stored in `users.preferences`.
     pub custom_instructions: String,
+    /// Preferred name used when addressing the user.
+    pub preferred_name: String,
+    /// User occupation or role for personalized responses.
+    pub occupation: String,
+    /// Free-form background the user wants the assistant to know.
+    pub about_user: String,
     /// Per-user response style stored in `users.preferences`.
     pub response_style: String,
     /// Whether the user allows saved long-term memories to be recalled.
@@ -271,6 +277,9 @@ impl RunStorage for PgRunStorage {
         };
         let run_user_id = row.created_by_user_id.or(session.created_by_user_id);
         let (
+            preferred_name,
+            occupation,
+            about_user,
             custom_instructions,
             response_style,
             reference_saved_memories,
@@ -278,16 +287,35 @@ impl RunStorage for PgRunStorage {
             reference_chat_history,
         ) = match run_user_id {
             Some(user_id) => {
-                let preferences = users::get(&mut tx, user_id).await?.preferences;
+                let user = users::get(&mut tx, user_id).await?;
+                let preferences = user.preferences;
+                let nickname = preference_line_limited(&preferences, "nickname", 80);
+                let preferred_name = if nickname.is_empty() {
+                    normalize_line(&user.display_name, 80)
+                } else {
+                    nickname
+                };
                 (
-                    preference_text(&preferences, "custom_instructions"),
+                    preferred_name,
+                    preference_line_limited(&preferences, "occupation", 120),
+                    preference_text_limited(&preferences, "about_user", 2000),
+                    preference_text_limited(&preferences, "custom_instructions", 4000),
                     preference_text(&preferences, "response_style").to_ascii_lowercase(),
                     preference_bool(&preferences, "reference_saved_memories"),
                     preference_bool(&preferences, "save_memories"),
                     preference_bool(&preferences, "reference_chat_history"),
                 )
             }
-            None => (String::new(), String::new(), true, true, true),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                true,
+                true,
+                true,
+            ),
         };
         let summary = integrations::get_summary(&mut tx, row.session_id)
             .await?
@@ -318,6 +346,9 @@ impl RunStorage for PgRunStorage {
             provider: None,
             budget: row.budget,
             project_instructions,
+            preferred_name,
+            occupation,
+            about_user,
             custom_instructions,
             response_style,
             reference_saved_memories,
@@ -551,6 +582,23 @@ fn preference_text(preferences: &Value, key: &str) -> String {
         .to_owned()
 }
 
+fn preference_text_limited(preferences: &Value, key: &str, max_chars: usize) -> String {
+    truncate_chars(&preference_text(preferences, key), max_chars)
+}
+
+fn preference_line_limited(preferences: &Value, key: &str, max_chars: usize) -> String {
+    normalize_line(&preference_text(preferences, key), max_chars)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn normalize_line(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&normalized, max_chars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,9 +623,28 @@ mod tests {
         let preferences = json!({
             "response_style": "  efficient  ",
             "custom_instructions": 42,
+            "nickname": "  Ada\nLovelace  ",
+            "occupation": "  Researcher\tLead  ",
+            "about_user": "Builds developer tools",
         });
         assert_eq!(preference_text(&preferences, "response_style"), "efficient");
         assert_eq!(preference_text(&preferences, "custom_instructions"), "");
+        assert_eq!(
+            preference_line_limited(&preferences, "nickname", 80),
+            "Ada Lovelace"
+        );
+        assert_eq!(
+            preference_line_limited(&preferences, "occupation", 120),
+            "Researcher Lead"
+        );
+        assert_eq!(
+            preference_text_limited(&preferences, "about_user", 2000),
+            "Builds developer tools"
+        );
         assert_eq!(preference_text(&preferences, "missing"), "");
+        assert_eq!(
+            preference_line_limited(&json!({"nickname": "Ada"}), "nickname", 2),
+            "Ad"
+        );
     }
 }

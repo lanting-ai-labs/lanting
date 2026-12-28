@@ -34,7 +34,7 @@
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
-| 回复风格与朗读声音 | Personalization | 用户偏好支持 `response_style`（默认/友好/直接/高效/犀利）并按轮注入 system prompt；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读，设置 → 个人可持久化选择 | 本轮补齐 |
+| 个人资料、回复风格与朗读声音 | Personalization | 用户偏好支持 `nickname`（希望如何称呼）、`occupation`、`about_user` 与 `custom_instructions`，按长度校验后注入 system prompt；未设置昵称时回退账号显示名称；`response_style` 支持默认/友好/直接/高效/犀利；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读；设置 → 个人可持久化编辑 | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；Agent Builder 支持输入自然语言用途，调用所选模型生成名称、描述、系统提示与最多 6 条开场白草稿并回填表单继续编辑，`mock-model` 提供离线确定性草稿；支持专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
 | GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；创建者可维护公开名称、网站与 DNS TXT 验证域名，Store 列表显示已验证发布者；每个上架 Agent 拥有免登录 HTML/JSON 公开页、SEO/Open Graph 元数据和客户端复制/打开入口；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
 | GPT Actions | Custom GPT Actions / OpenAPI | Agent Builder 可粘贴 OpenAPI 3 JSON 或 YAML 并覆盖 Base URL，展开 `components.parameters` / `requestBodies` / `schemas` 等本地 `$ref`，解析最多 20 个 operation 为 `action:<operationId>` 工具；支持 path/query/header 参数、JSON request body、Bearer、Header/Query API Key 与 OAuth 2.1（PKCE S256、Default/Basic token exchange）；静态密钥与 OAuth client secret 加密存储，access/refresh token 按用户隔离并自动刷新，API 只暴露 `has_*secret` 与 `oauth_connected`；GET/HEAD 自动执行，写操作走审批；Actions 随不可变版本保存/恢复，分享安装时剥离密钥 | 本轮补齐 |
@@ -123,6 +123,9 @@
   `tts_voice` 选择 `POST /audio/speech` 的声音；关闭自动保存后模型不再获得 `save_memory`；
   关闭记忆引用后 run 不再召回记忆；关闭历史引用后不再注入其他会话片段；历史检索只查同空间其他
   非临时会话，按关键词匹配最近 5 条文本消息。
+- `PATCH /me` 的 `preferences` 支持结构化个性化字段 `nickname`（≤80）、`occupation`（≤120）、
+  `about_user`（≤2000）与 `custom_instructions`（≤4000）；Agent 将其作为背景资料注入
+  system prompt，昵称为空时回退用户显示名称。
 - `GET /me/export`：导出当前用户的资料与当前空间数据（不含密钥/令牌）；
   `DELETE /me`：删除账号，唯一 owner 场景返回 `409` 要求先转移空间所有权。
 - `GET /usage/breakdown?from=&to=`：按模型、UTC 日期与成员拆分 token 用量和运行次数；

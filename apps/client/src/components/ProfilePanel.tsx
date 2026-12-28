@@ -56,6 +56,9 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const email = signal("");
   const displayName = signal("");
   const defaultModel = signal("");
+  const nickname = signal("");
+  const occupation = signal("");
+  const aboutUser = signal("");
   const customInstructions = signal("");
   const responseStyle = signal<ResponseStyle>("default");
   const ttsVoice = signal<TtsVoice>("alloy");
@@ -101,6 +104,13 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       defaultModel.set(
         typeof preferences.default_model === "string" ? preferences.default_model : "",
       );
+      nickname.set(typeof preferences.nickname === "string" ? preferences.nickname : "");
+      occupation.set(
+        typeof preferences.occupation === "string" ? preferences.occupation : "",
+      );
+      aboutUser.set(
+        typeof preferences.about_user === "string" ? preferences.about_user : "",
+      );
       customInstructions.set(
         typeof preferences.custom_instructions === "string"
           ? preferences.custom_instructions
@@ -138,6 +148,24 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         preferences.default_model = model;
       } else {
         delete preferences.default_model;
+      }
+      const preferredName = nickname().trim();
+      if (preferredName) {
+        preferences.nickname = preferredName;
+      } else {
+        delete preferences.nickname;
+      }
+      const role = occupation().trim();
+      if (role) {
+        preferences.occupation = role;
+      } else {
+        delete preferences.occupation;
+      }
+      const background = aboutUser().trim();
+      if (background) {
+        preferences.about_user = background;
+      } else {
+        delete preferences.about_user;
       }
       const instructions = customInstructions().trim();
       if (instructions) {
@@ -302,7 +330,45 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           style={fieldStyle}
         />
         <View class="gap-1">
-          <Text class="text-xs text-muted-foreground">自定义指令</Text>
+          <Text class="text-xs text-muted-foreground">希望如何称呼你</Text>
+          <Input
+            testID="profile-nickname"
+            value={nickname()}
+            onChange={({ value }) => nickname.set(value)}
+            placeholder="昵称或称呼"
+            style={fieldStyle}
+          />
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">职业或角色</Text>
+          <Input
+            testID="profile-occupation"
+            value={occupation()}
+            onChange={({ value }) => occupation.set(value)}
+            placeholder="例如：产品经理、研究员、学生"
+            style={fieldStyle}
+          />
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">更多关于你</Text>
+          <View
+            class="rounded-(--radius) border border-input"
+            style={{ height: 90 }}
+          >
+            <Editor
+              testID="profile-about-user"
+              value={aboutUser()}
+              onChange={({ value }) => aboutUser.set(value)}
+              language="markdown"
+              lineNumbers={false}
+              softWrap
+              placeholder="补充背景、目标或偏好，帮助助手更好地回答"
+              style={{ flex: 1 }}
+            />
+          </View>
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">回复指令</Text>
           <View
             class="rounded-(--radius) border border-input"
             style={{ height: 110 }}

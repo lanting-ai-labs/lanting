@@ -191,6 +191,33 @@ pub struct UpdateMeRequest {
     pub preferences: Option<serde_json::Value>,
 }
 
+fn validate_personalization_preferences(preferences: &serde_json::Value) -> Result<(), ApiError> {
+    for (key, max_chars) in [
+        ("nickname", 80),
+        ("occupation", 120),
+        ("about_user", 2000),
+        ("custom_instructions", 4000),
+    ] {
+        match preferences.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(value)) if value.chars().count() <= max_chars => {}
+            Some(serde_json::Value::String(_)) => {
+                return Err(ApiError::bad_request(
+                    "invalid_preferences",
+                    format!("preferences.{key} must be at most {max_chars} characters"),
+                ));
+            }
+            Some(_) => {
+                return Err(ApiError::bad_request(
+                    "invalid_preferences",
+                    format!("preferences.{key} must be a string"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `PATCH /me` — updates the authenticated user's profile and preferences.
 pub async fn update_me(
     State(state): State<AppState>,
@@ -213,6 +240,9 @@ pub async fn update_me(
             "invalid_preferences",
             "preferences must be a JSON object",
         ));
+    }
+    if let Some(preferences) = body.preferences.as_ref() {
+        validate_personalization_preferences(preferences)?;
     }
     Ok(Json(
         state

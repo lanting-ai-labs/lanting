@@ -8065,7 +8065,14 @@ async fn profile_display_name_and_preferences_can_be_updated() {
             Some(TOKEN),
             Some(json!({
                 "display_name": "  Ada  ",
-                "preferences": {"default_model": "openai:gpt-4o", "show_archived": true}
+                "preferences": {
+                    "default_model": "openai:gpt-4o",
+                    "show_archived": true,
+                    "nickname": "Ada",
+                    "occupation": "Researcher",
+                    "about_user": "Builds developer tools",
+                    "custom_instructions": "Prefer concrete examples"
+                }
             })),
         ))
         .await
@@ -8074,6 +8081,16 @@ async fn profile_display_name_and_preferences_can_be_updated() {
     let updated = body_json(response).await;
     assert_eq!(updated["display_name"], json!("Ada"));
     assert_eq!(updated["preferences"]["show_archived"], json!(true));
+    assert_eq!(updated["preferences"]["nickname"], json!("Ada"));
+    assert_eq!(updated["preferences"]["occupation"], json!("Researcher"));
+    assert_eq!(
+        updated["preferences"]["about_user"],
+        json!("Builds developer tools")
+    );
+    assert_eq!(
+        updated["preferences"]["custom_instructions"],
+        json!("Prefer concrete examples")
+    );
 
     let response = app
         .clone()
@@ -8094,6 +8111,22 @@ async fn profile_display_name_and_preferences_can_be_updated() {
             "/me",
             Some(TOKEN),
             Some(json!({"preferences": ["not", "an", "object"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_preferences")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({"preferences": {"nickname": 42}})),
         ))
         .await
         .unwrap();
