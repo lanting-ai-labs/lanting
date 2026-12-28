@@ -1,10 +1,11 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, Scroll, openUrl, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
 
 import {
   createAgent,
   createAgentShare,
   deleteAgent,
+  disconnectAgentActionOAuth,
   importAgentActions,
   installAgentShare,
   installAgentTemplate,
@@ -15,10 +16,12 @@ import {
   listCollections,
   restoreAgentVersion,
   revokeAgentShare,
+  startAgentActionOAuth,
   updateAgent,
 } from "../api";
 import type {
   Agent,
+  AgentAction,
   AgentActionAuthType,
   AgentActionInput,
   AgentShare,
@@ -57,6 +60,12 @@ export function AgentsPanel() {
   const actionAuthName = signal("");
   const actionAuthLocation = signal<"header" | "query">("header");
   const actionAuthSecret = signal("");
+  const actionOAuthAuthorizationUrl = signal("");
+  const actionOAuthTokenUrl = signal("");
+  const actionOAuthClientId = signal("");
+  const actionOAuthClientSecret = signal("");
+  const actionOAuthScopes = signal("");
+  const actionOAuthTokenExchangeMethod = signal<"default" | "basic">("default");
   const templates = signal<AgentTemplate[]>([]);
   const collections = signal<Collection[]>([]);
   const versions = signal<AgentVersion[]>([]);
@@ -104,6 +113,12 @@ export function AgentsPanel() {
     actionAuthName.set("");
     actionAuthLocation.set("header");
     actionAuthSecret.set("");
+    actionOAuthAuthorizationUrl.set("");
+    actionOAuthTokenUrl.set("");
+    actionOAuthClientId.set("");
+    actionOAuthClientSecret.set("");
+    actionOAuthScopes.set("");
+    actionOAuthTokenExchangeMethod.set("default");
   };
 
   const startEdit = (agent: Agent): void => {
@@ -137,6 +152,11 @@ export function AgentsPanel() {
         auth_type: action.auth_type,
         auth_name: action.auth_name ?? undefined,
         auth_location: action.auth_location ?? undefined,
+        oauth_authorization_url: action.oauth_authorization_url ?? undefined,
+        oauth_token_url: action.oauth_token_url ?? undefined,
+        oauth_client_id: action.oauth_client_id ?? undefined,
+        oauth_scopes: action.oauth_scopes ?? [],
+        oauth_token_exchange_method: action.oauth_token_exchange_method ?? undefined,
       })),
     );
     const firstAction = agent.actions?.[0];
@@ -144,6 +164,14 @@ export function AgentsPanel() {
     actionAuthName.set(firstAction?.auth_name ?? "");
     actionAuthLocation.set(firstAction?.auth_location ?? "header");
     actionAuthSecret.set("");
+    actionOAuthAuthorizationUrl.set(firstAction?.oauth_authorization_url ?? "");
+    actionOAuthTokenUrl.set(firstAction?.oauth_token_url ?? "");
+    actionOAuthClientId.set(firstAction?.oauth_client_id ?? "");
+    actionOAuthClientSecret.set("");
+    actionOAuthScopes.set((firstAction?.oauth_scopes ?? []).join(" "));
+    actionOAuthTokenExchangeMethod.set(
+      firstAction?.oauth_token_exchange_method ?? "default",
+    );
     openapi.set("");
     openapiBaseUrl.set("");
   };
@@ -170,7 +198,13 @@ export function AgentsPanel() {
 
   const cycleActionAuth = (): void => {
     actionAuthType.update((value) =>
-      value === "none" ? "bearer" : value === "bearer" ? "api_key" : "none",
+      value === "none"
+        ? "bearer"
+        : value === "bearer"
+          ? "api_key"
+          : value === "api_key"
+            ? "oauth"
+            : "none",
     );
   };
 
@@ -212,23 +246,56 @@ export function AgentsPanel() {
           .map((item) => item.trim())
           .filter(Boolean),
         knowledge_collection_ids: selectedCollections(),
-        actions: actions().map((action) => ({
-          ...action,
-          auth_type: actionAuthType(),
-          auth_name:
-            actionAuthType() === "api_key"
-              ? actionAuthName().trim() || undefined
+        actions: actions().map((action) => {
+          const authType = actionAuthType();
+          const usesStaticSecret =
+            authType === "bearer" || authType === "api_key";
+          return {
+            ...action,
+            auth_type: authType,
+            auth_name:
+              authType === "api_key"
+                ? actionAuthName().trim() || undefined
+                : undefined,
+            auth_location:
+              authType === "api_key" ? actionAuthLocation() : undefined,
+            auth_secret: usesStaticSecret
+              ? actionAuthSecret().trim() || undefined
               : undefined,
-          auth_location:
-            actionAuthType() === "api_key"
-              ? actionAuthLocation()
-              : undefined,
-          auth_secret:
-            actionAuthType() === "none"
-              ? undefined
-              : actionAuthSecret().trim() || undefined,
-          clear_auth_secret: actionAuthType() === "none",
-        })),
+            clear_auth_secret: !usesStaticSecret,
+            oauth_authorization_url:
+              authType === "oauth"
+                ? actionOAuthAuthorizationUrl().trim() || undefined
+                : undefined,
+            oauth_token_url:
+              authType === "oauth"
+                ? actionOAuthTokenUrl().trim() || undefined
+                : undefined,
+            oauth_client_id:
+              authType === "oauth"
+                ? actionOAuthClientId().trim() || undefined
+                : undefined,
+            oauth_client_secret:
+              authType === "oauth"
+                ? actionOAuthClientSecret().trim() || undefined
+                : undefined,
+            oauth_scopes:
+              authType === "oauth"
+                ? actionOAuthScopes()
+                    .split(/[\s,]+/)
+                    .map((scope) => scope.trim())
+                    .filter(
+                      (scope, index, all) =>
+                        scope.length > 0 && all.indexOf(scope) === index,
+                    )
+                : [],
+            oauth_token_exchange_method:
+              authType === "oauth"
+                ? actionOAuthTokenExchangeMethod()
+                : undefined,
+            clear_oauth_client_secret: authType !== "oauth",
+          };
+        }),
       };
       const id = editingId();
       if (id) {
@@ -244,6 +311,42 @@ export function AgentsPanel() {
         agents.update((items) => [created, ...items]);
       }
       resetForm();
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const connectActionOAuth = async (
+    agent: Agent,
+    action: AgentAction,
+  ): Promise<void> => {
+    message.set(null);
+    busy.set(true);
+    try {
+      const start = await startAgentActionOAuth(agent.id, action.name);
+      await openUrl(start.authorization_url);
+      message.set("请在浏览器完成当前账号授权，然后刷新 Agent 列表");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const disconnectActionOAuth = async (
+    agent: Agent,
+    action: AgentAction,
+  ): Promise<void> => {
+    message.set(null);
+    busy.set(true);
+    try {
+      const updated = await disconnectAgentActionOAuth(agent.id, action.name);
+      agents.update((items) =>
+        items.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      message.set(`已断开 ${action.name} 的当前账号 OAuth`);
     } catch (error) {
       message.set(describeError(error));
     } finally {
@@ -498,7 +601,9 @@ export function AgentsPanel() {
                   ? "无"
                   : actionAuthType() === "bearer"
                     ? "Bearer"
-                    : "API Key"}
+                    : actionAuthType() === "api_key"
+                      ? "API Key"
+                      : "OAuth 2.1"}
               </Text>
             </Button>
             <If when={actionAuthType() === "api_key"}>
@@ -526,7 +631,12 @@ export function AgentsPanel() {
               </Button>
             </If>
           </View>
-          <If when={actionAuthType() !== "none"}>
+          <If
+            when={
+              actionAuthType() === "bearer" ||
+              actionAuthType() === "api_key"
+            }
+          >
             <Input
               testID="agent-action-auth-secret"
               value={actionAuthSecret()}
@@ -536,6 +646,69 @@ export function AgentsPanel() {
               autoCorrect={false}
               style={fieldStyle}
             />
+          </If>
+          <If when={actionAuthType() === "oauth"}>
+            <Input
+              testID="agent-action-oauth-authorization-url"
+              value={actionOAuthAuthorizationUrl()}
+              onChange={({ value }) => actionOAuthAuthorizationUrl.set(value)}
+              placeholder="Authorization URL"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="agent-action-oauth-token-url"
+              value={actionOAuthTokenUrl()}
+              onChange={({ value }) => actionOAuthTokenUrl.set(value)}
+              placeholder="Token URL"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="agent-action-oauth-client-id"
+              value={actionOAuthClientId()}
+              onChange={({ value }) => actionOAuthClientId.set(value)}
+              placeholder="OAuth Client ID"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="agent-action-oauth-client-secret"
+              value={actionOAuthClientSecret()}
+              onChange={({ value }) => actionOAuthClientSecret.set(value)}
+              placeholder="Client Secret（编辑时留空表示保留）"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="agent-action-oauth-scopes"
+              value={actionOAuthScopes()}
+              onChange={({ value }) => actionOAuthScopes.set(value)}
+              placeholder="Scopes（空格分隔，可选）"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Button
+              testID="agent-action-oauth-token-method"
+              onPress={() =>
+                actionOAuthTokenExchangeMethod.update((value) =>
+                  value === "default" ? "basic" : "default",
+                )
+              }
+              class="self-start rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">
+                Token 交换：
+                {actionOAuthTokenExchangeMethod() === "default"
+                  ? "Default"
+                  : "Basic Auth"}
+              </Text>
+            </Button>
           </If>
           <Each of={actions()} key={(action, index) => `${action.name}-${index}`}>
             {(action, index) => (
@@ -811,6 +984,44 @@ export function AgentsPanel() {
                   ? ` · ${agent().actions.length} 个 Actions`
                   : ""}
               </Text>
+              <Each
+                of={agent().actions.filter(
+                  (action) => action.auth_type === "oauth",
+                )}
+                key={(action) => action.name}
+              >
+                {(action) => (
+                  <View class="mt-1 flex-row items-center gap-2">
+                    <Text
+                      testID={`agent-action-oauth-status-${agent().id}-${action().name}`}
+                      class="flex-1 text-xs text-muted-foreground"
+                    >
+                      OAuth · {action().name} ·{" "}
+                      {action().oauth_connected ? "当前账号已连接" : "当前账号未连接"}
+                    </Text>
+                    <Button
+                      testID={
+                        action().oauth_connected
+                          ? `agent-action-oauth-disconnect-${agent().id}-${action().name}`
+                          : `agent-action-oauth-connect-${agent().id}-${action().name}`
+                      }
+                      disabled={busy()}
+                      onPress={() => {
+                        if (action().oauth_connected) {
+                          void disconnectActionOAuth(agent(), action());
+                        } else {
+                          void connectActionOAuth(agent(), action());
+                        }
+                      }}
+                      class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">
+                        {action().oauth_connected ? "断开当前账号" : "连接当前账号"}
+                      </Text>
+                    </Button>
+                  </View>
+                )}
+              </Each>
             </View>
             <View class="flex-row items-center gap-1">
               <Button

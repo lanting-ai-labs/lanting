@@ -123,6 +123,7 @@ flowchart LR
 | `0036_mcp_user_oauth.sql` | `mcp_user_oauth`：按 tenant/space/server/user 保存加密 OAuth access/refresh token 并强制 RLS；`mcp_servers.oauth` 仅保留客户端注册与授权服务器元数据，旧空间级令牌字段在迁移时清除 |
 | `0037_memory_user_scope.sql` | 为用户级记忆增加 `(tenant_id, space_id, user_id)` 部分索引；列表、召回、更新和删除均只允许本人访问用户级记忆，空间/项目记忆仍按空间共享 |
 | `0038_agent_actions.sql` | `agents.actions` 与 `agent_versions.actions`：随 Agent 及不可变版本保存密封的 HTTP Action 定义；密钥密文不进入公开分享或安装副本 |
+| `0039_agent_action_oauth.sql` | `agent_action_oauth_tokens`：按 tenant/space/agent/action/user 保存加密 OAuth token 并强制 RLS；全局 `agent_action_oauth_states` 保存一次性 state hash、PKCE verifier、redirect URI 与 10 分钟过期时间 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -138,7 +139,7 @@ flowchart LR
 | `LANTING_OIDC_CLIENT_ID` | `lanting-auth` | 客户端从 `/auth/config` 自动获取的公开 client id，缺省 `lanting-client` |
 | `LANTING_DEFAULT_TENANT_ID` | `lanting-auth` | 单租户部署在 token 未携带 `tenant_id` 时使用的 tenant UUID |
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
-| `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
+| `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP 与 Agent Action OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |
@@ -483,6 +484,9 @@ sequenceDiagram
 | `POST` | `/agents` | `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?, actions?}` | `Agent`（201） | `WriteAgent` |
 | `PATCH` | `/agents/{id}` | 同上任意子集 + `enabled?` | `Agent` | `WriteAgent` |
 | `POST` | `/agent-actions/openapi` | `{openapi, base_url?}` | OpenAPI 3 operation preview | `WriteAgent` |
+| `POST` | `/agents/{id}/actions/{name}/oauth/start` | — | OAuth authorization URL + expiry | `WriteAgent` |
+| `GET` | `/agent-actions/oauth/callback` | `?code=&state=` | public authorization-code callback | public |
+| `DELETE` | `/agents/{id}/actions/{name}/oauth` | — | 断开当前用户的 Action OAuth 并返回 Agent | `WriteAgent` |
 | `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
 | `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
 | `GET` / `POST` | `/agents/{id}/shares` | `{expires_in_hours?}` | 分享记录 / 一次性 token 与公开路径 | `ReadAgent` / `WriteAgent` |

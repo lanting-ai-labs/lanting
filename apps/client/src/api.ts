@@ -373,7 +373,7 @@ export interface AgentVersion {
   created_at?: string;
 }
 
-export type AgentActionAuthType = "none" | "bearer" | "api_key";
+export type AgentActionAuthType = "none" | "bearer" | "api_key" | "oauth";
 
 export interface AgentActionParameter {
   name: string;
@@ -395,6 +395,13 @@ export interface AgentAction {
   auth_name?: string | null;
   auth_location?: "header" | "query" | null;
   has_auth_secret: boolean;
+  oauth_authorization_url?: string | null;
+  oauth_token_url?: string | null;
+  oauth_client_id?: string | null;
+  has_oauth_client_secret: boolean;
+  oauth_scopes: string[];
+  oauth_token_exchange_method?: "default" | "basic" | null;
+  oauth_connected: boolean;
 }
 
 export interface AgentActionInput {
@@ -410,6 +417,18 @@ export interface AgentActionInput {
   auth_location?: "header" | "query";
   auth_secret?: string;
   clear_auth_secret?: boolean;
+  oauth_authorization_url?: string;
+  oauth_token_url?: string;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+  oauth_scopes?: string[];
+  oauth_token_exchange_method?: "default" | "basic";
+  clear_oauth_client_secret?: boolean;
+}
+
+export interface AgentActionOAuthStart {
+  authorization_url: string;
+  expires_at: string;
 }
 
 export interface AgentShare {
@@ -2446,6 +2465,34 @@ export function restoreAgentVersion(
     "POST",
     `/agents/${encodeURIComponent(agentId)}/versions/${version}/restore`,
     {},
+    options,
+  );
+}
+
+/** Start OAuth authorization for one Agent Action as the current user. */
+export function startAgentActionOAuth(
+  agentId: string,
+  actionName: string,
+  options: ApiOptions = {},
+): Promise<AgentActionOAuthStart> {
+  return request<AgentActionOAuthStart>(
+    "POST",
+    `/agents/${encodeURIComponent(agentId)}/actions/${encodeURIComponent(actionName)}/oauth/start`,
+    undefined,
+    options,
+  );
+}
+
+/** Disconnect the current user's OAuth grant for one Agent Action. */
+export function disconnectAgentActionOAuth(
+  agentId: string,
+  actionName: string,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "DELETE",
+    `/agents/${encodeURIComponent(agentId)}/actions/${encodeURIComponent(actionName)}/oauth`,
+    undefined,
     options,
   );
 }

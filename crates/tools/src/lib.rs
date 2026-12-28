@@ -843,10 +843,10 @@ impl HttpActionTool {
         validate_action_url(&action.url)?;
         let auth = match action.auth_type {
             AgentActionAuthType::None => HttpActionAuth::None,
-            AgentActionAuthType::Bearer => HttpActionAuth::Bearer(
+            AgentActionAuthType::Bearer | AgentActionAuthType::OAuth => HttpActionAuth::Bearer(
                 secret
                     .filter(|value| !value.is_empty())
-                    .ok_or_else(|| "bearer action secret is missing".to_owned())?,
+                    .ok_or_else(|| "bearer action token is missing".to_owned())?,
             ),
             AgentActionAuthType::ApiKey => {
                 let name = action
@@ -2500,6 +2500,13 @@ mod tests {
                 auth_location: Some("header".to_owned()),
                 secret_ciphertext: None,
                 secret_nonce: None,
+                oauth_authorization_url: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret_ciphertext: None,
+                oauth_client_secret_nonce: None,
+                oauth_scopes: Vec::new(),
+                oauth_token_exchange_method: None,
             },
             Some("secret".to_owned()),
         )
@@ -2530,6 +2537,13 @@ mod tests {
                 auth_location: None,
                 secret_ciphertext: None,
                 secret_nonce: None,
+                oauth_authorization_url: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret_ciphertext: None,
+                oauth_client_secret_nonce: None,
+                oauth_scopes: Vec::new(),
+                oauth_token_exchange_method: None,
             },
             Some("token".to_owned()),
         )
@@ -2551,6 +2565,71 @@ mod tests {
                     auth_location: None,
                     secret_ciphertext: None,
                     secret_nonce: None,
+                    oauth_authorization_url: None,
+                    oauth_token_url: None,
+                    oauth_client_id: None,
+                    oauth_client_secret_ciphertext: None,
+                    oauth_client_secret_nonce: None,
+                    oauth_scopes: Vec::new(),
+                    oauth_token_exchange_method: None,
+                },
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn http_action_accepts_per_user_oauth_bearer_tokens() {
+        let tool = HttpActionTool::new(
+            StoredAgentAction {
+                name: "oauthLookup".to_owned(),
+                description: "Look up a user with OAuth".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://api.example.invalid/users".to_owned(),
+                parameters: Vec::new(),
+                request_body: None,
+                request_body_required: false,
+                auth_type: AgentActionAuthType::OAuth,
+                auth_name: None,
+                auth_location: None,
+                secret_ciphertext: None,
+                secret_nonce: None,
+                oauth_authorization_url: Some("https://auth.example.invalid/authorize".to_owned()),
+                oauth_token_url: Some("https://auth.example.invalid/token".to_owned()),
+                oauth_client_id: Some("client-1".to_owned()),
+                oauth_client_secret_ciphertext: None,
+                oauth_client_secret_nonce: None,
+                oauth_scopes: vec!["read".to_owned()],
+                oauth_token_exchange_method: Some("default".to_owned()),
+            },
+            Some("oauth-access-token".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(tool.spec().name, "action:oauthLookup");
+        assert_eq!(tool.approval(), ApprovalPolicy::Auto);
+        assert!(
+            HttpActionTool::new(
+                StoredAgentAction {
+                    name: "missingToken".to_owned(),
+                    description: String::new(),
+                    method: "GET".to_owned(),
+                    url: "https://api.example.invalid/users".to_owned(),
+                    parameters: Vec::new(),
+                    request_body: None,
+                    request_body_required: false,
+                    auth_type: AgentActionAuthType::OAuth,
+                    auth_name: None,
+                    auth_location: None,
+                    secret_ciphertext: None,
+                    secret_nonce: None,
+                    oauth_authorization_url: None,
+                    oauth_token_url: None,
+                    oauth_client_id: None,
+                    oauth_client_secret_ciphertext: None,
+                    oauth_client_secret_nonce: None,
+                    oauth_scopes: Vec::new(),
+                    oauth_token_exchange_method: None,
                 },
                 None,
             )

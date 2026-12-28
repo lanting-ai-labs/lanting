@@ -11,6 +11,7 @@
 //! authenticated principal. The trait exists so the HTTP surface — including
 //! the SSE replay path — can be tested without a database.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -34,7 +35,10 @@ use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx,
-    agent_actions::{AgentActionAuthType, AgentActionParameter, StoredAgentAction},
+    agent_actions::{
+        self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
+        StoredAgentAction,
+    },
     agent_shares, agents, approvals, artifacts, audit, collections, compliance, credentials,
     documents, events, feedback, identities, integrations, invitations, media, memberships,
     memories, messages, notifications, pats, projects, prompts, pulse, runs, schedule, scim_users,
@@ -49,6 +53,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::agent_oauth::{
+    AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart,
+};
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
@@ -900,6 +907,27 @@ pub struct AgentActionInput {
     /// Explicitly remove an existing secret.
     #[serde(default)]
     pub clear_auth_secret: bool,
+    /// OAuth authorization endpoint.
+    #[serde(default)]
+    pub oauth_authorization_url: Option<String>,
+    /// OAuth token endpoint.
+    #[serde(default)]
+    pub oauth_token_url: Option<String>,
+    /// Registered OAuth client id.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    /// New plaintext OAuth client secret; omitted to preserve the existing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
+    /// Scopes requested during OAuth authorization.
+    #[serde(default)]
+    pub oauth_scopes: Vec<String>,
+    /// `default` or `basic` token endpoint client authentication.
+    #[serde(default)]
+    pub oauth_token_exchange_method: Option<String>,
+    /// Explicitly remove an existing OAuth client secret.
+    #[serde(default)]
+    pub clear_oauth_client_secret: bool,
 }
 
 /// Redacted view of one custom HTTP Action.
@@ -927,6 +955,20 @@ pub struct AgentActionView {
     pub auth_location: Option<String>,
     /// Whether an encrypted secret is stored.
     pub has_auth_secret: bool,
+    /// OAuth authorization endpoint.
+    pub oauth_authorization_url: Option<String>,
+    /// OAuth token endpoint.
+    pub oauth_token_url: Option<String>,
+    /// Registered OAuth client id.
+    pub oauth_client_id: Option<String>,
+    /// Whether an encrypted OAuth client secret is stored.
+    pub has_oauth_client_secret: bool,
+    /// Scopes requested during OAuth authorization.
+    pub oauth_scopes: Vec<String>,
+    /// `default` or `basic` token endpoint client authentication.
+    pub oauth_token_exchange_method: Option<String>,
+    /// Whether the caller currently has a stored grant for this Action.
+    pub oauth_connected: bool,
 }
 
 /// Metadata of a revocable Agent share link.
@@ -2173,6 +2215,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError>;
 
     /// Creates an agent definition.
@@ -2262,6 +2305,34 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<(), StoreError>;
+
+    /// Starts an OAuth authorization-code flow for one Agent Action.
+    async fn start_agent_action_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+        redirect_uri: &str,
+    ) -> Result<AgentActionOAuthStart, AgentActionOAuthError>;
+
+    /// Completes the public OAuth callback by exchanging the code for tokens.
+    async fn complete_agent_action_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<AgentActionOAuthCompletion, AgentActionOAuthError>;
+
+    /// Removes the caller's stored OAuth grant for one Agent Action.
+    async fn disconnect_agent_action_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+    ) -> Result<AgentView, StoreError>;
 
     /// Lists MCP servers registered in a space.
     async fn list_mcp_servers(
@@ -3100,6 +3171,14 @@ fn memory_view(row: lanting_store::MemoryRow) -> MemoryView {
 }
 
 fn agent_view(row: lanting_store::AgentRow) -> AgentView {
+    agent_view_with_oauth(row, &HashMap::new())
+}
+
+fn agent_view_with_oauth(
+    row: lanting_store::AgentRow,
+    credentials: &HashMap<(AgentId, String), serde_json::Value>,
+) -> AgentView {
+    let agent_id = row.id;
     AgentView {
         id: row.id,
         name: row.name,
@@ -3115,7 +3194,7 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
             .into_iter()
             .map(CollectionId::new)
             .collect(),
-        actions: agent_action_views(&row.actions),
+        actions: agent_action_views(&row.actions, agent_id, credentials),
         version: row.version,
         enabled: row.enabled,
         created_at: row.created_at,
@@ -3124,6 +3203,7 @@ fn agent_view(row: lanting_store::AgentRow) -> AgentView {
 }
 
 fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
+    let agent_id = row.agent_id;
     AgentVersionView {
         agent_id: row.agent_id,
         version: row.version,
@@ -3140,17 +3220,26 @@ fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
             .into_iter()
             .map(CollectionId::new)
             .collect(),
-        actions: agent_action_views(&row.actions),
+        actions: agent_action_views(&row.actions, agent_id, &HashMap::new()),
         created_by_user_id: row.created_by_user_id,
         created_at: row.created_at,
     }
 }
 
-fn agent_action_views(value: &serde_json::Value) -> Vec<AgentActionView> {
+fn agent_action_views(
+    value: &serde_json::Value,
+    agent_id: AgentId,
+    credentials: &HashMap<(AgentId, String), serde_json::Value>,
+) -> Vec<AgentActionView> {
     StoredAgentAction::parse_list(value)
         .into_iter()
         .map(|action| {
             let has_auth_secret = action.has_secret();
+            let has_oauth_client_secret = action.has_oauth_client_secret();
+            let oauth_connected = action.auth_type == AgentActionAuthType::OAuth
+                && credentials
+                    .get(&(agent_id, action.name.clone()))
+                    .is_some_and(|value| StoredOAuth::from_value(value).connected());
             AgentActionView {
                 name: action.name,
                 description: action.description,
@@ -3163,6 +3252,13 @@ fn agent_action_views(value: &serde_json::Value) -> Vec<AgentActionView> {
                 auth_name: action.auth_name,
                 auth_location: action.auth_location,
                 has_auth_secret,
+                oauth_authorization_url: action.oauth_authorization_url,
+                oauth_token_url: action.oauth_token_url,
+                oauth_client_id: action.oauth_client_id,
+                has_oauth_client_secret,
+                oauth_scopes: action.oauth_scopes,
+                oauth_token_exchange_method: action.oauth_token_exchange_method,
+                oauth_connected,
             }
         })
         .collect()
@@ -3186,7 +3282,11 @@ fn seal_agent_actions(
         let previous = existing.iter().find(|action| action.name == input.name);
         let mut secret_ciphertext = None;
         let mut secret_nonce = None;
-        if input.auth_type != AgentActionAuthType::None && !input.clear_auth_secret {
+        let uses_static_secret = matches!(
+            input.auth_type,
+            AgentActionAuthType::Bearer | AgentActionAuthType::ApiKey
+        );
+        if uses_static_secret && !input.clear_auth_secret {
             if let Some(secret) = input
                 .auth_secret
                 .as_deref()
@@ -3211,6 +3311,35 @@ fn seal_agent_actions(
                 secret_nonce.clone_from(&previous.secret_nonce);
             }
         }
+        let mut oauth_client_secret_ciphertext = None;
+        let mut oauth_client_secret_nonce = None;
+        if input.auth_type == AgentActionAuthType::OAuth && !input.clear_oauth_client_secret {
+            if let Some(secret) = input
+                .oauth_client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let cipher = cipher.ok_or_else(|| {
+                    StoreError::Conflict(
+                        "LANTING_MASTER_KEY is required to store Agent Action OAuth client secrets"
+                            .to_owned(),
+                    )
+                })?;
+                let (ciphertext, nonce) = cipher
+                    .encrypt(secret.as_bytes())
+                    .map_err(|err| StoreError::Conflict(err.to_string()))?;
+                oauth_client_secret_ciphertext = Some(URL_SAFE_NO_PAD.encode(ciphertext));
+                oauth_client_secret_nonce = Some(URL_SAFE_NO_PAD.encode(nonce));
+            } else if let Some(previous) = previous
+                && previous.auth_type == AgentActionAuthType::OAuth
+                && previous.has_oauth_client_secret()
+                && previous.oauth_client_id == input.oauth_client_id
+            {
+                oauth_client_secret_ciphertext.clone_from(&previous.oauth_client_secret_ciphertext);
+                oauth_client_secret_nonce.clone_from(&previous.oauth_client_secret_nonce);
+            }
+        }
         let (auth_name, auth_location) = match input.auth_type {
             AgentActionAuthType::ApiKey => (
                 input
@@ -3225,8 +3354,11 @@ fn seal_agent_actions(
                         .to_ascii_lowercase(),
                 ),
             ),
-            AgentActionAuthType::None | AgentActionAuthType::Bearer => (None, None),
+            AgentActionAuthType::None
+            | AgentActionAuthType::Bearer
+            | AgentActionAuthType::OAuth => (None, None),
         };
+        let is_oauth = input.auth_type == AgentActionAuthType::OAuth;
         stored.push(StoredAgentAction {
             name: input.name.trim().to_owned(),
             description: input.description.trim().to_owned(),
@@ -3240,6 +3372,29 @@ fn seal_agent_actions(
             auth_location,
             secret_ciphertext,
             secret_nonce,
+            oauth_authorization_url: is_oauth
+                .then_some(input.oauth_authorization_url)
+                .flatten()
+                .map(|value| value.trim().to_owned()),
+            oauth_token_url: is_oauth
+                .then_some(input.oauth_token_url)
+                .flatten()
+                .map(|value| value.trim().to_owned()),
+            oauth_client_id: is_oauth
+                .then_some(input.oauth_client_id)
+                .flatten()
+                .map(|value| value.trim().to_owned()),
+            oauth_client_secret_ciphertext,
+            oauth_client_secret_nonce,
+            oauth_scopes: if is_oauth {
+                input.oauth_scopes
+            } else {
+                Vec::new()
+            },
+            oauth_token_exchange_method: is_oauth
+                .then_some(input.oauth_token_exchange_method)
+                .flatten()
+                .map(|value| value.trim().to_ascii_lowercase()),
         });
     }
     Ok(StoredAgentAction::list_to_value(&stored))
@@ -3301,6 +3456,51 @@ fn stored_oauth_metadata(
         scopes_supported: stored.scopes.clone(),
         code_challenge_methods_supported: vec!["S256".to_owned()],
     })
+}
+
+fn agent_action_oauth_metadata(
+    action: &StoredAgentAction,
+) -> Result<AuthorizationServerMetadata, AgentActionOAuthError> {
+    let authorization_endpoint = action.oauth_authorization_url.clone().ok_or_else(|| {
+        AgentActionOAuthError::Config("OAuth authorization URL is missing".to_owned())
+    })?;
+    let token_endpoint = action
+        .oauth_token_url
+        .clone()
+        .ok_or_else(|| AgentActionOAuthError::Config("OAuth token URL is missing".to_owned()))?;
+    Ok(AuthorizationServerMetadata {
+        issuer: None,
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint: None,
+        scopes_supported: action.oauth_scopes.clone(),
+        code_challenge_methods_supported: vec!["S256".to_owned()],
+    })
+}
+
+fn agent_action_oauth_token_method(action: &StoredAgentAction) -> Option<&'static str> {
+    match action.oauth_token_exchange_method.as_deref() {
+        Some("basic") => Some("client_secret_basic"),
+        Some(_) => Some("client_secret_post"),
+        None => None,
+    }
+}
+
+fn decrypt_agent_action_oauth_field(
+    cipher: &Cipher,
+    ciphertext: &str,
+    nonce: &str,
+) -> Result<String, AgentActionOAuthError> {
+    let ciphertext = URL_SAFE_NO_PAD
+        .decode(ciphertext)
+        .map_err(|err| AgentActionOAuthError::Config(err.to_string()))?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(nonce)
+        .map_err(|err| AgentActionOAuthError::Config(err.to_string()))?;
+    let plaintext = cipher
+        .decrypt(&ciphertext, &nonce)
+        .map_err(|err| AgentActionOAuthError::Config(err.to_string()))?;
+    String::from_utf8(plaintext).map_err(|err| AgentActionOAuthError::Config(err.to_string()))
 }
 
 fn random_oauth_token() -> String {
@@ -5399,11 +5599,17 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let rows = agents::list(&mut tx, space_id).await?;
+        let credentials =
+            agent_actions::list_agent_action_oauth(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(agent_view).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| agent_view_with_oauth(row, &credentials))
+            .collect())
     }
 
     async fn create_agent(
@@ -5460,17 +5666,17 @@ impl Backend for PgBackend {
             .knowledge_collection_ids
             .as_ref()
             .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
+        let mut action_change = None;
         let actions = match patch.actions {
             Some(inputs) => {
                 let current = agents::get(&mut tx, agent_id).await?;
                 if current.space_id != space_id {
                     return Err(StoreError::not_found("agent", agent_id));
                 }
-                Some(seal_agent_actions(
-                    self.cipher.as_ref(),
-                    inputs,
-                    &current.actions,
-                )?)
+                let before = current.actions;
+                let after = seal_agent_actions(self.cipher.as_ref(), inputs, &before)?;
+                action_change = Some((before, after.clone()));
+                Some(after)
             }
             None => None,
         };
@@ -5494,8 +5700,17 @@ impl Backend for PgBackend {
             user_id,
         )
         .await?;
+        if let Some((before, after)) = action_change.as_ref() {
+            agent_actions::reconcile_agent_action_oauth(&mut tx, agent_id, before, after).await?;
+        }
+        let credentials =
+            agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id).await?;
         tx.commit().await?;
-        Ok(agent_view(row))
+        let credentials = credentials
+            .into_iter()
+            .map(|(name, value)| ((agent_id, name), value))
+            .collect();
+        Ok(agent_view_with_oauth(row, &credentials))
     }
 
     async fn list_agent_versions(
@@ -5531,6 +5746,7 @@ impl Backend for PgBackend {
         if snapshot.space_id != space_id {
             return Err(StoreError::not_found("agent_version", version));
         }
+        let before_actions = agent.actions;
         let valid_collections = existing_agent_collections(
             &mut tx,
             space_id,
@@ -5566,8 +5782,21 @@ impl Backend for PgBackend {
             user_id,
         )
         .await?;
+        agent_actions::reconcile_agent_action_oauth(
+            &mut tx,
+            agent_id,
+            &before_actions,
+            &snapshot.actions,
+        )
+        .await?;
+        let credentials =
+            agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id).await?;
         tx.commit().await?;
-        Ok(agent_view(row))
+        let credentials = credentials
+            .into_iter()
+            .map(|(name, value)| ((agent_id, name), value))
+            .collect();
+        Ok(agent_view_with_oauth(row, &credentials))
     }
 
     async fn create_agent_share(
@@ -5722,6 +5951,203 @@ impl Backend for PgBackend {
         agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn start_agent_action_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+        redirect_uri: &str,
+    ) -> Result<AgentActionOAuthStart, AgentActionOAuthError> {
+        if self.cipher.is_none() {
+            return Err(AgentActionOAuthError::Config(
+                "LANTING_MASTER_KEY is required to store Agent Action OAuth tokens".to_owned(),
+            ));
+        }
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id).into());
+        }
+        let action = StoredAgentAction::parse_list(&agent.actions)
+            .into_iter()
+            .find(|action| action.name == action_name)
+            .ok_or_else(|| StoreError::not_found("agent_action", action_name))?;
+        if action.auth_type != AgentActionAuthType::OAuth {
+            return Err(AgentActionOAuthError::Config(
+                "this Agent Action is not configured for OAuth".to_owned(),
+            ));
+        }
+        if action.oauth_token_exchange_method.as_deref() == Some("basic")
+            && !action.has_oauth_client_secret()
+        {
+            return Err(AgentActionOAuthError::Config(
+                "OAuth client secret is required for basic token exchange".to_owned(),
+            ));
+        }
+        let metadata = agent_action_oauth_metadata(&action)?;
+        let client_id = action.oauth_client_id.clone().ok_or_else(|| {
+            AgentActionOAuthError::Config("OAuth client id is missing".to_owned())
+        })?;
+        let state = random_oauth_token();
+        let verifier = random_oauth_token();
+        let challenge = oauth::pkce_challenge(&verifier);
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        let expires_at = Utc::now() + Duration::minutes(10);
+        self.store
+            .create_agent_action_oauth_state(NewAgentActionOAuthState {
+                state_hash: &state_hash,
+                tenant_id,
+                space_id,
+                agent_id,
+                action_name: &action.name,
+                user_id,
+                code_verifier: &verifier,
+                redirect_uri,
+                expires_at,
+            })
+            .await?;
+        tx.commit().await?;
+        let authorization_url = oauth::authorization_url(
+            &metadata,
+            &client_id,
+            redirect_uri,
+            &state,
+            &challenge,
+            &action.oauth_scopes,
+        )?;
+        Ok(AgentActionOAuthStart {
+            authorization_url,
+            expires_at,
+        })
+    }
+
+    async fn complete_agent_action_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<AgentActionOAuthCompletion, AgentActionOAuthError> {
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            AgentActionOAuthError::Config(
+                "LANTING_MASTER_KEY is required to store Agent Action OAuth tokens".to_owned(),
+            )
+        })?;
+        let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
+        let pending = self
+            .store
+            .consume_agent_action_oauth_state(&state_hash)
+            .await?
+            .ok_or(AgentActionOAuthError::InvalidState)?;
+        let mut tx = self.store.begin_tenant(pending.tenant_id).await?;
+        let agent = agents::get(&mut tx, pending.agent_id).await?;
+        if agent.space_id != pending.space_id {
+            return Err(StoreError::not_found("agent", pending.agent_id).into());
+        }
+        let action = StoredAgentAction::parse_list(&agent.actions)
+            .into_iter()
+            .find(|action| action.name == pending.action_name)
+            .ok_or_else(|| StoreError::not_found("agent_action", &pending.action_name))?;
+        if action.auth_type != AgentActionAuthType::OAuth {
+            return Err(AgentActionOAuthError::Config(
+                "this Agent Action is not configured for OAuth".to_owned(),
+            ));
+        }
+        let metadata = agent_action_oauth_metadata(&action)?;
+        let client_id = action.oauth_client_id.clone().ok_or_else(|| {
+            AgentActionOAuthError::Config("OAuth client id is missing".to_owned())
+        })?;
+        let client_secret = match (
+            action.oauth_client_secret_ciphertext.as_deref(),
+            action.oauth_client_secret_nonce.as_deref(),
+        ) {
+            (Some(ciphertext), Some(nonce)) => {
+                Some(decrypt_agent_action_oauth_field(cipher, ciphertext, nonce)?)
+            }
+            _ => None,
+        };
+        if action.oauth_token_exchange_method.as_deref() == Some("basic") && client_secret.is_none()
+        {
+            return Err(AgentActionOAuthError::Config(
+                "OAuth client secret is required for basic token exchange".to_owned(),
+            ));
+        }
+        let token = oauth::exchange_code(
+            &metadata,
+            &client_id,
+            client_secret.as_deref(),
+            agent_action_oauth_token_method(&action),
+            code,
+            &pending.redirect_uri,
+            &pending.code_verifier,
+        )
+        .await?;
+        let existing = agent_actions::get_agent_action_oauth(
+            &mut tx,
+            pending.agent_id,
+            &pending.action_name,
+            pending.user_id,
+        )
+        .await?;
+        let mut user_oauth = existing
+            .as_ref()
+            .map(StoredOAuth::from_value)
+            .unwrap_or_default();
+        apply_oauth_token(cipher, &mut user_oauth, token)
+            .map_err(|err| AgentActionOAuthError::Config(err.to_string()))?;
+        let connected_at = Utc::now();
+        user_oauth.connected_at = Some(connected_at.timestamp());
+        agent_actions::set_agent_action_oauth(
+            &mut tx,
+            pending.agent_id,
+            &pending.action_name,
+            pending.user_id,
+            &user_oauth.tokens_only().to_value(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(AgentActionOAuthCompletion {
+            agent_id: pending.agent_id,
+            action_name: pending.action_name,
+            name: agent.name,
+            connected_at,
+        })
+    }
+
+    async fn disconnect_agent_action_oauth(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+    ) -> Result<AgentView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agents::get(&mut tx, agent_id).await?;
+        if row.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        let action = StoredAgentAction::parse_list(&row.actions)
+            .into_iter()
+            .find(|action| action.name == action_name)
+            .ok_or_else(|| StoreError::not_found("agent_action", action_name))?;
+        if action.auth_type != AgentActionAuthType::OAuth {
+            return Err(StoreError::Conflict(
+                "this Agent Action is not configured for OAuth".to_owned(),
+            ));
+        }
+        agent_actions::delete_agent_action_oauth(&mut tx, agent_id, action_name, user_id).await?;
+        let credentials =
+            agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id).await?;
+        let credentials = credentials
+            .into_iter()
+            .map(|(name, value)| ((agent_id, name), value))
+            .collect();
+        let view = agent_view_with_oauth(row, &credentials);
+        tx.commit().await?;
+        Ok(view)
     }
 
     async fn list_mcp_servers(
@@ -6910,6 +7336,13 @@ mod tests {
             auth_location: None,
             auth_secret: Some("placeholder-secret".to_owned()),
             clear_auth_secret: false,
+            oauth_authorization_url: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: Vec::new(),
+            oauth_token_exchange_method: None,
+            clear_oauth_client_secret: false,
         };
         let sealed = seal_agent_actions(Some(&cipher), vec![input], &serde_json::json!([]))
             .expect("seal action");
@@ -6948,6 +7381,13 @@ mod tests {
                     auth_location: None,
                     auth_secret: None,
                     clear_auth_secret: false,
+                    oauth_authorization_url: None,
+                    oauth_token_url: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                    oauth_scopes: Vec::new(),
+                    oauth_token_exchange_method: None,
+                    clear_oauth_client_secret: false,
                 }
             }],
             &sealed,
@@ -6975,10 +7415,122 @@ mod tests {
                 auth_location: None,
                 auth_secret: None,
                 clear_auth_secret: true,
+                oauth_authorization_url: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: Vec::new(),
+                oauth_token_exchange_method: None,
+                clear_oauth_client_secret: false,
             }],
             &preserved,
         )
         .unwrap();
         assert!(!StoredAgentAction::parse_list(&cleared)[0].has_secret());
+    }
+
+    #[test]
+    fn agent_action_oauth_client_secrets_are_sealed_preserved_and_cleared() {
+        let cipher = Cipher::from_bytes(&[0x33; 32]).unwrap();
+        let input = AgentActionInput {
+            name: "lookup".to_owned(),
+            description: "Lookup".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://api.example.invalid/users".to_owned(),
+            parameters: Vec::new(),
+            request_body: None,
+            request_body_required: false,
+            auth_type: AgentActionAuthType::OAuth,
+            auth_name: None,
+            auth_location: None,
+            auth_secret: None,
+            clear_auth_secret: true,
+            oauth_authorization_url: Some("https://auth.example.invalid/authorize".to_owned()),
+            oauth_token_url: Some("https://auth.example.invalid/token".to_owned()),
+            oauth_client_id: Some("client-1".to_owned()),
+            oauth_client_secret: Some("oauth-client-secret".to_owned()),
+            oauth_scopes: vec!["read".to_owned()],
+            oauth_token_exchange_method: Some("basic".to_owned()),
+            clear_oauth_client_secret: false,
+        };
+        let sealed = seal_agent_actions(Some(&cipher), vec![input], &serde_json::json!([]))
+            .expect("seal OAuth action");
+        let stored = StoredAgentAction::parse_list(&sealed);
+        assert!(stored[0].has_oauth_client_secret());
+        assert_ne!(
+            stored[0].oauth_client_secret_ciphertext.as_deref(),
+            Some("oauth-client-secret")
+        );
+        let ciphertext = URL_SAFE_NO_PAD
+            .decode(stored[0].oauth_client_secret_ciphertext.as_deref().unwrap())
+            .unwrap();
+        let nonce = URL_SAFE_NO_PAD
+            .decode(stored[0].oauth_client_secret_nonce.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            cipher.decrypt(&ciphertext, &nonce).unwrap(),
+            b"oauth-client-secret"
+        );
+
+        let preserved = seal_agent_actions(
+            Some(&cipher),
+            vec![AgentActionInput {
+                name: "lookup".to_owned(),
+                description: "Lookup".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://api.example.invalid/users".to_owned(),
+                parameters: Vec::new(),
+                request_body: None,
+                request_body_required: false,
+                auth_type: AgentActionAuthType::OAuth,
+                auth_name: None,
+                auth_location: None,
+                auth_secret: None,
+                clear_auth_secret: true,
+                oauth_authorization_url: Some("https://auth.example.invalid/authorize".to_owned()),
+                oauth_token_url: Some("https://auth.example.invalid/token".to_owned()),
+                oauth_client_id: Some("client-1".to_owned()),
+                oauth_client_secret: None,
+                oauth_scopes: vec!["read".to_owned()],
+                oauth_token_exchange_method: Some("basic".to_owned()),
+                clear_oauth_client_secret: false,
+            }],
+            &sealed,
+        )
+        .unwrap();
+        assert_eq!(
+            StoredAgentAction::parse_list(&preserved)[0]
+                .oauth_client_secret_ciphertext
+                .as_deref(),
+            stored[0].oauth_client_secret_ciphertext.as_deref()
+        );
+
+        let cleared = seal_agent_actions(
+            Some(&cipher),
+            vec![AgentActionInput {
+                name: "lookup".to_owned(),
+                description: "Lookup".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://api.example.invalid/users".to_owned(),
+                parameters: Vec::new(),
+                request_body: None,
+                request_body_required: false,
+                auth_type: AgentActionAuthType::OAuth,
+                auth_name: None,
+                auth_location: None,
+                auth_secret: None,
+                clear_auth_secret: true,
+                oauth_authorization_url: Some("https://auth.example.invalid/authorize".to_owned()),
+                oauth_token_url: Some("https://auth.example.invalid/token".to_owned()),
+                oauth_client_id: Some("client-1".to_owned()),
+                oauth_client_secret: None,
+                oauth_scopes: vec!["read".to_owned()],
+                oauth_token_exchange_method: Some("basic".to_owned()),
+                clear_oauth_client_secret: true,
+            }],
+            &preserved,
+        )
+        .unwrap();
+        assert!(!StoredAgentAction::parse_list(&cleared)[0].has_oauth_client_secret());
     }
 }

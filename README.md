@@ -315,7 +315,9 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 限制的较小值，执行器硬约束步数、token、wall time 与工具调用数。`GET /runs/{id}/tree`
 和客户端团队树展示整棵子 run 树，取消父 run 会递归取消全部子 run。
 Agent Builder 支持导入 OpenAPI 3 JSON 并生成 `action:<operationId>` HTTP 工具，覆盖 path/query/header
-参数、JSON body、Bearer/API Key 鉴权；密钥加密保存，写操作请求审批，Actions 随 Agent 版本保存和恢复。
+参数、JSON body、Bearer/API Key/OAuth 2.1 鉴权；静态密钥与 OAuth client secret 加密保存，
+OAuth access/refresh token 按当前用户隔离并在到期前自动刷新，写操作请求审批，Actions 随
+Agent 版本保存和恢复。
 
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。

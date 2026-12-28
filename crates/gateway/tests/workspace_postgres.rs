@@ -437,7 +437,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("delete attached collection");
     let detached = backend
-        .list_agents(tenant, space.id)
+        .list_agents(tenant, space.id, owner.id)
         .await
         .expect("list agents after collection deletion");
     assert!(detached[0].knowledge_collection_ids.is_empty());

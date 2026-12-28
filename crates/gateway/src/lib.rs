@@ -10,6 +10,7 @@
 //! The paths and payloads are aligned with `apps/client/src/api.ts` and
 //! `apps/client/src/sse.ts`; see [`routes`] for the route table.
 
+pub mod agent_oauth;
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod sse;
 pub mod state;
 pub mod terminal;
 
+pub use agent_oauth::{AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart};
 pub use collab::{CollabHub, CursorPosition, Participant};
 pub use computer_ops::{
     ComputerOps, ComputerOpsError, DEFAULT_COMPUTERD_HTTP_URL, ENV_COMPUTERD_HTTP_URL,
@@ -386,8 +388,20 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/agent-actions/openapi", post(routes::import_agent_actions))
             .route(
+                "/agent-actions/oauth/callback",
+                get(routes::agent_action_oauth_callback),
+            )
+            .route(
                 "/agents/{id}",
                 patch(routes::update_agent).delete(routes::delete_agent),
+            )
+            .route(
+                "/agents/{id}/actions/{action_name}/oauth/start",
+                post(routes::start_agent_action_oauth),
+            )
+            .route(
+                "/agents/{id}/actions/{action_name}/oauth",
+                delete(routes::disconnect_agent_action_oauth),
             )
             .route("/agents/{id}/versions", get(routes::list_agent_versions))
             .route(

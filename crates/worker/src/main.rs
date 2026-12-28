@@ -37,8 +37,9 @@ use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
     AgentId, ComputerId, ComputerState, DocumentWithContent, RunRow, Store,
-    agent_actions::StoredAgentAction, agents, computers, credentials, documents, integrations,
-    media, messages, notifications, projects, provisioning, runs, sessions, tasks,
+    agent_actions::{self, StoredAgentAction},
+    agents, computers, credentials, documents, integrations, media, messages, notifications,
+    projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
@@ -1512,7 +1513,7 @@ async fn build_space_tool_executor(
             store.clone(),
         )));
     if let Some(agent_id) = agent_id {
-        let agent = match store.begin_tenant(tenant_id).await {
+        let loaded = match store.begin_tenant(tenant_id).await {
             Ok(mut tx) => {
                 let agent = match agents::get(&mut tx, agent_id).await {
                     Ok(agent) if agent.space_id == space_id => Some(agent),
@@ -1522,27 +1523,86 @@ async fn build_space_tool_executor(
                         None
                     }
                 };
+                let oauth_tokens = match (agent.as_ref(), user_id) {
+                    (Some(_), Some(user_id)) => {
+                        agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id)
+                            .await
+                            .unwrap_or_else(|err| {
+                                tracing::warn!(
+                                    agent_id = %agent_id,
+                                    error = %err,
+                                    "could not load Agent Action OAuth tokens"
+                                );
+                                HashMap::new()
+                            })
+                    }
+                    _ => HashMap::new(),
+                };
                 let _ = tx.commit().await;
-                agent
+                agent.map(|agent| (agent, oauth_tokens))
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not open a transaction for Agent actions");
                 None
             }
         };
-        if let Some(agent) = agent {
+        if let Some((agent, oauth_tokens)) = loaded {
             let cipher = Cipher::from_env().ok();
             for action in StoredAgentAction::parse_list(&agent.actions) {
-                let secret = match decrypt_agent_action_secret(cipher.as_ref(), &action) {
-                    Ok(secret) => secret,
-                    Err(err) => {
-                        tracing::warn!(
+                let secret = if action.auth_type
+                    == lanting_store::agent_actions::AgentActionAuthType::OAuth
+                {
+                    let Some(user_id) = user_id else {
+                        tracing::debug!(
                             agent_id = %agent_id,
                             action = %action.name,
-                            error = %err,
-                            "skipping Agent action with unreadable credentials"
+                            "skipping OAuth Agent Action because the run has no user"
                         );
                         continue;
+                    };
+                    let Some(user_oauth) = oauth_tokens.get(&action.name) else {
+                        tracing::debug!(
+                            agent_id = %agent_id,
+                            action = %action.name,
+                            user_id = %user_id,
+                            "skipping OAuth Agent Action because this user has not connected it"
+                        );
+                        continue;
+                    };
+                    match load_agent_action_oauth_token(
+                        store,
+                        tenant_id,
+                        agent_id,
+                        user_id,
+                        &action,
+                        user_oauth,
+                        cipher.as_ref(),
+                    )
+                    .await
+                    {
+                        Some(token) => Some(token),
+                        None => {
+                            tracing::debug!(
+                                agent_id = %agent_id,
+                                action = %action.name,
+                                user_id = %user_id,
+                                "skipping OAuth Agent Action without a usable token"
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    match decrypt_agent_action_secret(cipher.as_ref(), &action) {
+                        Ok(secret) => secret,
+                        Err(err) => {
+                            tracing::warn!(
+                                agent_id = %agent_id,
+                                action = %action.name,
+                                error = %err,
+                                "skipping Agent action with unreadable credentials"
+                            );
+                            continue;
+                        }
                     }
                 };
                 match HttpActionTool::new(action.clone(), secret) {
@@ -1813,11 +1873,80 @@ async fn load_mcp_oauth_token(
     let mut stored = StoredOAuth::from_value(oauth_value);
     stored.clear_tokens();
     stored.copy_tokens_from(&StoredOAuth::from_value(&user_oauth));
+    let (token, refreshed) = resolve_worker_oauth_token(&mut stored, cipher, server_name).await?;
+    if refreshed
+        && let Err(err) =
+            persist_mcp_oauth(store, tenant_id, server_id, user_id, &stored.tokens_only()).await
+    {
+        tracing::warn!(server = %server_name, error = %err, "could not persist refreshed MCP OAuth token");
+    }
+    Some(token)
+}
+
+async fn load_agent_action_oauth_token(
+    store: &Store,
+    tenant_id: TenantId,
+    agent_id: AgentId,
+    user_id: UserId,
+    action: &StoredAgentAction,
+    user_oauth: &serde_json::Value,
+    cipher: Option<&Cipher>,
+) -> Option<String> {
+    let token_endpoint_auth_method = action
+        .oauth_token_exchange_method
+        .as_deref()
+        .map(|method| {
+            if method == "basic" {
+                "client_secret_basic"
+            } else {
+                "client_secret_post"
+            }
+        })
+        .map(str::to_owned);
+    let mut stored = StoredOAuth {
+        authorization_endpoint: action.oauth_authorization_url.clone(),
+        token_endpoint: action.oauth_token_url.clone(),
+        client_id: action.oauth_client_id.clone(),
+        client_secret_ciphertext: action.oauth_client_secret_ciphertext.clone(),
+        client_secret_nonce: action.oauth_client_secret_nonce.clone(),
+        scopes: action.oauth_scopes.clone(),
+        token_endpoint_auth_method,
+        ..StoredOAuth::default()
+    };
+    stored.copy_tokens_from(&StoredOAuth::from_value(user_oauth));
+    let label = format!("action:{}", action.name);
+    let (token, refreshed) = resolve_worker_oauth_token(&mut stored, cipher, &label).await?;
+    if refreshed
+        && let Err(err) = persist_agent_action_oauth(
+            store,
+            tenant_id,
+            agent_id,
+            &action.name,
+            user_id,
+            &stored.tokens_only(),
+        )
+        .await
+    {
+        tracing::warn!(
+            agent_id = %agent_id,
+            action = %action.name,
+            error = %err,
+            "could not persist refreshed Agent Action OAuth token"
+        );
+    }
+    Some(token)
+}
+
+async fn resolve_worker_oauth_token(
+    stored: &mut StoredOAuth,
+    cipher: Option<&Cipher>,
+    label: &str,
+) -> Option<(String, bool)> {
     if !stored.connected() {
         return None;
     }
     let Some(cipher) = cipher else {
-        tracing::warn!(server = %server_name, "LANTING_MASTER_KEY is missing; skipping MCP OAuth token");
+        tracing::warn!(name = %label, "LANTING_MASTER_KEY is missing; skipping OAuth token");
         return None;
     };
     let access = decrypt_worker_oauth_field(
@@ -1831,9 +1960,9 @@ async fn load_mcp_oauth_token(
         .expires_at
         .is_some_and(|expires_at| expires_at <= now + 60);
     if !expiring {
-        return Some(access);
+        return Some((access, false));
     }
-    let metadata = worker_oauth_metadata(&stored)?;
+    let metadata = worker_oauth_metadata(stored)?;
     let client_id = stored.client_id.as_deref()?;
     let client_secret = match (
         stored.client_secret_ciphertext.as_deref(),
@@ -1852,7 +1981,8 @@ async fn load_mcp_oauth_token(
             decrypt_worker_oauth_field(cipher, ciphertext, nonce).ok()?
         }
         _ => {
-            return (stored.expires_at.is_none_or(|expires_at| expires_at > now)).then_some(access);
+            return (stored.expires_at.is_none_or(|expires_at| expires_at > now))
+                .then_some((access, false));
         }
     };
     match oauth::refresh_access_token(
@@ -1866,21 +1996,16 @@ async fn load_mcp_oauth_token(
     {
         Ok(token) => {
             let refreshed = token.access_token.clone();
-            if let Err(err) = apply_worker_oauth_token(cipher, &mut stored, token) {
-                tracing::warn!(server = %server_name, error = %err, "could not seal refreshed MCP OAuth token");
+            if let Err(err) = apply_worker_oauth_token(cipher, stored, token) {
+                tracing::warn!(name = %label, error = %err, "could not seal refreshed OAuth token");
                 return (stored.expires_at.is_none_or(|expires_at| expires_at > now))
-                    .then_some(access);
+                    .then_some((access, false));
             }
-            if let Err(err) =
-                persist_mcp_oauth(store, tenant_id, server_id, user_id, &stored.tokens_only()).await
-            {
-                tracing::warn!(server = %server_name, error = %err, "could not persist refreshed MCP OAuth token");
-            }
-            Some(refreshed)
+            Some((refreshed, true))
         }
         Err(err) => {
-            tracing::warn!(server = %server_name, error = %err, "could not refresh MCP OAuth token");
-            (stored.expires_at.is_none_or(|expires_at| expires_at > now)).then_some(access)
+            tracing::warn!(name = %label, error = %err, "could not refresh OAuth token");
+            (stored.expires_at.is_none_or(|expires_at| expires_at > now)).then_some((access, false))
         }
     }
 }
@@ -1953,6 +2078,27 @@ async fn persist_mcp_oauth(
 ) -> Result<(), lanting_store::StoreError> {
     let mut tx = store.begin_tenant(tenant_id).await?;
     integrations::set_mcp_user_oauth(&mut tx, server_id, user_id, &stored.to_value()).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn persist_agent_action_oauth(
+    store: &Store,
+    tenant_id: TenantId,
+    agent_id: AgentId,
+    action_name: &str,
+    user_id: UserId,
+    stored: &StoredOAuth,
+) -> Result<(), lanting_store::StoreError> {
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    agent_actions::set_agent_action_oauth(
+        &mut tx,
+        agent_id,
+        action_name,
+        user_id,
+        &stored.to_value(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2692,12 +2838,44 @@ mod tests {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext),
             ),
             secret_nonce: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)),
+            oauth_authorization_url: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret_ciphertext: None,
+            oauth_client_secret_nonce: None,
+            oauth_scopes: Vec::new(),
+            oauth_token_exchange_method: None,
         };
         assert_eq!(
             decrypt_agent_action_secret(Some(&cipher), &action).unwrap(),
             Some("placeholder-secret".to_owned())
         );
         assert!(decrypt_agent_action_secret(None, &action).is_err());
+    }
+
+    #[tokio::test]
+    async fn unexpired_agent_action_oauth_token_is_used_without_refresh() {
+        let cipher = Cipher::from_bytes(&[0x44; 32]).unwrap();
+        let (ciphertext, nonce) = cipher.encrypt(b"oauth-access-token").unwrap();
+        let mut stored = StoredOAuth {
+            authorization_endpoint: Some("https://auth.example.invalid/authorize".to_owned()),
+            token_endpoint: Some("https://auth.example.invalid/token".to_owned()),
+            client_id: Some("client-1".to_owned()),
+            access_token_ciphertext: Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext),
+            ),
+            access_token_nonce: Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+            ),
+            expires_at: Some(unix_timestamp() + 3600),
+            ..StoredOAuth::default()
+        };
+        let (token, refreshed) =
+            resolve_worker_oauth_token(&mut stored, Some(&cipher), "action:lookup")
+                .await
+                .expect("resolve token");
+        assert_eq!(token, "oauth-access-token");
+        assert!(!refreshed);
     }
 
     struct ImageProvider;

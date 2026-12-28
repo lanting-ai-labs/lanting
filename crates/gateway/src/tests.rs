@@ -45,14 +45,29 @@ fn mock_agent_actions(
     inputs
         .into_iter()
         .map(|input| {
-            let has_existing_secret = existing
-                .iter()
-                .find(|action| action.name == input.name)
-                .is_some_and(|action| action.has_auth_secret);
-            let has_auth_secret = input.auth_type
-                != lanting_store::agent_actions::AgentActionAuthType::None
-                && !input.clear_auth_secret
+            let previous = existing.iter().find(|action| action.name == input.name);
+            let has_existing_secret = previous.is_some_and(|action| action.has_auth_secret);
+            let has_auth_secret = matches!(
+                input.auth_type,
+                lanting_store::agent_actions::AgentActionAuthType::Bearer
+                    | lanting_store::agent_actions::AgentActionAuthType::ApiKey
+            ) && !input.clear_auth_secret
                 && (input.auth_secret.is_some() || has_existing_secret);
+            let has_existing_oauth_secret =
+                previous.is_some_and(|action| action.has_oauth_client_secret);
+            let has_oauth_client_secret = input.auth_type
+                == lanting_store::agent_actions::AgentActionAuthType::OAuth
+                && !input.clear_oauth_client_secret
+                && (input.oauth_client_secret.is_some() || has_existing_oauth_secret);
+            let oauth_config_changed = previous.is_none_or(|action| {
+                action.oauth_authorization_url != input.oauth_authorization_url
+                    || action.oauth_token_url != input.oauth_token_url
+                    || action.oauth_client_id != input.oauth_client_id
+                    || action.oauth_scopes != input.oauth_scopes
+                    || action.oauth_token_exchange_method != input.oauth_token_exchange_method
+                    || input.oauth_client_secret.is_some()
+                    || input.clear_oauth_client_secret
+            });
             AgentActionView {
                 name: input.name,
                 description: input.description,
@@ -65,6 +80,16 @@ fn mock_agent_actions(
                 auth_name: input.auth_name,
                 auth_location: input.auth_location,
                 has_auth_secret,
+                oauth_authorization_url: input.oauth_authorization_url,
+                oauth_token_url: input.oauth_token_url,
+                oauth_client_id: input.oauth_client_id,
+                has_oauth_client_secret,
+                oauth_scopes: input.oauth_scopes,
+                oauth_token_exchange_method: input.oauth_token_exchange_method,
+                oauth_connected: input.auth_type
+                    == lanting_store::agent_actions::AgentActionAuthType::OAuth
+                    && previous.is_some_and(|action| action.oauth_connected)
+                    && !oauth_config_changed,
             }
         })
         .collect()
@@ -167,6 +192,8 @@ pub(crate) struct MockBackend {
     agents: Mutex<Vec<AgentView>>,
     agent_versions: Mutex<Vec<AgentVersionView>>,
     agent_shares: Mutex<Vec<(AgentShareView, String)>>,
+    agent_action_oauth_connections: Mutex<HashMap<(AgentId, String, UserId), bool>>,
+    agent_action_oauth_pending: Mutex<HashMap<String, (AgentId, String, UserId)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
     mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), bool>>,
     mcp_oauth_pending: Mutex<HashMap<String, UserId>>,
@@ -226,6 +253,8 @@ impl Default for MockBackend {
             agents: Mutex::new(Vec::new()),
             agent_versions: Mutex::new(Vec::new()),
             agent_shares: Mutex::new(Vec::new()),
+            agent_action_oauth_connections: Mutex::new(HashMap::new()),
+            agent_action_oauth_pending: Mutex::new(HashMap::new()),
             mcp_servers: Mutex::new(Vec::new()),
             mcp_oauth_connections: Mutex::new(HashMap::new()),
             mcp_oauth_pending: Mutex::new(HashMap::new()),
@@ -2443,8 +2472,21 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError> {
-        Ok(self.agents.lock().unwrap().clone())
+        let mut agents = self.agents.lock().unwrap().clone();
+        let connections = self.agent_action_oauth_connections.lock().unwrap();
+        for agent in &mut agents {
+            for action in &mut agent.actions {
+                if action.auth_type == lanting_store::agent_actions::AgentActionAuthType::OAuth {
+                    action.oauth_connected = connections
+                        .get(&(agent.id, action.name.clone(), user_id))
+                        .copied()
+                        .unwrap_or(false);
+                }
+            }
+        }
+        Ok(agents)
     }
 
     async fn create_agent(
@@ -2786,6 +2828,111 @@ impl Backend for MockBackend {
             .unwrap()
             .retain(|(share, _)| share.agent_id != agent_id);
         Ok(())
+    }
+
+    async fn start_agent_action_oauth(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+        _redirect_uri: &str,
+    ) -> Result<AgentActionOAuthStart, AgentActionOAuthError> {
+        let agents = self.agents.lock().unwrap();
+        let agent = agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
+        let action = agent
+            .actions
+            .iter()
+            .find(|action| action.name == action_name)
+            .ok_or_else(|| StoreError::not_found("agent_action", action_name))?;
+        if action.auth_type != lanting_store::agent_actions::AgentActionAuthType::OAuth {
+            return Err(AgentActionOAuthError::Config(
+                "this Agent Action is not configured for OAuth".to_owned(),
+            ));
+        }
+        self.agent_action_oauth_pending.lock().unwrap().insert(
+            "test-agent-state".to_owned(),
+            (agent_id, action_name.to_owned(), user_id),
+        );
+        Ok(AgentActionOAuthStart {
+            authorization_url:
+                "https://auth.example.invalid/authorize?state=test-agent-state&code_challenge=abc"
+                    .to_owned(),
+            expires_at: timestamp(),
+        })
+    }
+
+    async fn complete_agent_action_oauth(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<AgentActionOAuthCompletion, AgentActionOAuthError> {
+        if code != "test-code" || state != "test-agent-state" {
+            return Err(AgentActionOAuthError::InvalidState);
+        }
+        let (agent_id, action_name, user_id) = self
+            .agent_action_oauth_pending
+            .lock()
+            .unwrap()
+            .remove(state)
+            .ok_or(AgentActionOAuthError::InvalidState)?;
+        let mut agents = self.agents.lock().unwrap();
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.id == agent_id)
+            .ok_or(AgentActionOAuthError::InvalidState)?;
+        let action = agent
+            .actions
+            .iter_mut()
+            .find(|action| action.name == action_name)
+            .ok_or(AgentActionOAuthError::InvalidState)?;
+        action.oauth_connected = true;
+        let name = agent.name.clone();
+        self.agent_action_oauth_connections
+            .lock()
+            .unwrap()
+            .insert((agent_id, action_name.clone(), user_id), true);
+        Ok(AgentActionOAuthCompletion {
+            agent_id,
+            action_name,
+            name,
+            connected_at: timestamp(),
+        })
+    }
+
+    async fn disconnect_agent_action_oauth(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        action_name: &str,
+    ) -> Result<AgentView, StoreError> {
+        let mut agents = self.agents.lock().unwrap();
+        let agent = agents
+            .iter_mut()
+            .find(|agent| agent.id == agent_id)
+            .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
+        let action = agent
+            .actions
+            .iter_mut()
+            .find(|action| action.name == action_name)
+            .ok_or_else(|| StoreError::not_found("agent_action", action_name))?;
+        if action.auth_type != lanting_store::agent_actions::AgentActionAuthType::OAuth {
+            return Err(StoreError::Conflict(
+                "this Agent Action is not configured for OAuth".to_owned(),
+            ));
+        }
+        action.oauth_connected = false;
+        self.agent_action_oauth_connections
+            .lock()
+            .unwrap()
+            .insert((agent_id, action_name.to_owned(), user_id), false);
+        Ok(agent.clone())
     }
 
     async fn list_mcp_servers(
@@ -5830,6 +5977,132 @@ async fn openapi_import_builds_agent_actions_without_exposing_secrets() {
     assert_eq!(actions[0]["parameters"][0]["location"], json!("path"));
     assert_eq!(actions[0]["auth_type"], json!("none"));
     assert!(actions[0].get("auth_secret").is_none());
+}
+
+#[tokio::test]
+async fn agent_action_oauth_start_callback_and_disconnect_work() {
+    let (state, _) = state(Role::Owner, MockBackend::default());
+    let app = build_router(state.clone());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "oauth-agent",
+                "model": "mock-model",
+                "actions": [{
+                    "name": "lookup",
+                    "method": "GET",
+                    "url": "https://api.example.invalid/users",
+                    "auth_type": "oauth",
+                    "oauth_authorization_url": "https://auth.example.invalid/authorize",
+                    "oauth_token_url": "https://auth.example.invalid/token",
+                    "oauth_client_id": "client-123",
+                    "oauth_client_secret": "client-secret",
+                    "oauth_scopes": ["read", "write"],
+                    "oauth_token_exchange_method": "default"
+                }]
+            })),
+        ))
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = body_text(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let agent: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(agent["actions"][0]["auth_type"], json!("oauth"));
+    assert_eq!(agent["actions"][0]["has_oauth_client_secret"], true);
+    assert_eq!(agent["actions"][0]["oauth_connected"], false);
+    assert!(agent["actions"][0].get("oauth_client_secret").is_none());
+    let id = agent["id"].as_str().unwrap();
+
+    let start = Request::builder()
+        .method("POST")
+        .uri(format!("/agents/{id}/actions/lookup/oauth/start"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("host", "api.lanting.example")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(start).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(
+        body["authorization_url"]
+            .as_str()
+            .unwrap()
+            .contains("state=test-agent-state")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/agent-actions/oauth/callback?code=test-code&state=test-agent-state",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.contains("Action 授权成功"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/agents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(response).await;
+    assert_eq!(listed[0]["actions"][0]["oauth_connected"], true);
+
+    let other_user = UserId::new(Uuid::from_u128(0x0f0f));
+    let other_agents = state
+        .backend
+        .list_agents(tenant_id(), space_id(), other_user)
+        .await
+        .unwrap();
+    assert!(!other_agents[0].actions[0].oauth_connected);
+    let agent_id: AgentId = id.parse().unwrap();
+    let other_view = state
+        .backend
+        .disconnect_agent_action_oauth(tenant_id(), space_id(), other_user, agent_id, "lookup")
+        .await
+        .unwrap();
+    assert!(!other_view.actions[0].oauth_connected);
+    let owner_agents = state
+        .backend
+        .list_agents(tenant_id(), space_id(), UserId::new(Uuid::from_u128(0x0e)))
+        .await
+        .unwrap();
+    assert!(owner_agents[0].actions[0].oauth_connected);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/agents/{id}/actions/lookup/oauth"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["actions"][0]["oauth_connected"],
+        false
+    );
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/agent-actions/oauth/callback?code=test-code&state=wrong-state",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

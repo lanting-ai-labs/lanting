@@ -12,6 +12,7 @@ use lanting_computer::ComputerError;
 use lanting_store::StoreError;
 use serde_json::json;
 
+use crate::agent_oauth::AgentActionOAuthError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::speech::SpeechError;
 
@@ -146,6 +147,29 @@ impl From<McpOAuthError> for ApiError {
             McpOAuthError::InvalidState => Self::new(
                 StatusCode::BAD_REQUEST,
                 "mcp_oauth_invalid_state",
+                err.to_string(),
+            ),
+        }
+    }
+}
+
+impl From<AgentActionOAuthError> for ApiError {
+    fn from(err: AgentActionOAuthError) -> Self {
+        match err {
+            AgentActionOAuthError::Store(store_err) => Self::from(store_err),
+            AgentActionOAuthError::Protocol(protocol) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "agent_action_oauth_failed",
+                protocol.to_string(),
+            ),
+            AgentActionOAuthError::Config(message) => Self::new(
+                StatusCode::CONFLICT,
+                "agent_action_oauth_unavailable",
+                message,
+            ),
+            AgentActionOAuthError::InvalidState => Self::new(
+                StatusCode::BAD_REQUEST,
+                "agent_action_oauth_invalid_state",
                 err.to_string(),
             ),
         }

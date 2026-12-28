@@ -4386,7 +4386,7 @@ pub async fn list_agents(
     Ok(Json(
         state
             .backend
-            .list_agents(principal.tenant_id, principal.space_id)
+            .list_agents(principal.tenant_id, principal.space_id, principal.user_id)
             .await?,
     ))
 }
@@ -4607,10 +4607,27 @@ fn normalize_agent_actions(raw: Vec<AgentActionInput>) -> Result<Vec<AgentAction
                 "action secret must be at most 4096 bytes",
             ));
         }
+        if action
+            .oauth_client_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() > 4096)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_action_oauth_client_secret",
+                "OAuth client secret must be at most 4096 bytes",
+            ));
+        }
         match action.auth_type {
             AgentActionAuthType::None | AgentActionAuthType::Bearer => {
                 action.auth_name = None;
                 action.auth_location = None;
+                action.oauth_authorization_url = None;
+                action.oauth_token_url = None;
+                action.oauth_client_id = None;
+                action.oauth_client_secret = None;
+                action.oauth_scopes.clear();
+                action.oauth_token_exchange_method = None;
+                action.clear_oauth_client_secret = true;
             }
             AgentActionAuthType::ApiKey => {
                 let name = action
@@ -4646,10 +4663,116 @@ fn normalize_agent_actions(raw: Vec<AgentActionInput>) -> Result<Vec<AgentAction
                 }
                 action.auth_name = Some(name);
                 action.auth_location = Some(location);
+                action.oauth_authorization_url = None;
+                action.oauth_token_url = None;
+                action.oauth_client_id = None;
+                action.oauth_client_secret = None;
+                action.oauth_scopes.clear();
+                action.oauth_token_exchange_method = None;
+                action.clear_oauth_client_secret = true;
+            }
+            AgentActionAuthType::OAuth => {
+                action.auth_name = None;
+                action.auth_location = None;
+                action.auth_secret = None;
+                action.clear_auth_secret = true;
+                let authorization_url = action
+                    .oauth_authorization_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_action_oauth_authorization_url",
+                            "OAuth actions require oauth_authorization_url",
+                        )
+                    })?
+                    .to_owned();
+                validate_agent_action_url(&authorization_url)?;
+                let token_url = action
+                    .oauth_token_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_action_oauth_token_url",
+                            "OAuth actions require oauth_token_url",
+                        )
+                    })?
+                    .to_owned();
+                validate_agent_action_url(&token_url)?;
+                let client_id = action
+                    .oauth_client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_action_oauth_client_id",
+                            "OAuth actions require oauth_client_id",
+                        )
+                    })?
+                    .to_owned();
+                if client_id.len() > 512 || client_id.bytes().any(|byte| byte.is_ascii_control()) {
+                    return Err(ApiError::bad_request(
+                        "invalid_action_oauth_client_id",
+                        "OAuth client id must be at most 512 bytes without control characters",
+                    ));
+                }
+                let mut scopes = Vec::new();
+                for raw in std::mem::take(&mut action.oauth_scopes) {
+                    for scope in raw.split_whitespace() {
+                        if scope.len() > 256
+                            || !scope.bytes().all(|byte| {
+                                byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'
+                            })
+                        {
+                            return Err(ApiError::bad_request(
+                                "invalid_action_oauth_scope",
+                                "OAuth scopes must be printable ASCII tokens of at most 256 bytes",
+                            ));
+                        }
+                        if !scopes.iter().any(|existing| existing == scope) {
+                            scopes.push(scope.to_owned());
+                        }
+                    }
+                }
+                if scopes.len() > 64 {
+                    return Err(ApiError::bad_request(
+                        "too_many_action_oauth_scopes",
+                        "OAuth actions may request at most 64 scopes",
+                    ));
+                }
+                let method = action
+                    .oauth_token_exchange_method
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("default")
+                    .to_ascii_lowercase();
+                let method = match method.as_str() {
+                    "default" | "client_secret_post" => "default",
+                    "basic" | "client_secret_basic" => "basic",
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "invalid_action_oauth_token_exchange_method",
+                            "oauth_token_exchange_method must be default or basic",
+                        ));
+                    }
+                };
+                action.oauth_authorization_url = Some(authorization_url);
+                action.oauth_token_url = Some(token_url);
+                action.oauth_client_id = Some(client_id);
+                action.oauth_scopes = scopes;
+                action.oauth_token_exchange_method = Some(method.to_owned());
             }
         }
         if action.clear_auth_secret {
             action.auth_secret = None;
+        }
+        if action.clear_oauth_client_secret {
+            action.oauth_client_secret = None;
         }
         actions.push(action);
     }
@@ -5053,6 +5176,13 @@ fn parse_openapi_actions(
                 auth_location: None,
                 auth_secret: None,
                 clear_auth_secret: false,
+                oauth_authorization_url: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: Vec::new(),
+                oauth_token_exchange_method: None,
+                clear_oauth_client_secret: false,
             });
         }
     }
@@ -5687,11 +5817,114 @@ pub async fn disconnect_mcp_oauth(
     ))
 }
 
+/// `POST /agents/{id}/actions/{name}/oauth/start` — starts an Agent Action
+/// authorization-code flow for the current user.
+pub async fn start_agent_action_oauth(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((agent_id, action_name)): Path<(AgentId, String)>,
+    headers: HeaderMap,
+) -> Result<Json<crate::agent_oauth::AgentActionOAuthStart>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let redirect_uri = agent_action_oauth_redirect_uri(&headers)?;
+    let start = state
+        .backend
+        .start_agent_action_oauth(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            agent_id,
+            &action_name,
+            &redirect_uri,
+        )
+        .await?;
+    Ok(Json(start))
+}
+
+/// Query of the public Agent Action OAuth callback.
+#[derive(Debug, Deserialize)]
+pub struct AgentActionOAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+/// `GET /agent-actions/oauth/callback` — public authorization-code callback.
+pub async fn agent_action_oauth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<AgentActionOAuthCallbackQuery>,
+) -> Response {
+    if let Some(error) = query.error.as_deref().filter(|value| !value.is_empty()) {
+        let detail = query.error_description.unwrap_or_else(|| error.to_owned());
+        return oauth_html(
+            StatusCode::BAD_REQUEST,
+            "Action 授权失败",
+            &format!("授权服务器返回错误：{detail}"),
+        );
+    }
+    let (Some(code), Some(state_token)) = (
+        query.code.filter(|value| !value.is_empty()),
+        query.state.filter(|value| !value.is_empty()),
+    ) else {
+        return oauth_html(
+            StatusCode::BAD_REQUEST,
+            "Action 授权失败",
+            "回调缺少 code 或 state 参数",
+        );
+    };
+    match state
+        .backend
+        .complete_agent_action_oauth(&code, &state_token)
+        .await
+    {
+        Ok(done) => oauth_html(
+            StatusCode::OK,
+            "Action 授权成功",
+            &format!(
+                "已为当前账号连接 {} / {}。返回 Lanting 后刷新 Agent 列表即可使用。",
+                done.name, done.action_name
+            ),
+        ),
+        Err(err) => oauth_html(StatusCode::BAD_REQUEST, "Action 授权失败", &err.to_string()),
+    }
+}
+
+/// `DELETE /agents/{id}/actions/{name}/oauth` — disconnects the current
+/// user's stored grant without affecting other space members.
+pub async fn disconnect_agent_action_oauth(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((agent_id, action_name)): Path<(AgentId, String)>,
+) -> Result<Json<AgentView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .disconnect_agent_action_oauth(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                agent_id,
+                &action_name,
+            )
+            .await?,
+    ))
+}
+
 fn mcp_oauth_redirect_uri(headers: &HeaderMap) -> Result<String, ApiError> {
+    oauth_redirect_uri(headers, "/mcp-servers/oauth/callback")
+}
+
+fn agent_action_oauth_redirect_uri(headers: &HeaderMap) -> Result<String, ApiError> {
+    oauth_redirect_uri(headers, "/agent-actions/oauth/callback")
+}
+
+fn oauth_redirect_uri(headers: &HeaderMap, callback_path: &str) -> Result<String, ApiError> {
     if let Ok(base) = std::env::var("LANTING_PUBLIC_URL") {
         let trimmed = base.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            return Ok(format!("{trimmed}/mcp-servers/oauth/callback"));
+            return Ok(format!("{trimmed}{callback_path}"));
         }
     }
     let host = headers
@@ -5714,7 +5947,7 @@ fn mcp_oauth_redirect_uri(headers: &HeaderMap) -> Result<String, ApiError> {
         .map(str::trim)
         .filter(|value| *value == "http" || *value == "https")
         .unwrap_or("http");
-    Ok(format!("{proto}://{host}/mcp-servers/oauth/callback"))
+    Ok(format!("{proto}://{host}{callback_path}"))
 }
 
 fn oauth_html(status: StatusCode, title: &str, message: &str) -> Response {

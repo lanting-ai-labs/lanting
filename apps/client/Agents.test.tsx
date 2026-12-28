@@ -201,6 +201,202 @@ test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => 
   expect(body.actions[0].auth_secret).toBe("placeholder-secret");
 });
 
+test("可以配置并保存 OAuth 2.1 Agent Actions", async () => {
+  const importedAction = {
+    name: "oauthLookup",
+    description: "Look up a user",
+    method: "GET",
+    url: "https://api.example.invalid/users",
+    parameters: [],
+    auth_type: "none",
+  };
+  const app = await openAgents({
+    [`POST ${BASE}/agent-actions/openapi`]: { body: [importedAction] },
+    [`POST ${BASE}/agents`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          ...AGENT,
+          ...body,
+          id: "00000000-0000-0000-0000-0000000001e4",
+          actions: [
+            {
+              ...importedAction,
+              auth_type: "oauth",
+              has_auth_secret: false,
+              has_oauth_client_secret: true,
+              oauth_authorization_url:
+                "https://auth.example.invalid/authorize",
+              oauth_token_url: "https://auth.example.invalid/token",
+              oauth_client_id: "client-123",
+              oauth_scopes: ["read", "write"],
+              oauth_token_exchange_method: "default",
+              oauth_connected: false,
+            },
+          ],
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.type(
+    "id:agent-openapi-input",
+    '{"openapi":"3.0.0","paths":{}}',
+  );
+  await app.press("id:agent-openapi-import");
+  await app.waitFor("text:GET · oauthLookup");
+  await app.press("id:agent-action-auth-type");
+  await app.press("id:agent-action-auth-type");
+  await app.press("id:agent-action-auth-type");
+  await app.waitFor("id:agent-action-oauth-authorization-url");
+  await app.type(
+    "id:agent-action-oauth-authorization-url",
+    "https://auth.example.invalid/authorize",
+  );
+  await app.type(
+    "id:agent-action-oauth-token-url",
+    "https://auth.example.invalid/token",
+  );
+  await app.type("id:agent-action-oauth-client-id", "client-123");
+  await app.type("id:agent-action-oauth-client-secret", "client-secret");
+  await app.type("id:agent-action-oauth-scopes", "read write");
+  await app.type("id:agent-name-input", "oauth-agent");
+  await app.press("id:agent-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/agents`,
+      ),
+  );
+  const create = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/agents`,
+    );
+  const body = JSON.parse(create?.body ?? "{}");
+  expect(body.actions[0].auth_type).toBe("oauth");
+  expect(body.actions[0].oauth_authorization_url).toBe(
+    "https://auth.example.invalid/authorize",
+  );
+  expect(body.actions[0].oauth_token_url).toBe(
+    "https://auth.example.invalid/token",
+  );
+  expect(body.actions[0].oauth_client_id).toBe("client-123");
+  expect(body.actions[0].oauth_client_secret).toBe("client-secret");
+  expect(body.actions[0].oauth_scopes).toEqual(["read", "write"]);
+});
+
+test("Agent OAuth Action 会打开授权地址并显示当前账号状态", async () => {
+  const action = {
+    name: "oauthLookup",
+    description: "Look up a user",
+    method: "GET",
+    url: "https://api.example.invalid/users",
+    parameters: [],
+    auth_type: "oauth",
+    has_auth_secret: false,
+    has_oauth_client_secret: true,
+    oauth_authorization_url: "https://auth.example.invalid/authorize",
+    oauth_token_url: "https://auth.example.invalid/token",
+    oauth_client_id: "client-123",
+    oauth_scopes: ["read"],
+    oauth_token_exchange_method: "default",
+    oauth_connected: false,
+  };
+  const app = await openAgents({
+    [`GET ${BASE}/agents`]: {
+      body: [{ ...AGENT, actions: [action] }],
+    },
+    [`POST ${BASE}/agents/${AGENT_ID}/actions/oauthLookup/oauth/start`]: {
+      body: {
+        authorization_url:
+          "https://auth.example.invalid/authorize?state=agent-state",
+        expires_at: "2026-01-01T00:00:00Z",
+      },
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.press(
+    `id:agent-action-oauth-connect-${AGENT_ID}-oauthLookup`,
+  );
+  await app.waitUntil(() =>
+    app
+      .openedUrls()
+      .some((url) => url.startsWith("https://auth.example.invalid/authorize")),
+  );
+  await app.waitFor(
+    `id:agent-action-oauth-status-${AGENT_ID}-oauthLookup`,
+  );
+});
+
+test("可以断开当前账号的 Agent Action OAuth", async () => {
+  const connected = {
+    ...AGENT,
+    actions: [
+      {
+        name: "oauthLookup",
+        description: "Look up a user",
+        method: "GET",
+        url: "https://api.example.invalid/users",
+        parameters: [],
+        auth_type: "oauth",
+        has_auth_secret: false,
+        has_oauth_client_secret: true,
+        oauth_authorization_url: "https://auth.example.invalid/authorize",
+        oauth_token_url: "https://auth.example.invalid/token",
+        oauth_client_id: "client-123",
+        oauth_scopes: ["read"],
+        oauth_token_exchange_method: "default",
+        oauth_connected: true,
+      },
+    ],
+  };
+  const app = await openAgents({
+    [`GET ${BASE}/agents`]: { body: [connected] },
+    [`DELETE ${BASE}/agents/${AGENT_ID}/actions/oauthLookup/oauth`]: {
+      body: {
+        ...connected,
+        actions: [{ ...connected.actions[0], oauth_connected: false }],
+      },
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor(
+    `id:agent-action-oauth-disconnect-${AGENT_ID}-oauthLookup`,
+  );
+  await app.press(
+    `id:agent-action-oauth-disconnect-${AGENT_ID}-oauthLookup`,
+  );
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url ===
+            `${BASE}/agents/${AGENT_ID}/actions/oauthLookup/oauth`,
+      ),
+  );
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .some((text) => text.includes("OAuth · oauthLookup · 当前账号未连接")),
+  );
+});
+
 test("可以查看 Agent 版本历史并恢复旧版本", async () => {
   const app = await openAgents({
     [`GET ${BASE}/agents/${AGENT_ID}/versions`]: {

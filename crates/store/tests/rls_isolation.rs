@@ -18,8 +18,9 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, agents, compliance, credentials, events, identities, integrations, invitations,
-    memberships, memories, messages, runs, scim_users, sessions, spaces, tenants, usage, users,
+    Store, agent_actions, agents, compliance, credentials, events, identities, integrations,
+    invitations, memberships, memories, messages, runs, scim_users, sessions, spaces, tenants,
+    usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -964,6 +965,170 @@ async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
             .expect_err("foreign OAuth write")
             .is_not_found(),
         "a tenant must not attach OAuth credentials to another tenant's MCP server"
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn agent_action_oauth_credentials_are_isolated_per_user_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("action-alice-{suffix}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create Alice");
+    let bob = users::upsert_by_email(
+        &mut tx,
+        &format!("action-bob-{suffix}@example.invalid"),
+        "Bob",
+    )
+    .await
+    .expect("create Bob");
+    let actions = json!([]);
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: a.space,
+            name: "oauth-actions",
+            description: "",
+            system_prompt: "",
+            model: "mock-model",
+            tools: &[],
+            skills: &[],
+            budget: None,
+            conversation_starters: &[],
+            knowledge_collection_ids: &[],
+            actions: &actions,
+            created_by_user_id: alice.id,
+        },
+    )
+    .await
+    .expect("create Agent");
+
+    let alice_oauth = json!({
+        "access_token_ciphertext": "alice-cipher",
+        "access_token_nonce": "alice-nonce"
+    });
+    let bob_oauth = json!({
+        "access_token_ciphertext": "bob-cipher",
+        "access_token_nonce": "bob-nonce"
+    });
+    agent_actions::set_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id, &alice_oauth)
+        .await
+        .expect("store Alice Action OAuth");
+    agent_actions::set_agent_action_oauth(&mut tx, agent.id, "lookup", bob.id, &bob_oauth)
+        .await
+        .expect("store Bob Action OAuth");
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id)
+            .await
+            .expect("load Alice Action OAuth"),
+        Some(alice_oauth.clone())
+    );
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", bob.id)
+            .await
+            .expect("load Bob Action OAuth"),
+        Some(bob_oauth.clone())
+    );
+    assert_eq!(
+        agent_actions::list_agent_action_oauth(&mut tx, a.space, alice.id)
+            .await
+            .expect("list Alice Action OAuth")
+            .len(),
+        1
+    );
+    assert_eq!(
+        agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent.id, bob.id)
+            .await
+            .expect("list Bob Action OAuth for Agent")
+            .get("lookup"),
+        Some(&bob_oauth)
+    );
+
+    agent_actions::delete_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id)
+        .await
+        .expect("disconnect Alice");
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id)
+            .await
+            .expect("reload Alice Action OAuth"),
+        None
+    );
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", bob.id)
+            .await
+            .expect("reload Bob Action OAuth"),
+        Some(bob_oauth)
+    );
+    agent_actions::set_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id, &alice_oauth)
+        .await
+        .expect("restore Alice Action OAuth");
+    let before = json!([{
+        "name": "lookup",
+        "method": "GET",
+        "url": "https://api.example.invalid/users",
+        "auth_type": "oauth",
+        "oauth_authorization_url": "https://auth.example.invalid/authorize",
+        "oauth_token_url": "https://auth.example.invalid/token",
+        "oauth_client_id": "client-1"
+    }]);
+    let after = json!([{
+        "name": "lookup",
+        "method": "GET",
+        "url": "https://api.example.invalid/users",
+        "auth_type": "oauth",
+        "oauth_authorization_url": "https://auth.example.invalid/authorize",
+        "oauth_token_url": "https://auth.example.invalid/token",
+        "oauth_client_id": "client-2"
+    }]);
+    agent_actions::reconcile_agent_action_oauth(&mut tx, agent.id, &before, &after)
+        .await
+        .expect("revoke grants after OAuth binding change");
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id)
+            .await
+            .expect("reload revoked Alice Action OAuth"),
+        None
+    );
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", bob.id)
+            .await
+            .expect("reload revoked Bob Action OAuth"),
+        None
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert_eq!(
+        agent_actions::get_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id)
+            .await
+            .expect("foreign Action OAuth lookup"),
+        None
+    );
+    assert!(
+        agent_actions::set_agent_action_oauth(&mut tx, agent.id, "lookup", alice.id, &json!({}))
+            .await
+            .expect_err("foreign Action OAuth write")
+            .is_not_found(),
+        "a tenant must not attach OAuth credentials to another tenant's Agent"
     );
     tx.commit().await.expect("commit tenant b");
 }

@@ -59,6 +59,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0037_memory_user_scope.sql"),
     "\n",
     include_str!("../migrations/0038_agent_actions.sql"),
+    "\n",
+    include_str!("../migrations/0039_agent_action_oauth.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -95,6 +97,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "scim_users",
     "agent_versions",
     "mcp_user_oauth",
+    "agent_action_oauth_tokens",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -106,6 +109,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "pat_tokens",
     "session_shares",
     "agent_shares",
+    "agent_action_oauth_states",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -276,7 +280,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 36, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 38, "unexpected extra table in the migration");
 }
 
 #[test]
