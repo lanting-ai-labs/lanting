@@ -18,9 +18,9 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, agent_actions, agents, compliance, credentials, events, identities, integrations,
-    invitations, memberships, memories, messages, runs, scim_users, sessions, spaces, tenants,
-    usage, users,
+    Store, agent_actions, agent_store, agents, compliance, credentials, events, identities,
+    integrations, invitations, memberships, memories, messages, runs, scim_users, sessions, spaces,
+    tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1129,6 +1129,95 @@ async fn agent_action_oauth_credentials_are_isolated_per_user_and_tenant() {
             .expect_err("foreign Action OAuth write")
             .is_not_found(),
         "a tenant must not attach OAuth credentials to another tenant's Agent"
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn agent_store_listings_are_globally_discoverable_without_exposing_source_rows() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("store-{suffix}@example.invalid"),
+        "Store Owner",
+    )
+    .await
+    .expect("create store owner");
+    let actions = json!([]);
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: a.space,
+            name: "catalog-agent",
+            description: "Searchable public metadata",
+            system_prompt: "private source instructions",
+            model: "mock-model",
+            tools: &[],
+            skills: &[],
+            budget: None,
+            conversation_starters: &[],
+            knowledge_collection_ids: &[],
+            actions: &actions,
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create catalog source Agent");
+    let tags = vec!["research".to_owned()];
+    let listing = agent_store::publish(&mut tx, a.space, agent.id, owner.id, "research", &tags)
+        .await
+        .expect("publish Agent Store listing");
+    tx.commit().await.expect("commit tenant a");
+
+    let discovered = db
+        .store
+        .list_agent_listings(agent_store::AgentListingFilter {
+            query: "catalog",
+            category: Some("research"),
+            sort: agent_store::AgentListingSort::Popular,
+            limit: 20,
+            offset: 0,
+        })
+        .await
+        .expect("discover catalog globally");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, listing.id);
+    assert_eq!(discovered[0].name, "catalog-agent");
+    assert_eq!(
+        db.store
+            .get_published_agent_listing(listing.id)
+            .await
+            .expect("load published listing")
+            .expect("published listing")
+            .id,
+        listing.id
+    );
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        agents::get(&mut tx, agent.id).await.is_err(),
+        "catalog discovery must not expose source tenant Agent rows"
+    );
+    assert!(
+        agent_store::installed_listing_ids(&mut tx, b.space)
+            .await
+            .expect("load tenant b installations")
+            .is_empty()
     );
     tx.commit().await.expect("commit tenant b");
 }

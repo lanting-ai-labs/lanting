@@ -6,17 +6,22 @@ import {
   createAgentShare,
   deleteAgent,
   disconnectAgentActionOAuth,
+  getAgentStoreListingForAgent,
   importAgentActions,
   installAgentShare,
+  installAgentStoreListing,
   installAgentTemplate,
   listAgentShares,
   listAgentVersions,
   listAgents,
   listAgentTemplates,
+  listAgentStore,
   listCollections,
+  publishAgentStoreListing,
   restoreAgentVersion,
   revokeAgentShare,
   startAgentActionOAuth,
+  unpublishAgentStoreListing,
   updateAgent,
 } from "../api";
 import type {
@@ -25,6 +30,8 @@ import type {
   AgentActionAuthType,
   AgentActionInput,
   AgentShare,
+  AgentStoreCategory,
+  AgentStoreListing,
   AgentTemplate,
   AgentVersion,
   Collection,
@@ -39,6 +46,43 @@ const fieldStyle = {
   borderColor: "#d0d7de",
   borderRadius: 8,
 };
+
+const AGENT_STORE_CATEGORIES: AgentStoreCategory[] = [
+  "productivity",
+  "writing",
+  "research",
+  "programming",
+  "education",
+  "lifestyle",
+  "data",
+  "sales",
+  "other",
+];
+
+function agentStoreCategoryLabel(category: AgentStoreCategory | ""): string {
+  switch (category) {
+    case "productivity":
+      return "效率";
+    case "writing":
+      return "写作";
+    case "research":
+      return "研究";
+    case "programming":
+      return "编程";
+    case "education":
+      return "教育";
+    case "lifestyle":
+      return "生活";
+    case "data":
+      return "数据";
+    case "sales":
+      return "销售";
+    case "other":
+      return "其他";
+    default:
+      return "全部";
+  }
+}
 
 export function AgentsPanel() {
   const agents = signal<Agent[]>([]);
@@ -68,6 +112,16 @@ export function AgentsPanel() {
   const actionOAuthTokenExchangeMethod = signal<"default" | "basic">("default");
   const templates = signal<AgentTemplate[]>([]);
   const collections = signal<Collection[]>([]);
+  const storeListings = signal<AgentStoreListing[]>([]);
+  const storeQuery = signal("");
+  const storeCategory = signal<AgentStoreCategory | "">("");
+  const storeSort = signal<"popular" | "newest">("popular");
+  const storeMessage = signal<string | null>(null);
+  const storeBusy = signal(false);
+  const storeEditorAgentId = signal<string | null>(null);
+  const storeEditorCategory = signal<AgentStoreCategory>("other");
+  const storeEditorTags = signal("");
+  const storeEditorPublished = signal(false);
   const versions = signal<AgentVersion[]>([]);
   const versionAgentId = signal<string | null>(null);
   const shares = signal<AgentShare[]>([]);
@@ -81,14 +135,16 @@ export function AgentsPanel() {
 
   const load = async (): Promise<void> => {
     try {
-      const [agentList, templateList, collectionList] = await Promise.all([
+      const [agentList, templateList, collectionList, listingList] = await Promise.all([
         listAgents(),
         listAgentTemplates(),
         listCollections(),
+        listAgentStore(),
       ]);
       agents.set(agentList);
       templates.set(templateList);
       collections.set(collectionList);
+      storeListings.set(listingList);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -119,6 +175,128 @@ export function AgentsPanel() {
     actionOAuthClientSecret.set("");
     actionOAuthScopes.set("");
     actionOAuthTokenExchangeMethod.set("default");
+  };
+
+  const resetStoreEditor = (): void => {
+    storeEditorAgentId.set(null);
+    storeEditorCategory.set("other");
+    storeEditorTags.set("");
+    storeEditorPublished.set(false);
+  };
+
+  const loadStore = async (): Promise<void> => {
+    storeBusy.set(true);
+    try {
+      const listings = await listAgentStore({
+        q: storeQuery().trim() || undefined,
+        category: storeCategory() || undefined,
+        sort: storeSort(),
+      });
+      storeListings.set(listings);
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const cycleStoreCategory = (): void => {
+    storeCategory.update((value) => {
+      if (!value) return AGENT_STORE_CATEGORIES[0];
+      const index = AGENT_STORE_CATEGORIES.indexOf(value);
+      return index >= AGENT_STORE_CATEGORIES.length - 1
+        ? ""
+        : AGENT_STORE_CATEGORIES[index + 1];
+    });
+  };
+
+  const cycleStoreEditorCategory = (): void => {
+    storeEditorCategory.update((value) => {
+      const index = AGENT_STORE_CATEGORIES.indexOf(value);
+      return AGENT_STORE_CATEGORIES[(index + 1) % AGENT_STORE_CATEGORIES.length];
+    });
+  };
+
+  const installStoreListing = async (
+    listing: AgentStoreListing,
+  ): Promise<void> => {
+    storeMessage.set(null);
+    storeBusy.set(true);
+    try {
+      const installed = await installAgentStoreListing(listing.id);
+      agents.update((items) => {
+        const existing = items.some((agent) => agent.id === installed.id);
+        return existing
+          ? items.map((agent) => (agent.id === installed.id ? installed : agent))
+          : [installed, ...items];
+      });
+      storeMessage.set(`已安装 ${listing.name}`);
+      await loadStore();
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const openStoreEditor = async (agent: Agent): Promise<void> => {
+    storeMessage.set(null);
+    storeBusy.set(true);
+    storeEditorAgentId.set(agent.id);
+    try {
+      const listing = await getAgentStoreListingForAgent(agent.id);
+      storeEditorCategory.set(listing?.category ?? "other");
+      storeEditorTags.set((listing?.tags ?? []).join(", "));
+      storeEditorPublished.set(Boolean(listing?.published));
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const saveStoreListing = async (): Promise<void> => {
+    const agentId = storeEditorAgentId();
+    if (!agentId) return;
+    storeMessage.set(null);
+    storeBusy.set(true);
+    try {
+      const tags = storeEditorTags()
+        .split(/[\s,]+/)
+        .map((tag) => tag.trim())
+        .filter(
+          (tag, index, all) =>
+            tag.length > 0 && all.indexOf(tag) === index,
+        );
+      const listing = await publishAgentStoreListing(agentId, {
+        category: storeEditorCategory(),
+        tags,
+      });
+      storeEditorPublished.set(listing.published);
+      storeMessage.set(`已发布 ${listing.name} 到 Agent Store`);
+      await loadStore();
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const unpublishStoreListing = async (): Promise<void> => {
+    const agentId = storeEditorAgentId();
+    if (!agentId) return;
+    storeMessage.set(null);
+    storeBusy.set(true);
+    try {
+      await unpublishAgentStoreListing(agentId);
+      storeEditorPublished.set(false);
+      storeMessage.set("已从 Agent Store 下架");
+      await loadStore();
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
   };
 
   const startEdit = (agent: Agent): void => {
@@ -811,6 +989,186 @@ export function AgentsPanel() {
         </If>
       </View>
 
+      <If when={storeEditorAgentId()}>
+        {(agentId) => (
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <Text class="text-sm font-medium text-foreground">
+              Agent Store 发布设置
+            </Text>
+            <Text class="text-xs text-muted-foreground">{agentId()}</Text>
+            <View class="flex-row items-center gap-2">
+              <Button
+                testID="agent-store-editor-category"
+                onPress={cycleStoreEditorCategory}
+                class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">
+                  分类：{agentStoreCategoryLabel(storeEditorCategory())}
+                </Text>
+              </Button>
+              <Input
+                testID="agent-store-editor-tags"
+                value={storeEditorTags()}
+                onChange={({ value }) => storeEditorTags.set(value)}
+                placeholder="标签（逗号分隔，最多 8 个）"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, flex: 1 }}
+              />
+            </View>
+            <View class="flex-row items-center gap-2">
+              <Button
+                testID="agent-store-publish"
+                disabled={storeBusy()}
+                onPress={() => {
+                  void saveStoreListing();
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-xs text-primary-foreground">
+                  {storeEditorPublished() ? "更新发布" : "发布"}
+                </Text>
+              </Button>
+              <If when={storeEditorPublished()}>
+                <Button
+                  testID="agent-store-unpublish"
+                  disabled={storeBusy()}
+                  onPress={() => {
+                    void unpublishStoreListing();
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+                >
+                  <Text class="text-xs text-destructive">下架</Text>
+                </Button>
+              </If>
+              <Button
+                testID="agent-store-editor-close"
+                onPress={resetStoreEditor}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">关闭</Text>
+              </Button>
+            </View>
+          </View>
+        )}
+      </If>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="flex-1 text-sm font-medium text-foreground">
+            Agent Store
+          </Text>
+          <Button
+            testID="agent-store-refresh"
+            disabled={storeBusy()}
+            onPress={() => {
+              void loadStore();
+            }}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
+        <View class="flex-row items-center gap-2">
+          <Input
+            testID="agent-store-search"
+            value={storeQuery()}
+            onChange={({ value }) => storeQuery.set(value)}
+            placeholder="搜索名称、描述、作者或标签"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{ ...fieldStyle, flex: 1 }}
+          />
+          <Button
+            testID="agent-store-search-button"
+            disabled={storeBusy()}
+            onPress={() => {
+              void loadStore();
+            }}
+            class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-xs text-primary-foreground">搜索</Text>
+          </Button>
+        </View>
+        <View class="flex-row items-center gap-2">
+          <Button
+            testID="agent-store-category-filter"
+            onPress={cycleStoreCategory}
+            class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">
+              分类：{agentStoreCategoryLabel(storeCategory())}
+            </Text>
+          </Button>
+          <Button
+            testID="agent-store-sort"
+            onPress={() =>
+              storeSort.update((value) =>
+                value === "popular" ? "newest" : "popular",
+              )
+            }
+            class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">
+              排序：{storeSort() === "popular" ? "热门" : "最新"}
+            </Text>
+          </Button>
+        </View>
+        <If when={storeMessage()}>
+          {(text) => (
+            <Text testID="agent-store-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
+        </If>
+        <Each of={storeListings()} key={(listing) => listing.id}>
+          {(listing) => (
+            <View class="gap-1 border-b border-border py-2">
+              <View class="flex-row items-center gap-2">
+                <View class="flex-1">
+                  <Text class="text-sm text-foreground">{listing().name}</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {listing().creator_name} ·{" "}
+                    {agentStoreCategoryLabel(listing().category)} · v
+                    {listing().version}
+                  </Text>
+                </View>
+                <Button
+                  testID={`agent-store-install-${listing().id}`}
+                  disabled={storeBusy() || listing().installed}
+                  onPress={() => {
+                    void installStoreListing(listing());
+                  }}
+                  class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20 disabled:opacity-50"
+                >
+                  <Text class="text-xs text-primary">
+                    {listing().installed ? "已安装" : "安装"}
+                  </Text>
+                </Button>
+              </View>
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ numberOfLines: 2 }}
+              >
+                {listing().description}
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                {listing().install_count} 次安装 · {listing().run_count} 次运行
+                {listing().tags.length
+                  ? ` · ${listing().tags.join(", ")}`
+                  : ""}
+                {listing().actions.length
+                  ? ` · ${listing().actions.length} 个 Actions`
+                  : ""}
+              </Text>
+            </View>
+          )}
+        </Each>
+        <If when={!storeBusy() && storeListings().length === 0}>
+          <Text class="text-xs text-muted-foreground">没有匹配的 Agent</Text>
+        </If>
+      </View>
+
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">团队模板</Text>
         <Each of={templates()} key={(template) => template.id}>
@@ -1029,6 +1387,15 @@ export function AgentsPanel() {
               </Each>
             </View>
             <View class="flex-row items-center gap-1">
+              <Button
+                testID={`agent-store-manage-${agent().id}`}
+                onPress={() => {
+                  void openStoreEditor(agent());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">商店</Text>
+              </Button>
               <Button
                 testID={`agent-share-${agent().id}`}
                 onPress={() => {

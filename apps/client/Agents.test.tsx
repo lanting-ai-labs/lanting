@@ -66,6 +66,7 @@ function openAgents(overrides: Routes = {}) {
       [`GET ${BASE}/credentials`]: { body: [] },
       [`GET ${BASE}/agents`]: { body: [AGENT] },
       [`GET ${BASE}/agent-templates`]: { body: [] },
+      [`GET ${BASE}/agent-store`]: { body: [] },
       [`GET ${BASE}/collections`]: {
         body: [
           {
@@ -436,6 +437,162 @@ test("可以断开当前账号的 Agent Action OAuth", async () => {
     app
       .texts()
       .some((text) => text.includes("OAuth · oauthLookup · 当前账号未连接")),
+  );
+});
+
+test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
+  const listingId = "00000000-0000-0000-0000-0000000001f2";
+  let listing = {
+    id: listingId,
+    name: "Paper Scout",
+    description: "Finds and summarizes research papers",
+    creator_name: "Ada",
+    category: "research",
+    tags: ["papers", "analysis"],
+    model: "mock-model",
+    tools: ["search_knowledge"],
+    skills: [],
+    conversation_starters: ["Find recent papers"],
+    actions: [],
+    version: 1,
+    install_count: 3,
+    run_count: 7,
+    published: true,
+    installed: false,
+    published_at: "2023-11-14T22:13:20Z",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  const app = await openAgents({
+    [`GET ${BASE}/agent-store`]: () => ({ body: [listing] }),
+    [`GET ${BASE}/agent-store?q=research&sort=newest`]: () => ({
+      body: [listing],
+    }),
+    [`POST ${BASE}/agent-store/${listingId}/install`]: () => {
+      listing = { ...listing, installed: true, install_count: 4 };
+      return {
+        status: 201,
+        body: {
+          ...AGENT,
+          id: "00000000-0000-0000-0000-0000000001f3",
+          name: "Paper Scout",
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor("text:Paper Scout");
+  await app.type("id:agent-store-search", "research");
+  await app.press("id:agent-store-sort");
+  await app.press("id:agent-store-search-button");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/agent-store?q=research&sort=newest`,
+      ),
+  );
+  await app.press(`id:agent-store-install-${listingId}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/agent-store/${listingId}/install`,
+      ),
+  );
+  await app.waitFor("text:已安装 Paper Scout");
+});
+
+test("可以把 Agent 发布到 Agent Store 并下架", async () => {
+  const listingId = "00000000-0000-0000-0000-0000000001f4";
+  let published = false;
+  const listing = {
+    id: listingId,
+    name: AGENT.name,
+    description: AGENT.description,
+    creator_name: "Member",
+    category: "other",
+    tags: ["analysis", "papers"],
+    model: AGENT.model,
+    tools: AGENT.tools,
+    skills: AGENT.skills,
+    conversation_starters: AGENT.conversation_starters,
+    actions: [],
+    version: AGENT.version,
+    install_count: 0,
+    run_count: 0,
+    published,
+    installed: false,
+    published_at: "2023-11-14T22:13:20Z",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  const app = await openAgents({
+    [`GET ${BASE}/agents/${AGENT_ID}/store`]: {
+      body: published ? listing : null,
+    },
+    [`GET ${BASE}/agent-store?sort=popular`]: () => ({
+      body: published ? [{ ...listing, published: true }] : [],
+    }),
+    [`PUT ${BASE}/agents/${AGENT_ID}/store`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      published = true;
+      return {
+        body: {
+          ...listing,
+          category: body.category,
+          tags: body.tags,
+          published: true,
+        },
+      };
+    },
+    [`DELETE ${BASE}/agents/${AGENT_ID}/store`]: () => {
+      published = false;
+      return { body: { ...listing, published: false } };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.press(`id:agent-store-manage-${AGENT_ID}`);
+  await app.waitFor("id:agent-store-editor-tags");
+  await app.type("id:agent-store-editor-tags", "analysis, papers");
+  await app.press("id:agent-store-publish");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PUT" &&
+          request.url === `${BASE}/agents/${AGENT_ID}/store`,
+      ),
+  );
+  const publishRequest = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PUT" &&
+        request.url === `${BASE}/agents/${AGENT_ID}/store`,
+    );
+  const publishBody = JSON.parse(publishRequest?.body ?? "{}");
+  expect(publishBody.category).toBe("other");
+  expect(publishBody.tags).toEqual(["analysis", "papers"]);
+  await app.waitFor("id:agent-store-unpublish");
+  await app.press("id:agent-store-unpublish");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/agents/${AGENT_ID}/store`,
+      ),
   );
 });
 

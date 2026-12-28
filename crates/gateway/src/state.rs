@@ -32,17 +32,20 @@ use lanting_provider::{
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
-    ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx,
+    AgentId, AgentListingId, AgentListingRow, ApprovalId, ApprovalStatus, ChunkId, CitationRow,
+    CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow,
+    McpServerId, McpServerRow, MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store,
+    StoreError, TenantTx,
     agent_actions::{
         self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
         StoredAgentAction,
     },
-    agent_shares, agents, approvals, artifacts, audit, collections, compliance, credentials,
-    documents, events, feedback, identities, integrations, invitations, media, memberships,
-    memories, messages, notifications, pats, projects, prompts, pulse, runs, schedule, scim_users,
-    sessions, shares, spaces, tasks, usage, users,
+    agent_shares,
+    agent_store::{self, AgentListingFilter, AgentListingSort},
+    agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
+    feedback, identities, integrations, invitations, media, memberships, memories, messages,
+    notifications, pats, projects, prompts, pulse, runs, schedule, scim_users, sessions, shares,
+    spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -71,6 +74,19 @@ use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsT
 /// inside a project inherit that project's `default_model`. The worker resolves
 /// the provider and BYOK credential from the selected model for each run.
 pub const DEFAULT_MODEL: &str = "mock-model";
+
+/// Supported categories in the public Agent Store.
+pub const AGENT_STORE_CATEGORIES: [&str; 9] = [
+    "productivity",
+    "writing",
+    "research",
+    "programming",
+    "education",
+    "lifestyle",
+    "data",
+    "sales",
+    "other",
+];
 
 /// A session as the client sees it (`apps/client/src/api.ts` `Session`).
 ///
@@ -969,6 +985,71 @@ pub struct AgentActionView {
     pub oauth_token_exchange_method: Option<String>,
     /// Whether the caller currently has a stored grant for this Action.
     pub oauth_connected: bool,
+}
+
+/// Public catalog listing of a published Agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentStoreListingView {
+    /// Listing identifier.
+    pub id: AgentListingId,
+    /// Agent name.
+    pub name: String,
+    /// Public description.
+    pub description: String,
+    /// Creator display name at publication time.
+    pub creator_name: String,
+    /// Store category.
+    pub category: String,
+    /// Searchable tags.
+    pub tags: Vec<String>,
+    /// Agent model.
+    pub model: String,
+    /// Enabled tools.
+    pub tools: Vec<String>,
+    /// Enabled skills.
+    pub skills: Vec<String>,
+    /// Conversation starters.
+    pub conversation_starters: Vec<String>,
+    /// Public Action names.
+    pub actions: Vec<String>,
+    /// Source Agent revision.
+    pub version: i32,
+    /// Number of installations.
+    pub install_count: i64,
+    /// Number of runs executed through installed copies.
+    pub run_count: i64,
+    /// Whether the listing is visible in the catalog.
+    pub published: bool,
+    /// Whether the caller's current space has installed the listing.
+    pub installed: bool,
+    /// First publication timestamp.
+    pub published_at: DateTime<Utc>,
+    /// Last listing update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Sort order for Agent Store queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStoreSort {
+    /// Most installed listings first.
+    Popular,
+    /// Recently published listings first.
+    Newest,
+}
+
+/// Filters for a public Agent Store query.
+#[derive(Clone, Debug)]
+pub struct AgentStoreFilter {
+    /// Search text.
+    pub query: String,
+    /// Optional category.
+    pub category: Option<String>,
+    /// Sort order.
+    pub sort: AgentStoreSort,
+    /// Maximum rows.
+    pub limit: i64,
+    /// Rows to skip.
+    pub offset: i64,
 }
 
 /// Metadata of a revocable Agent share link.
@@ -2306,6 +2387,58 @@ pub trait Backend: Send + Sync {
         agent_id: AgentId,
     ) -> Result<(), StoreError>;
 
+    /// Publishes or refreshes one Agent in the public catalog.
+    async fn publish_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        category: &str,
+        tags: &[String],
+    ) -> Result<AgentStoreListingView, StoreError>;
+
+    /// Loads the listing managed by one source Agent, including unpublished.
+    async fn get_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Option<AgentStoreListingView>, StoreError>;
+
+    /// Removes one Agent from the public catalog.
+    async fn unpublish_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<AgentStoreListingView, StoreError>;
+
+    /// Searches published Agent Store listings.
+    async fn list_agent_store(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        filter: AgentStoreFilter,
+    ) -> Result<Vec<AgentStoreListingView>, StoreError>;
+
+    /// Loads one published Agent Store listing.
+    async fn get_public_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError>;
+
+    /// Installs one published listing into the caller's current space.
+    async fn install_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError>;
+
     /// Starts an OAuth authorization-code flow for one Agent Action.
     async fn start_agent_action_oauth(
         &self,
@@ -3407,6 +3540,29 @@ fn agent_share_view(row: lanting_store::AgentShareRow) -> AgentShareView {
         expires_at: row.expires_at,
         revoked_at: row.revoked_at,
         created_at: row.created_at,
+    }
+}
+
+fn agent_store_listing_view(row: AgentListingRow, installed: bool) -> AgentStoreListingView {
+    AgentStoreListingView {
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        creator_name: row.creator_name,
+        category: row.category,
+        tags: row.tags,
+        model: row.model,
+        tools: row.tools,
+        skills: row.skills,
+        conversation_starters: row.conversation_starters,
+        actions: row.action_names,
+        version: row.version,
+        install_count: row.install_count,
+        run_count: row.run_count,
+        published: row.published,
+        installed,
+        published_at: row.published_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -5703,6 +5859,7 @@ impl Backend for PgBackend {
         if let Some((before, after)) = action_change.as_ref() {
             agent_actions::reconcile_agent_action_oauth(&mut tx, agent_id, before, after).await?;
         }
+        agent_store::sync_after_update(&mut tx, &row).await?;
         let credentials =
             agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id).await?;
         tx.commit().await?;
@@ -5789,6 +5946,7 @@ impl Backend for PgBackend {
             &snapshot.actions,
         )
         .await?;
+        agent_store::sync_after_update(&mut tx, &row).await?;
         let credentials =
             agent_actions::list_agent_action_oauth_for_agent(&mut tx, agent_id, user_id).await?;
         tx.commit().await?;
@@ -5951,6 +6109,165 @@ impl Backend for PgBackend {
         agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn publish_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        category: &str,
+        tags: &[String],
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row =
+            agent_store::publish(&mut tx, space_id, agent_id, user_id, category, tags).await?;
+        tx.commit().await?;
+        Ok(agent_store_listing_view(row, false))
+    }
+
+    async fn get_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Option<AgentStoreListingView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agent_store::get_for_agent(&mut tx, space_id, agent_id).await?;
+        tx.commit().await?;
+        Ok(row.map(|row| agent_store_listing_view(row, false)))
+    }
+
+    async fn unpublish_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agent_store::unpublish(&mut tx, space_id, agent_id).await?;
+        tx.commit().await?;
+        Ok(agent_store_listing_view(row, false))
+    }
+
+    async fn list_agent_store(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        filter: AgentStoreFilter,
+    ) -> Result<Vec<AgentStoreListingView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        tx.commit().await?;
+        let sort = match filter.sort {
+            AgentStoreSort::Popular => AgentListingSort::Popular,
+            AgentStoreSort::Newest => AgentListingSort::Newest,
+        };
+        let rows = self
+            .store
+            .list_agent_listings(AgentListingFilter {
+                query: &filter.query,
+                category: filter.category.as_deref(),
+                sort,
+                limit: filter.limit,
+                offset: filter.offset,
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let is_installed = installed.contains(&row.id);
+                agent_store_listing_view(row, is_installed)
+            })
+            .collect())
+    }
+
+    async fn get_public_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let row = self
+            .store
+            .get_published_agent_listing(listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        tx.commit().await?;
+        let id = row.id;
+        Ok(agent_store_listing_view(row, installed.contains(&id)))
+    }
+
+    async fn install_agent_store_listing(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        let listing = self
+            .store
+            .get_published_agent_listing(listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut source = self.store.begin_tenant(listing.tenant_id).await?;
+        let source_agent = agents::get(&mut source, listing.agent_id).await?;
+        source.commit().await?;
+        if source_agent.space_id != listing.space_id {
+            return Err(StoreError::not_found("agent_listing", listing_id));
+        }
+        if !source_agent.enabled {
+            return Err(StoreError::Conflict(
+                "this Agent Store listing is currently disabled".to_owned(),
+            ));
+        }
+
+        let mut target = self.store.begin_tenant(tenant_id).await?;
+        if let Some(existing) =
+            agent_store::find_installed_agent(&mut target, space_id, listing_id).await?
+        {
+            target.commit().await?;
+            return Ok(agent_view(existing));
+        }
+        let existing = agents::list(&mut target, space_id).await?;
+        let base_name = source_agent.name.trim();
+        let mut name = base_name.to_owned();
+        let mut suffix = 1usize;
+        while existing.iter().any(|agent| agent.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let actions = StoredAgentAction::list_to_value(
+            &StoredAgentAction::parse_list(&source_agent.actions)
+                .into_iter()
+                .map(StoredAgentAction::without_secret)
+                .collect::<Vec<_>>(),
+        );
+        let row = agents::create(
+            &mut target,
+            agents::NewAgent {
+                space_id,
+                name: &name,
+                description: &source_agent.description,
+                system_prompt: &source_agent.system_prompt,
+                model: &source_agent.model,
+                tools: &source_agent.tools,
+                skills: &source_agent.skills,
+                budget: Some(source_agent.budget.clone()),
+                conversation_starters: &source_agent.conversation_starters,
+                knowledge_collection_ids: &[],
+                actions: &actions,
+                created_by_user_id: user_id,
+            },
+        )
+        .await?;
+        agent_store::set_agent_catalog_listing(&mut target, row.id, Some(listing_id)).await?;
+        agent_store::record_install(&mut target, listing_id).await?;
+        target.commit().await?;
+        Ok(agent_view(row))
     }
 
     async fn start_agent_action_oauth(

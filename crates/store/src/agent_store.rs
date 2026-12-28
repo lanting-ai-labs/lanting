@@ -1,0 +1,360 @@
+//! Public Agent Store listings and installation metadata.
+
+use std::collections::HashSet;
+
+use lanting_types::{SpaceId, UserId};
+use uuid::Uuid;
+
+use crate::agent_actions::StoredAgentAction;
+use crate::error::{Result, StoreError};
+use crate::models::{AgentId, AgentListingId, AgentListingRow, AgentRow};
+use crate::tx::TenantTx;
+use crate::{Store, agents, users};
+
+/// Sort order of a public catalog query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentListingSort {
+    /// Most installed listings first.
+    Popular,
+    /// Recently published listings first.
+    Newest,
+}
+
+/// Filters for a public Agent Store query.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentListingFilter<'a> {
+    /// Free-text search across name, description, creator and tags.
+    pub query: &'a str,
+    /// Optional category filter.
+    pub category: Option<&'a str>,
+    /// Sort order.
+    pub sort: AgentListingSort,
+    /// Maximum number of rows.
+    pub limit: i64,
+    /// Number of rows to skip.
+    pub offset: i64,
+}
+
+/// Publishes or refreshes one Agent Store listing.
+pub async fn publish(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    agent_id: AgentId,
+    user_id: UserId,
+    category: &str,
+    tags: &[String],
+) -> Result<AgentListingRow> {
+    let agent = agents::get(tx, agent_id).await?;
+    if agent.space_id != space_id {
+        return Err(StoreError::not_found("agent", agent_id));
+    }
+    if !agent.enabled {
+        return Err(StoreError::Conflict(
+            "disabled Agents cannot be published to the store".to_owned(),
+        ));
+    }
+    let creator = users::get(tx, user_id).await?;
+    let action_names = listing_action_names(&agent);
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, AgentListingRow>(
+        "INSERT INTO agent_listings
+             (id, tenant_id, space_id, agent_id, created_by_user_id, creator_name,
+              name, description, version, model, tools, skills, conversation_starters,
+              action_names, category, tags)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (tenant_id, agent_id) DO UPDATE
+            SET created_by_user_id = EXCLUDED.created_by_user_id,
+                creator_name = EXCLUDED.creator_name,
+                name = EXCLUDED.name,
+                description = EXCLUDED.description,
+                version = EXCLUDED.version,
+                model = EXCLUDED.model,
+                tools = EXCLUDED.tools,
+                skills = EXCLUDED.skills,
+                conversation_starters = EXCLUDED.conversation_starters,
+                action_names = EXCLUDED.action_names,
+                category = EXCLUDED.category,
+                tags = EXCLUDED.tags,
+                published = true,
+                published_at = CASE
+                    WHEN agent_listings.published THEN agent_listings.published_at
+                    ELSE now()
+                END,
+                updated_at = now()
+         RETURNING *",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(agent_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(&creator.display_name)
+    .bind(&agent.name)
+    .bind(&agent.description)
+    .bind(agent.version)
+    .bind(&agent.model)
+    .bind(&agent.tools)
+    .bind(&agent.skills)
+    .bind(&agent.conversation_starters)
+    .bind(&action_names)
+    .bind(category)
+    .bind(tags)
+    .fetch_one(tx.conn())
+    .await?;
+    set_agent_catalog_listing(tx, agent_id, Some(row.id)).await?;
+    Ok(row)
+}
+
+/// Keeps a published listing's public metadata aligned with its source Agent.
+pub async fn sync_after_update(
+    tx: &mut TenantTx<'_>,
+    agent: &AgentRow,
+) -> Result<Option<AgentListingRow>> {
+    let tenant_id = tx.tenant_id();
+    let action_names = listing_action_names(agent);
+    let row = sqlx::query_as::<_, AgentListingRow>(
+        "UPDATE agent_listings
+            SET name = $2,
+                description = $3,
+                version = $4,
+                model = $5,
+                tools = $6,
+                skills = $7,
+                conversation_starters = $8,
+                action_names = $9,
+                published = published AND $10,
+                updated_at = now()
+          WHERE tenant_id = $1 AND agent_id = $11
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(&agent.name)
+    .bind(&agent.description)
+    .bind(agent.version)
+    .bind(&agent.model)
+    .bind(&agent.tools)
+    .bind(&agent.skills)
+    .bind(&agent.conversation_starters)
+    .bind(&action_names)
+    .bind(agent.enabled)
+    .bind(agent.id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Removes an Agent from the public catalog without deleting its listing row.
+pub async fn unpublish(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    agent_id: AgentId,
+) -> Result<AgentListingRow> {
+    let agent = agents::get(tx, agent_id).await?;
+    if agent.space_id != space_id {
+        return Err(StoreError::not_found("agent", agent_id));
+    }
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, AgentListingRow>(
+        "UPDATE agent_listings
+            SET published = false, updated_at = now()
+          WHERE tenant_id = $1 AND agent_id = $2
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(agent_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("agent_listing", agent_id))?;
+    set_agent_catalog_listing(tx, agent_id, None).await?;
+    Ok(row)
+}
+
+/// Loads the listing managed by one source Agent, including unpublished rows.
+pub async fn get_for_agent(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    agent_id: AgentId,
+) -> Result<Option<AgentListingRow>> {
+    let agent = agents::get(tx, agent_id).await?;
+    if agent.space_id != space_id {
+        return Err(StoreError::not_found("agent", agent_id));
+    }
+    let tenant_id = tx.tenant_id();
+    sqlx::query_as::<_, AgentListingRow>(
+        "SELECT *
+           FROM agent_listings
+          WHERE tenant_id = $1 AND agent_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(agent_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Returns the installed Agent copy for one listing, when already installed.
+pub async fn find_installed_agent(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    listing_id: AgentListingId,
+) -> Result<Option<AgentRow>> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_as::<_, AgentRow>(
+        "SELECT *
+           FROM agents
+          WHERE tenant_id = $1 AND space_id = $2 AND catalog_listing_id = $3
+          ORDER BY created_at, id
+          LIMIT 1",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(listing_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Marks a newly installed copy as belonging to a Store listing.
+pub async fn set_agent_catalog_listing(
+    tx: &mut TenantTx<'_>,
+    agent_id: AgentId,
+    listing_id: Option<AgentListingId>,
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let changed = sqlx::query(
+        "UPDATE agents
+            SET catalog_listing_id = $3
+          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(agent_id.into_inner())
+    .bind(listing_id.map(AgentListingId::into_inner))
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(StoreError::not_found("agent", agent_id));
+    }
+    Ok(())
+}
+
+/// Lists Store listing ids installed in one space.
+pub async fn installed_listing_ids(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+) -> Result<HashSet<AgentListingId>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_scalar::<_, Uuid>(
+        "SELECT catalog_listing_id
+           FROM agents
+          WHERE tenant_id = $1 AND space_id = $2 AND catalog_listing_id IS NOT NULL",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows.into_iter().map(AgentListingId::new).collect())
+}
+
+/// Atomically increments the install counter of a published listing.
+pub async fn record_install(
+    tx: &mut TenantTx<'_>,
+    listing_id: AgentListingId,
+) -> Result<AgentListingRow> {
+    sqlx::query_as::<_, AgentListingRow>(
+        "UPDATE agent_listings
+            SET install_count = install_count + 1, updated_at = now()
+          WHERE id = $1 AND published
+         RETURNING *",
+    )
+    .bind(listing_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))
+}
+
+fn listing_action_names(agent: &AgentRow) -> Vec<String> {
+    StoredAgentAction::parse_list(&agent.actions)
+        .into_iter()
+        .map(|action| action.name)
+        .collect()
+}
+
+impl Store {
+    /// Searches published Agent Store listings across tenants.
+    pub async fn list_agent_listings(
+        &self,
+        filter: AgentListingFilter<'_>,
+    ) -> Result<Vec<AgentListingRow>> {
+        let escaped = filter
+            .query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let category = filter.category.unwrap_or_default();
+        let limit = filter.limit.clamp(1, 50);
+        let offset = filter.offset.max(0);
+        let sql = match filter.sort {
+            AgentListingSort::Popular => {
+                "SELECT *
+                   FROM agent_listings
+                  WHERE published
+                    AND (name ILIKE $1 ESCAPE '\\'
+                         OR description ILIKE $1 ESCAPE '\\'
+                         OR creator_name ILIKE $1 ESCAPE '\\'
+                         OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
+                    AND ($2 = '' OR category = $2)
+                  ORDER BY install_count DESC, run_count DESC, published_at DESC, id
+                  LIMIT $3 OFFSET $4"
+            }
+            AgentListingSort::Newest => {
+                "SELECT *
+                   FROM agent_listings
+                  WHERE published
+                    AND (name ILIKE $1 ESCAPE '\\'
+                         OR description ILIKE $1 ESCAPE '\\'
+                         OR creator_name ILIKE $1 ESCAPE '\\'
+                         OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
+                    AND ($2 = '' OR category = $2)
+                  ORDER BY published_at DESC, install_count DESC, id
+                  LIMIT $3 OFFSET $4"
+            }
+        };
+        sqlx::query_as::<_, AgentListingRow>(sql)
+            .bind(pattern)
+            .bind(category)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Loads one Store listing, including unpublished rows for management.
+    pub async fn get_agent_listing(
+        &self,
+        listing_id: AgentListingId,
+    ) -> Result<Option<AgentListingRow>> {
+        sqlx::query_as::<_, AgentListingRow>("SELECT * FROM agent_listings WHERE id = $1")
+            .bind(listing_id.into_inner())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Loads one published Store listing.
+    pub async fn get_published_agent_listing(
+        &self,
+        listing_id: AgentListingId,
+    ) -> Result<Option<AgentListingRow>> {
+        sqlx::query_as::<_, AgentListingRow>(
+            "SELECT * FROM agent_listings WHERE id = $1 AND published",
+        )
+        .bind(listing_id.into_inner())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+}

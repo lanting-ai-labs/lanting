@@ -317,7 +317,9 @@ M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `ha
 Agent Builder 支持导入 OpenAPI 3 JSON/YAML 并展开本地 `$ref`，生成 `action:<operationId>` HTTP
 工具，覆盖 path/query/header 参数、JSON body、Bearer/API Key/OAuth 2.1 鉴权；静态密钥与 OAuth client secret 加密保存，
 OAuth access/refresh token 按当前用户隔离并在到期前自动刷新，写操作请求审批，Actions 随
-Agent 版本保存和恢复。
+Agent 版本保存和恢复。Agent Store 支持发布/下架、分类与标签、跨空间目录搜索/排序、详情和
+幂等安装，并统计安装量与已安装副本的运行量；公开目录只保存元数据，完整定义仍在源租户 RLS
+范围内读取，安装副本自动剥离密钥和知识集合绑定。
 
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。

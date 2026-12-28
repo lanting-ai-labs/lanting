@@ -34,9 +34,10 @@ pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
-    AgentActionInput, AgentActionView, AgentPatch, AgentShareView, AgentVersionView, AgentView,
-    AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult, ArtifactPatch,
-    ArtifactVersionView, ArtifactView, AuditEventView, Backend, CitationView, CollectionView,
+    AGENT_STORE_CATEGORIES, AgentActionInput, AgentActionView, AgentPatch, AgentShareView,
+    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
+    ApprovalView, ArtifactCollabEdit, ArtifactCollabResult, ArtifactPatch, ArtifactVersionView,
+    ArtifactView, AuditEventView, Backend, CitationView, CollectionView,
     ComplianceConversationView, ComplianceExportView, ComplianceFilterView, ComplianceMessageView,
     ComplianceSearchFilter, ComputerView, CreateSessionInput, CreatedAgentShareView,
     CreatedInvitationView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
@@ -394,6 +395,21 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/agents/{id}",
                 patch(routes::update_agent).delete(routes::delete_agent),
+            )
+            .route(
+                "/agents/{id}/store",
+                get(routes::get_agent_store_listing)
+                    .put(routes::publish_agent_store_listing)
+                    .delete(routes::unpublish_agent_store_listing),
+            )
+            .route("/agent-store", get(routes::list_agent_store))
+            .route(
+                "/agent-store/{id}",
+                get(routes::get_agent_store_listing_public),
+            )
+            .route(
+                "/agent-store/{id}/install",
+                post(routes::install_agent_store_listing),
             )
             .route(
                 "/agents/{id}/actions/{action_name}/oauth/start",

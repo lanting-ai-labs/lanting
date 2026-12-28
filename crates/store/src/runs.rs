@@ -54,7 +54,23 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewRun<'_>) -> Result<RunRow> {
     .fetch_optional(tx.conn())
     .await?;
 
-    row.ok_or_else(|| StoreError::not_found("session", new.session_id))
+    let row = row.ok_or_else(|| StoreError::not_found("session", new.session_id))?;
+    if let Some(agent_id) = new.agent_id {
+        sqlx::query(
+            "UPDATE agent_listings AS listing
+                SET run_count = listing.run_count + 1,
+                    updated_at = now()
+               FROM agents AS agent
+              WHERE agent.tenant_id = $1
+                AND agent.id = $2
+                AND listing.id = agent.catalog_listing_id",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(agent_id.into_inner())
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(row)
 }
 
 /// Loads a run by id, or [`StoreError::NotFound`] when it does not exist in

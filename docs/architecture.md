@@ -124,6 +124,7 @@ flowchart LR
 | `0037_memory_user_scope.sql` | 为用户级记忆增加 `(tenant_id, space_id, user_id)` 部分索引；列表、召回、更新和删除均只允许本人访问用户级记忆，空间/项目记忆仍按空间共享 |
 | `0038_agent_actions.sql` | `agents.actions` 与 `agent_versions.actions`：随 Agent 及不可变版本保存密封的 HTTP Action 定义；密钥密文不进入公开分享或安装副本 |
 | `0039_agent_action_oauth.sql` | `agent_action_oauth_tokens`：按 tenant/space/agent/action/user 保存加密 OAuth token 并强制 RLS；全局 `agent_action_oauth_states` 保存一次性 state hash、PKCE verifier、redirect URI 与 10 分钟过期时间 |
+| `0040_agent_store.sql` | 全局 `agent_listings` 保存跨租户可发现的公开 Agent 元数据、分类标签、安装量与运行量；`agents.catalog_listing_id` 关联已安装副本，完整定义仍在源租户 RLS 内读取 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -487,6 +488,10 @@ sequenceDiagram
 | `POST` | `/agents/{id}/actions/{name}/oauth/start` | — | OAuth authorization URL + expiry | `WriteAgent` |
 | `GET` | `/agent-actions/oauth/callback` | `?code=&state=` | public authorization-code callback | public |
 | `DELETE` | `/agents/{id}/actions/{name}/oauth` | — | 断开当前用户的 Action OAuth 并返回 Agent | `WriteAgent` |
+| `GET` / `PUT` / `DELETE` | `/agents/{id}/store` | `{category, tags?}` | 管理源 Agent 的 Store 发布状态 | `ReadAgent` / `WriteAgent` |
+| `GET` | `/agent-store` | `?q=&category=&sort=&limit=&offset=` | 跨空间公开 Agent 目录 | `ReadAgent` |
+| `GET` | `/agent-store/{id}` | — | 目录详情与当前空间安装状态 | `ReadAgent` |
+| `POST` | `/agent-store/{id}/install` | — | 幂等安装目录 Agent 到当前空间 | `WriteAgent` |
 | `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
 | `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
 | `GET` / `POST` | `/agents/{id}/shares` | `{expires_in_hours?}` | 分享记录 / 一次性 token 与公开路径 | `ReadAgent` / `WriteAgent` |

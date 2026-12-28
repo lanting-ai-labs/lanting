@@ -545,6 +545,46 @@ export interface AgentTemplate {
   }>;
 }
 
+export type AgentStoreCategory =
+  | "productivity"
+  | "writing"
+  | "research"
+  | "programming"
+  | "education"
+  | "lifestyle"
+  | "data"
+  | "sales"
+  | "other";
+
+export interface AgentStoreListing {
+  id: string;
+  name: string;
+  description: string;
+  creator_name: string;
+  category: AgentStoreCategory;
+  tags: string[];
+  model: string;
+  tools: string[];
+  skills: string[];
+  conversation_starters: string[];
+  actions: string[];
+  version: number;
+  install_count: number;
+  run_count: number;
+  published: boolean;
+  installed: boolean;
+  published_at?: string;
+  updated_at?: string;
+}
+
+export interface AgentStoreQuery {
+  q?: string;
+  category?: AgentStoreCategory;
+  sort?: "popular" | "newest";
+  limit?: number;
+  offset?: number;
+}
+
 export interface PromptTemplate {
   id: string;
   title: string;
@@ -2703,6 +2743,91 @@ export function installAgentTemplate(
   return request<Agent[]>(
     "POST",
     `/agent-templates/${encodeURIComponent(templateId)}/install`,
+    {},
+    options,
+  );
+}
+
+/** Search published Agents in the cross-workspace Agent Store. */
+export function listAgentStore(
+  query: AgentStoreQuery = {},
+  options: ApiOptions = {},
+): Promise<AgentStoreListing[]> {
+  return request<AgentStoreListing[]>(
+    "GET",
+    withQuery("/agent-store", [
+      ["q", query.q],
+      ["category", query.category],
+      ["sort", query.sort],
+      ["limit", query.limit],
+      ["offset", query.offset],
+    ]),
+    undefined,
+    options,
+  );
+}
+
+/** Load one published Agent Store listing. */
+export function getAgentStoreListing(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<AgentStoreListing> {
+  return request<AgentStoreListing>(
+    "GET",
+    `/agent-store/${encodeURIComponent(listingId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Load the Store listing managed by one source Agent. */
+export function getAgentStoreListingForAgent(
+  agentId: string,
+  options: ApiOptions = {},
+): Promise<AgentStoreListing | null> {
+  return request<AgentStoreListing | null>(
+    "GET",
+    `/agents/${encodeURIComponent(agentId)}/store`,
+    undefined,
+    options,
+  );
+}
+
+/** Publish or refresh one Agent Store listing. */
+export function publishAgentStoreListing(
+  agentId: string,
+  input: { category: AgentStoreCategory; tags: string[] },
+  options: ApiOptions = {},
+): Promise<AgentStoreListing> {
+  return request<AgentStoreListing>(
+    "PUT",
+    `/agents/${encodeURIComponent(agentId)}/store`,
+    input,
+    options,
+  );
+}
+
+/** Remove one Agent from the public catalog. */
+export function unpublishAgentStoreListing(
+  agentId: string,
+  options: ApiOptions = {},
+): Promise<AgentStoreListing> {
+  return request<AgentStoreListing>(
+    "DELETE",
+    `/agents/${encodeURIComponent(agentId)}/store`,
+    undefined,
+    options,
+  );
+}
+
+/** Install a published Agent Store listing into the active space. */
+export function installAgentStoreListing(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "POST",
+    `/agent-store/${encodeURIComponent(listingId)}/install`,
     {},
     options,
   );

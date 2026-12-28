@@ -78,8 +78,8 @@ use lanting_computer::{
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
-    AgentId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId, McpServerId,
-    SkillId,
+    AgentId, AgentListingId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId,
+    McpServerId, SkillId,
     agent_actions::{AgentActionAuthType, AgentActionParameter},
 };
 use lanting_types::{
@@ -93,19 +93,19 @@ use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentActionInput, AgentPatch, AgentShareView, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView,
-    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
-    CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
-    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
-    MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NotificationView, PatView,
-    ProjectPatch, ProjectView, PromptView, PublicAgentShareView, PublicSessionShareView,
-    PulseDigestView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageView,
+    AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreFilter,
+    AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView,
+    ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView, CollectionView,
+    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
+    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
+    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -5759,6 +5759,267 @@ pub async fn delete_agent(
         .delete_agent(principal.tenant_id, principal.space_id, agent_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+const MAX_AGENT_STORE_QUERY_CHARS: usize = 100;
+const MAX_AGENT_STORE_TAGS: usize = 8;
+const MAX_AGENT_STORE_TAG_CHARS: usize = 32;
+
+fn default_agent_store_category() -> String {
+    "other".to_owned()
+}
+
+fn normalize_agent_store_category(raw: &str) -> Result<String, ApiError> {
+    let category = raw.trim().to_ascii_lowercase();
+    if AGENT_STORE_CATEGORIES.contains(&category.as_str()) {
+        Ok(category)
+    } else {
+        Err(ApiError::bad_request(
+            "invalid_agent_store_category",
+            format!(
+                "agent store category must be one of {}",
+                AGENT_STORE_CATEGORIES.join(", ")
+            ),
+        ))
+    }
+}
+
+fn normalize_agent_store_tags(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut tags = Vec::new();
+    for value in raw {
+        let tag = value.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().count() > MAX_AGENT_STORE_TAG_CHARS || tag.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "invalid_agent_store_tag",
+                format!(
+                    "agent store tags must be at most {MAX_AGENT_STORE_TAG_CHARS} characters without control characters"
+                ),
+            ));
+        }
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    if tags.len() > MAX_AGENT_STORE_TAGS {
+        return Err(ApiError::bad_request(
+            "too_many_agent_store_tags",
+            format!("an Agent Store listing may have at most {MAX_AGENT_STORE_TAGS} tags"),
+        ));
+    }
+    Ok(tags)
+}
+
+/// Request body of `PUT /agents/{id}/store`.
+#[derive(Debug, Deserialize)]
+pub struct PublishAgentStoreRequest {
+    #[serde(default = "default_agent_store_category")]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// `GET /agents/{id}/store` — listing managed by one source Agent.
+pub async fn get_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<AgentId>,
+) -> Result<Json<Option<AgentStoreListingView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .get_agent_store_listing(principal.tenant_id, principal.space_id, agent_id)
+            .await?,
+    ))
+}
+
+/// `PUT /agents/{id}/store` — publishes or refreshes one Agent listing.
+pub async fn publish_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<AgentId>,
+    Json(body): Json<PublishAgentStoreRequest>,
+) -> Result<Json<AgentStoreListingView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let category = normalize_agent_store_category(&body.category)?;
+    let tags = normalize_agent_store_tags(body.tags)?;
+    let listing = state
+        .backend
+        .publish_agent_store_listing(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            agent_id,
+            &category,
+            &tags,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.store.publish",
+        )
+        .await;
+    Ok(Json(listing))
+}
+
+/// `DELETE /agents/{id}/store` — removes one Agent from the public catalog.
+pub async fn unpublish_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<AgentId>,
+) -> Result<Json<AgentStoreListingView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let listing = state
+        .backend
+        .unpublish_agent_store_listing(principal.tenant_id, principal.space_id, agent_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.store.unpublish",
+        )
+        .await;
+    Ok(Json(listing))
+}
+
+/// Query of `GET /agent-store`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentStoreQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+/// `GET /agent-store` — searches the public Agent catalog.
+pub async fn list_agent_store(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<AgentStoreQuery>,
+) -> Result<Json<Vec<AgentStoreListingView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    let search = query.q.unwrap_or_default().trim().to_owned();
+    if search.chars().count() > MAX_AGENT_STORE_QUERY_CHARS {
+        return Err(ApiError::bad_request(
+            "agent_store_query_too_long",
+            format!("agent store query must be at most {MAX_AGENT_STORE_QUERY_CHARS} characters"),
+        ));
+    }
+    let category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_agent_store_category)
+        .transpose()?;
+    let sort = match query
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("popular")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "popular" => AgentStoreSort::Popular,
+        "newest" => AgentStoreSort::Newest,
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_agent_store_sort",
+                "agent store sort must be popular or newest",
+            ));
+        }
+    };
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=50).contains(&limit) {
+        return Err(ApiError::bad_request(
+            "invalid_agent_store_limit",
+            "agent store limit must be between 1 and 50",
+        ));
+    }
+    let offset = query.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(ApiError::bad_request(
+            "invalid_agent_store_offset",
+            "agent store offset must not be negative",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .list_agent_store(
+                principal.tenant_id,
+                principal.space_id,
+                AgentStoreFilter {
+                    query: search,
+                    category,
+                    sort,
+                    limit,
+                    offset,
+                },
+            )
+            .await?,
+    ))
+}
+
+/// `GET /agent-store/{id}` — public catalog detail for one listing.
+pub async fn get_agent_store_listing_public(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Json<AgentStoreListingView>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .get_public_agent_store_listing(principal.tenant_id, principal.space_id, listing_id)
+            .await?,
+    ))
+}
+
+/// `POST /agent-store/{id}/install` — installs a published listing into the
+/// caller's current space. Repeated installs return the existing copy.
+pub async fn install_agent_store_listing(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<(StatusCode, Json<AgentView>), ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let agent = state
+        .backend
+        .install_agent_store_listing(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            listing_id,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.store.install",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(agent)))
 }
 
 /// `GET /mcp-servers` — MCP registrations of the caller's space.

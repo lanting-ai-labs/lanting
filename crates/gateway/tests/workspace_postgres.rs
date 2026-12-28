@@ -5,8 +5,9 @@ use std::time::Duration;
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
-    AgentPatch, Backend, ComplianceSearchFilter, PgBackend, PgPrincipalResolver, ScimTokenAuth,
-    ScimUserUpdate, SessionFilter,
+    AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
+    CreateSessionInput, PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate,
+    SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, identities, memberships, messages, schedule, sessions, spaces,
@@ -114,6 +115,23 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("create owner membership");
     tx.commit().await.expect("commit tenant");
+
+    let store_tenant = TenantId::new(Uuid::new_v4());
+    let mut store_tx = store
+        .begin_tenant(store_tenant)
+        .await
+        .expect("begin store tenant");
+    tenants::create(
+        &mut store_tx,
+        &format!("store-{}", store_tenant),
+        "Store Workspace",
+    )
+    .await
+    .expect("create store tenant");
+    let store_space = spaces::create(&mut store_tx, "Store General")
+        .await
+        .expect("create store space");
+    store_tx.commit().await.expect("commit store tenant");
 
     for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
         let mut message_tx = store
@@ -482,6 +500,131 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             .await
             .expect("resolve revoked share")
             .is_none()
+    );
+
+    let publishable = backend
+        .update_agent(
+            tenant,
+            space.id,
+            owner.id,
+            agent.id,
+            AgentPatch {
+                description: Some("published research helper".to_owned()),
+                enabled: Some(true),
+                ..AgentPatch::default()
+            },
+        )
+        .await
+        .expect("re-enable Agent for publishing");
+    let tags = vec!["papers".to_owned(), "analysis".to_owned()];
+    let listing = backend
+        .publish_agent_store_listing(tenant, space.id, owner.id, agent.id, "research", &tags)
+        .await
+        .expect("publish Agent Store listing");
+    assert_eq!(listing.name, "researcher");
+    assert_eq!(listing.version, publishable.version);
+    assert_eq!(listing.creator_name, "Owner");
+    assert!(listing.published);
+
+    let catalog = backend
+        .list_agent_store(
+            store_tenant,
+            store_space.id,
+            AgentStoreFilter {
+                query: "papers".to_owned(),
+                category: Some("research".to_owned()),
+                sort: AgentStoreSort::Popular,
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("search Agent Store");
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id, listing.id);
+    assert!(!catalog[0].installed);
+
+    let store_install = backend
+        .install_agent_store_listing(store_tenant, store_space.id, owner.id, listing.id)
+        .await
+        .expect("install Agent Store listing");
+    assert_eq!(store_install.name, "researcher");
+    assert_eq!(store_install.system_prompt, "be concise");
+    assert_eq!(
+        backend
+            .install_agent_store_listing(store_tenant, store_space.id, owner.id, listing.id)
+            .await
+            .expect("repeat idempotent install")
+            .id,
+        store_install.id
+    );
+    let store_session = backend
+        .create_session(
+            store_tenant,
+            store_space.id,
+            CreateSessionInput {
+                title: "Store run",
+                project_id: None,
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: owner.id,
+            },
+        )
+        .await
+        .expect("create store run session");
+    backend
+        .create_run(
+            store_tenant,
+            store_space.id,
+            store_session.id,
+            &[Part::Text {
+                text: "hello".to_owned(),
+            }],
+            RunOptions {
+                agent_id: Some(store_install.id),
+                actor_user_id: Some(owner.id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("run installed Agent");
+    let store_detail = backend
+        .get_public_agent_store_listing(store_tenant, store_space.id, listing.id)
+        .await
+        .expect("load installed listing");
+    assert!(store_detail.installed);
+    assert_eq!(store_detail.install_count, 1);
+    assert_eq!(store_detail.run_count, 1);
+
+    let unpublished = backend
+        .unpublish_agent_store_listing(tenant, space.id, agent.id)
+        .await
+        .expect("unpublish Agent Store listing");
+    assert!(!unpublished.published);
+    assert!(
+        backend
+            .list_agent_store(
+                store_tenant,
+                store_space.id,
+                AgentStoreFilter {
+                    query: String::new(),
+                    category: None,
+                    sort: AgentStoreSort::Newest,
+                    limit: 20,
+                    offset: 0,
+                },
+            )
+            .await
+            .expect("list empty catalog")
+            .is_empty()
+    );
+    assert!(
+        backend
+            .get_public_agent_store_listing(store_tenant, store_space.id, listing.id)
+            .await
+            .expect_err("unpublished listing is hidden")
+            .is_not_found()
     );
 
     let page = backend

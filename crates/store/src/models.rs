@@ -116,6 +116,10 @@ uuid_id!(
     /// Identifies one imported skill.
     SkillId
 );
+uuid_id!(
+    /// Identifies one public Agent Store listing.
+    AgentListingId
+);
 
 /// Scope of a memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -711,6 +715,79 @@ pub struct AgentShareRow {
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
+
+/// A row of `agent_listings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentListingRow {
+    /// Listing identifier.
+    pub id: AgentListingId,
+    /// Tenant owning the source Agent.
+    pub tenant_id: TenantId,
+    /// Space owning the source Agent.
+    pub space_id: SpaceId,
+    /// Source Agent identifier.
+    pub agent_id: AgentId,
+    /// User who last published the listing.
+    pub created_by_user_id: Option<UserId>,
+    /// Snapshot of the creator display name.
+    pub creator_name: String,
+    /// Snapshot of the Agent name.
+    pub name: String,
+    /// Snapshot of the public description.
+    pub description: String,
+    /// Source Agent revision.
+    pub version: i32,
+    /// Snapshot of the model.
+    pub model: String,
+    /// Snapshot of enabled tools.
+    pub tools: Vec<String>,
+    /// Snapshot of enabled skills.
+    pub skills: Vec<String>,
+    /// Snapshot of conversation starters.
+    pub conversation_starters: Vec<String>,
+    /// Public Action names.
+    pub action_names: Vec<String>,
+    /// Store category.
+    pub category: String,
+    /// Searchable tags.
+    pub tags: Vec<String>,
+    /// Whether the listing is visible in the public catalog.
+    pub published: bool,
+    /// Number of installations.
+    pub install_count: i64,
+    /// Number of runs executed through installed copies.
+    pub run_count: i64,
+    /// First publication timestamp.
+    pub published_at: DateTime<Utc>,
+    /// Last metadata update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(AgentListingRow, |row| {
+    id: AgentListingId::new(row.try_get("id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    agent_id: AgentId::new(row.try_get("agent_id")?),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    creator_name: row.try_get("creator_name")?,
+    name: row.try_get("name")?,
+    description: row.try_get("description")?,
+    version: row.try_get("version")?,
+    model: row.try_get("model")?,
+    tools: row.try_get("tools")?,
+    skills: row.try_get("skills")?,
+    conversation_starters: row.try_get("conversation_starters")?,
+    action_names: row.try_get("action_names")?,
+    category: row.try_get("category")?,
+    tags: row.try_get("tags")?,
+    published: row.try_get("published")?,
+    install_count: row.try_get("install_count")?,
+    run_count: row.try_get("run_count")?,
+    published_at: row.try_get("published_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
 
 pg_row!(AgentShareRow, |row| {
     id: row.try_get("id")?,

@@ -61,6 +61,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0038_agent_actions.sql"),
     "\n",
     include_str!("../migrations/0039_agent_action_oauth.sql"),
+    "\n",
+    include_str!("../migrations/0040_agent_store.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -110,6 +112,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "session_shares",
     "agent_shares",
     "agent_action_oauth_states",
+    "agent_listings",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -135,6 +138,10 @@ const INDEX_WHITELIST: &[(&str, &str)] = &[
     (
         "memories_embedding_hnsw_idx",
         "pgvector HNSW index over a single column; tenant isolation is enforced by RLS",
+    ),
+    (
+        "agent_listings_discovery_idx",
+        "public cross-tenant Agent Store catalog ordering; only public listing metadata is stored",
     ),
 ];
 
@@ -280,7 +287,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 38, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 39, "unexpected extra table in the migration");
 }
 
 #[test]

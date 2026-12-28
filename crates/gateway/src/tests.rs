@@ -17,8 +17,9 @@ use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_store::{
-    AgentId, ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId, DocumentId,
-    DocumentStatus, EventRow, McpServerId, SkillId, StoreError, media::GeneratedMediaContent,
+    AgentId, AgentListingId, ApprovalId, ApprovalStatus, ChunkId, CollectionId, ComputerId,
+    DocumentId, DocumentStatus, EventRow, McpServerId, SkillId, StoreError,
+    media::GeneratedMediaContent,
 };
 use lanting_types::{
     EventSeq, Message, MessageId, Part, ProjectId, RunEventKind, RunId, RunStatus, SessionId,
@@ -192,6 +193,8 @@ pub(crate) struct MockBackend {
     agents: Mutex<Vec<AgentView>>,
     agent_versions: Mutex<Vec<AgentVersionView>>,
     agent_shares: Mutex<Vec<(AgentShareView, String)>>,
+    agent_store_listings: Mutex<Vec<(AgentStoreListingView, AgentView)>>,
+    agent_store_installations: Mutex<HashMap<AgentListingId, AgentId>>,
     agent_action_oauth_connections: Mutex<HashMap<(AgentId, String, UserId), bool>>,
     agent_action_oauth_pending: Mutex<HashMap<String, (AgentId, String, UserId)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
@@ -253,6 +256,8 @@ impl Default for MockBackend {
             agents: Mutex::new(Vec::new()),
             agent_versions: Mutex::new(Vec::new()),
             agent_shares: Mutex::new(Vec::new()),
+            agent_store_listings: Mutex::new(Vec::new()),
+            agent_store_installations: Mutex::new(HashMap::new()),
             agent_action_oauth_connections: Mutex::new(HashMap::new()),
             agent_action_oauth_pending: Mutex::new(HashMap::new()),
             mcp_servers: Mutex::new(Vec::new()),
@@ -327,6 +332,47 @@ impl MockBackend {
             created_by_user_id: user_id,
             created_at: agent.updated_at,
         });
+    }
+
+    fn sync_agent_store_snapshot(&self, agent: &AgentView) {
+        let mut listings = self.agent_store_listings.lock().unwrap();
+        for (listing, snapshot) in listings.iter_mut() {
+            if snapshot.id != agent.id {
+                continue;
+            }
+            listing.name.clone_from(&agent.name);
+            listing.description.clone_from(&agent.description);
+            listing.version = agent.version;
+            listing.model.clone_from(&agent.model);
+            listing.tools.clone_from(&agent.tools);
+            listing.skills.clone_from(&agent.skills);
+            listing
+                .conversation_starters
+                .clone_from(&agent.conversation_starters);
+            listing.actions = agent
+                .actions
+                .iter()
+                .map(|action| action.name.clone())
+                .collect();
+            listing.published = listing.published && agent.enabled;
+            listing.updated_at = timestamp();
+            *snapshot = agent.clone();
+        }
+    }
+
+    fn record_agent_store_run(&self, agent_id: Option<AgentId>) {
+        let Some(agent_id) = agent_id else {
+            return;
+        };
+        let installations = self.agent_store_installations.lock().unwrap().clone();
+        let mut listings = self.agent_store_listings.lock().unwrap();
+        for (listing, snapshot) in listings.iter_mut() {
+            if snapshot.id == agent_id || installations.get(&listing.id).copied() == Some(agent_id)
+            {
+                listing.run_count += 1;
+                listing.updated_at = timestamp();
+            }
+        }
     }
 
     fn scim_snapshot(&self) -> Vec<ScimUserView> {
@@ -916,7 +962,9 @@ impl Backend for MockBackend {
         options: RunOptions,
     ) -> Result<RunView, StoreError> {
         let actor = options.actor_user_id;
+        let agent_id = options.agent_id;
         *self.last_run_options.lock().unwrap() = Some(options);
+        self.record_agent_store_run(agent_id);
         let view = RunView {
             id: run_id(),
             session_id,
@@ -955,7 +1003,9 @@ impl Backend for MockBackend {
         options: RunOptions,
     ) -> Result<SessionBranchView, StoreError> {
         let actor = options.actor_user_id;
+        let agent_id = options.agent_id;
         *self.last_run_options.lock().unwrap() = Some(options);
+        self.record_agent_store_run(agent_id);
         let source = self
             .sessions
             .lock()
@@ -2570,6 +2620,7 @@ impl Backend for MockBackend {
         let updated = agent.clone();
         drop(agents);
         self.record_agent_version(&updated, Some(user_id));
+        self.sync_agent_store_snapshot(&updated);
         Ok(updated)
     }
 
@@ -2627,6 +2678,7 @@ impl Backend for MockBackend {
         let restored = agent.clone();
         drop(agents);
         self.record_agent_version(&restored, Some(user_id));
+        self.sync_agent_store_snapshot(&restored);
         Ok(restored)
     }
 
@@ -2827,7 +2879,273 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|(share, _)| share.agent_id != agent_id);
+        self.agent_store_listings
+            .lock()
+            .unwrap()
+            .retain(|(_, snapshot)| snapshot.id != agent_id);
+        self.agent_store_installations
+            .lock()
+            .unwrap()
+            .retain(|_, installed_id| *installed_id != agent_id);
         Ok(())
+    }
+
+    async fn publish_agent_store_listing(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        agent_id: AgentId,
+        category: &str,
+        tags: &[String],
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let agent = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
+        if !agent.enabled {
+            return Err(StoreError::Conflict(
+                "disabled Agents cannot be published to the store".to_owned(),
+            ));
+        }
+        let creator_name = self
+            .display_name
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "Member".to_owned());
+        let mut listings = self.agent_store_listings.lock().unwrap();
+        let existing = listings
+            .iter()
+            .position(|(_, snapshot)| snapshot.id == agent.id);
+        let listing = AgentStoreListingView {
+            id: existing
+                .map(|index| listings[index].0.id)
+                .unwrap_or_else(|| AgentListingId::new(Uuid::new_v4())),
+            name: agent.name.clone(),
+            description: agent.description.clone(),
+            creator_name,
+            category: category.to_owned(),
+            tags: tags.to_vec(),
+            model: agent.model.clone(),
+            tools: agent.tools.clone(),
+            skills: agent.skills.clone(),
+            conversation_starters: agent.conversation_starters.clone(),
+            actions: agent
+                .actions
+                .iter()
+                .map(|action| action.name.clone())
+                .collect(),
+            version: agent.version,
+            install_count: existing
+                .map(|index| listings[index].0.install_count)
+                .unwrap_or(0),
+            run_count: existing
+                .map(|index| listings[index].0.run_count)
+                .unwrap_or(0),
+            published: true,
+            installed: false,
+            published_at: existing
+                .map(|index| listings[index].0.published_at)
+                .unwrap_or_else(timestamp),
+            updated_at: timestamp(),
+        };
+        if let Some(index) = existing {
+            listings[index] = (listing.clone(), agent);
+        } else {
+            listings.push((listing.clone(), agent));
+        }
+        Ok(listing)
+    }
+
+    async fn get_agent_store_listing(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Option<AgentStoreListingView>, StoreError> {
+        Ok(self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, snapshot)| snapshot.id == agent_id)
+            .map(|(listing, _)| listing.clone()))
+    }
+
+    async fn unpublish_agent_store_listing(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let mut listings = self.agent_store_listings.lock().unwrap();
+        let (listing, _) = listings
+            .iter_mut()
+            .find(|(_, snapshot)| snapshot.id == agent_id)
+            .ok_or_else(|| StoreError::not_found("agent_listing", agent_id))?;
+        listing.published = false;
+        listing.updated_at = timestamp();
+        Ok(listing.clone())
+    }
+
+    async fn list_agent_store(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        filter: AgentStoreFilter,
+    ) -> Result<Vec<AgentStoreListingView>, StoreError> {
+        let query = filter.query.to_lowercase();
+        let installations = self.agent_store_installations.lock().unwrap();
+        let mut listings = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(listing, _)| listing.published)
+            .filter(|(listing, _)| {
+                filter
+                    .category
+                    .as_deref()
+                    .is_none_or(|category| listing.category == category)
+            })
+            .filter(|(listing, _)| {
+                query.is_empty()
+                    || listing.name.to_lowercase().contains(&query)
+                    || listing.description.to_lowercase().contains(&query)
+                    || listing.creator_name.to_lowercase().contains(&query)
+                    || listing
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&query))
+            })
+            .map(|(listing, _)| {
+                let mut listing = listing.clone();
+                listing.installed = installations.contains_key(&listing.id);
+                listing
+            })
+            .collect::<Vec<_>>();
+        match filter.sort {
+            AgentStoreSort::Popular => listings.sort_by(|left, right| {
+                right
+                    .install_count
+                    .cmp(&left.install_count)
+                    .then_with(|| right.run_count.cmp(&left.run_count))
+                    .then_with(|| right.published_at.cmp(&left.published_at))
+            }),
+            AgentStoreSort::Newest => listings.sort_by(|left, right| {
+                right
+                    .published_at
+                    .cmp(&left.published_at)
+                    .then_with(|| right.install_count.cmp(&left.install_count))
+            }),
+        }
+        let offset = usize::try_from(filter.offset.max(0)).unwrap_or(0);
+        let limit = usize::try_from(filter.limit.clamp(1, 50)).unwrap_or(20);
+        Ok(listings.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn get_public_agent_store_listing(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentStoreListingView, StoreError> {
+        let installations = self.agent_store_installations.lock().unwrap();
+        let mut listing = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(listing, _)| listing.id == listing_id && listing.published)
+            .map(|(listing, _)| listing.clone())
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        listing.installed = installations.contains_key(&listing_id);
+        Ok(listing)
+    }
+
+    async fn install_agent_store_listing(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        if let Some(installed_id) = self
+            .agent_store_installations
+            .lock()
+            .unwrap()
+            .get(&listing_id)
+            .copied()
+            && let Some(agent) = self
+                .agents
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|agent| agent.id == installed_id)
+                .cloned()
+        {
+            return Ok(agent);
+        }
+        let (_listing, snapshot) = self
+            .agent_store_listings
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(listing, _)| listing.id == listing_id && listing.published)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut agents = self.agents.lock().unwrap();
+        let base_name = snapshot.name.trim();
+        let mut name = base_name.to_owned();
+        let mut suffix = 1usize;
+        while agents.iter().any(|agent| agent.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let mut actions = snapshot.actions.clone();
+        for action in &mut actions {
+            action.has_auth_secret = false;
+            action.has_oauth_client_secret = false;
+            action.oauth_connected = false;
+        }
+        let installed = AgentView {
+            id: AgentId::new(Uuid::new_v4()),
+            name,
+            description: snapshot.description,
+            system_prompt: snapshot.system_prompt,
+            model: snapshot.model,
+            tools: snapshot.tools,
+            skills: snapshot.skills,
+            budget: snapshot.budget,
+            conversation_starters: snapshot.conversation_starters,
+            knowledge_collection_ids: Vec::new(),
+            actions,
+            version: 1,
+            enabled: true,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        agents.push(installed.clone());
+        drop(agents);
+        self.record_agent_version(&installed, Some(user_id));
+        self.agent_store_installations
+            .lock()
+            .unwrap()
+            .insert(listing_id, installed.id);
+        let mut listings = self.agent_store_listings.lock().unwrap();
+        if let Some((listing, _)) = listings
+            .iter_mut()
+            .find(|(candidate, _)| candidate.id == listing_id)
+        {
+            listing.install_count += 1;
+            listing.updated_at = timestamp();
+        }
+        Ok(installed)
     }
 
     async fn start_agent_action_oauth(
@@ -5926,6 +6244,164 @@ async fn agents_can_be_created_updated_and_deleted() {
 
     let response = app
         .oneshot(request("GET", "/agents", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn agent_store_publish_search_install_and_unpublish_work() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "researcher",
+                "description": "Finds and cites papers",
+                "system_prompt": "private instructions",
+                "model": "mock-model",
+                "tools": ["search_knowledge"],
+                "actions": [{
+                    "name": "lookup",
+                    "method": "GET",
+                    "url": "https://api.example.invalid/lookup",
+                    "auth_type": "bearer",
+                    "auth_secret": "private-token"
+                }]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let agent = body_json(response).await;
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await, Value::Null);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            Some(json!({
+                "category": "research",
+                "tags": ["papers", "analysis"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing = body_json(response).await;
+    assert_eq!(listing["name"], json!("researcher"));
+    assert_eq!(listing["category"], json!("research"));
+    assert_eq!(listing["tags"], json!(["papers", "analysis"]));
+    assert_eq!(listing["published"], true);
+    let listing_id = listing["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/agent-store?q=papers&category=research&sort=popular",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], json!(listing_id));
+    assert_eq!(listed[0]["installed"], false);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/agent-store/{listing_id}/install"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let installed = body_json(response).await;
+    let installed_id = installed["id"].as_str().unwrap().to_owned();
+    assert_eq!(installed["actions"][0]["has_auth_secret"], false);
+    assert_eq!(installed["knowledge_collection_ids"], json!([]));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-store/{listing_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let detail = body_json(response).await;
+    assert_eq!(detail["installed"], true);
+    assert_eq!(detail["install_count"], 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/agent-store/{listing_id}/install"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["id"], json!(installed_id));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            Some(json!({"category": "invalid"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_agent_store_category")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["published"], false);
+
+    let response = app
+        .oneshot(request("GET", "/agent-store", Some(TOKEN), None))
         .await
         .unwrap();
     assert!(body_json(response).await.as_array().unwrap().is_empty());
