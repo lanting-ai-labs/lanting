@@ -18,6 +18,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
+const TEST_APP_DATABASE_URL_ENV: &str = "LANTING_TEST_APP_DATABASE_URL";
 
 #[tokio::test]
 async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {
@@ -1101,6 +1102,13 @@ async fn private_projects_enforce_collaborator_rls() {
         println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
         return;
     };
+    let Some(app_url) = std::env::var(TEST_APP_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_APP_DATABASE_URL_ENV} to run enforced RLS project tests");
+        return;
+    };
     let store = Store::connect(&url).await.expect("connect test database");
     let tenant = TenantId::new(Uuid::new_v4());
     let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
@@ -1142,7 +1150,11 @@ async fn private_projects_enforce_collaborator_rls() {
         .expect("outsider membership");
     tx.commit().await.expect("commit tenant");
 
-    let backend = PgBackend::new(store);
+    let backend = PgBackend::new(
+        Store::connect(&app_url)
+            .await
+            .expect("connect application test database"),
+    );
     let owner_principal = lanting_auth::Principal {
         tenant_id: tenant,
         space_id: space.id,

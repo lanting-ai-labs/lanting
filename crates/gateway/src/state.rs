@@ -6211,7 +6211,11 @@ impl Backend for PgBackend {
         let rows = projects::list(&mut tx, Some(space_id), projects::MAX_LIST_LIMIT).await?;
         let mut views = Vec::with_capacity(rows.len());
         for row in rows {
-            views.push(project_view_for_actor(&mut tx, row).await?);
+            match project_view_for_actor(&mut tx, row).await {
+                Ok(view) => views.push(view),
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error),
+            }
         }
         tx.commit().await?;
 
