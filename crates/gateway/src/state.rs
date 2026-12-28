@@ -2158,6 +2158,16 @@ pub trait Backend: Send + Sync {
         artifact_id: Uuid,
     ) -> Result<Vec<ArtifactVersionView>, StoreError>;
 
+    /// Restores an earlier artifact revision as a new latest version.
+    async fn restore_artifact_version(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        artifact_id: Uuid,
+        version: i32,
+    ) -> Result<ArtifactView, StoreError>;
+
     /// Creates a revocable public share link for an artifact.
     async fn create_artifact_share(
         &self,
@@ -5664,6 +5674,22 @@ impl Backend for PgBackend {
         let rows = artifacts::list_versions(&mut tx, space_id, artifact_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(artifact_version_view).collect())
+    }
+
+    async fn restore_artifact_version(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        artifact_id: Uuid,
+        version: i32,
+    ) -> Result<ArtifactView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row =
+            artifacts::restore_version(&mut tx, space_id, artifact_id, version, Some(user_id))
+                .await?;
+        tx.commit().await?;
+        Ok(artifact_view(row))
     }
 
     async fn create_artifact_share(

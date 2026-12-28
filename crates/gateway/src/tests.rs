@@ -191,7 +191,7 @@ pub(crate) struct MockBackend {
     pulses: Mutex<Vec<PulseDigestView>>,
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
-    artifact_versions: Mutex<Vec<ArtifactVersionView>>,
+    artifact_versions: Mutex<Vec<(Uuid, ArtifactVersionView)>>,
     artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
     memories: Mutex<Vec<MemoryView>>,
     user_files: Mutex<Vec<UserFileView>>,
@@ -326,17 +326,17 @@ impl Default for MockBackend {
 
 impl MockBackend {
     fn record_artifact_version(&self, artifact: &ArtifactView, user_id: Option<UserId>) {
-        self.artifact_versions
-            .lock()
-            .unwrap()
-            .push(ArtifactVersionView {
+        self.artifact_versions.lock().unwrap().push((
+            artifact.id,
+            ArtifactVersionView {
                 version: artifact.version,
                 title: artifact.title.clone(),
                 language: artifact.language.clone(),
                 content: artifact.content.clone(),
                 created_by_user_id: user_id,
                 created_at: artifact.updated_at,
-            });
+            },
+        ));
     }
 
     fn record_agent_version(&self, agent: &AgentView, user_id: Option<UserId>) {
@@ -1750,9 +1750,48 @@ impl Backend for MockBackend {
         {
             return Err(StoreError::not_found("artifact", artifact_id));
         }
-        let mut rows: Vec<ArtifactVersionView> = self.artifact_versions.lock().unwrap().clone();
+        let mut rows: Vec<ArtifactVersionView> = self
+            .artifact_versions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == artifact_id)
+            .map(|(_, version)| version.clone())
+            .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.version));
         Ok(rows)
+    }
+
+    async fn restore_artifact_version(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        artifact_id: Uuid,
+        version: i32,
+    ) -> Result<ArtifactView, StoreError> {
+        let target = self
+            .artifact_versions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, item)| *id == artifact_id && item.version == version)
+            .map(|(_, item)| item.clone())
+            .ok_or_else(|| StoreError::not_found("artifact_version", version))?;
+        let mut artifacts = self.artifacts.lock().unwrap();
+        let artifact = artifacts
+            .iter_mut()
+            .find(|artifact| artifact.id == artifact_id)
+            .ok_or_else(|| StoreError::not_found("artifact", artifact_id))?;
+        artifact.title = target.title;
+        artifact.language = target.language;
+        artifact.content = target.content;
+        artifact.version += 1;
+        artifact.updated_at = timestamp();
+        let view = artifact.clone();
+        drop(artifacts);
+        self.record_artifact_version(&view, Some(user_id));
+        Ok(view)
     }
 
     async fn create_artifact_share(
@@ -1929,8 +1968,8 @@ impl Backend for MockBackend {
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|version| version.version == edit.base_version)
-                .cloned()
+                .find(|(id, version)| *id == artifact_id && version.version == edit.base_version)
+                .map(|(_, version)| version.clone())
         };
         let merge =
             |base: Option<&str>, current: &str, incoming: Option<String>| -> (String, usize) {
@@ -2009,6 +2048,10 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|(share, _)| share.artifact_id != artifact_id);
+        self.artifact_versions
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != artifact_id);
         Ok(())
     }
 
@@ -11503,6 +11546,41 @@ async fn artifacts_can_be_saved_versioned_and_deleted() {
     let updated = body_json(updated).await;
     assert_eq!(updated["version"], json!(2));
     assert_eq!(updated["content"], json!("# Revised"));
+
+    let restored = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/versions/1/restore"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::OK);
+    let restored = body_json(restored).await;
+    assert_eq!(restored["version"], json!(3));
+    assert_eq!(restored["content"], json!("# Draft"));
+
+    let versions = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{artifact_id}/versions"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(versions.status(), StatusCode::OK);
+    let numbers: Vec<i64> = body_json(versions)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["version"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, vec![3, 2, 1]);
 
     let listed = app
         .clone()

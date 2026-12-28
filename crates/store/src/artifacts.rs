@@ -295,6 +295,65 @@ pub async fn list_versions(
     Ok(rows)
 }
 
+/// Restores an earlier revision as a new latest version.
+///
+/// The artifact row is locked while the target revision is copied so a
+/// concurrent edit cannot interleave and reuse the same version number.
+pub async fn restore_version(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    id: Uuid,
+    version: i32,
+    user_id: Option<UserId>,
+) -> Result<ArtifactRow> {
+    let tenant_id = tx.tenant_id();
+    let current = sqlx::query_as::<_, ArtifactRow>(
+        "SELECT * FROM artifacts
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+          FOR UPDATE",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("artifact", id))?;
+    let target = sqlx::query_as::<_, ArtifactVersionRow>(
+        "SELECT *
+           FROM artifact_versions
+          WHERE tenant_id = $1 AND space_id = $2 AND artifact_id = $3 AND version = $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id)
+    .bind(version)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("artifact_version", version))?;
+    let next_version = current.version + 1;
+    let row = sqlx::query_as::<_, ArtifactRow>(
+        "UPDATE artifacts
+            SET title = $4,
+                language = $5,
+                content = $6,
+                version = $7,
+                updated_at = now()
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id)
+    .bind(&target.title)
+    .bind(&target.language)
+    .bind(&target.content)
+    .bind(next_version)
+    .fetch_one(tx.conn())
+    .await?;
+    insert_version(tx, &row, user_id).await?;
+    Ok(row)
+}
+
 /// Deletes one artifact.
 pub async fn delete(tx: &mut TenantTx<'_>, space_id: SpaceId, id: Uuid) -> Result<()> {
     let tenant_id = tx.tenant_id();

@@ -5,7 +5,7 @@ use std::time::Duration;
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
-    AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
+    AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
     CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewUserFileInput,
     PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
@@ -589,6 +589,25 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         )
         .await
         .expect("create artifact");
+    backend
+        .update_artifact(
+            tenant,
+            space.id,
+            artifact.id,
+            ArtifactPatch {
+                content: Some("# Revised".to_owned()),
+                user_id: Some(owner.id),
+                ..ArtifactPatch::default()
+            },
+        )
+        .await
+        .expect("update artifact");
+    let restored_artifact = backend
+        .restore_artifact_version(tenant, space.id, owner.id, artifact.id, 1)
+        .await
+        .expect("restore artifact version");
+    assert_eq!(restored_artifact.version, 3);
+    assert_eq!(restored_artifact.content, "# Draft");
     let artifact_share_hash = format!("artifact-share-{}", Uuid::new_v4().simple());
     let artifact_share = backend
         .create_artifact_share(

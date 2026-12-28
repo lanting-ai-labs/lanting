@@ -2780,6 +2780,42 @@ pub async fn list_artifact_versions(
     ))
 }
 
+/// `POST /artifacts/{id}/versions/{version}/restore` — restores an earlier
+/// revision as a new latest version.
+pub async fn restore_artifact_version(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((artifact_id, version)): Path<(Uuid, i32)>,
+) -> Result<Json<ArtifactView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if version <= 0 {
+        return Err(ApiError::bad_request(
+            "invalid_artifact_version",
+            "artifact version must be positive",
+        ));
+    }
+    let artifact = state
+        .backend
+        .restore_artifact_version(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            artifact_id,
+            version,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "artifact.version.restore",
+        )
+        .await;
+    Ok(Json(artifact))
+}
+
 /// Query of the collaborative artifact WebSocket.
 #[derive(Debug, Deserialize)]
 pub struct CollabQuery {

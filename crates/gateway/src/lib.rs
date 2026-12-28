@@ -333,6 +333,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_artifact_versions),
         )
         .route(
+            "/artifacts/{id}/versions/{version}/restore",
+            post(routes::restore_artifact_version),
+        )
+        .route(
             "/artifacts/{id}/shares",
             get(routes::list_artifact_shares).post(routes::create_artifact_share),
         )

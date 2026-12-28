@@ -25,6 +25,22 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
     created_at: string;
     revoked_at?: string | null;
   }> = [];
+  let versions = [
+    {
+      version: 2,
+      title: "Edited release plan",
+      language: "markdown",
+      content: "# Release plan\n\nFirst draft",
+      created_at: "2023-11-14T22:14:20Z",
+    },
+    {
+      version: 1,
+      title: "Release plan",
+      language: "markdown",
+      content: "# Release plan\n\nFirst draft",
+      created_at: "2023-11-14T22:13:20Z",
+    },
+  ];
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -88,6 +104,28 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
         };
         return { body: current };
       },
+      [`GET ${BASE}/artifacts/${ARTIFACT_ID}/versions`]: () => ({
+        body: versions,
+      }),
+      [`POST ${BASE}/artifacts/${ARTIFACT_ID}/versions/1/restore`]: () => {
+        current = {
+          ...(current as Artifact),
+          title: "Release plan",
+          content: "# Release plan\n\nFirst draft",
+          version: 3,
+        };
+        versions = [
+          {
+            version: 3,
+            title: "Release plan",
+            language: "markdown",
+            content: "# Release plan\n\nFirst draft",
+            created_at: "2023-11-14T22:15:20Z",
+          },
+          ...versions,
+        ];
+        return { body: current };
+      },
       [`GET ${BASE}/artifacts/${ARTIFACT_ID}/shares`]: () => ({ body: shares }),
       [`POST ${BASE}/artifacts/${ARTIFACT_ID}/shares`]: () => {
         const share = {
@@ -134,6 +172,15 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
   await app.press("id:artifact-copy");
   await app.waitFor("text:画布内容已复制");
   expect(app.clipboardItem()?.text).toContain("First draft");
+
+  await app.press("id:artifact-history");
+  await app.waitFor("id:artifact-history-dialog");
+  await app.waitFor("id:artifact-restore-1");
+  await app.press("id:artifact-restore-1");
+  await app.waitFor("text:已恢复为版本 3");
+  expect(app.value("id:artifact-title-input")).toBe("Release plan");
+  expect(app.value("id:artifact-editor")).toContain("First draft");
+  await app.press("id:artifact-history-close");
 
   await app.press("id:artifact-share");
   await app.waitFor("id:artifact-share-dialog");

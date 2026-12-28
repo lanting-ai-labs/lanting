@@ -469,6 +469,7 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
 | `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
 | `GET` | `/artifacts/{id}/versions` | — | `ArtifactVersionView[]`（版本倒序） | `ReadSession` |
+| `POST` | `/artifacts/{id}/versions/{version}/restore` | — | 恢复后的新 `Artifact` 版本 | `WriteSession` |
 | `GET` / `POST` | `/artifacts/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadSession` / `WriteSession` |
 | `GET` | `/artifact-shares/{token}`、`/json` | — | 公开画布 HTML / JSON | 无（token） |
 | `POST` | `/artifact-shares/{token}/import` | — | 新会话与可编辑画布副本（201） | `WriteSession` |

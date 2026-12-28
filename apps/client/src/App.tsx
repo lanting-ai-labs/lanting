@@ -42,6 +42,7 @@ import {
   listAgents,
   listArtifacts,
   listArtifactShares,
+  listArtifactVersions,
   listMessageAuthors,
   listMessageFeedback,
   listNotifications,
@@ -63,6 +64,7 @@ import {
   revokeProjectShare,
   revokeArtifactShare,
   revokeSessionShare,
+  restoreArtifactVersion,
   setMessageFeedback,
   updateArtifact,
   updateProject,
@@ -74,6 +76,7 @@ import type {
   Approval,
   Artifact,
   ArtifactShare,
+  ArtifactVersion,
   FeedbackRating,
   Membership,
   MessageAuthor,
@@ -287,6 +290,11 @@ export function App() {
   const artifactShareUrl = signal<string | null>(null);
   const artifactShareMessage = signal<string | null>(null);
   const artifactShareBusy = signal(false);
+  const artifactHistoryOpen = signal(false);
+  const artifactHistoryTargetId = signal<string | null>(null);
+  const artifactVersions = signal<ArtifactVersion[]>([]);
+  const artifactHistoryMessage = signal<string | null>(null);
+  const artifactHistoryBusy = signal(false);
   const collabParticipants = signal<CollabParticipant[]>([]);
   const collabConnected = signal(false);
   const collabCanWrite = signal(false);
@@ -1885,6 +1893,61 @@ export function App() {
     }
   };
 
+  const loadArtifactVersions = async (artifactId: string): Promise<void> => {
+    artifactHistoryBusy.set(true);
+    try {
+      const rows = await listArtifactVersions(artifactId);
+      if (artifactHistoryTargetId() === artifactId) {
+        artifactVersions.set(rows);
+      }
+    } catch (error) {
+      if (artifactHistoryTargetId() === artifactId) {
+        artifactHistoryMessage.set(describeError(error));
+      }
+    } finally {
+      if (artifactHistoryTargetId() === artifactId) {
+        artifactHistoryBusy.set(false);
+      }
+    }
+  };
+
+  const openArtifactHistory = (artifact: Artifact): void => {
+    artifactHistoryTargetId.set(artifact.id);
+    artifactHistoryOpen.set(true);
+    artifactVersions.set([]);
+    artifactHistoryMessage.set(null);
+    void loadArtifactVersions(artifact.id);
+  };
+
+  const closeArtifactHistory = (): void => {
+    artifactHistoryOpen.set(false);
+    artifactHistoryTargetId.set(null);
+    artifactVersions.set([]);
+    artifactHistoryMessage.set(null);
+    artifactHistoryBusy.set(false);
+  };
+
+  const restoreArtifact = async (version: number): Promise<void> => {
+    const artifactId = artifactHistoryTargetId();
+    if (!artifactId) return;
+    artifactHistoryBusy.set(true);
+    artifactHistoryMessage.set(null);
+    try {
+      const restored = await restoreArtifactVersion(artifactId, version);
+      artifacts.update((list) => [
+        restored,
+        ...list.filter((artifact) => artifact.id !== restored.id),
+      ]);
+      selectArtifact(restored);
+      artifactHistoryMessage.set(`已恢复为版本 ${restored.version}`);
+      artifactVersions.set(await listArtifactVersions(artifactId));
+    } catch (error) {
+      artifactHistoryMessage.set(describeError(error));
+    } finally {
+      artifactHistoryBusy.set(false);
+    }
+  };
+
   const openCanvas = (): void => {
     const sessionId = activeSessionId();
     if (!sessionId) return;
@@ -1901,6 +1964,7 @@ export function App() {
 
   const closeCanvas = (): void => {
     closeArtifactShareDialog();
+    closeArtifactHistory();
     resetCollab();
     canvasOpen.set(false);
   };
@@ -1981,6 +2045,7 @@ export function App() {
     if (result.action !== "delete") return;
     try {
       if (artifactShareTargetId() === id) closeArtifactShareDialog();
+      if (artifactHistoryTargetId() === id) closeArtifactHistory();
       resetCollab();
       await deleteArtifact(id);
       const remaining = artifacts().filter((artifact) => artifact.id !== id);
@@ -2384,6 +2449,7 @@ export function App() {
     editDraft.set("");
     resetCollab();
     closeArtifactShareDialog();
+    closeArtifactHistory();
     canvasOpen.set(false);
     artifacts.set([]);
     activeArtifactId.set(null);
@@ -3544,6 +3610,18 @@ export function App() {
               </Button>
               <If when={Boolean(activeArtifactId())}>
                 <Button
+                  testID="artifact-history"
+                  onPress={() => {
+                    const artifact = artifacts().find(
+                      (item) => item.id === activeArtifactId(),
+                    );
+                    if (artifact) openArtifactHistory(artifact);
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                >
+                  <Text class="text-sm text-foreground">历史</Text>
+                </Button>
+                <Button
                   testID="artifact-share"
                   onPress={() => {
                     const artifact = artifacts().find(
@@ -3674,6 +3752,99 @@ export function App() {
           <If when={artifactShareMessage()}>
             {(message) => (
               <Text testID="artifact-share-message" class="text-xs text-muted-foreground">
+                {message()}
+              </Text>
+            )}
+          </If>
+        </Dialog>
+      </If>
+
+      <If when={artifactHistoryOpen()}>
+        <Dialog
+          testID="artifact-history-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeArtifactHistory();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="画布版本历史"
+          class="m-auto w-[620px] gap-3 rounded-(--radius) bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">
+              版本历史 ·{" "}
+              {artifacts().find((item) => item.id === artifactHistoryTargetId())?.title ?? ""}
+            </Text>
+            <Button
+              testID="artifact-history-close"
+              onPress={closeArtifactHistory}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            恢复旧版本会创建一个新版本，不会覆盖已有历史。
+          </Text>
+          <If when={artifactVersions().length > 0}>
+            <Scroll style={{ maxHeight: 360 }} contentStyle={{ gap: 8 }}>
+              <Each of={artifactVersions()} key={(version) => String(version.version)}>
+                {(version) => (
+                  <View
+                    testID={`artifact-version-${version().version}`}
+                    class="gap-2 rounded-(--radius) border border-border p-3"
+                  >
+                    <View class="flex-row items-center justify-between gap-2">
+                      <View class="flex-1">
+                        <Text class="text-sm font-medium text-foreground">
+                          v{version().version} · {version().title}
+                        </Text>
+                        <Text class="text-xs text-muted-foreground">
+                          {version().created_at ?? "—"}
+                        </Text>
+                      </View>
+                      <If
+                        when={
+                          version().version ===
+                          (artifacts().find(
+                            (item) => item.id === artifactHistoryTargetId(),
+                          )?.version ?? -1)
+                        }
+                        else={
+                          <Button
+                            testID={`artifact-restore-${version().version}`}
+                            disabled={artifactHistoryBusy()}
+                            onPress={() => {
+                              void restoreArtifact(version().version);
+                            }}
+                            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                          >
+                            <Text class="text-xs text-foreground">恢复</Text>
+                          </Button>
+                        }
+                      >
+                        <Text class="text-xs text-primary">当前版本</Text>
+                      </If>
+                    </View>
+                    <Text
+                      class="text-xs text-muted-foreground"
+                      style={{ numberOfLines: 3 }}
+                    >
+                      {version().content}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </Scroll>
+          </If>
+          <If when={artifactHistoryBusy() && artifactVersions().length === 0}>
+            <Text class="text-xs text-muted-foreground">正在加载版本历史…</Text>
+          </If>
+          <If when={artifactHistoryMessage()}>
+            {(message) => (
+              <Text testID="artifact-history-message" class="text-xs text-muted-foreground">
                 {message()}
               </Text>
             )}

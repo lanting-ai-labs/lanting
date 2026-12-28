@@ -805,6 +805,15 @@ export interface UpdateArtifactInput {
   content?: string;
 }
 
+export interface ArtifactVersion {
+  version: number;
+  title: string;
+  language: string;
+  content: string;
+  created_by_user_id?: string | null;
+  created_at?: string;
+}
+
 export interface ArtifactShare {
   id: string;
   artifact_id: string;
@@ -2126,6 +2135,34 @@ export function updateArtifact(
     "PATCH",
     `/artifacts/${encodeURIComponent(artifactId)}`,
     body,
+    options,
+  );
+}
+
+/** List stored revisions of an artifact, newest first. */
+export async function listArtifactVersions(
+  artifactId: string,
+  options: ApiOptions = {},
+): Promise<ArtifactVersion[]> {
+  const data = await request<ArtifactVersion[] | { versions?: ArtifactVersion[] }>(
+    "GET",
+    `/artifacts/${encodeURIComponent(artifactId)}/versions`,
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.versions ?? []);
+}
+
+/** Restore an earlier artifact revision as a new latest version. */
+export function restoreArtifactVersion(
+  artifactId: string,
+  version: number,
+  options: ApiOptions = {},
+): Promise<Artifact> {
+  return request<Artifact>(
+    "POST",
+    `/artifacts/${encodeURIComponent(artifactId)}/versions/${version}/restore`,
+    {},
     options,
   );
 }
