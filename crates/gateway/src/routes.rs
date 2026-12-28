@@ -91,24 +91,26 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::agent_builder::AgentDraftView;
+use crate::builder_profile::normalize_builder_website;
 use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
     AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView, CitationView,
-    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
-    CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView, CredentialView,
-    DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView,
-    MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
-    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
+    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
+    BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
+    ComputerView, CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView,
+    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
+    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -216,6 +218,113 @@ pub async fn update_me(
         state
             .backend
             .update_me(&identity, display_name.as_deref(), body.preferences)
+            .await?,
+    ))
+}
+
+/// `GET /me/builder-profile` — the caller's public builder profile.
+pub async fn get_builder_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<BuilderProfileView>, ApiError> {
+    Ok(Json(
+        state
+            .backend
+            .get_builder_profile(principal.tenant_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /me/builder-profile`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateBuilderProfileRequest {
+    /// Public builder display name.
+    pub display_name: String,
+    /// Optional public website URL.
+    #[serde(default)]
+    pub website_url: Option<String>,
+}
+
+/// `PUT /me/builder-profile` — saves the caller's public builder identity.
+pub async fn update_builder_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<UpdateBuilderProfileRequest>,
+) -> Result<Json<BuilderProfileView>, ApiError> {
+    let display_name = body.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 80 {
+        return Err(ApiError::bad_request(
+            "invalid_builder_name",
+            "builder display name must be 1..=80 characters",
+        ));
+    }
+    let website = body
+        .website_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let normalized = website
+        .map(normalize_builder_website)
+        .transpose()
+        .map_err(|message| ApiError::bad_request("invalid_builder_website", message))?;
+    Ok(Json(
+        state
+            .backend
+            .update_builder_profile(
+                principal.tenant_id,
+                principal.user_id,
+                display_name,
+                normalized.as_ref().map(|value| value.url.as_str()),
+                normalized.as_ref().map(|value| value.domain.as_str()),
+            )
+            .await?,
+    ))
+}
+
+/// `POST /me/builder-profile/verify` — checks the pending DNS TXT record.
+pub async fn verify_builder_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<BuilderProfileView>, ApiError> {
+    let profile = state
+        .backend
+        .get_builder_profile(principal.tenant_id, principal.user_id)
+        .await?;
+    if profile.domain_verified {
+        return Ok(Json(profile));
+    }
+    let (Some(domain), Some(token)) = (
+        profile.domain.as_deref(),
+        profile.verification_token.as_deref(),
+    ) else {
+        return Err(ApiError::bad_request(
+            "builder_verification_not_started",
+            "save a public website before verifying its domain",
+        ));
+    };
+    let verified = state
+        .builder_verifier
+        .verify(domain, token)
+        .await
+        .map_err(|message| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "builder_verification_failed",
+                message,
+            )
+        })?;
+    if !verified {
+        let record = crate::builder_profile::verification_record(domain);
+        let value = crate::builder_profile::verification_value(token);
+        return Err(ApiError::bad_request(
+            "builder_domain_not_verified",
+            format!("add TXT record {record} with value {value} and retry"),
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .mark_builder_domain_verified(principal.tenant_id, principal.user_id, token)
             .await?,
     ))
 }

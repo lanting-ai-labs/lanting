@@ -2,7 +2,16 @@ import { Clipboard, Scroll, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Editor, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
-import { deleteMyAccount, exportMyData, getMe, updateMe } from "../api";
+import {
+  deleteMyAccount,
+  exportMyData,
+  getBuilderProfile,
+  getMe,
+  updateBuilderProfile,
+  updateMe,
+  verifyBuilderProfile,
+} from "../api";
+import type { BuilderProfile } from "../api";
 import { describeError } from "../format";
 import {
   parseResponseStyle,
@@ -62,6 +71,25 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const deleting = signal(false);
   const exportData = signal<string | null>(null);
   const exportMessage = signal<string | null>(null);
+  const builderName = signal("");
+  const builderWebsite = signal("");
+  const builderDomain = signal<string | null>(null);
+  const builderVerified = signal(false);
+  const builderRecord = signal<string | null>(null);
+  const builderValue = signal<string | null>(null);
+  const builderMessage = signal<string | null>(null);
+  const builderSaved = signal(false);
+  const builderBusy = signal(false);
+  const builderVerifying = signal(false);
+
+  const applyBuilderProfile = (profile: BuilderProfile): void => {
+    builderName.set(profile.display_name);
+    builderWebsite.set(profile.website_url ?? "");
+    builderDomain.set(profile.domain ?? null);
+    builderVerified.set(profile.domain_verified);
+    builderRecord.set(profile.verification_record ?? null);
+    builderValue.set(profile.verification_value ?? null);
+  };
 
   const load = async (): Promise<void> => {
     try {
@@ -84,6 +112,11 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       saveMemories.set(preferences.save_memories !== false);
       referenceSavedMemories.set(preferences.reference_saved_memories !== false);
       referenceChatHistory.set(preferences.reference_chat_history !== false);
+      try {
+        applyBuilderProfile(await getBuilderProfile());
+      } catch (error) {
+        builderMessage.set(describeError(error));
+      }
     } catch (error) {
       message.set(describeError(error));
     }
@@ -163,6 +196,55 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       exportMessage.set(result === "failed" ? "复制失败" : "导出数据已复制");
     } catch (error) {
       exportMessage.set(describeError(error));
+    }
+  };
+
+  const saveBuilder = async (): Promise<void> => {
+    const name = builderName().trim();
+    if (!name) {
+      builderMessage.set("请填写发布者名称");
+      return;
+    }
+    builderMessage.set(null);
+    builderSaved.set(false);
+    builderBusy.set(true);
+    try {
+      const profile = await updateBuilderProfile({
+        display_name: name,
+        website_url: builderWebsite().trim() || null,
+      });
+      applyBuilderProfile(profile);
+      builderSaved.set(true);
+    } catch (error) {
+      builderMessage.set(describeError(error));
+    } finally {
+      builderBusy.set(false);
+    }
+  };
+
+  const verifyBuilder = async (): Promise<void> => {
+    builderMessage.set(null);
+    builderSaved.set(false);
+    builderVerifying.set(true);
+    try {
+      const profile = await verifyBuilderProfile();
+      applyBuilderProfile(profile);
+      builderMessage.set("域名已验证");
+    } catch (error) {
+      builderMessage.set(describeError(error));
+    } finally {
+      builderVerifying.set(false);
+    }
+  };
+
+  const copyBuilderValue = async (): Promise<void> => {
+    const value = builderValue();
+    if (!value) return;
+    try {
+      const result = await Clipboard.writeText(value);
+      builderMessage.set(result === "failed" ? "复制失败" : "验证值已复制");
+    } catch (error) {
+      builderMessage.set(describeError(error));
     }
   };
 
@@ -344,6 +426,107 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           <Text testID="profile-saved" class="text-xs text-primary">
             已保存
           </Text>
+        </If>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">发布者资料</Text>
+        <Input
+          testID="builder-name"
+          value={builderName()}
+          onChange={({ value }) => {
+            builderSaved.set(false);
+            builderName.set(value);
+          }}
+          placeholder="公开名称"
+          style={fieldStyle}
+        />
+        <Input
+          testID="builder-website"
+          value={builderWebsite()}
+          onChange={({ value }) => {
+            builderSaved.set(false);
+            builderWebsite.set(value);
+          }}
+          placeholder="https://example.com"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={fieldStyle}
+        />
+        <Button
+          testID="builder-save"
+          disabled={builderBusy() || !builderName().trim()}
+          onPress={() => {
+            void saveBuilder();
+          }}
+          class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+        >
+          <Text class="text-sm text-foreground">
+            {builderBusy() ? "保存中…" : "保存发布者资料"}
+          </Text>
+        </Button>
+        <If when={Boolean(builderDomain())}>
+          <Text testID="builder-domain-status" class="text-xs text-muted-foreground">
+            {builderDomain()} · {builderVerified() ? "已验证" : "待验证"}
+          </Text>
+        </If>
+        <If
+          when={
+            !builderVerified() &&
+            Boolean(builderRecord()) &&
+            Boolean(builderValue())
+          }
+        >
+          <View class="gap-1 rounded-(--radius) border border-border p-2">
+            <Text testID="builder-verification-record" class="text-xs text-foreground">
+              TXT {builderRecord()}
+            </Text>
+            <Text testID="builder-verification-value" class="text-xs text-foreground">
+              {builderValue()}
+            </Text>
+            <Button
+              testID="builder-copy-verification"
+              onPress={() => {
+                void copyBuilderValue();
+              }}
+              class="self-start rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">复制验证值</Text>
+            </Button>
+          </View>
+        </If>
+        <Button
+          testID="builder-verify"
+          disabled={
+            builderVerifying() ||
+            builderBusy() ||
+            !builderDomain() ||
+            builderVerified()
+          }
+          onPress={() => {
+            void verifyBuilder();
+          }}
+          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+        >
+          <Text class="text-sm text-primary-foreground">
+            {builderVerified()
+              ? "域名已验证"
+              : builderVerifying()
+                ? "验证中…"
+                : "验证域名"}
+          </Text>
+        </Button>
+        <If when={builderSaved()}>
+          <Text testID="builder-saved" class="text-xs text-primary">
+            发布者资料已保存
+          </Text>
+        </If>
+        <If when={builderMessage()}>
+          {(text) => (
+            <Text testID="builder-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
         </If>
       </View>
 

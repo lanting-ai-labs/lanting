@@ -10,7 +10,7 @@ use crate::agent_actions::StoredAgentAction;
 use crate::error::{Result, StoreError};
 use crate::models::{AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow};
 use crate::tx::TenantTx;
-use crate::{Store, agents, users};
+use crate::{Store, agents, builder_profiles, users};
 
 /// Sort order of a public catalog query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,17 +57,37 @@ pub async fn publish(
         ));
     }
     let creator = users::get(tx, user_id).await?;
+    let builder = builder_profiles::get(tx, user_id).await?;
+    let creator_name = builder
+        .as_ref()
+        .map(|profile| profile.display_name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&creator.display_name);
+    let creator_website = builder
+        .as_ref()
+        .and_then(|profile| profile.website_url.as_deref());
+    let creator_domain = builder
+        .as_ref()
+        .and_then(|profile| profile.domain.as_deref());
+    let creator_domain_verified = builder
+        .as_ref()
+        .is_some_and(|profile| profile.verified_at.is_some());
     let action_names = listing_action_names(&agent);
     let tenant_id = tx.tenant_id();
     let row = sqlx::query_as::<_, AgentListingRow>(
         "INSERT INTO agent_listings
              (id, tenant_id, space_id, agent_id, created_by_user_id, creator_name,
+              creator_website, creator_domain, creator_domain_verified,
               name, description, version, model, tools, skills, conversation_starters,
               action_names, category, tags)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                 $16, $17, $18, $19)
          ON CONFLICT (tenant_id, agent_id) DO UPDATE
             SET created_by_user_id = EXCLUDED.created_by_user_id,
                 creator_name = EXCLUDED.creator_name,
+                creator_website = EXCLUDED.creator_website,
+                creator_domain = EXCLUDED.creator_domain,
+                creator_domain_verified = EXCLUDED.creator_domain_verified,
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
                 version = EXCLUDED.version,
@@ -91,7 +111,10 @@ pub async fn publish(
     .bind(space_id.into_inner())
     .bind(agent_id.into_inner())
     .bind(user_id.into_inner())
-    .bind(&creator.display_name)
+    .bind(creator_name)
+    .bind(creator_website)
+    .bind(creator_domain)
+    .bind(creator_domain_verified)
     .bind(&agent.name)
     .bind(&agent.description)
     .bind(agent.version)

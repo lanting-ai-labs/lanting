@@ -519,6 +519,9 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
     name: "Paper Scout",
     description: "Finds and summarizes research papers",
     creator_name: "Ada",
+    creator_website: "https://ada.example.invalid",
+    creator_domain: "ada.example.invalid",
+    creator_domain_verified: true,
     category: "research",
     tags: ["papers", "analysis"],
     model: "mock-model",
@@ -595,6 +598,7 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
       ),
   );
   await app.waitFor("text:已安装 Paper Scout");
+  expect(app.texts().some((text) => text.includes("已验证"))).toBe(true);
 });
 
 test("可以把 Agent 发布到 Agent Store 并下架", async () => {
@@ -605,6 +609,9 @@ test("可以把 Agent 发布到 Agent Store 并下架", async () => {
     name: AGENT.name,
     description: AGENT.description,
     creator_name: "Member",
+    creator_website: null,
+    creator_domain: null,
+    creator_domain_verified: false,
     category: "other",
     tags: ["analysis", "papers"],
     model: AGENT.model,

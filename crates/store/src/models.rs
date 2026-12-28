@@ -735,6 +735,12 @@ pub struct AgentListingRow {
     pub created_by_user_id: Option<UserId>,
     /// Snapshot of the creator display name.
     pub creator_name: String,
+    /// Snapshot of the creator website.
+    pub creator_website: Option<String>,
+    /// Snapshot of the creator's verified domain.
+    pub creator_domain: Option<String>,
+    /// Whether the creator's domain is verified.
+    pub creator_domain_verified: bool,
     /// Snapshot of the Agent name.
     pub name: String,
     /// Snapshot of the public description.
@@ -831,6 +837,9 @@ pg_row!(AgentListingRow, |row| {
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
     creator_name: row.try_get("creator_name")?,
+    creator_website: row.try_get("creator_website")?,
+    creator_domain: row.try_get("creator_domain")?,
+    creator_domain_verified: row.try_get("creator_domain_verified")?,
     name: row.try_get("name")?,
     description: row.try_get("description")?,
     version: row.try_get("version")?,
@@ -845,6 +854,35 @@ pg_row!(AgentListingRow, |row| {
     install_count: row.try_get("install_count")?,
     run_count: row.try_get("run_count")?,
     published_at: row.try_get("published_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A global public builder profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuilderProfileRow {
+    /// Owning user.
+    pub user_id: UserId,
+    /// Public builder display name.
+    pub display_name: String,
+    /// Public website URL.
+    pub website_url: Option<String>,
+    /// Domain verified through DNS TXT.
+    pub domain: Option<String>,
+    /// Current DNS TXT verification token.
+    pub verification_token: Option<String>,
+    /// Verification timestamp.
+    pub verified_at: Option<DateTime<Utc>>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(BuilderProfileRow, |row| {
+    user_id: UserId::new(row.try_get("user_id")?),
+    display_name: row.try_get("display_name")?,
+    website_url: row.try_get("website_url")?,
+    domain: row.try_get("domain")?,
+    verification_token: row.try_get("verification_token")?,
+    verified_at: row.try_get("verified_at")?,
     updated_at: row.try_get("updated_at")?,
 });
 

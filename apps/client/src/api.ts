@@ -145,6 +145,18 @@ export interface Me {
   preferences?: Record<string, unknown>;
 }
 
+export interface BuilderProfile {
+  display_name: string;
+  website_url?: string | null;
+  domain?: string | null;
+  domain_verified: boolean;
+  verification_token?: string | null;
+  verification_record?: string | null;
+  verification_value?: string | null;
+  verified_at?: string | null;
+  updated_at?: string | null;
+}
+
 export interface Space {
   id: string;
   name: string;
@@ -580,6 +592,9 @@ export interface AgentStoreListing {
   name: string;
   description: string;
   creator_name: string;
+  creator_website?: string | null;
+  creator_domain?: string | null;
+  creator_domain_verified: boolean;
   category: AgentStoreCategory;
   tags: string[];
   model: string;
@@ -1209,6 +1224,36 @@ export function getMe(options: ApiOptions = {}): Promise<Me> {
 /** Update the current user's display name and preferences. */
 export function updateMe(input: UpdateMeInput, options: ApiOptions = {}): Promise<Me> {
   return request<Me>("PATCH", "/me", definedFields(input), options);
+}
+
+/** Load the current user's public builder profile. */
+export function getBuilderProfile(options: ApiOptions = {}): Promise<BuilderProfile> {
+  return request<BuilderProfile>("GET", "/me/builder-profile", undefined, options);
+}
+
+/** Save the current user's public builder name and website. */
+export function updateBuilderProfile(
+  input: { display_name: string; website_url?: string | null },
+  options: ApiOptions = {},
+): Promise<BuilderProfile> {
+  return request<BuilderProfile>(
+    "PUT",
+    "/me/builder-profile",
+    definedFields(input),
+    options,
+  );
+}
+
+/** Verify the configured builder domain through its DNS TXT record. */
+export function verifyBuilderProfile(
+  options: ApiOptions = {},
+): Promise<BuilderProfile> {
+  return request<BuilderProfile>(
+    "POST",
+    "/me/builder-profile/verify",
+    {},
+    options,
+  );
 }
 
 /** Export the current user's personal data without secrets. */

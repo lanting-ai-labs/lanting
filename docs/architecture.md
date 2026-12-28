@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接与图片块；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈、Agent Builder 自然语言草稿与不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/断开）、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证与不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space 隔离工具/电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
@@ -127,6 +127,7 @@ flowchart LR
 | `0040_agent_store.sql` | 全局 `agent_listings` 保存跨租户可发现的公开 Agent 元数据、分类标签、安装量与运行量；`agents.catalog_listing_id` 关联已安装副本，完整定义仍在源租户 RLS 内读取 |
 | `0041_user_files.sql` | `user_files`：按 tenant/space/user 保存个人文件库元数据（名称、MIME、类型、大小、S3 key），带 RLS 与用户时间索引；二进制内容只存对象存储 |
 | `0042_agent_store_analytics.sql` | 全局 `agent_listing_metrics` 按 listing/UTC 日累计安装与运行量；`agent_store_favorites` 按 tenant/user/listing 保存个人收藏并强制 RLS |
+| `0043_builder_profiles.sql` | 全局 `builder_profiles` 保存发布者公开名称、网站、DNS 验证 token/时间；`agent_listings` 增加网站、域名和已验证标记快照 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -143,6 +144,7 @@ flowchart LR
 | `LANTING_DEFAULT_TENANT_ID` | `lanting-auth` | 单租户部署在 token 未携带 `tenant_id` 时使用的 tenant UUID |
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
 | `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP 与 Agent Action OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
+| `LANTING_DOH_URL` | `lanting-gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点；缺省 `https://cloudflare-dns.com/dns-query` |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |
@@ -412,6 +414,8 @@ sequenceDiagram
 | `GET` | `/readyz` | — | `{"status":"ready"}` | 无 |
 | `GET` | `/auth/config` | — | `{mode, oidc?}` | 无 |
 | `GET` / `PATCH` | `/me` | `{display_name?, preferences?}` | `{user_id,email,display_name,tenant_id,memberships,preferences}` | OIDC/dev identity |
+| `GET` / `PUT` | `/me/builder-profile` | `{display_name, website_url?}` | 发布者名称、网站、域名与验证记录 | authenticated |
+| `POST` | `/me/builder-profile/verify` | — | 验证 DNS TXT 后的发布者资料 | authenticated |
 | `GET` / `POST` | `/spaces` | `{name}` | membership / membership list | `ReadWorkspace` / `WriteWorkspace` |
 | `PATCH` / `DELETE` | `/spaces/{id}` | `{name}` | space / 204 | `WriteWorkspace` |
 | `GET` | `/members` | — | `Member[]` | `ReadMember` |

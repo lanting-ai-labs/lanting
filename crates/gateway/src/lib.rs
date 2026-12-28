@@ -12,6 +12,7 @@
 
 pub mod agent_builder;
 pub mod agent_oauth;
+pub mod builder_profile;
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
@@ -26,6 +27,10 @@ pub mod terminal;
 
 pub use agent_builder::{AgentDraftError, AgentDraftView};
 pub use agent_oauth::{AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart};
+pub use builder_profile::{
+    BuilderDomainVerifier, HttpBuilderDomainVerifier, NormalizedBuilderWebsite,
+    normalize_builder_website,
+};
 pub use collab::{CollabHub, CursorPosition, Participant};
 pub use computer_ops::{
     ComputerOps, ComputerOpsError, DEFAULT_COMPUTERD_HTTP_URL, ENV_COMPUTERD_HTTP_URL,
@@ -40,12 +45,12 @@ pub use state::{
     AgentStoreAnalyticsDayView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
     AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit,
     ArtifactCollabResult, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
-    Backend, CitationView, CollectionView, ComplianceConversationView, ComplianceExportView,
-    ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter, ComputerView,
-    CreateSessionInput, CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView,
-    CredentialView, DEFAULT_MODEL, DocumentView, InvitationView, KnowledgeSearchRequest,
-    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    Backend, BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
+    ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
+    ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedInvitationView,
+    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, PgBackend,
     PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
@@ -159,6 +164,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::me)
                 .patch(routes::update_me)
                 .delete(routes::delete_me),
+        )
+        .route(
+            "/me/builder-profile",
+            get(routes::get_builder_profile).put(routes::update_builder_profile),
+        )
+        .route(
+            "/me/builder-profile/verify",
+            post(routes::verify_builder_profile),
         )
         .route("/me/export", get(routes::export_me))
         .route(

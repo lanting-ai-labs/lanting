@@ -67,6 +67,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0041_user_files.sql"),
     "\n",
     include_str!("../migrations/0042_agent_store_analytics.sql"),
+    "\n",
+    include_str!("../migrations/0043_builder_profiles.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -120,6 +122,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "agent_action_oauth_states",
     "agent_listings",
     "agent_listing_metrics",
+    "builder_profiles",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -294,7 +297,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 42, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 43, "unexpected extra table in the migration");
 }
 
 #[test]

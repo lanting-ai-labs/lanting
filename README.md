@@ -232,6 +232,7 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MCP_SERVERS` | worker | 兼容旧部署的环境变量 MCP 列表；持久化注册优先从 `mcp_servers` 加载 |
 | `LANTING_SKILLS_DIR` | worker | 额外本地 Skill 仓库；持久化 Skill 也会自动加载 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
+| `LANTING_DOH_URL` | `crates/gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点，默认 `https://cloudflare-dns.com/dns-query` |
 | `LANTING_SEARXNG_URL` | `crates/worker` / `crates/tools` | 配置后向模型暴露 `web_search`，通过 SearXNG JSON API 搜索公开网页 |
 | `LANTING_WEB_FETCH_HOSTS` | `crates/worker` / `crates/tools` | 逗号分隔的主机白名单；配置后暴露 `web_fetch`，支持精确主机与子域，响应限制 512 KB / 20k 字符 |
 
@@ -321,7 +322,8 @@ OAuth access/refresh token 按当前用户隔离并在到期前自动刷新，�
 Agent 版本保存和恢复。Agent Store 支持发布/下架、分类与标签、跨空间目录搜索/排序、详情和
 幂等安装，并统计安装量与已安装副本的运行量；公开目录只保存元数据，完整定义仍在源租户 RLS
 范围内读取，安装副本自动剥离密钥和知识集合绑定；用户可收藏或只看收藏，创建者可查看最近
-7–90 天的按日安装与运行趋势。
+7–90 天的按日安装与运行趋势。创建者可在“设置 → 个人 → 发布者资料”维护公开名称与网站，
+配置 DNS TXT 后验证域名；Store 条目会同步域名与已验证标识。
 
 运行治理：每个通过授权的动作写入 `audit_events`；取消父 run 时递归取消所有非终态
 子 run 并同步取消标记。

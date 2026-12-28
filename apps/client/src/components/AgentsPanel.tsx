@@ -1276,7 +1276,8 @@ export function AgentsPanel() {
                 <View class="flex-1">
                   <Text class="text-sm text-foreground">{listing().name}</Text>
                   <Text class="text-xs text-muted-foreground">
-                    {listing().creator_name} ·{" "}
+                    {listing().creator_name}
+                    {listing().creator_domain_verified ? " · 已验证" : ""} ·{" "}
                     {agentStoreCategoryLabel(listing().category)} · v
                     {listing().version}
                   </Text>
@@ -1318,6 +1319,9 @@ export function AgentsPanel() {
               </Text>
               <Text class="text-xs text-muted-foreground">
                 {listing().install_count} 次安装 · {listing().run_count} 次运行
+                {listing().creator_domain
+                  ? ` · ${listing().creator_domain}`
+                  : ""}
                 {listing().tags.length
                   ? ` · ${listing().tags.join(", ")}`
                   : ""}

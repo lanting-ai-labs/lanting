@@ -42,10 +42,10 @@ use lanting_store::{
     },
     agent_shares,
     agent_store::{self, AgentListingFilter, AgentListingSort},
-    agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
-    feedback, identities, integrations, invitations, media, memberships, memories, messages,
-    notifications, pats, projects, prompts, pulse, runs, schedule, scim_users, sessions, shares,
-    spaces, tasks, usage, user_files, users,
+    agents, approvals, artifacts, audit, builder_profiles, collections, compliance, credentials,
+    documents, events, feedback, identities, integrations, invitations, media, memberships,
+    memories, messages, notifications, pats, projects, prompts, pulse, runs, schedule, scim_users,
+    sessions, shares, spaces, tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -62,6 +62,9 @@ use crate::agent_builder::{
 };
 use crate::agent_oauth::{
     AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart,
+};
+use crate::builder_profile::{
+    BuilderDomainVerifier, HttpBuilderDomainVerifier, verification_record,
 };
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
@@ -1002,6 +1005,12 @@ pub struct AgentStoreListingView {
     pub description: String,
     /// Creator display name at publication time.
     pub creator_name: String,
+    /// Creator website snapshot.
+    pub creator_website: Option<String>,
+    /// Creator domain snapshot.
+    pub creator_domain: Option<String>,
+    /// Whether the creator domain was verified at publication time.
+    pub creator_domain_verified: bool,
     /// Store category.
     pub category: String,
     /// Searchable tags.
@@ -1608,6 +1617,29 @@ pub struct MeView {
     pub memberships: Vec<MembershipView>,
     /// Client preferences stored with the account.
     pub preferences: serde_json::Value,
+}
+
+/// Public builder profile and domain verification state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuilderProfileView {
+    /// Public builder display name.
+    pub display_name: String,
+    /// Public website URL.
+    pub website_url: Option<String>,
+    /// Domain requiring DNS verification.
+    pub domain: Option<String>,
+    /// Whether the domain is verified.
+    pub domain_verified: bool,
+    /// Current verification token, when unverified.
+    pub verification_token: Option<String>,
+    /// DNS TXT record name, when a domain is configured.
+    pub verification_record: Option<String>,
+    /// Exact DNS TXT value, when unverified.
+    pub verification_value: Option<String>,
+    /// Verification timestamp.
+    pub verified_at: Option<DateTime<Utc>>,
+    /// Last profile update timestamp.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// One member of the active space.
@@ -2795,6 +2827,31 @@ pub trait Backend: Send + Sync {
         preferences: Option<serde_json::Value>,
     ) -> Result<MeView, StoreError>;
 
+    /// Loads the caller's public builder profile.
+    async fn get_builder_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<BuilderProfileView, StoreError>;
+
+    /// Saves the caller's public builder name and website.
+    async fn update_builder_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        display_name: &str,
+        website_url: Option<&str>,
+        domain: Option<&str>,
+    ) -> Result<BuilderProfileView, StoreError>;
+
+    /// Marks the caller's pending builder domain verification as complete.
+    async fn mark_builder_domain_verified(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<BuilderProfileView, StoreError>;
+
     /// Exports the caller's personal data in one space without secrets.
     async fn export_my_data(
         &self,
@@ -3815,6 +3872,9 @@ fn agent_store_listing_view(
         name: row.name,
         description: row.description,
         creator_name: row.creator_name,
+        creator_website: row.creator_website,
+        creator_domain: row.creator_domain,
+        creator_domain_verified: row.creator_domain_verified,
         category: row.category,
         tags: row.tags,
         model: row.model,
@@ -3830,6 +3890,42 @@ fn agent_store_listing_view(
         favorited,
         published_at: row.published_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn builder_profile_view(
+    row: Option<lanting_store::BuilderProfileRow>,
+    fallback_name: &str,
+) -> BuilderProfileView {
+    let Some(row) = row else {
+        return BuilderProfileView {
+            display_name: fallback_name.to_owned(),
+            website_url: None,
+            domain: None,
+            domain_verified: false,
+            verification_token: None,
+            verification_record: None,
+            verification_value: None,
+            verified_at: None,
+            updated_at: None,
+        };
+    };
+    let verified = row.verified_at.is_some();
+    let record = row.domain.as_deref().map(verification_record);
+    let value = row
+        .verification_token
+        .as_deref()
+        .map(|token| format!("lanting-verification={token}"));
+    BuilderProfileView {
+        display_name: row.display_name,
+        website_url: row.website_url,
+        domain: row.domain,
+        domain_verified: verified,
+        verification_token: row.verification_token,
+        verification_record: record,
+        verification_value: value,
+        verified_at: row.verified_at,
+        updated_at: Some(row.updated_at),
     }
 }
 
@@ -7611,6 +7707,45 @@ impl Backend for PgBackend {
         })
     }
 
+    async fn get_builder_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<BuilderProfileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let user = users::get(&mut tx, user_id).await?;
+        let profile = builder_profiles::get(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(builder_profile_view(profile, &user.display_name))
+    }
+
+    async fn update_builder_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        display_name: &str,
+        website_url: Option<&str>,
+        domain: Option<&str>,
+    ) -> Result<BuilderProfileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row =
+            builder_profiles::upsert(&mut tx, user_id, display_name, website_url, domain).await?;
+        tx.commit().await?;
+        Ok(builder_profile_view(Some(row), display_name))
+    }
+
+    async fn mark_builder_domain_verified(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<BuilderProfileView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = builder_profiles::mark_verified(&mut tx, user_id, token).await?;
+        tx.commit().await?;
+        Ok(builder_profile_view(Some(row), ""))
+    }
+
     async fn export_my_data(
         &self,
         tenant_id: TenantId,
@@ -7992,6 +8127,8 @@ pub struct AppState {
     pub object_store: Option<S3Store>,
     /// In-process fan-out hub for collaborative artifact editing.
     pub collab: Arc<CollabHub>,
+    /// DNS verifier for public builder domains.
+    pub builder_verifier: Arc<dyn BuilderDomainVerifier>,
 }
 
 impl AppState {
@@ -8017,6 +8154,7 @@ impl AppState {
             computer_ops: Arc::new(HttpComputerOps::from_env()),
             object_store: S3Store::from_env(),
             collab: Arc::new(CollabHub::new()),
+            builder_verifier: Arc::new(HttpBuilderDomainVerifier::from_env()),
         }
     }
 
@@ -8041,6 +8179,15 @@ impl AppState {
     /// Replaces the per-user gateway rate limiter.
     pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
         self.rate_limiter = rate_limiter;
+        self
+    }
+
+    /// Replaces the builder-domain verifier (tests use a deterministic double).
+    pub fn with_builder_verifier(
+        mut self,
+        builder_verifier: Arc<dyn BuilderDomainVerifier>,
+    ) -> Self {
+        self.builder_verifier = builder_verifier;
         self
     }
 

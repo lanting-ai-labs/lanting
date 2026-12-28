@@ -171,6 +171,7 @@ pub(crate) struct MockBackend {
     message_authors: Mutex<Vec<(SessionId, MessageAuthorView)>>,
     display_name: Mutex<Option<String>>,
     preferences: Mutex<Value>,
+    builder_profile: Mutex<BuilderProfileView>,
     runs: Mutex<Vec<RunView>>,
     last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
@@ -237,6 +238,17 @@ impl Default for MockBackend {
             message_authors: Mutex::new(Vec::new()),
             display_name: Mutex::new(None),
             preferences: Mutex::new(json!({})),
+            builder_profile: Mutex::new(BuilderProfileView {
+                display_name: "Member".to_owned(),
+                website_url: None,
+                domain: None,
+                domain_verified: false,
+                verification_token: None,
+                verification_record: None,
+                verification_value: None,
+                verified_at: None,
+                updated_at: None,
+            }),
             runs: Mutex::new(Vec::new()),
             last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -3046,12 +3058,7 @@ impl Backend for MockBackend {
                 "disabled Agents cannot be published to the store".to_owned(),
             ));
         }
-        let creator_name = self
-            .display_name
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "Member".to_owned());
+        let profile = self.builder_profile.lock().unwrap().clone();
         let mut listings = self.agent_store_listings.lock().unwrap();
         let existing = listings
             .iter()
@@ -3062,7 +3069,10 @@ impl Backend for MockBackend {
                 .unwrap_or_else(|| AgentListingId::new(Uuid::new_v4())),
             name: agent.name.clone(),
             description: agent.description.clone(),
-            creator_name,
+            creator_name: profile.display_name,
+            creator_website: profile.website_url,
+            creator_domain: profile.domain,
+            creator_domain_verified: profile.domain_verified,
             category: category.to_owned(),
             tags: tags.to_vec(),
             model: agent.model.clone(),
@@ -4026,6 +4036,75 @@ impl Backend for MockBackend {
         self.me(identity).await
     }
 
+    async fn get_builder_profile(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<BuilderProfileView, StoreError> {
+        Ok(self.builder_profile.lock().unwrap().clone())
+    }
+
+    async fn update_builder_profile(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        display_name: &str,
+        website_url: Option<&str>,
+        domain: Option<&str>,
+    ) -> Result<BuilderProfileView, StoreError> {
+        let mut profile = self.builder_profile.lock().unwrap();
+        let same_domain = domain.is_some() && profile.domain.as_deref() == domain;
+        let verified_at = same_domain.then_some(profile.verified_at).flatten();
+        let token = if domain.is_none() || verified_at.is_some() {
+            None
+        } else if same_domain {
+            profile
+                .verification_token
+                .clone()
+                .or_else(|| Some(crate::builder_profile::new_verification_token()))
+        } else {
+            domain.map(|_| crate::builder_profile::new_verification_token())
+        };
+        profile.display_name = display_name.to_owned();
+        profile.website_url = website_url.map(str::to_owned);
+        profile.domain = domain.map(str::to_owned);
+        profile.domain_verified = verified_at.is_some();
+        profile.verification_token = token.clone();
+        profile.verification_record = profile
+            .domain
+            .as_deref()
+            .map(crate::builder_profile::verification_record);
+        profile.verification_value = token
+            .as_deref()
+            .map(crate::builder_profile::verification_value);
+        profile.verified_at = verified_at;
+        profile.updated_at = Some(timestamp());
+        Ok(profile.clone())
+    }
+
+    async fn mark_builder_domain_verified(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        token: &str,
+    ) -> Result<BuilderProfileView, StoreError> {
+        let mut profile = self.builder_profile.lock().unwrap();
+        if profile.domain_verified {
+            return Ok(profile.clone());
+        }
+        if profile.verification_token.as_deref() != Some(token) {
+            return Err(StoreError::Conflict(
+                "builder verification token does not match".to_owned(),
+            ));
+        }
+        profile.domain_verified = true;
+        profile.verification_token = None;
+        profile.verification_value = None;
+        profile.verified_at = Some(timestamp());
+        profile.updated_at = Some(timestamp());
+        Ok(profile.clone())
+    }
+
     async fn export_my_data(
         &self,
         _tenant_id: TenantId,
@@ -4290,8 +4369,25 @@ fn state_with_quota(role: Role, backend: MockBackend, quota: Quota) -> AppState 
     state(role, backend).0.with_quota(quota)
 }
 
+struct FixedBuilderVerifier(bool);
+
+#[async_trait]
+impl BuilderDomainVerifier for FixedBuilderVerifier {
+    async fn verify(&self, _domain: &str, _token: &str) -> Result<bool, String> {
+        Ok(self.0)
+    }
+}
+
 fn router(role: Role, backend: MockBackend) -> Router {
     build_router(state(role, backend).0)
+}
+
+fn router_with_builder_verifier(role: Role, backend: MockBackend, verified: bool) -> Router {
+    build_router(
+        state(role, backend)
+            .0
+            .with_builder_verifier(Arc::new(FixedBuilderVerifier(verified))),
+    )
 }
 
 fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
@@ -7257,6 +7353,147 @@ async fn shared_agents_expose_safe_profiles_and_install_as_copies() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn builder_profile_verifies_domains_and_snapshots_store_metadata() {
+    let app = router_with_builder_verifier(Role::Owner, MockBackend::default(), true);
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me/builder-profile", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body_json(response).await;
+    assert_eq!(profile["display_name"], json!("Member"));
+    assert_eq!(profile["domain_verified"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/builder-profile",
+            Some(TOKEN),
+            Some(json!({
+                "display_name": "Ada Labs",
+                "website_url": "HTTPS://Docs.Example.com/assistant"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body_json(response).await;
+    assert_eq!(profile["display_name"], json!("Ada Labs"));
+    assert_eq!(profile["domain"], json!("docs.example.com"));
+    assert_eq!(profile["domain_verified"], json!(false));
+    assert_eq!(
+        profile["verification_record"],
+        json!("_lanting.docs.example.com")
+    );
+    assert!(profile["verification_token"].as_str().is_some());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/me/builder-profile/verify",
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let verified = body_json(response).await;
+    assert_eq!(verified["domain_verified"], json!(true));
+    assert!(
+        verified
+            .get("verification_token")
+            .is_some_and(Value::is_null)
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Paper Scout",
+                "description": "Finds papers",
+                "model": "mock-model"
+            })),
+        ))
+        .await
+        .unwrap();
+    let agent = body_json(response).await;
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            Some(json!({"category": "research", "tags": ["papers"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing = body_json(response).await;
+    assert_eq!(listing["creator_name"], json!("Ada Labs"));
+    assert_eq!(
+        listing["creator_website"],
+        json!("https://docs.example.com/assistant")
+    );
+    assert_eq!(listing["creator_domain"], json!("docs.example.com"));
+    assert_eq!(listing["creator_domain_verified"], json!(true));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/builder-profile",
+            Some(TOKEN),
+            Some(json!({
+                "display_name": "Ada Labs",
+                "website_url": "ftp://docs.example.com"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_builder_website")
+    );
+
+    let rejected = router_with_builder_verifier(Role::Owner, MockBackend::default(), false);
+    rejected
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/builder-profile",
+            Some(TOKEN),
+            Some(json!({
+                "display_name": "Ada Labs",
+                "website_url": "https://docs.example.com"
+            })),
+        ))
+        .await
+        .unwrap();
+    let response = rejected
+        .oneshot(request(
+            "POST",
+            "/me/builder-profile/verify",
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("builder_domain_not_verified")
+    );
 }
 
 #[tokio::test]

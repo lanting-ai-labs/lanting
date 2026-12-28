@@ -41,6 +41,14 @@ function openProfile(current: { value: Me }, overrides: Routes = {}) {
     network: {
       [`GET ${BASE}/auth/config`]: { body: AUTH_CONFIG },
       [`GET ${BASE}/me`]: () => ({ body: current.value }),
+      [`GET ${BASE}/me/builder-profile`]: {
+        body: {
+          display_name: "Member",
+          website_url: null,
+          domain: null,
+          domain_verified: false,
+        },
+      },
       [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
       [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
       [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
@@ -123,6 +131,85 @@ test("偏好 show_archived 会在启动时加载归档会话", async () => {
     app
       .requests()
       .some((request) => request.url === `${BASE}/sessions?archived=true`),
+  );
+});
+
+test("可以保存发布者资料并验证域名", async () => {
+  const current = { value: baseMe() };
+  let profile = {
+    display_name: "Member",
+    website_url: null as string | null,
+    domain: null as string | null,
+    domain_verified: false,
+    verification_token: null as string | null,
+    verification_record: null as string | null,
+    verification_value: null as string | null,
+  };
+  const app = await openProfile(current, {
+    [`GET ${BASE}/me/builder-profile`]: () => ({ body: profile }),
+    [`PUT ${BASE}/me/builder-profile`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        display_name: string;
+        website_url?: string | null;
+      };
+      profile = {
+        ...profile,
+        display_name: body.display_name,
+        website_url: body.website_url ?? null,
+        domain: "docs.example.invalid",
+        verification_token: "verify-token",
+        verification_record: "_lanting.docs.example.invalid",
+        verification_value: "lanting-verification=verify-token",
+      };
+      return { body: profile };
+    },
+    [`POST ${BASE}/me/builder-profile/verify`]: () => {
+      profile = {
+        ...profile,
+        domain_verified: true,
+        verification_token: null,
+        verification_value: null,
+      };
+      return { body: profile };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:builder-name");
+  await app.clear("id:builder-name");
+  await app.type("id:builder-name", "Ada Labs");
+  await app.type("id:builder-website", "https://docs.example.invalid");
+  await app.press("id:builder-save");
+  await app.waitFor("id:builder-saved");
+  await app.waitFor("id:builder-verification-record");
+  expect(app.texts().some((text) => text.includes("_lanting.docs.example.invalid"))).toBe(
+    true,
+  );
+  const save = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PUT" &&
+        request.url === `${BASE}/me/builder-profile`,
+    );
+  expect(JSON.parse(save?.body ?? "{}")).toEqual({
+    display_name: "Ada Labs",
+    website_url: "https://docs.example.invalid",
+  });
+
+  await app.press("id:builder-copy-verification");
+  await app.press("id:builder-verify");
+  await app.waitFor("text:域名已验证");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/me/builder-profile/verify`,
+      ),
   );
 });
 

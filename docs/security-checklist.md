@@ -49,6 +49,8 @@ Use this list before exposing a lanting deployment to untrusted users.
 - Keep Selkies, computerd, PostgreSQL, Redis and S3 on private networks.
 - Restrict worker egress to approved model/MCP endpoints; block link-local and
   metadata addresses.
+- Builder domain verification only queries the configured DNS-over-HTTPS
+  endpoint for public hostnames; it never fetches the user-supplied website.
 - S3 presigned URLs are short-lived and scoped to one object.
 - Delete or redact user content according to retention policy; audit events
   contain action metadata, not credentials.

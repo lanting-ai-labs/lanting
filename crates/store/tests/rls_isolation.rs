@@ -18,9 +18,9 @@
 
 use chrono::{Duration, Utc};
 use lanting_store::{
-    Store, agent_actions, agent_store, agents, compliance, credentials, events, identities,
-    integrations, invitations, memberships, memories, messages, runs, scim_users, sessions, spaces,
-    tenants, usage, user_files, users,
+    Store, agent_actions, agent_store, agents, builder_profiles, compliance, credentials, events,
+    identities, integrations, invitations, memberships, memories, messages, runs, scim_users,
+    sessions, spaces, tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1174,10 +1174,33 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
     )
     .await
     .expect("create catalog source Agent");
+    let profile = builder_profiles::upsert(
+        &mut tx,
+        owner.id,
+        "Ada Labs",
+        Some("https://docs.example.com/assistant"),
+        Some("docs.example.com"),
+    )
+    .await
+    .expect("save builder profile");
+    let token = profile
+        .verification_token
+        .expect("pending builder verification token");
+    let verified = builder_profiles::mark_verified(&mut tx, owner.id, &token)
+        .await
+        .expect("verify builder domain");
+    assert!(verified.verified_at.is_some());
     let tags = vec!["research".to_owned()];
     let listing = agent_store::publish(&mut tx, a.space, agent.id, owner.id, "research", &tags)
         .await
         .expect("publish Agent Store listing");
+    assert_eq!(listing.creator_name, "Ada Labs");
+    assert_eq!(
+        listing.creator_website.as_deref(),
+        Some("https://docs.example.com/assistant")
+    );
+    assert_eq!(listing.creator_domain.as_deref(), Some("docs.example.com"));
+    assert!(listing.creator_domain_verified);
     assert!(
         agent_store::set_favorite(&mut tx, owner.id, listing.id, true)
             .await
@@ -1206,6 +1229,8 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].id, listing.id);
     assert_eq!(discovered[0].name, "catalog-agent");
+    assert_eq!(discovered[0].creator_name, "Ada Labs");
+    assert!(discovered[0].creator_domain_verified);
     assert_eq!(
         db.store
             .get_published_agent_listing(listing.id)
