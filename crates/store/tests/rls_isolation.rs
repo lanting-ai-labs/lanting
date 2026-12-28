@@ -22,6 +22,7 @@ use lanting_store::{
     memberships, messages, runs, scim_users, sessions, spaces, tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
+use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -165,6 +166,7 @@ async fn seed_tenant(db: &TestDb) -> Seeded {
             session_id: session.id,
             parent_run_id: None,
             agent_id: None,
+            created_by_user_id: None,
             model: "demo-model",
             budget: None,
         },
@@ -608,6 +610,7 @@ async fn quota_claim_skips_an_exhausted_space_and_claims_another_space() {
             session_id: other_session.id,
             parent_run_id: None,
             agent_id: None,
+            created_by_user_id: None,
             model: "demo-model",
             budget: None,
         },
@@ -847,6 +850,119 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             .await
             .expect("list foreign agents")
             .is_empty()
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let alice =
+        users::upsert_by_email(&mut tx, &format!("alice-{suffix}@example.invalid"), "Alice")
+            .await
+            .expect("create Alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("bob-{suffix}@example.invalid"), "Bob")
+        .await
+        .expect("create Bob");
+    let metadata = json!({"enabled": true, "client_id": "client-1"});
+    let server = integrations::create_mcp_server(
+        &mut tx,
+        integrations::NewMcpServer {
+            space_id: a.space,
+            name: "oauth",
+            transport: "http",
+            endpoint: Some("https://mcp.example.invalid/tools"),
+            command: None,
+            args: json!([]),
+            bearer_ciphertext: None,
+            bearer_nonce: None,
+            oauth: &metadata,
+            allowed_tools: &[],
+            approval_policy: "ask",
+        },
+    )
+    .await
+    .expect("create MCP server");
+
+    let alice_oauth = json!({
+        "access_token_ciphertext": "alice-cipher",
+        "access_token_nonce": "alice-nonce"
+    });
+    let bob_oauth = json!({
+        "access_token_ciphertext": "bob-cipher",
+        "access_token_nonce": "bob-nonce"
+    });
+    integrations::set_mcp_user_oauth(&mut tx, server.id, alice.id, &alice_oauth)
+        .await
+        .expect("store Alice OAuth");
+    integrations::set_mcp_user_oauth(&mut tx, server.id, bob.id, &bob_oauth)
+        .await
+        .expect("store Bob OAuth");
+    assert_eq!(
+        integrations::get_mcp_user_oauth(&mut tx, server.id, alice.id)
+            .await
+            .expect("load Alice OAuth"),
+        Some(alice_oauth.clone())
+    );
+    assert_eq!(
+        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+            .await
+            .expect("load Bob OAuth"),
+        Some(bob_oauth.clone())
+    );
+    assert_eq!(
+        integrations::list_mcp_user_oauth(&mut tx, a.space, alice.id)
+            .await
+            .expect("list Alice OAuth")
+            .len(),
+        1
+    );
+
+    integrations::delete_mcp_user_oauth(&mut tx, server.id, alice.id)
+        .await
+        .expect("disconnect Alice");
+    assert_eq!(
+        integrations::get_mcp_user_oauth(&mut tx, server.id, alice.id)
+            .await
+            .expect("reload Alice OAuth"),
+        None
+    );
+    assert_eq!(
+        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+            .await
+            .expect("reload Bob OAuth"),
+        Some(bob_oauth)
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert_eq!(
+        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+            .await
+            .expect("foreign OAuth lookup"),
+        None
+    );
+    assert!(
+        integrations::set_mcp_user_oauth(&mut tx, server.id, bob.id, &json!({}))
+            .await
+            .expect_err("foreign OAuth write")
+            .is_not_found(),
+        "a tenant must not attach OAuth credentials to another tenant's MCP server"
     );
     tx.commit().await.expect("commit tenant b");
 }

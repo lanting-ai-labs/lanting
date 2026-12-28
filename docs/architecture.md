@@ -119,6 +119,8 @@ flowchart LR
 | `0032_agent_builder.sql` | `agents.description` / `conversation_starters` / `knowledge_collection_ids` / `version` 与不可变 `agent_versions` 快照表；回填现有 Agent 为 v1，带 RLS 与空间时间索引 |
 | `0033_agent_shares.sql` | 全局 `agent_shares`：只存 256-bit 分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开 Agent 资料解析和跨空间安装 |
 | `0034_task_schedules.sql` | `scheduled_tasks` 新增 `schedule_kind`、`timezone`、`run_time`、`weekdays`、`day_of_month`、`run_at`；允许一次性任务无间隔及执行后无下次时间 |
+| `0035_run_actor.sql` | `runs.created_by_user_id`：记录群聊或普通会话中实际发起该 run 的用户，供按用户隔离的外部连接使用；旧 run 回退到会话创建者 |
+| `0036_mcp_user_oauth.sql` | `mcp_user_oauth`：按 tenant/space/server/user 保存加密 OAuth access/refresh token 并强制 RLS；`mcp_servers.oauth` 仅保留客户端注册与授权服务器元数据，旧空间级令牌字段在迁移时清除 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。

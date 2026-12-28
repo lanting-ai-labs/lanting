@@ -4839,7 +4839,7 @@ pub async fn list_mcp_servers(
     Ok(Json(
         state
             .backend
-            .list_mcp_servers(principal.tenant_id, principal.space_id)
+            .list_mcp_servers(principal.tenant_id, principal.space_id, principal.user_id)
             .await?,
     ))
 }
@@ -5018,6 +5018,7 @@ pub async fn update_mcp_server(
         .backend
         .update_mcp_server(
             principal.tenant_id,
+            principal.user_id,
             id,
             McpServerPatchInput {
                 endpoint: body.endpoint,
@@ -5124,7 +5125,7 @@ pub async fn disconnect_mcp_oauth(
     Ok(Json(
         state
             .backend
-            .disconnect_mcp_oauth(principal.tenant_id, id)
+            .disconnect_mcp_oauth(principal.tenant_id, principal.user_id, id)
             .await?,
     ))
 }

@@ -242,6 +242,7 @@ impl RunExecutor {
                 space_id: run.space_id,
                 session_id: run.session_id,
                 run_id,
+                user_id: run.user_id,
                 computer_id: self.computer_id,
             })
             .await;
@@ -1283,7 +1284,7 @@ mod tests {
     };
     use lanting_store::StoreError;
     use lanting_tools::{ApprovalPolicy, ToolContext, ToolExecutor, ToolOutput};
-    use lanting_types::{SessionId, SpaceId};
+    use lanting_types::{SessionId, SpaceId, UserId};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -1397,6 +1398,7 @@ mod tests {
                     space_id: SpaceId::new(Uuid::from_u128(0x03)),
                     session_id,
                     parent_run_id: None,
+                    user_id: None,
                     model: model.to_owned(),
                     status: RunStatus::Streaming,
                     provider: None,
@@ -2186,6 +2188,7 @@ mod tests {
 
     struct ContextualTools {
         expected_space: SpaceId,
+        expected_user_id: Option<UserId>,
         computer_id: ComputerId,
     }
 
@@ -2205,7 +2208,7 @@ mod tests {
         }
 
         async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
-            if ctx.space_id != self.expected_space {
+            if ctx.space_id != self.expected_space || ctx.user_id != self.expected_user_id {
                 return Vec::new();
             }
             vec![ToolSpec {
@@ -2216,7 +2219,10 @@ mod tests {
         }
 
         async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
-            if ctx.space_id == self.expected_space && name == "computer_exec" {
+            if ctx.space_id == self.expected_space
+                && ctx.user_id == self.expected_user_id
+                && name == "computer_exec"
+            {
                 ApprovalPolicy::Auto
             } else {
                 ApprovalPolicy::Deny
@@ -2229,11 +2235,18 @@ mod tests {
             name: &str,
             _args: Value,
         ) -> Result<ToolOutput, lanting_tools::ToolError> {
-            if name != "computer_exec" || ctx.space_id != self.expected_space {
+            if name != "computer_exec"
+                || ctx.space_id != self.expected_space
+                || ctx.user_id != self.expected_user_id
+            {
                 return Err(lanting_tools::ToolError::Unknown(name.to_owned()));
             }
             Ok(ToolOutput {
-                content: format!("computer={}", ctx.computer_id.unwrap_or(self.computer_id)),
+                content: format!(
+                    "computer={} user={}",
+                    ctx.computer_id.unwrap_or(self.computer_id),
+                    ctx.user_id.unwrap_or(UserId::new(Uuid::nil()))
+                ),
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
@@ -2287,6 +2300,8 @@ mod tests {
     async fn contextual_tools_receive_the_space_and_attached_computer() {
         let run_id = run_id();
         let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        let user_id = UserId::new(Uuid::from_u128(0x77));
+        storage.run.lock().unwrap().user_id = Some(user_id);
         let provider = Arc::new(MockProvider::new(vec![
             ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})),
             ScriptedTurn::text("done"),
@@ -2300,6 +2315,7 @@ mod tests {
         )
         .with_tools(Arc::new(ContextualTools {
             expected_space: space_id,
+            expected_user_id: Some(user_id),
             computer_id,
         }));
 
@@ -2316,7 +2332,8 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            RunEventKind::ToolResult { content, .. } if content == &format!("computer={computer_id}")
+            RunEventKind::ToolResult { content, .. }
+                if content == &format!("computer={computer_id} user={user_id}")
         )));
     }
 

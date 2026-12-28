@@ -35,7 +35,7 @@
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
-| MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256、加密 access/refresh token 与到期前自动刷新，设置页可连接/断开/刷新状态 | 本轮补齐 |
+| MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256，access/refresh token 按用户加密隔离并绑定 run 发起者，到期前自动刷新；设置页只显示并管理当前账号的连接状态 | 本轮补齐 |
 | MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；结构化数据与资源链接以 JSON 信封写入工具结果，图片块转为助手图片；客户端工具卡片展开后显示结构化字段与可打开资源链接 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
@@ -152,8 +152,10 @@
   朗读期间识别器持续监听；检测到用户开口时立即清空播放队列、打断当前 run 并发送新一轮语音。
 - MCP OAuth：`POST /mcp-servers/{id}/oauth/start` 返回授权地址（自动发现 protected-resource
   与 authorization-server 元数据，必要时动态注册客户端）；`GET /mcp-servers/oauth/callback`
-  为公开回调，按一次性 state hash 与 PKCE verifier 换票并加密保存；`DELETE /mcp-servers/{id}/oauth`
-  断开连接。worker 读取 OAuth access token，到期前用 refresh token 自动续期并写回。
+  为公开回调，按一次性 state hash、PKCE verifier 与发起用户换票并加密保存到
+  `mcp_user_oauth`；`DELETE /mcp-servers/{id}/oauth` 只断开当前用户。worker 按 run 发起者
+  加载对应 access token，到期前用该用户自己的 refresh token 自动续期并写回；未授权用户不会
+  获得该 MCP 工具，也不会回退到其他成员的令牌或静态 bearer。
 - MCP 工具结果：`McpToolset` 保留 `structuredContent`、资源链接与图片块；结构化结果以
   `{text, structuredContent, resources}` JSON 返回，客户端工具卡片渲染结构化字段与资源按钮。
 - 浏览器操作：云电脑 `POST /browser` 接受 `{action, url?, ref?, selector?, text?, key?, amount?, full_page?}`，

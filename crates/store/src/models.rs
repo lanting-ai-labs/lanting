@@ -1452,7 +1452,7 @@ pub struct McpServerRow {
     pub args: Value,
     /// Whether a sealed bearer token is configured.
     pub has_bearer: bool,
-    /// OAuth metadata and sealed tokens (JSON object).
+    /// OAuth client and authorization-server metadata (JSON object).
     pub oauth: Value,
     /// Tool allowlist; empty allows every tool.
     pub allowed_tools: Vec<String>,
@@ -1644,6 +1644,8 @@ pub struct RunRow {
     pub parent_run_id: Option<RunId>,
     /// Agent definition this run executes, when spawned as a teammate.
     pub agent_id: Option<AgentId>,
+    /// User on whose behalf the run executes.
+    pub created_by_user_id: Option<UserId>,
     /// Lifecycle state.
     pub status: RunStatus,
     /// Model identifier the run executes against.
@@ -1669,6 +1671,9 @@ pg_row!(RunRow, |row| {
     session_id: SessionId::new(row.try_get("session_id")?),
     parent_run_id: row.try_get::<Option<Uuid>, _>("parent_run_id")?.map(RunId::new),
     agent_id: row.try_get::<Option<Uuid>, _>("agent_id")?.map(AgentId::new),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
     status: run_status_from_db(row.try_get("status")?)?,
     model: row.try_get("model")?,
     budget: row.try_get("budget")?,

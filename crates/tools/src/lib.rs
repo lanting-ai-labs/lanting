@@ -13,7 +13,7 @@ use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
 use lanting_store::{CollectionId, Store, agents, artifacts, messages, runs, sessions};
-use lanting_types::{RunId, SessionId, SpaceId, TenantId};
+use lanting_types::{RunId, SessionId, SpaceId, TenantId, UserId};
 use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
@@ -48,6 +48,8 @@ pub struct ToolContext {
     pub session_id: SessionId,
     /// Current run.
     pub run_id: RunId,
+    /// User on whose behalf the run executes, when known.
+    pub user_id: Option<UserId>,
     /// Optional cloud computer attached to the run.
     pub computer_id: Option<ComputerId>,
 }
@@ -1163,6 +1165,7 @@ impl Tool for TeamTool {
                 session_id: ctx.session_id,
                 parent_run_id: Some(ctx.run_id),
                 agent_id: Some(agent.id),
+                created_by_user_id: parent.created_by_user_id,
                 model: &agent.model,
                 budget: Some(inherit_budget(parent.budget, agent.budget.clone())),
             },
@@ -1593,6 +1596,7 @@ mod tests {
                     space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    user_id: None,
                     computer_id: None,
                 },
                 "browser",
@@ -1636,6 +1640,7 @@ mod tests {
                     space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    user_id: None,
                     computer_id: Some(ComputerId::new(uuid::Uuid::from_u128(0x55))),
                 },
                 "browser",
@@ -1734,6 +1739,7 @@ mod tests {
                 session_id: session.id,
                 parent_run_id: None,
                 agent_id: Some(agent.id),
+                created_by_user_id: Some(user.id),
                 model: "mock-model",
                 budget: None,
             },
@@ -1750,6 +1756,7 @@ mod tests {
                     space_id: space.id,
                     session_id: session.id,
                     run_id: run.id,
+                    user_id: Some(user.id),
                     computer_id: None,
                 },
                 "search_knowledge",
@@ -1786,6 +1793,7 @@ mod tests {
                     space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    user_id: None,
                     computer_id: None,
                 },
                 "skill_load",
@@ -1899,6 +1907,7 @@ mod tests {
                     space_id: SpaceId::new(uuid::Uuid::from_u128(2)),
                     session_id: SessionId::new(uuid::Uuid::from_u128(3)),
                     run_id: RunId::new(uuid::Uuid::from_u128(4)),
+                    user_id: None,
                     computer_id: None,
                 },
                 json!({"query": "rust async", "depth": 2, "max_sources": 3}),

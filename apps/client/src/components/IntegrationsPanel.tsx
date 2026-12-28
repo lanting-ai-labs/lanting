@@ -147,7 +147,7 @@ export function IntegrationsPanel() {
     try {
       const start = await startMcpOAuth(server.id);
       await openUrl(start.authorization_url);
-      oauthMessage.set("请在浏览器完成授权，然后点击“刷新”");
+      oauthMessage.set("请在浏览器完成当前账号授权，然后点击“刷新”");
     } catch (error) {
       message.set(describeError(error));
     } finally {
@@ -163,7 +163,7 @@ export function IntegrationsPanel() {
       servers.update((items) =>
         items.map((item) => (item.id === server.id ? updated : item)),
       );
-      oauthMessage.set("已断开 OAuth");
+      oauthMessage.set("已断开当前账号的 OAuth");
     } catch (error) {
       message.set(describeError(error));
     }
@@ -457,7 +457,7 @@ export function IntegrationsPanel() {
               {server().endpoint ?? server().command ?? ""}
               {server().has_bearer ? " · token 已加密" : ""}
               {server().oauth_enabled
-                ? ` · OAuth ${server().oauth_connected ? "已连接" : "未连接"}`
+                ? ` · OAuth（当前账号）${server().oauth_connected ? "已连接" : "未连接"}`
                 : ""}
             </Text>
             <View class="flex-row items-center gap-1">
@@ -476,7 +476,7 @@ export function IntegrationsPanel() {
                   class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
                 >
                   <Text class="text-xs text-primary">
-                    {server().oauth_connected ? "断开 OAuth" : "连接 OAuth"}
+                    {server().oauth_connected ? "断开当前账号" : "连接当前账号"}
                   </Text>
                 </Button>
               </If>

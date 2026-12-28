@@ -80,6 +80,7 @@ impl RunStorage for BenchStorage {
             space_id: SpaceId::new(Uuid::from_u128(2)),
             session_id: SessionId::new(Uuid::from_u128(3)),
             parent_run_id: None,
+            user_id: None,
             model: "mock-model".to_owned(),
             status: RunStatus::Streaming,
             provider: None,

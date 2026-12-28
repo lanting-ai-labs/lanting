@@ -1,6 +1,8 @@
 //! Persistence for space-level MCP servers, skills, policy settings and
 //! rolling session summaries.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use lanting_types::{SessionId, SpaceId, TenantId, UserId};
 use serde_json::Value;
@@ -306,6 +308,104 @@ pub async fn set_mcp_oauth(
         return Err(StoreError::not_found("mcp_server", id));
     }
     get_mcp_server(tx, id).await
+}
+
+/// Lists the sealed OAuth credential JSON for one user in a space.
+pub async fn list_mcp_user_oauth(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Result<HashMap<McpServerId, Value>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query(
+        "SELECT mcp_server_id, oauth
+           FROM mcp_user_oauth
+          WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    let mut credentials = HashMap::with_capacity(rows.len());
+    for row in rows {
+        credentials.insert(
+            McpServerId::new(row.try_get("mcp_server_id")?),
+            row.try_get("oauth")?,
+        );
+    }
+    Ok(credentials)
+}
+
+/// Loads one user's sealed OAuth credential JSON for an MCP server.
+pub async fn get_mcp_user_oauth(
+    tx: &mut TenantTx<'_>,
+    id: McpServerId,
+    user_id: UserId,
+) -> Result<Option<Value>> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_scalar::<_, Value>(
+        "SELECT oauth
+           FROM mcp_user_oauth
+          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Replaces one user's sealed OAuth credentials for an MCP server.
+///
+/// The server lookup also copies its `space_id`, so a credential row cannot
+/// drift to another space even if a caller supplies stale routing data.
+pub async fn set_mcp_user_oauth(
+    tx: &mut TenantTx<'_>,
+    id: McpServerId,
+    user_id: UserId,
+    oauth: &Value,
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let changed = sqlx::query(
+        "INSERT INTO mcp_user_oauth (tenant_id, space_id, mcp_server_id, user_id, oauth)
+         SELECT $1, s.space_id, s.id, $3, $4
+           FROM mcp_servers AS s
+          WHERE s.tenant_id = $1 AND s.id = $2
+         ON CONFLICT (tenant_id, mcp_server_id, user_id)
+         DO UPDATE SET oauth = EXCLUDED.oauth, updated_at = now()",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(oauth)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(StoreError::not_found("mcp_server", id));
+    }
+    Ok(())
+}
+
+/// Deletes one user's OAuth credentials without touching server metadata.
+pub async fn delete_mcp_user_oauth(
+    tx: &mut TenantTx<'_>,
+    id: McpServerId,
+    user_id: UserId,
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query(
+        "DELETE FROM mcp_user_oauth
+          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(user_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// Pending OAuth authorization state consumed by the public callback.

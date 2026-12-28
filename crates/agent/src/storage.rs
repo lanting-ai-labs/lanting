@@ -14,6 +14,7 @@ use lanting_store::{
 };
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
+    UserId,
 };
 use serde_json::Value;
 
@@ -28,6 +29,8 @@ pub struct RunRecord {
     pub session_id: SessionId,
     /// Parent run, when this is a spawned teammate.
     pub parent_run_id: Option<RunId>,
+    /// User on whose behalf the run executes.
+    pub user_id: Option<UserId>,
     /// Model the run executes against.
     pub model: String,
     /// Current lifecycle state.
@@ -287,6 +290,7 @@ impl RunStorage for PgRunStorage {
             space_id: row.space_id,
             session_id: row.session_id,
             parent_run_id: row.parent_run_id,
+            user_id: row.created_by_user_id.or(session.created_by_user_id),
             model: row.model,
             status: row.status,
             provider: None,

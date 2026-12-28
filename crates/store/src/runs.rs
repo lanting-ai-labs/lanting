@@ -1,7 +1,7 @@
 //! Repository for `runs` and the append only event log.
 
 use chrono::{DateTime, Utc};
-use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId};
+use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId, UserId};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -18,6 +18,8 @@ pub struct NewRun<'a> {
     pub parent_run_id: Option<RunId>,
     /// Agent definition attached to a child run.
     pub agent_id: Option<AgentId>,
+    /// User on whose behalf the run executes.
+    pub created_by_user_id: Option<UserId>,
     /// Model identifier the run executes against.
     pub model: &'a str,
     /// Budget limits as JSON.
@@ -33,16 +35,19 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewRun<'_>) -> Result<RunRow> {
 
     let row = sqlx::query_as::<_, RunRow>(
         "INSERT INTO runs
-             (id, tenant_id, space_id, session_id, parent_run_id, agent_id, status, model, budget)
-         SELECT $1, $2, s.space_id, s.id, $3, $4, 'queued', $5, COALESCE($6::jsonb, '{}'::jsonb)
+             (id, tenant_id, space_id, session_id, parent_run_id, agent_id,
+              created_by_user_id, status, model, budget)
+         SELECT $1, $2, s.space_id, s.id, $3, $4, $5, 'queued', $6,
+                COALESCE($7::jsonb, '{}'::jsonb)
            FROM sessions AS s
-          WHERE s.tenant_id = $2 AND s.id = $7
+          WHERE s.tenant_id = $2 AND s.id = $8
          RETURNING *",
     )
     .bind(id.into_inner())
     .bind(tenant_id.into_inner())
     .bind(new.parent_run_id.map(RunId::into_inner))
     .bind(new.agent_id.map(AgentId::into_inner))
+    .bind(new.created_by_user_id.map(UserId::into_inner))
     .bind(new.model)
     .bind(new.budget)
     .bind(new.session_id.into_inner())

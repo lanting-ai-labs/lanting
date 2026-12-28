@@ -43,7 +43,7 @@ use lanting_store::{
 use lanting_tools::{
     ApprovalPolicy, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput, ToolRegistry,
 };
-use lanting_types::{Role, SpaceId, TenantId};
+use lanting_types::{Role, SpaceId, TenantId, UserId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -449,6 +449,7 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                         session_id,
                         parent_run_id: None,
                         agent_id: None,
+                        created_by_user_id: task.user_id,
                         model: &model,
                         budget: None,
                     },
@@ -1344,17 +1345,26 @@ struct CachedTools {
     executor: Arc<dyn ToolExecutor>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ToolScopeKey {
+    tenant_id: TenantId,
+    space_id: SpaceId,
+    user_id: Option<UserId>,
+}
+
 /// Resolves tools and the ready computer from each run's own space.
 ///
 /// Tool construction can connect MCP servers and start stdio children, so the
-/// result is cached briefly per space. Computer selection is intentionally not
-/// cached: a computer may be created, suspended or destroyed between runs.
+/// result is cached briefly per space and acting user so OAuth-backed MCP
+/// servers never share credentials between members. Computer selection is
+/// intentionally not cached: a computer may be created, suspended or destroyed
+/// between runs.
 struct SpaceScopedTools {
     store: Store,
     embedder: Arc<dyn ModelProvider>,
     computerd_url: String,
     provider_resolver: Arc<dyn ModelProviderResolver>,
-    cache: RwLock<HashMap<(TenantId, SpaceId), CachedTools>>,
+    cache: RwLock<HashMap<ToolScopeKey, CachedTools>>,
 }
 
 impl SpaceScopedTools {
@@ -1373,8 +1383,17 @@ impl SpaceScopedTools {
         }
     }
 
-    async fn tools_for(&self, tenant_id: TenantId, space_id: SpaceId) -> Arc<dyn ToolExecutor> {
-        let key = (tenant_id, space_id);
+    async fn tools_for(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: Option<UserId>,
+    ) -> Arc<dyn ToolExecutor> {
+        let key = ToolScopeKey {
+            tenant_id,
+            space_id,
+            user_id,
+        };
         let cached = {
             let cache = self.cache.read().await;
             cache
@@ -1393,6 +1412,7 @@ impl SpaceScopedTools {
             self.provider_resolver.clone(),
             tenant_id,
             space_id,
+            user_id,
         )
         .await;
         let mut cache = self.cache.write().await;
@@ -1426,11 +1446,13 @@ impl ToolExecutor for SpaceScopedTools {
     }
 
     async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
-        self.tools_for(ctx.tenant_id, ctx.space_id).await.specs()
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
+            .await
+            .specs()
     }
 
     async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
-        self.tools_for(ctx.tenant_id, ctx.space_id)
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
             .await
             .approval(name)
     }
@@ -1441,7 +1463,7 @@ impl ToolExecutor for SpaceScopedTools {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        self.tools_for(ctx.tenant_id, ctx.space_id)
+        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id)
             .await
             .execute(ctx, name, args)
             .await
@@ -1455,6 +1477,7 @@ async fn build_space_tool_executor(
     provider_resolver: Arc<dyn ModelProviderResolver>,
     tenant_id: TenantId,
     space_id: SpaceId,
+    user_id: Option<UserId>,
 ) -> Arc<dyn ToolExecutor> {
     let mut skills = load_persisted_skills(store, tenant_id, space_id).await;
     let local = ToolRegistry::new()
@@ -1496,7 +1519,7 @@ async fn build_space_tool_executor(
     } else {
         local.with_skills(Arc::new(skills))
     };
-    build_tool_executor(Arc::new(local), store, tenant_id, space_id).await
+    build_tool_executor(Arc::new(local), store, tenant_id, space_id, user_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1512,9 +1535,10 @@ async fn build_tool_executor(
     store: &Store,
     tenant_id: TenantId,
     space_id: SpaceId,
+    user_id: Option<UserId>,
 ) -> Arc<dyn ToolExecutor> {
     let mut executors: Vec<Arc<dyn ToolExecutor>> = vec![local];
-    let persisted = match load_persisted_mcp_servers(store, tenant_id, space_id).await {
+    let persisted = match load_persisted_mcp_servers(store, tenant_id, space_id, user_id).await {
         Ok(servers) => servers,
         Err(err) => {
             tracing::warn!(error = %err, "could not load persisted MCP servers");
@@ -1562,6 +1586,7 @@ async fn load_persisted_mcp_servers(
     store: &Store,
     tenant_id: TenantId,
     space_id: SpaceId,
+    user_id: Option<UserId>,
 ) -> Result<
     Vec<(
         String,
@@ -1577,17 +1602,34 @@ async fn load_persisted_mcp_servers(
     let cipher = Cipher::from_env().ok();
     let mut clients = Vec::new();
     for server in rows {
-        let oauth_bearer = load_mcp_oauth_token(
-            store,
-            tenant_id,
-            server.row.id,
-            &server.row.name,
-            &server.oauth,
-            cipher.as_ref(),
-        )
-        .await;
-        let bearer = if oauth_bearer.is_some() {
-            oauth_bearer
+        let oauth = StoredOAuth::from_value(&server.oauth);
+        let bearer = if oauth.enabled {
+            let Some(user_id) = user_id else {
+                tracing::debug!(
+                    server = %server.row.name,
+                    "skipping OAuth MCP server because the run has no user"
+                );
+                continue;
+            };
+            let Some(token) = load_mcp_oauth_token(
+                store,
+                tenant_id,
+                server.row.id,
+                user_id,
+                &server.row.name,
+                &server.oauth,
+                cipher.as_ref(),
+            )
+            .await
+            else {
+                tracing::debug!(
+                    server = %server.row.name,
+                    user_id = %user_id,
+                    "skipping OAuth MCP server because this user has not connected it"
+                );
+                continue;
+            };
+            Some(token)
         } else {
             match (
                 cipher.as_ref(),
@@ -1653,11 +1695,34 @@ async fn load_mcp_oauth_token(
     store: &Store,
     tenant_id: TenantId,
     server_id: lanting_store::McpServerId,
+    user_id: UserId,
     server_name: &str,
     oauth_value: &serde_json::Value,
     cipher: Option<&Cipher>,
 ) -> Option<String> {
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(server = %server_name, error = %err, "could not load MCP OAuth token");
+            return None;
+        }
+    };
+    let user_oauth = match integrations::get_mcp_user_oauth(&mut tx, server_id, user_id).await {
+        Ok(Some(value)) => value,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(server = %server_name, error = %err, "could not load MCP OAuth token");
+            return None;
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        tracing::warn!(server = %server_name, error = %err, "could not load MCP OAuth token");
+        return None;
+    }
+
     let mut stored = StoredOAuth::from_value(oauth_value);
+    stored.clear_tokens();
+    stored.copy_tokens_from(&StoredOAuth::from_value(&user_oauth));
     if !stored.connected() {
         return None;
     }
@@ -1716,7 +1781,9 @@ async fn load_mcp_oauth_token(
                 return (stored.expires_at.is_none_or(|expires_at| expires_at > now))
                     .then_some(access);
             }
-            if let Err(err) = persist_mcp_oauth(store, tenant_id, server_id, &stored).await {
+            if let Err(err) =
+                persist_mcp_oauth(store, tenant_id, server_id, user_id, &stored.tokens_only()).await
+            {
                 tracing::warn!(server = %server_name, error = %err, "could not persist refreshed MCP OAuth token");
             }
             Some(refreshed)
@@ -1791,10 +1858,11 @@ async fn persist_mcp_oauth(
     store: &Store,
     tenant_id: TenantId,
     server_id: lanting_store::McpServerId,
+    user_id: UserId,
     stored: &StoredOAuth,
 ) -> Result<(), lanting_store::StoreError> {
     let mut tx = store.begin_tenant(tenant_id).await?;
-    integrations::set_mcp_oauth(&mut tx, server_id, &stored.to_value()).await?;
+    integrations::set_mcp_user_oauth(&mut tx, server_id, user_id, &stored.to_value()).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2588,6 +2656,7 @@ mod tests {
                     space_id: space,
                     session_id: session,
                     run_id: run,
+                    user_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({"prompt": "a fox"}),
@@ -2725,6 +2794,7 @@ mod tests {
                     space_id: space,
                     session_id: session,
                     run_id: run,
+                    user_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({"prompt": "a fox running through snow"}),
@@ -2755,6 +2825,7 @@ mod tests {
                     space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    user_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({
@@ -2785,6 +2856,7 @@ mod tests {
                     space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    user_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({
@@ -2874,6 +2946,7 @@ mod tests {
                     space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
                     session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
                     run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+                    user_id: None,
                     computer_id: None,
                 },
                 serde_json::json!({

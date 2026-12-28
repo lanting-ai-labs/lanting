@@ -105,6 +105,42 @@ impl StoredOAuth {
     pub fn connected(&self) -> bool {
         self.access_token_ciphertext.is_some() && self.access_token_nonce.is_some()
     }
+
+    /// Removes all user-specific credentials while preserving client
+    /// registration and authorization-server metadata.
+    pub fn clear_tokens(&mut self) {
+        self.access_token_ciphertext = None;
+        self.access_token_nonce = None;
+        self.refresh_token_ciphertext = None;
+        self.refresh_token_nonce = None;
+        self.token_type = None;
+        self.scope = None;
+        self.expires_at = None;
+        self.connected_at = None;
+    }
+
+    /// Copies only the user-specific credential fields from `other`.
+    pub fn copy_tokens_from(&mut self, other: &Self) {
+        self.access_token_ciphertext
+            .clone_from(&other.access_token_ciphertext);
+        self.access_token_nonce
+            .clone_from(&other.access_token_nonce);
+        self.refresh_token_ciphertext
+            .clone_from(&other.refresh_token_ciphertext);
+        self.refresh_token_nonce
+            .clone_from(&other.refresh_token_nonce);
+        self.token_type.clone_from(&other.token_type);
+        self.scope.clone_from(&other.scope);
+        self.expires_at = other.expires_at;
+        self.connected_at = other.connected_at;
+    }
+
+    /// Returns a value containing only the user-specific credential fields.
+    pub fn tokens_only(&self) -> Self {
+        let mut tokens = Self::default();
+        tokens.copy_tokens_from(self);
+        tokens
+    }
 }
 
 /// RFC 9728 protected-resource metadata subset.
@@ -521,5 +557,43 @@ mod tests {
         assert_eq!(parsed, stored);
         assert!(parsed.connected());
         assert!(!StoredOAuth::default().connected());
+    }
+
+    #[test]
+    fn token_projection_keeps_metadata_and_credentials_separate() {
+        let stored = StoredOAuth {
+            enabled: true,
+            client_id: Some("client-1".to_owned()),
+            token_endpoint: Some("https://auth.example.invalid/token".to_owned()),
+            access_token_ciphertext: Some("access".to_owned()),
+            access_token_nonce: Some("access-nonce".to_owned()),
+            refresh_token_ciphertext: Some("refresh".to_owned()),
+            refresh_token_nonce: Some("refresh-nonce".to_owned()),
+            scope: Some("read".to_owned()),
+            expires_at: Some(1_700_000_000),
+            connected_at: Some(1_699_999_000),
+            ..StoredOAuth::default()
+        };
+
+        let tokens = stored.tokens_only();
+        assert!(!tokens.enabled);
+        assert!(tokens.client_id.is_none());
+        assert!(tokens.token_endpoint.is_none());
+        assert!(tokens.connected());
+        assert_eq!(tokens.scope.as_deref(), Some("read"));
+
+        let mut metadata = stored.clone();
+        metadata.clear_tokens();
+        assert!(metadata.enabled);
+        assert_eq!(metadata.client_id.as_deref(), Some("client-1"));
+        assert!(!metadata.connected());
+
+        metadata.copy_tokens_from(&tokens);
+        assert!(metadata.connected());
+        assert_eq!(
+            metadata.refresh_token_nonce.as_deref(),
+            Some("refresh-nonce")
+        );
+        assert_eq!(metadata.expires_at, Some(1_700_000_000));
     }
 }

@@ -2,6 +2,7 @@
 //! in-memory [`Backend`] so the auth, authz, quota, SSE and M1 CRUD paths can
 //! be exercised end to end.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -135,6 +136,8 @@ pub(crate) struct MockBackend {
     agent_versions: Mutex<Vec<AgentVersionView>>,
     agent_shares: Mutex<Vec<(AgentShareView, String)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
+    mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), bool>>,
+    mcp_oauth_pending: Mutex<HashMap<String, UserId>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
@@ -192,6 +195,8 @@ impl Default for MockBackend {
             agent_versions: Mutex::new(Vec::new()),
             agent_shares: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
+            mcp_oauth_connections: Mutex::new(HashMap::new()),
+            mcp_oauth_pending: Mutex::new(HashMap::new()),
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
@@ -2673,8 +2678,21 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<McpServerView>, StoreError> {
-        Ok(self.mcp_servers.lock().unwrap().clone())
+        let servers = self.mcp_servers.lock().unwrap();
+        let connections = self.mcp_oauth_connections.lock().unwrap();
+        Ok(servers
+            .iter()
+            .cloned()
+            .map(|mut server| {
+                server.oauth_connected = connections
+                    .get(&(server.id, user_id))
+                    .copied()
+                    .unwrap_or(false);
+                server
+            })
+            .collect())
     }
 
     async fn create_mcp_server(
@@ -2709,6 +2727,7 @@ impl Backend for MockBackend {
     async fn update_mcp_server(
         &self,
         _tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
         patch: McpServerPatchInput,
     ) -> Result<McpServerView, StoreError> {
@@ -2738,6 +2757,13 @@ impl Backend for MockBackend {
         if let Some(oauth_enabled) = patch.oauth_enabled {
             server.oauth_enabled = oauth_enabled;
         }
+        server.oauth_connected = self
+            .mcp_oauth_connections
+            .lock()
+            .unwrap()
+            .get(&(server.id, user_id))
+            .copied()
+            .unwrap_or(false);
         server.updated_at = timestamp();
         Ok(server.clone())
     }
@@ -2760,7 +2786,7 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
-        _user_id: UserId,
+        user_id: UserId,
         id: McpServerId,
         _redirect_uri: &str,
     ) -> Result<McpOAuthStart, McpOAuthError> {
@@ -2775,6 +2801,10 @@ impl Backend for MockBackend {
                 "OAuth is not enabled for this MCP server".to_owned(),
             ));
         }
+        self.mcp_oauth_pending
+            .lock()
+            .unwrap()
+            .insert("test-state".to_owned(), user_id);
         Ok(McpOAuthStart {
             authorization_url:
                 "https://auth.example.invalid/authorize?state=test-state&code_challenge=abc"
@@ -2791,11 +2821,21 @@ impl Backend for MockBackend {
         if code != "test-code" || state != "test-state" {
             return Err(McpOAuthError::InvalidState);
         }
+        let user_id = self
+            .mcp_oauth_pending
+            .lock()
+            .unwrap()
+            .remove(state)
+            .ok_or(McpOAuthError::InvalidState)?;
         let mut servers = self.mcp_servers.lock().unwrap();
         let server = servers
             .first_mut()
             .ok_or_else(|| McpOAuthError::InvalidState)?;
         server.oauth_connected = true;
+        self.mcp_oauth_connections
+            .lock()
+            .unwrap()
+            .insert((server.id, user_id), true);
         Ok(McpOAuthCompletion {
             server_id: server.id,
             name: server.name.clone(),
@@ -2806,6 +2846,7 @@ impl Backend for MockBackend {
     async fn disconnect_mcp_oauth(
         &self,
         _tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
     ) -> Result<McpServerView, StoreError> {
         let mut servers = self.mcp_servers.lock().unwrap();
@@ -2813,6 +2854,10 @@ impl Backend for MockBackend {
             .iter_mut()
             .find(|server| server.id == id)
             .ok_or_else(|| StoreError::not_found("mcp_server", id))?;
+        self.mcp_oauth_connections
+            .lock()
+            .unwrap()
+            .insert((server.id, user_id), false);
         server.oauth_connected = false;
         server.oauth_expires_at = None;
         server.oauth_scope = None;
@@ -6696,7 +6741,8 @@ async fn mcp_registration_redacts_bearer_and_honours_admin_write() {
 
 #[tokio::test]
 async fn mcp_oauth_start_callback_and_disconnect_work() {
-    let app = router(Role::Owner, MockBackend::default());
+    let (state, _) = state(Role::Owner, MockBackend::default());
+    let app = build_router(state.clone());
     let response = app
         .clone()
         .oneshot(request(
@@ -6755,6 +6801,27 @@ async fn mcp_oauth_start_callback_and_disconnect_work() {
         .unwrap();
     let listed = body_json(response).await;
     assert_eq!(listed[0]["oauth_connected"], true);
+
+    let other_user = UserId::new(Uuid::from_u128(0x0f0f));
+    let other_servers = state
+        .backend
+        .list_mcp_servers(tenant_id(), space_id(), other_user)
+        .await
+        .unwrap();
+    assert!(!other_servers[0].oauth_connected);
+    let other_id: McpServerId = id.parse().unwrap();
+    let other_view = state
+        .backend
+        .disconnect_mcp_oauth(tenant_id(), other_user, other_id)
+        .await
+        .unwrap();
+    assert!(!other_view.oauth_connected);
+    let owner_servers = state
+        .backend
+        .list_mcp_servers(tenant_id(), space_id(), UserId::new(Uuid::from_u128(0x0e)))
+        .await
+        .unwrap();
+    assert!(owner_servers[0].oauth_connected);
 
     let response = app
         .clone()

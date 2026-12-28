@@ -2179,6 +2179,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<McpServerView>, StoreError>;
 
     /// Registers an MCP server, sealing its optional bearer token.
@@ -2193,6 +2194,7 @@ pub trait Backend: Send + Sync {
     async fn update_mcp_server(
         &self,
         tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
         patch: McpServerPatchInput,
     ) -> Result<McpServerView, StoreError>;
@@ -2225,6 +2227,7 @@ pub trait Backend: Send + Sync {
     async fn disconnect_mcp_oauth(
         &self,
         tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
     ) -> Result<McpServerView, StoreError>;
 
@@ -3062,8 +3065,12 @@ fn agent_share_view(row: lanting_store::AgentShareRow) -> AgentShareView {
     }
 }
 
-fn mcp_server_view(row: McpServerRow) -> McpServerView {
-    let oauth = StoredOAuth::from_value(&row.oauth);
+fn mcp_server_view(row: McpServerRow, user_oauth: Option<&serde_json::Value>) -> McpServerView {
+    let mut oauth = StoredOAuth::from_value(&row.oauth);
+    oauth.clear_tokens();
+    if let Some(user_oauth) = user_oauth {
+        oauth.copy_tokens_from(&StoredOAuth::from_value(user_oauth));
+    }
     McpServerView {
         id: row.id,
         name: row.name,
@@ -3652,6 +3659,7 @@ impl Backend for PgBackend {
                 session_id,
                 parent_run_id: None,
                 agent_id,
+                created_by_user_id: actor_user_id.or(session.created_by_user_id),
                 model: &selected_model,
                 budget,
             },
@@ -3770,6 +3778,7 @@ impl Backend for PgBackend {
                 session_id: branch.id,
                 parent_run_id: None,
                 agent_id,
+                created_by_user_id: actor_user_id.or(source.created_by_user_id),
                 model: &selected_model,
                 budget,
             },
@@ -5447,11 +5456,19 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<McpServerView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let rows = integrations::list_mcp_servers(&mut tx, space_id).await?;
+        let credentials = integrations::list_mcp_user_oauth(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
-        Ok(rows.into_iter().map(mcp_server_view).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let user_oauth = credentials.get(&row.id);
+                mcp_server_view(row, user_oauth)
+            })
+            .collect())
     }
 
     async fn create_mcp_server(
@@ -5504,12 +5521,13 @@ impl Backend for PgBackend {
         )
         .await?;
         tx.commit().await?;
-        Ok(mcp_server_view(row))
+        Ok(mcp_server_view(row, None))
     }
 
     async fn update_mcp_server(
         &self,
         tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
         patch: McpServerPatchInput,
     ) -> Result<McpServerView, StoreError> {
@@ -5528,8 +5546,9 @@ impl Backend for PgBackend {
             },
         )
         .await?;
+        let user_oauth = integrations::get_mcp_user_oauth(&mut tx, id, user_id).await?;
         tx.commit().await?;
-        Ok(mcp_server_view(row))
+        Ok(mcp_server_view(row, user_oauth.as_ref()))
     }
 
     async fn delete_mcp_server(
@@ -5572,6 +5591,7 @@ impl Backend for PgBackend {
             ));
         }
         let mut stored = StoredOAuth::from_value(&row.oauth);
+        stored.clear_tokens();
         if !stored.enabled {
             return Err(McpOAuthError::Config(
                 "OAuth is not enabled for this MCP server".to_owned(),
@@ -5654,7 +5674,11 @@ impl Backend for PgBackend {
             .ok_or(McpOAuthError::InvalidState)?;
         let mut tx = self.store.begin_tenant(pending.tenant_id).await?;
         let row = integrations::get_mcp_server(&mut tx, pending.mcp_server_id).await?;
+        if row.space_id != pending.space_id {
+            return Err(StoreError::not_found("mcp_server", row.id).into());
+        }
         let mut stored = StoredOAuth::from_value(&row.oauth);
+        stored.clear_tokens();
         let metadata = stored_oauth_metadata(&stored)?;
         let client_id = stored
             .client_id
@@ -5679,10 +5703,21 @@ impl Backend for PgBackend {
             &pending.code_verifier,
         )
         .await?;
-        apply_oauth_token(cipher, &mut stored, token)?;
+        let existing = integrations::get_mcp_user_oauth(&mut tx, row.id, pending.user_id).await?;
+        let mut user_oauth = existing
+            .as_ref()
+            .map(StoredOAuth::from_value)
+            .unwrap_or_default();
+        apply_oauth_token(cipher, &mut user_oauth, token)?;
         let connected_at = Utc::now();
-        stored.connected_at = Some(connected_at.timestamp());
-        integrations::set_mcp_oauth(&mut tx, row.id, &stored.to_value()).await?;
+        user_oauth.connected_at = Some(connected_at.timestamp());
+        integrations::set_mcp_user_oauth(
+            &mut tx,
+            row.id,
+            pending.user_id,
+            &user_oauth.tokens_only().to_value(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(McpOAuthCompletion {
             server_id: row.id,
@@ -5694,22 +5729,14 @@ impl Backend for PgBackend {
     async fn disconnect_mcp_oauth(
         &self,
         tenant_id: TenantId,
+        user_id: UserId,
         id: McpServerId,
     ) -> Result<McpServerView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let row = integrations::get_mcp_server(&mut tx, id).await?;
-        let mut stored = StoredOAuth::from_value(&row.oauth);
-        stored.access_token_ciphertext = None;
-        stored.access_token_nonce = None;
-        stored.refresh_token_ciphertext = None;
-        stored.refresh_token_nonce = None;
-        stored.token_type = None;
-        stored.scope = None;
-        stored.expires_at = None;
-        stored.connected_at = None;
-        let updated = integrations::set_mcp_oauth(&mut tx, id, &stored.to_value()).await?;
+        integrations::delete_mcp_user_oauth(&mut tx, id, user_id).await?;
         tx.commit().await?;
-        Ok(mcp_server_view(updated))
+        Ok(mcp_server_view(row, None))
     }
 
     async fn list_skills(
