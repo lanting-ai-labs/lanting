@@ -404,6 +404,35 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(restored.version, 3);
     assert_eq!(restored.name, "researcher");
     assert_eq!(restored.description, "research helper");
+    let share_hash = format!("share-{}", Uuid::new_v4().simple());
+    let share = backend
+        .create_agent_share(tenant, space.id, owner.id, agent.id, &share_hash, None)
+        .await
+        .expect("create agent share");
+    let public = backend
+        .public_agent_share(&share_hash)
+        .await
+        .expect("resolve agent share")
+        .expect("active share");
+    assert_eq!(public.name, "researcher");
+    assert_eq!(public.description, "research helper");
+    let installed = backend
+        .install_agent_share(tenant, other_space.id, owner.id, &share_hash)
+        .await
+        .expect("install agent share");
+    assert_eq!(installed.name, "researcher");
+    assert_eq!(installed.system_prompt, "be concise");
+    backend
+        .revoke_agent_share(tenant, space.id, share.id)
+        .await
+        .expect("revoke agent share");
+    assert!(
+        backend
+            .public_agent_share(&share_hash)
+            .await
+            .expect("resolve revoked share")
+            .is_none()
+    );
 
     let page = backend
         .list_sessions(

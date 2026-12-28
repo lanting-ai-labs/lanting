@@ -33,11 +33,11 @@ use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, ApprovalId, ApprovalStatus, ChunkId, CitationRow, CollectionId, ComputerId,
     ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agents,
-    approvals, artifacts, audit, collections, compliance, credentials, documents, events, feedback,
-    identities, integrations, invitations, media, memberships, memories, messages, notifications,
-    pats, projects, prompts, pulse, runs, scim_users, sessions, shares, spaces, tasks, usage,
-    users,
+    MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agent_shares,
+    agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
+    feedback, identities, integrations, invitations, media, memberships, memories, messages,
+    notifications, pats, projects, prompts, pulse, runs, scim_users, sessions, shares, spaces,
+    tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -820,6 +820,57 @@ pub struct AgentVersionView {
     /// User who produced this revision, when known.
     pub created_by_user_id: Option<UserId>,
     /// Revision timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Metadata of a revocable Agent share link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Shared Agent.
+    pub agent_id: AgentId,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A share plus its one-time plaintext token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedAgentShareView {
+    /// Share metadata.
+    pub share: AgentShareView,
+    /// Plaintext bearer token; returned only once.
+    pub token: String,
+    /// Relative public path.
+    pub path: String,
+}
+
+/// Public, non-secret profile of a shared Agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicAgentShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Agent display name.
+    pub name: String,
+    /// Public description.
+    pub description: String,
+    /// Suggested opening prompts.
+    pub conversation_starters: Vec<String>,
+    /// Model identifier used by the Agent.
+    pub model: String,
+    /// Capability/tool names.
+    pub tools: Vec<String>,
+    /// Skill names.
+    pub skills: Vec<String>,
+    /// Published Agent revision.
+    pub version: i32,
+    /// Optional link expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Publication timestamp.
     pub created_at: DateTime<Utc>,
 }
 
@@ -2036,6 +2087,49 @@ pub trait Backend: Send + Sync {
         version: i32,
     ) -> Result<AgentView, StoreError>;
 
+    /// Creates a revocable public share link for an Agent.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<AgentShareView, StoreError>;
+
+    /// Lists share links for one Agent.
+    async fn list_agent_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Vec<AgentShareView>, StoreError>;
+
+    /// Revokes one Agent share link.
+    async fn revoke_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<AgentShareView, StoreError>;
+
+    /// Resolves a public Agent profile without exposing instructions.
+    async fn public_agent_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicAgentShareView>, StoreError>;
+
+    /// Installs a shared Agent into the caller's current space.
+    async fn install_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<AgentView, StoreError>;
+
     /// Deletes an agent definition.
     async fn delete_agent(
         &self,
@@ -2908,6 +3002,16 @@ fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
             .map(CollectionId::new)
             .collect(),
         created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
+    }
+}
+
+fn agent_share_view(row: lanting_store::AgentShareRow) -> AgentShareView {
+    AgentShareView {
+        id: row.id,
+        agent_id: row.agent_id,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
         created_at: row.created_at,
     }
 }
@@ -5119,6 +5223,139 @@ impl Backend for PgBackend {
         )
         .await?;
         tx.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn create_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        agent_id: AgentId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<AgentShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agent_shares::create(
+            &mut tx,
+            agent_shares::NewAgentShare {
+                space_id,
+                agent_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_share_view(row))
+    }
+
+    async fn list_agent_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        agent_id: AgentId,
+    ) -> Result<Vec<AgentShareView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        let rows = agent_shares::list_for_agent(&mut tx, space_id, agent_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(agent_share_view).collect())
+    }
+
+    async fn revoke_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<AgentShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = agent_shares::revoke(&mut tx, space_id, share_id).await?;
+        tx.commit().await?;
+        Ok(agent_share_view(row))
+    }
+
+    async fn public_agent_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicAgentShareView>, StoreError> {
+        let Some(share) = self.store.lookup_agent_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(share.tenant_id).await?;
+        let agent = match agents::get(&mut tx, share.agent_id).await {
+            Ok(agent) => agent,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        tx.commit().await?;
+        if agent.space_id != share.space_id {
+            return Ok(None);
+        }
+        Ok(Some(PublicAgentShareView {
+            id: share.id,
+            name: agent.name,
+            description: agent.description,
+            conversation_starters: agent.conversation_starters,
+            model: agent.model,
+            tools: agent.tools,
+            skills: agent.skills,
+            version: agent.version,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn install_agent_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<AgentView, StoreError> {
+        let share = self
+            .store
+            .lookup_agent_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_share", "token"))?;
+        let mut source = self.store.begin_tenant(share.tenant_id).await?;
+        let source_agent = agents::get(&mut source, share.agent_id).await?;
+        source.commit().await?;
+        if source_agent.space_id != share.space_id {
+            return Err(StoreError::not_found("agent_share", share.id));
+        }
+
+        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let existing = agents::list(&mut target, space_id).await?;
+        let base_name = source_agent.name.trim();
+        let mut name = base_name.to_owned();
+        let mut suffix = 1usize;
+        while existing.iter().any(|agent| agent.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let row = agents::create(
+            &mut target,
+            agents::NewAgent {
+                space_id,
+                name: &name,
+                description: &source_agent.description,
+                system_prompt: &source_agent.system_prompt,
+                model: &source_agent.model,
+                tools: &source_agent.tools,
+                skills: &source_agent.skills,
+                budget: Some(source_agent.budget.clone()),
+                conversation_starters: &source_agent.conversation_starters,
+                knowledge_collection_ids: &[],
+                created_by_user_id: user_id,
+            },
+        )
+        .await?;
+        target.commit().await?;
         Ok(agent_view(row))
     }
 

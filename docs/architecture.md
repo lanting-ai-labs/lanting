@@ -117,6 +117,7 @@ flowchart LR
 | `0030_scim_directory.sql` | `scim_users`：按 tenant/space/user 保存 SCIM externalId、userName、displayName、最后角色与激活状态，带 RLS 与更新时间索引；停用后保留记录供目录对账 |
 | `0031_legal_hold.sql` | `space_settings.legal_hold_enabled` / `legal_hold_reason` / `legal_hold_updated_at`：空间级合规保全，暂停删除与保留策略清理，并记录最近变更时间 |
 | `0032_agent_builder.sql` | `agents.description` / `conversation_starters` / `knowledge_collection_ids` / `version` 与不可变 `agent_versions` 快照表；回填现有 Agent 为 v1，带 RLS 与空间时间索引 |
+| `0033_agent_shares.sql` | 全局 `agent_shares`：只存 256-bit 分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开 Agent 资料解析和跨空间安装 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -477,6 +478,10 @@ sequenceDiagram
 | `PATCH` | `/agents/{id}` | 同上任意子集 + `enabled?` | `Agent` | `WriteAgent` |
 | `GET` | `/agents/{id}/versions` | — | 不可变 `AgentVersion[]`（新到旧） | `ReadAgent` |
 | `POST` | `/agents/{id}/versions/{version}/restore` | — | 恢复后生成的新 `Agent` 版本 | `WriteAgent` |
+| `GET` / `POST` | `/agents/{id}/shares` | `{expires_in_hours?}` | 分享记录 / 一次性 token 与公开路径 | `ReadAgent` / `WriteAgent` |
+| `GET` / `DELETE` | `/agent-shares/{id}` | 公开查询用 token；撤销用 share UUID | 非敏感 Agent HTML 资料页 / 撤销结果 | public / `WriteAgent` |
+| `GET` | `/agent-shares/{token}/json` | — | 非敏感 Agent JSON 资料 | public |
+| `POST` | `/agent-shares/{token}/install` | — | 安装到当前空间的新 `Agent`（201） | `WriteAgent` |
 | `DELETE` | `/agents/{id}` | — | 204 | `WriteAgent` |
 | `GET` | `/api-keys` | — | `Pat[]`（无明文） | `ReadCredential` |
 | `POST` | `/api-keys` | `{name, scopes?}` | `Pat`（明文 token 仅此一次） | `WriteCredential` |
@@ -535,7 +540,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前至
-`0032_agent_builder.sql`），
+`0033_agent_shares.sql`），
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

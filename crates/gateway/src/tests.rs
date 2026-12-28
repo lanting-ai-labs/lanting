@@ -133,6 +133,7 @@ pub(crate) struct MockBackend {
     memories: Mutex<Vec<MemoryView>>,
     agents: Mutex<Vec<AgentView>>,
     agent_versions: Mutex<Vec<AgentVersionView>>,
+    agent_shares: Mutex<Vec<(AgentShareView, String)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
@@ -189,6 +190,7 @@ impl Default for MockBackend {
             memories: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             agent_versions: Mutex::new(Vec::new()),
+            agent_shares: Mutex::new(Vec::new()),
             mcp_servers: Mutex::new(Vec::new()),
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
@@ -2450,6 +2452,168 @@ impl Backend for MockBackend {
         Ok(restored)
     }
 
+    async fn create_agent_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        agent_id: lanting_store::AgentId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<AgentShareView, StoreError> {
+        if !self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|agent| agent.id == agent_id)
+        {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        let view = AgentShareView {
+            id: Uuid::new_v4(),
+            agent_id,
+            expires_at,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.agent_shares
+            .lock()
+            .unwrap()
+            .push((view.clone(), token_hash.to_owned()));
+        Ok(view)
+    }
+
+    async fn list_agent_shares(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        agent_id: lanting_store::AgentId,
+    ) -> Result<Vec<AgentShareView>, StoreError> {
+        Ok(self
+            .agent_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(share, _)| share.agent_id == agent_id)
+            .map(|(share, _)| share.clone())
+            .collect())
+    }
+
+    async fn revoke_agent_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<AgentShareView, StoreError> {
+        let mut shares = self.agent_shares.lock().unwrap();
+        let (share, _) = shares
+            .iter_mut()
+            .find(|(share, _)| share.id == share_id)
+            .ok_or_else(|| StoreError::not_found("agent_share", share_id))?;
+        share.revoked_at = Some(timestamp());
+        Ok(share.clone())
+    }
+
+    async fn public_agent_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicAgentShareView>, StoreError> {
+        let Some((share, _)) = self
+            .agent_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(share, hash)| {
+                hash == token_hash
+                    && share.revoked_at.is_none()
+                    && share.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(agent) = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|agent| agent.id == share.agent_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PublicAgentShareView {
+            id: share.id,
+            name: agent.name,
+            description: agent.description,
+            conversation_starters: agent.conversation_starters,
+            model: agent.model,
+            tools: agent.tools,
+            skills: agent.skills,
+            version: agent.version,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn install_agent_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<AgentView, StoreError> {
+        let Some((share, _)) = self
+            .agent_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(share, hash)| {
+                hash == token_hash
+                    && share.revoked_at.is_none()
+                    && share.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            })
+            .cloned()
+        else {
+            return Err(StoreError::not_found("agent_share", "token"));
+        };
+        let source = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|agent| agent.id == share.agent_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("agent", share.agent_id))?;
+        let existing = self.agents.lock().unwrap().clone();
+        let mut name = source.name.clone();
+        let mut suffix = 1usize;
+        while existing.iter().any(|agent| agent.name == name) {
+            name = format!("{} ({suffix})", source.name);
+            suffix += 1;
+        }
+        let installed = AgentView {
+            id: lanting_store::AgentId::new(Uuid::new_v4()),
+            name,
+            description: source.description,
+            system_prompt: source.system_prompt,
+            model: source.model,
+            tools: source.tools,
+            skills: source.skills,
+            budget: source.budget,
+            conversation_starters: source.conversation_starters,
+            knowledge_collection_ids: Vec::new(),
+            version: 1,
+            enabled: true,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.agents.lock().unwrap().push(installed.clone());
+        self.record_agent_version(&installed, Some(user_id));
+        Ok(installed)
+    }
+
     async fn delete_agent(
         &self,
         _tenant_id: TenantId,
@@ -2467,6 +2631,10 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|version| version.agent_id != agent_id);
+        self.agent_shares
+            .lock()
+            .unwrap()
+            .retain(|(share, _)| share.agent_id != agent_id);
         Ok(())
     }
 
@@ -5379,6 +5547,140 @@ async fn agents_can_be_created_updated_and_deleted() {
         .await
         .unwrap();
     assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shared_agents_expose_safe_profiles_and_install_as_copies() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "researcher",
+                "description": "Research helper",
+                "system_prompt": "private instructions",
+                "model": "mock-model",
+                "tools": ["search_knowledge"],
+                "conversation_starters": ["Summarize this"],
+                "knowledge_collection_ids": [
+                    "00000000-0000-0000-0000-0000000001c1"
+                ]
+            })),
+        ))
+        .await
+        .unwrap();
+    let agent = body_json(response).await;
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/agents/{agent_id}/shares"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let token = created["token"].as_str().unwrap().to_owned();
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["path"], format!("/agent-shares/{token}"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("researcher"));
+    assert!(html.contains("Research helper"));
+    assert!(html.contains(&token));
+    assert!(!html.contains("private instructions"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-shares/{token}/json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body_json(response).await;
+    assert_eq!(profile["name"], "researcher");
+    assert_eq!(profile["description"], "Research helper");
+    assert_eq!(profile["conversation_starters"][0], "Summarize this");
+    assert!(profile.get("system_prompt").is_none());
+    assert!(profile.get("knowledge_collection_ids").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/agent-shares/{token}/install"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let installed = body_json(response).await;
+    assert_eq!(installed["name"], "researcher (1)");
+    assert_eq!(installed["system_prompt"], "private instructions");
+    assert_eq!(installed["knowledge_collection_ids"], json!([]));
+    assert_eq!(installed["version"], 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/agent-shares/{share_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["revoked_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/agent-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/agent-shares/{token}/install"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

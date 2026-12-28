@@ -47,6 +47,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0031_legal_hold.sql"),
     "\n",
     include_str!("../migrations/0032_agent_builder.sql"),
+    "\n",
+    include_str!("../migrations/0033_agent_shares.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -87,7 +89,13 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
 /// share links / PATs are looked up by an unguessable token before any tenant
 /// is known.
-const GLOBAL_TABLES: &[&str] = &["tenants", "users", "pat_tokens", "session_shares"];
+const GLOBAL_TABLES: &[&str] = &[
+    "tenants",
+    "users",
+    "pat_tokens",
+    "session_shares",
+    "agent_shares",
+];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
 ///
@@ -257,7 +265,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 34, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 35, "unexpected extra table in the migration");
 }
 
 #[test]

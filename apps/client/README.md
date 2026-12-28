@@ -95,6 +95,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /agents` → `Agent[]`
   - `POST /agents` `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?}` → 201 `Agent`
   - `GET /agents/{id}/versions`、`POST /agents/{id}/versions/{version}/restore` → Agent 不可变版本历史与恢复
+  - `GET/POST /agents/{id}/shares`、`DELETE /agent-shares/{id}`、`GET /agent-shares/{token}`、`POST /agent-shares/{token}/install` → Agent 分享、公开资料与安装
   - `DELETE /agents/{id}` → 204
   - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
@@ -164,6 +165,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
 - 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
+- Agents 页可生成、复制、查看和撤销 Agent 分享链接，也可粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
 - 输入框“搜索”按钮以 `mode: "search"` 创建 run，保留原始问题并让 Agent 先调用 `web_search`、必要时 `web_fetch`，再综合多个来源以 `[n]` 引用；来源以可点击卡片展示。

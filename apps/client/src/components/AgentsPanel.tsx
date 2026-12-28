@@ -1,18 +1,23 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Clipboard, Scroll, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
 
 import {
   createAgent,
+  createAgentShare,
   deleteAgent,
+  installAgentShare,
   installAgentTemplate,
+  listAgentShares,
   listAgentVersions,
   listAgents,
   listAgentTemplates,
   listCollections,
   restoreAgentVersion,
+  revokeAgentShare,
   updateAgent,
 } from "../api";
-import type { Agent, AgentTemplate, AgentVersion, Collection } from "../api";
+import type { Agent, AgentShare, AgentTemplate, AgentVersion, Collection } from "../api";
+import { API_BASE_URL } from "../config";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -40,6 +45,12 @@ export function AgentsPanel() {
   const collections = signal<Collection[]>([]);
   const versions = signal<AgentVersion[]>([]);
   const versionAgentId = signal<string | null>(null);
+  const shares = signal<AgentShare[]>([]);
+  const shareAgentId = signal<string | null>(null);
+  const createdSharePath = signal<string | null>(null);
+  const createdShareToken = signal<string | null>(null);
+  const installToken = signal("");
+  const sharingBusy = signal(false);
   const message = signal<string | null>(null);
   const busy = signal(false);
 
@@ -189,6 +200,80 @@ export function AgentsPanel() {
       message.set(describeError(error));
     } finally {
       busy.set(false);
+    }
+  };
+
+  const showShares = async (agent: Agent): Promise<void> => {
+    message.set(null);
+    createdSharePath.set(null);
+    createdShareToken.set(null);
+    try {
+      shares.set(await listAgentShares(agent.id));
+      shareAgentId.set(agent.id);
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const generateShare = async (agentId: string): Promise<void> => {
+    message.set(null);
+    sharingBusy.set(true);
+    try {
+      const created = await createAgentShare(agentId);
+      createdSharePath.set(created.path);
+      createdShareToken.set(created.token);
+      shares.set(await listAgentShares(agentId));
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      sharingBusy.set(false);
+    }
+  };
+
+  const copyShare = async (): Promise<void> => {
+    const path = createdSharePath();
+    const value = path ? `${API_BASE_URL}${path}` : createdShareToken();
+    if (!value) return;
+    const result = await Clipboard.writeText(value);
+    message.set(result === "failed" ? "复制失败" : "分享链接已复制");
+  };
+
+  const revokeShare = async (share: AgentShare): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "撤销分享链接？",
+      description: "撤销后，其他用户将无法查看或安装这个 Agent。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "revoke", label: "撤销", role: "destructive" },
+      ],
+    });
+    if (result.action !== "revoke") return;
+    const agentId = shareAgentId();
+    if (!agentId) return;
+    try {
+      await revokeAgentShare(share.id);
+      shares.set(await listAgentShares(agentId));
+      createdSharePath.set(null);
+      createdShareToken.set(null);
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const installShared = async (): Promise<void> => {
+    const token = installToken().trim();
+    if (!token) return;
+    message.set(null);
+    sharingBusy.set(true);
+    try {
+      const installed = await installAgentShare(token);
+      agents.update((items) => [installed, ...items]);
+      installToken.set("");
+      message.set("已安装共享 Agent");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      sharingBusy.set(false);
     }
   };
 
@@ -376,6 +461,29 @@ export function AgentsPanel() {
         </Each>
       </View>
 
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <Text class="text-sm font-medium text-foreground">安装共享 Agent</Text>
+        <Input
+          testID="agent-install-token"
+          value={installToken()}
+          onChange={({ value }) => installToken.set(value)}
+          placeholder="粘贴分享 token"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={fieldStyle}
+        />
+        <Button
+          testID="agent-install"
+          disabled={sharingBusy() || !installToken().trim()}
+          onPress={() => {
+            void installShared();
+          }}
+          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+        >
+          <Text class="text-sm text-primary-foreground">安装</Text>
+        </Button>
+      </View>
+
       <If when={versionAgentId()}>
         {(agentId) => (
           <View class="gap-2 rounded-(--radius) border border-border p-3">
@@ -401,6 +509,73 @@ export function AgentsPanel() {
                   >
                     <Text class="text-xs text-foreground">恢复</Text>
                   </Button>
+                </View>
+              )}
+            </Each>
+          </View>
+        )}
+      </If>
+
+      <If when={shareAgentId()}>
+        {(agentId) => (
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <View class="flex-row items-center gap-2">
+              <Text class="flex-1 text-sm font-medium text-foreground">分享管理</Text>
+              <Button
+                testID="agent-share-create"
+                disabled={sharingBusy()}
+                onPress={() => {
+                  void generateShare(agentId() ?? "");
+                }}
+                class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20 disabled:opacity-50"
+              >
+                <Text class="text-xs text-primary">生成链接</Text>
+              </Button>
+            </View>
+            <If when={createdSharePath()}>
+              <View class="gap-1 rounded-(--radius) bg-muted p-2">
+                <Text class="text-xs text-muted-foreground">新分享链接（仅显示一次）</Text>
+                <Text testID="agent-share-link" class="text-xs text-foreground">
+                  {createdSharePath()}
+                </Text>
+                <Text testID="agent-share-token" class="text-xs text-muted-foreground">
+                  {createdShareToken()}
+                </Text>
+                <Button
+                  testID="agent-share-copy"
+                  onPress={() => {
+                    void copyShare();
+                  }}
+                  class="self-start rounded-(--radius) border border-border px-2 py-1 active:bg-background"
+                >
+                  <Text class="text-xs text-foreground">复制链接</Text>
+                </Button>
+              </View>
+            </If>
+            <Each of={shares()} key={(share) => share.id}>
+              {(share) => (
+                <View class="flex-row items-center gap-2 border-b border-border py-2">
+                  <View class="flex-1">
+                    <Text class="text-xs text-foreground">
+                      {share().revoked_at
+                        ? "已撤销"
+                        : share().expires_at
+                          ? `有效期至 ${share().expires_at}`
+                          : "长期有效"}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">{share().id}</Text>
+                  </View>
+                  <If when={!share().revoked_at}>
+                    <Button
+                      testID={`agent-share-revoke-${share().id}`}
+                      onPress={() => {
+                        void revokeShare(share());
+                      }}
+                      class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                    >
+                      <Text class="text-xs text-destructive">撤销</Text>
+                    </Button>
+                  </If>
                 </View>
               )}
             </Each>
@@ -435,6 +610,15 @@ export function AgentsPanel() {
               </Text>
             </View>
             <View class="flex-row items-center gap-1">
+              <Button
+                testID={`agent-share-${agent().id}`}
+                onPress={() => {
+                  void showShares(agent());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">分享</Text>
+              </Button>
               <Button
                 testID={`agent-versions-${agent().id}`}
                 onPress={() => {

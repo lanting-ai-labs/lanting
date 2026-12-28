@@ -159,3 +159,82 @@ test("可以查看 Agent 版本历史并恢复旧版本", async () => {
   );
   await app.waitFor("text:mock-model · v3");
 });
+
+test("可以生成、复制并撤销 Agent 分享链接", async () => {
+  const shareId = "00000000-0000-0000-0000-0000000001f1";
+  const token = "a".repeat(64);
+  let shares: Array<{
+    id: string;
+    agent_id: string;
+    created_at: string;
+    revoked_at?: string | null;
+  }> = [];
+  const app = await openAgents({
+    [`GET ${BASE}/agents/${AGENT_ID}/shares`]: () => ({ body: shares }),
+    [`POST ${BASE}/agents/${AGENT_ID}/shares`]: () => {
+      const share = {
+        id: shareId,
+        agent_id: AGENT_ID,
+        created_at: "2023-11-14T22:13:20Z",
+      };
+      shares = [share];
+      return {
+        status: 201,
+        body: { share, token, path: `/agent-shares/${token}` },
+      };
+    },
+    [`DELETE ${BASE}/agent-shares/${shareId}`]: () => {
+      shares = shares.map((share) => ({
+        ...share,
+        revoked_at: "2023-11-14T22:14:20Z",
+      }));
+      return { body: shares[0] };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor(`id:agent-share-${AGENT_ID}`);
+  await app.press(`id:agent-share-${AGENT_ID}`);
+  await app.waitFor("id:agent-share-create");
+  await app.press("id:agent-share-create");
+  await app.waitFor("id:agent-share-link");
+  expect(app.texts()).toContain(`/agent-shares/${token}`);
+  await app.press("id:agent-share-copy");
+  app.onDialog(() => "撤销");
+  await app.press(`id:agent-share-revoke-${shareId}`);
+  await app.waitFor("text:已撤销");
+});
+
+test("可以通过分享 token 安装 Agent", async () => {
+  const token = "b".repeat(64);
+  const app = await openAgents({
+    [`POST ${BASE}/agent-shares/${token}/install`]: {
+      status: 201,
+      body: {
+        ...AGENT,
+        id: "00000000-0000-0000-0000-0000000001e2",
+        name: "Imported Researcher",
+        version: 1,
+      },
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor("id:agent-install-token");
+  await app.type("id:agent-install-token", token);
+  await app.press("id:agent-install");
+  await app.waitFor("text:Imported Researcher");
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/agent-shares/${token}/install`,
+      ),
+  ).toBe(true);
+});

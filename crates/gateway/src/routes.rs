@@ -91,18 +91,18 @@ use crate::error::ApiError;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AgentPatch, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactPatch,
+    AgentPatch, AgentShareView, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactPatch,
     ArtifactVersionView, ArtifactView, AuditEventView, CitationView, CollectionView,
-    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedInvitationView,
-    CreatedSessionShareView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
-    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
+    CreatedInvitationView, CreatedSessionShareView, CredentialView, DocumentView, InvitationView,
+    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -4478,6 +4478,223 @@ pub async fn restore_agent_version(
         )
         .await;
     Ok(Json(agent))
+}
+
+/// Request body of `POST /agents/{id}/shares`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateAgentShareRequest {
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// `POST /agents/{id}/shares` — creates a revocable public share link.
+pub async fn create_agent_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<lanting_store::AgentId>,
+    Json(body): Json<CreateAgentShareRequest>,
+) -> Result<(StatusCode, Json<CreatedAgentShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let expires_at = match body.expires_in_hours {
+        Some(0) => {
+            return Err(ApiError::bad_request(
+                "invalid_share_expiry",
+                "expires_in_hours must be positive",
+            ));
+        }
+        Some(hours) if hours > 24 * 365 => {
+            return Err(ApiError::bad_request(
+                "invalid_share_expiry",
+                "share links may last at most one year",
+            ));
+        }
+        Some(hours) => Some(Utc::now() + Duration::hours(i64::from(hours))),
+        None => None,
+    };
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let share = state
+        .backend
+        .create_agent_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            agent_id,
+            &hash_share_token(&token),
+            expires_at,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.share.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedAgentShareView {
+            share,
+            path: format!("/agent-shares/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `GET /agents/{id}/shares` — share metadata for one Agent.
+pub async fn list_agent_shares(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(agent_id): Path<lanting_store::AgentId>,
+) -> Result<Json<Vec<AgentShareView>>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    Ok(Json(
+        state
+            .backend
+            .list_agent_shares(principal.tenant_id, principal.space_id, agent_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /agent-shares/{id}` — revokes an Agent share link.
+pub async fn revoke_agent_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(share_id): Path<Uuid>,
+) -> Result<Json<AgentShareView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    let share = state
+        .backend
+        .revoke_agent_share(principal.tenant_id, principal.space_id, share_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.share.revoke",
+        )
+        .await;
+    Ok(Json(share))
+}
+
+async fn resolve_public_agent_share(
+    state: &AppState,
+    token: &str,
+) -> Result<PublicAgentShareView, ApiError> {
+    if !valid_share_token(token) {
+        return Err(ApiError::not_found("Agent share not found"));
+    }
+    state
+        .backend
+        .public_agent_share(&hash_share_token(token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Agent share not found"))
+}
+
+/// `GET /agent-shares/{token}` — public HTML profile for an Agent share.
+pub async fn public_agent_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_agent_share(&state, &token).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_agent_share(&profile, &token)),
+    )
+        .into_response())
+}
+
+/// `GET /agent-shares/{token}/json` — public, non-secret Agent profile.
+pub async fn public_agent_share_json(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_agent_share(&state, &token).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(profile)).into_response())
+}
+
+/// `POST /agent-shares/{token}/install` — installs a shared Agent into the
+/// authenticated caller's active space.
+pub async fn install_agent_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(token): Path<String>,
+) -> Result<(StatusCode, Json<AgentView>), ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Agent share not found"));
+    }
+    let agent = state
+        .backend
+        .install_agent_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &hash_share_token(&token),
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.share.install",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
+fn render_public_agent_share(profile: &PublicAgentShareView, token: &str) -> String {
+    let starters = if profile.conversation_starters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Conversation starters</h2><ul>{}</ul></section>",
+            profile
+                .conversation_starters
+                .iter()
+                .map(|starter| format!("<li>{}</li>", escape_html(starter)))
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+    let capabilities = if profile.tools.is_empty() {
+        "Standard chat".to_owned()
+    } else {
+        profile
+            .tools
+            .iter()
+            .map(|tool| escape_html(tool))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex,nofollow\"><title>{name} · Lanting</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:760px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:32px;margin:8px 0 12px}}\
+         .eyebrow{{color:#6b7280;font-size:13px;text-transform:uppercase;letter-spacing:.04em}}\
+         section{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         h2{{font-size:14px;margin:0 0 10px}}p{{margin:8px 0}}ul{{margin:0;padding-left:20px}}\
+         pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;color:#f9fafb;padding:14px;border-radius:8px}}\
+         footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
+         <p class=\"eyebrow\">Lanting Agent · v{version}</p><h1>{name}</h1><p>{description}</p>\
+         {starters}<section><h2>Capabilities</h2><p>{capabilities}</p></section>\
+         <section><h2>Install</h2><p>Open Lanting and paste this token into Agents → Install shared Agent.</p>\
+         <pre>{token}</pre></section><footer>Shared from Lanting. Instructions and private knowledge remain hidden.</footer>\
+         </main></body></html>",
+        name = escape_html(&profile.name),
+        version = profile.version,
+        description = escape_html(&profile.description),
+        starters = starters,
+        capabilities = capabilities,
+        token = escape_html(token),
+    )
 }
 
 /// `DELETE /agents/{id}`.

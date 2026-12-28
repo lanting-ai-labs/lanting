@@ -371,6 +371,33 @@ export interface AgentVersion {
   created_at?: string;
 }
 
+export interface AgentShare {
+  id: string;
+  agent_id: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedAgentShare {
+  share: AgentShare;
+  token: string;
+  path: string;
+}
+
+export interface PublicAgentShare {
+  id: string;
+  name: string;
+  description: string;
+  conversation_starters: string[];
+  model: string;
+  tools: string[];
+  skills: string[];
+  version: number;
+  expires_at?: string | null;
+  created_at?: string;
+}
+
 export interface McpServer {
   id: string;
   name: string;
@@ -2311,6 +2338,72 @@ export function restoreAgentVersion(
   return request<Agent>(
     "POST",
     `/agents/${encodeURIComponent(agentId)}/versions/${version}/restore`,
+    {},
+    options,
+  );
+}
+
+/** Create a revocable public share link for an Agent. */
+export function createAgentShare(
+  agentId: string,
+  expiresInHours?: number,
+  options: ApiOptions = {},
+): Promise<CreatedAgentShare> {
+  return request<CreatedAgentShare>(
+    "POST",
+    `/agents/${encodeURIComponent(agentId)}/shares`,
+    definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** List share links for one Agent. */
+export function listAgentShares(
+  agentId: string,
+  options: ApiOptions = {},
+): Promise<AgentShare[]> {
+  return request<AgentShare[]>(
+    "GET",
+    `/agents/${encodeURIComponent(agentId)}/shares`,
+    undefined,
+    options,
+  );
+}
+
+/** Revoke an Agent share link. */
+export function revokeAgentShare(
+  shareId: string,
+  options: ApiOptions = {},
+): Promise<AgentShare> {
+  return request<AgentShare>(
+    "DELETE",
+    `/agent-shares/${encodeURIComponent(shareId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Resolve a public Agent profile without authentication. */
+export function getPublicAgentShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<PublicAgentShare> {
+  return request<PublicAgentShare>(
+    "GET",
+    `/agent-shares/${encodeURIComponent(token)}/json`,
+    undefined,
+    options,
+  );
+}
+
+/** Install a shared Agent into the current space. */
+export function installAgentShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "POST",
+    `/agent-shares/${encodeURIComponent(token)}/install`,
     {},
     options,
   );

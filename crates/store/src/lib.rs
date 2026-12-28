@@ -69,6 +69,7 @@ use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+pub mod agent_shares;
 pub mod agents;
 pub mod approvals;
 pub mod artifacts;
@@ -112,11 +113,11 @@ pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    AgentId, AgentRow, AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow,
-    ArtifactVersionRow, AuditEventRow, ChunkId, CitationRow, CollectionId, CollectionRow,
-    ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
-    DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
+    AgentId, AgentRow, AgentShareRow, AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus,
+    ArtifactRow, ArtifactVersionRow, AuditEventRow, ChunkId, CitationRow, CollectionId,
+    CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
+    DocumentStatus, DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow, McpServerId,
+    McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
     NotificationRow, OidcIdentityRow, ProjectRow, PromptTemplateRow, PulseDigestRow, RunRow,
     ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionRow, SessionShareRow, SessionSummaryRow,
     SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow,
