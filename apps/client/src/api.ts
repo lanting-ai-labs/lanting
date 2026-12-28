@@ -548,10 +548,22 @@ export interface ScheduledTask {
   model?: string | null;
   project_id?: string | null;
   session_id?: string | null;
-  interval_minutes: number;
+  schedule_kind:
+    | "once"
+    | "interval"
+    | "daily"
+    | "weekdays"
+    | "weekly"
+    | "monthly";
+  interval_minutes?: number | null;
+  timezone: string;
+  run_time?: string | null;
+  weekdays: number[];
+  day_of_month?: number | null;
+  run_at?: string | null;
   enabled: boolean;
   last_run_at?: string | null;
-  next_run_at: string;
+  next_run_at?: string | null;
   last_run_id?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -560,7 +572,13 @@ export interface ScheduledTask {
 export interface CreateScheduledTaskInput {
   name: string;
   prompt: string;
-  interval_minutes: number;
+  schedule_kind: ScheduledTask["schedule_kind"];
+  interval_minutes?: number;
+  timezone: string;
+  run_time?: string;
+  weekdays?: number[];
+  day_of_month?: number;
+  run_at?: string;
   model?: string | null;
   project_id?: string | null;
   session_id?: string | null;
@@ -570,7 +588,13 @@ export interface CreateScheduledTaskInput {
 export interface UpdateScheduledTaskInput {
   name?: string;
   prompt?: string;
+  schedule_kind?: ScheduledTask["schedule_kind"];
   interval_minutes?: number;
+  timezone?: string;
+  run_time?: string;
+  weekdays?: number[];
+  day_of_month?: number;
+  run_at?: string;
   model?: string | null;
   enabled?: boolean;
 }
@@ -1676,7 +1700,13 @@ export function createTask(
   const body = definedFields({
     name: input.name,
     prompt: input.prompt,
+    schedule_kind: input.schedule_kind,
     interval_minutes: input.interval_minutes,
+    timezone: input.timezone,
+    run_time: input.run_time,
+    weekdays: input.weekdays,
+    day_of_month: input.day_of_month,
+    run_at: input.run_at,
     model: input.model ?? undefined,
     project_id: input.project_id ?? undefined,
     session_id: input.session_id ?? undefined,
@@ -1694,7 +1724,13 @@ export function updateTask(
   const body = definedFields({
     name: patch.name,
     prompt: patch.prompt,
+    schedule_kind: patch.schedule_kind,
     interval_minutes: patch.interval_minutes,
+    timezone: patch.timezone,
+    run_time: patch.run_time,
+    weekdays: patch.weekdays,
+    day_of_month: patch.day_of_month,
+    run_at: patch.run_at,
     model: patch.model,
     enabled: patch.enabled,
   });

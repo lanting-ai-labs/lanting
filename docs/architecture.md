@@ -118,6 +118,7 @@ flowchart LR
 | `0031_legal_hold.sql` | `space_settings.legal_hold_enabled` / `legal_hold_reason` / `legal_hold_updated_at`：空间级合规保全，暂停删除与保留策略清理，并记录最近变更时间 |
 | `0032_agent_builder.sql` | `agents.description` / `conversation_starters` / `knowledge_collection_ids` / `version` 与不可变 `agent_versions` 快照表；回填现有 Agent 为 v1，带 RLS 与空间时间索引 |
 | `0033_agent_shares.sql` | 全局 `agent_shares`：只存 256-bit 分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开 Agent 资料解析和跨空间安装 |
+| `0034_task_schedules.sql` | `scheduled_tasks` 新增 `schedule_kind`、`timezone`、`run_time`、`weekdays`、`day_of_month`、`run_at`；允许一次性任务无间隔及执行后无下次时间 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -442,7 +443,7 @@ sequenceDiagram
 | `GET` / `POST` | `/prompts` | `{title, body}` | 当前用户的提示词列表 / 新提示词（201） | `ReadSession` |
 | `PATCH` / `DELETE` | `/prompts/{id}` | `{title?, body?}` | 更新后的提示词 / 204 | `ReadSession` |
 | `POST` | `/audio/speech` | `{input, voice?, model?, format?, session_id?}` | 合成语音并返回 `{url, mime, model, voice}` | `ReadSession` |
-| `GET` / `POST` | `/tasks` | `{name, prompt, interval_minutes, model?, project_id?, session_id?}` | 定时任务列表 / 新任务 | `ReadSession` / `WriteSession` |
+| `GET` / `POST` | `/tasks` | `{name, prompt, schedule_kind, interval_minutes?, timezone?, run_time?, weekdays?, day_of_month?, run_at?, model?, project_id?, session_id?}` | 定时任务列表 / 新任务 | `ReadSession` / `WriteSession` |
 | `PATCH` / `DELETE` | `/tasks/{id}` | 任意任务字段 | 更新后的任务 / 204 | `WriteSession` |
 | `POST` | `/tasks/{id}/run-now` | — | 标记为立即到期 | `WriteSession` |
 | `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
@@ -540,7 +541,7 @@ cargo run -p lanting-computerd                      # 远程电脑内的 PTY dae
 容器初始化时 `/docker-entrypoint-initdb.d` 按文件名顺序执行：
 `00-bootstrap_roles.sql`（建 `lanting_owner` / `lanting_app`）→
 `crates/store/migrations/` 下的全部 `*.sql`（按文件名顺序，当前至
-`0033_agent_shares.sql`），
+`0034_task_schedules.sql`），
 建表/增列 + 索引 + RLS 策略；`0003` 还会
 `CREATE EXTENSION IF NOT EXISTS vector`）→
 `99-grants.sql`（给 `lanting_app` 授权，`GRANT … ON ALL TABLES` 必须在建表之后

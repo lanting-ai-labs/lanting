@@ -81,7 +81,7 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 容器首次初始化时按 `00-bootstrap_roles.sql` → `crates/store/migrations/*.sql`
-（按文件名顺序，当前至 `0033_agent_shares.sql`）→
+（按文件名顺序，当前至 `0034_task_schedules.sql`）→
 `99-grants.sql` 的顺序建角色、建表（含 RLS 策略）、授权。迁移目录是整目录挂载，
 新增迁移会自动被带上。
 

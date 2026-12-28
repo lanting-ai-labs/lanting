@@ -1236,9 +1236,20 @@ impl Backend for MockBackend {
             project_id: input.project_id,
             session_id: input.session_id,
             interval_minutes: input.interval_minutes,
+            schedule_kind: input.schedule_kind.clone(),
+            timezone: input.timezone,
+            run_time: input.run_time.map(|time| time.format("%H:%M").to_string()),
+            weekdays: input.weekdays,
+            day_of_month: input.day_of_month,
+            run_at: input.run_at,
             enabled: input.enabled,
             last_run_at: None,
-            next_run_at: timestamp() + chrono::Duration::minutes(i64::from(input.interval_minutes)),
+            next_run_at: input.run_at.or_else(|| {
+                input
+                    .interval_minutes
+                    .map(|minutes| timestamp() + chrono::Duration::minutes(i64::from(minutes)))
+                    .or_else(|| Some(timestamp() + chrono::Duration::days(1)))
+            }),
             last_run_id: None,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -1268,8 +1279,28 @@ impl Backend for MockBackend {
         if let Some(model) = patch.model {
             task.model = model;
         }
+        if let Some(kind) = patch.schedule_kind {
+            task.schedule_kind = kind;
+        }
         if let Some(interval) = patch.interval_minutes {
-            task.interval_minutes = interval;
+            task.interval_minutes = Some(interval);
+            task.next_run_at = Some(timestamp() + chrono::Duration::minutes(i64::from(interval)));
+        }
+        if let Some(timezone) = patch.timezone {
+            task.timezone = timezone;
+        }
+        if let Some(run_time) = patch.run_time {
+            task.run_time = Some(run_time.format("%H:%M").to_string());
+        }
+        if let Some(weekdays) = patch.weekdays {
+            task.weekdays = weekdays;
+        }
+        if let Some(day) = patch.day_of_month {
+            task.day_of_month = Some(day);
+        }
+        if let Some(run_at) = patch.run_at {
+            task.run_at = Some(run_at);
+            task.next_run_at = Some(run_at);
         }
         if let Some(enabled) = patch.enabled {
             task.enabled = enabled;
@@ -1412,7 +1443,7 @@ impl Backend for MockBackend {
             .iter_mut()
             .find(|task| task.id == task_id)
             .ok_or_else(|| StoreError::not_found("scheduled_task", task_id))?;
-        task.next_run_at = timestamp();
+        task.next_run_at = Some(timestamp());
         task.updated_at = timestamp();
         Ok(task.clone())
     }
@@ -8375,6 +8406,8 @@ async fn scheduled_tasks_crud_and_run_now_roundtrip() {
     let task_id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["enabled"], json!(true));
     assert_eq!(created["interval_minutes"], json!(60));
+    assert_eq!(created["schedule_kind"], "interval");
+    assert_eq!(created["timezone"], "UTC");
 
     let listed = app
         .clone()
@@ -8427,6 +8460,79 @@ async fn scheduled_tasks_crud_and_run_now_roundtrip() {
         .await
         .unwrap();
     assert_eq!(body_json(empty).await, json!([]));
+}
+
+#[tokio::test]
+async fn scheduled_tasks_support_timezone_aware_calendar_schedules() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Weekly review",
+                "prompt": "Review metrics",
+                "schedule_kind": "weekly",
+                "timezone": "Asia/Shanghai",
+                "run_time": "09:30",
+                "weekdays": [1, 3, 5]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let task = body_json(response).await;
+    assert_eq!(task["schedule_kind"], "weekly");
+    assert_eq!(task["timezone"], "Asia/Shanghai");
+    assert_eq!(task["run_time"], "09:30");
+    assert_eq!(task["weekdays"], json!([1, 3, 5]));
+    assert!(task["next_run_at"].is_string());
+
+    let invalid_timezone = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Bad timezone",
+                "prompt": "Test",
+                "schedule_kind": "daily",
+                "timezone": "Mars/Olympus",
+                "run_time": "09:00"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_timezone.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_timezone).await["code"],
+        "invalid_task_timezone"
+    );
+
+    let invalid_weekdays = app
+        .oneshot(request(
+            "POST",
+            "/tasks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Bad weekdays",
+                "prompt": "Test",
+                "schedule_kind": "weekly",
+                "timezone": "UTC",
+                "run_time": "09:00",
+                "weekdays": []
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_weekdays.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_weekdays).await["code"],
+        "invalid_task_schedule"
+    );
 }
 
 #[tokio::test]

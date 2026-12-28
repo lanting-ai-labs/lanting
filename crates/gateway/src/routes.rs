@@ -2012,8 +2012,27 @@ pub struct CreateTaskRequest {
     pub name: String,
     /// Prompt sent on each execution.
     pub prompt: String,
+    /// Schedule kind; defaults to interval for backward compatibility.
+    #[serde(default = "default_task_schedule_kind")]
+    pub schedule_kind: String,
     /// Recurrence interval in minutes.
-    pub interval_minutes: i32,
+    #[serde(default)]
+    pub interval_minutes: Option<i32>,
+    /// IANA timezone; defaults to UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Local wall-clock run time in `HH:MM` format.
+    #[serde(default)]
+    pub run_time: Option<String>,
+    /// ISO weekdays (1=Monday..7=Sunday).
+    #[serde(default)]
+    pub weekdays: Vec<u8>,
+    /// Monthly day (1..31).
+    #[serde(default)]
+    pub day_of_month: Option<u8>,
+    /// One-time absolute RFC3339 timestamp.
+    #[serde(default)]
+    pub run_at: Option<String>,
     /// Optional model override.
     #[serde(default)]
     pub model: Option<String>,
@@ -2028,11 +2047,11 @@ pub struct CreateTaskRequest {
     pub enabled: bool,
 }
 
-fn validate_task_fields(
-    name: Option<&str>,
-    prompt: Option<&str>,
-    interval_minutes: Option<i32>,
-) -> Result<(), ApiError> {
+fn default_task_schedule_kind() -> String {
+    "interval".to_owned()
+}
+
+fn validate_task_fields(name: Option<&str>, prompt: Option<&str>) -> Result<(), ApiError> {
     if let Some(name) = name {
         let length = name.trim().chars().count();
         if length == 0 || length > 120 {
@@ -2051,15 +2070,49 @@ fn validate_task_fields(
             ));
         }
     }
-    if let Some(minutes) = interval_minutes
-        && !(5..=525_600).contains(&minutes)
-    {
+    Ok(())
+}
+
+fn parse_task_run_time(raw: &str) -> Result<chrono::NaiveTime, ApiError> {
+    chrono::NaiveTime::parse_from_str(raw.trim(), "%H:%M")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(raw.trim(), "%H:%M:%S"))
+        .map_err(|_| {
+            ApiError::bad_request(
+                "invalid_task_run_time",
+                "run_time must use HH:MM or HH:MM:SS",
+            )
+        })
+}
+
+fn parse_task_run_at(raw: &str) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| {
+            ApiError::bad_request(
+                "invalid_task_run_at",
+                "run_at must be an RFC3339 timestamp with an offset",
+            )
+        })
+}
+
+fn normalize_task_weekdays(days: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let mut normalized = days.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    if normalized.iter().any(|day| !(1..=7).contains(day)) {
         return Err(ApiError::bad_request(
-            "invalid_task_interval",
-            "interval_minutes must be between 5 and 525600",
+            "invalid_task_weekdays",
+            "weekdays must use ISO values 1 (Monday) through 7 (Sunday)",
         ));
     }
-    Ok(())
+    Ok(normalized)
+}
+
+fn validate_task_schedule(
+    schedule: &lanting_store::schedule::ScheduleSpec,
+) -> Result<(), ApiError> {
+    lanting_store::schedule::validate_schedule(schedule)
+        .map_err(|message| ApiError::bad_request("invalid_task_schedule", message))
 }
 
 /// `POST /tasks` — create a recurring prompt.
@@ -2069,11 +2122,34 @@ pub async fn create_task(
     Json(body): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<ScheduledTaskView>), ApiError> {
     authorize(&state, principal, Action::WriteSession)?;
-    validate_task_fields(
-        Some(&body.name),
-        Some(&body.prompt),
-        Some(body.interval_minutes),
-    )?;
+    validate_task_fields(Some(&body.name), Some(&body.prompt))?;
+    let schedule_kind = lanting_store::schedule::ScheduleKind::from_db(&body.schedule_kind)
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_task_schedule",
+                format!("unknown schedule_kind `{}`", body.schedule_kind),
+            )
+        })?;
+    let timezone = body.timezone.unwrap_or_else(|| "UTC".to_owned());
+    lanting_store::schedule::parse_timezone(&timezone)
+        .map_err(|message| ApiError::bad_request("invalid_task_timezone", message))?;
+    let run_time = body
+        .run_time
+        .as_deref()
+        .map(parse_task_run_time)
+        .transpose()?;
+    let weekdays = normalize_task_weekdays(&body.weekdays)?;
+    let run_at = body.run_at.as_deref().map(parse_task_run_at).transpose()?;
+    let schedule = lanting_store::schedule::ScheduleSpec {
+        kind: schedule_kind,
+        timezone,
+        interval_minutes: body.interval_minutes,
+        run_time,
+        weekdays,
+        day_of_month: body.day_of_month,
+        run_at,
+    };
+    validate_task_schedule(&schedule)?;
     let model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let task = state
         .backend
@@ -2087,7 +2163,13 @@ pub async fn create_task(
                 model,
                 project_id: body.project_id,
                 session_id: body.session_id,
+                schedule_kind: schedule_kind.as_db().to_owned(),
                 interval_minutes: body.interval_minutes,
+                timezone: schedule.timezone,
+                run_time: schedule.run_time,
+                weekdays: schedule.weekdays,
+                day_of_month: schedule.day_of_month,
+                run_at: schedule.run_at,
                 enabled: body.enabled,
             },
         )
@@ -2105,7 +2187,19 @@ pub struct UpdateTaskRequest {
     #[serde(default, deserialize_with = "double_option")]
     pub model: Option<Option<String>>,
     #[serde(default)]
+    pub schedule_kind: Option<String>,
+    #[serde(default)]
     pub interval_minutes: Option<i32>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub run_time: Option<String>,
+    #[serde(default)]
+    pub weekdays: Option<Vec<u8>>,
+    #[serde(default)]
+    pub day_of_month: Option<u8>,
+    #[serde(default)]
+    pub run_at: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -2118,11 +2212,30 @@ pub async fn update_task(
     Json(body): Json<UpdateTaskRequest>,
 ) -> Result<Json<ScheduledTaskView>, ApiError> {
     authorize(&state, principal, Action::WriteSession)?;
-    validate_task_fields(
-        body.name.as_deref(),
-        body.prompt.as_deref(),
-        body.interval_minutes,
-    )?;
+    validate_task_fields(body.name.as_deref(), body.prompt.as_deref())?;
+    if let Some(kind) = body.schedule_kind.as_deref()
+        && lanting_store::schedule::ScheduleKind::from_db(kind).is_none()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_task_schedule",
+            format!("unknown schedule_kind `{kind}`"),
+        ));
+    }
+    if let Some(timezone) = body.timezone.as_deref() {
+        lanting_store::schedule::parse_timezone(timezone)
+            .map_err(|message| ApiError::bad_request("invalid_task_timezone", message))?;
+    }
+    let run_time = body
+        .run_time
+        .as_deref()
+        .map(parse_task_run_time)
+        .transpose()?;
+    let weekdays = body
+        .weekdays
+        .as_deref()
+        .map(normalize_task_weekdays)
+        .transpose()?;
+    let run_at = body.run_at.as_deref().map(parse_task_run_at).transpose()?;
     let model = match body.model {
         None => None,
         Some(None) => Some(None),
@@ -2139,7 +2252,13 @@ pub async fn update_task(
                 name: body.name.map(|value| value.trim().to_owned()),
                 prompt: body.prompt.map(|value| value.trim().to_owned()),
                 model,
+                schedule_kind: body.schedule_kind,
                 interval_minutes: body.interval_minutes,
+                timezone: body.timezone,
+                run_time,
+                weekdays,
+                day_of_month: body.day_of_month,
+                run_at,
                 enabled: body.enabled,
             },
         )

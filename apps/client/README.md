@@ -123,7 +123,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
   - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}` → 只读分享链接管理
-  - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 定时任务
+  - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
   - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}` → 持久化画布
   - `GET/POST /spaces`、`PATCH/DELETE /spaces/{id}`
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
@@ -150,6 +150,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息。
 - 设置 → 个人可切换“引用已保存的记忆”和“引用历史对话”；关闭后对应记忆或其他会话片段不再注入该用户的 run 上下文，未知偏好字段保持原样。
 - 设置 → 个人“数据控制”支持导出并复制当前账号数据（不含凭据、PAT、MCP/OAuth 密钥），以及二次确认删除账号；删除成功后复用登出流程清理本地会话。
+- 设置 → 定时任务可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间。
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
 - 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；列表显示 OAuth 连接状态，支持“连接 OAuth”（打开系统浏览器完成授权）、“刷新”和“断开 OAuth”。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。

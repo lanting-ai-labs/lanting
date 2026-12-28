@@ -5,7 +5,7 @@
 //! [`sqlx::FromRow`] implementations (no `query!` macro, the workspace builds
 //! offline without a database).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Utc};
 use lanting_authz::Role as MembershipRole;
 use lanting_types::{
     EventSeq, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, StepId,
@@ -842,14 +842,26 @@ pub struct ScheduledTaskRow {
     pub prompt: String,
     /// Optional model override.
     pub model: Option<String>,
-    /// Recurrence interval in minutes.
-    pub interval_minutes: i32,
+    /// Recurrence interval in minutes for interval schedules.
+    pub interval_minutes: Option<i32>,
+    /// Recurrence kind.
+    pub schedule_kind: String,
+    /// IANA timezone used for wall-clock schedules.
+    pub timezone: String,
+    /// Local run time for recurring schedules.
+    pub run_time: Option<NaiveTime>,
+    /// ISO weekdays for weekly schedules.
+    pub weekdays: Vec<i16>,
+    /// Day of month for monthly schedules.
+    pub day_of_month: Option<i16>,
+    /// Absolute run time for one-time schedules.
+    pub run_at: Option<DateTime<Utc>>,
     /// Whether the task is active.
     pub enabled: bool,
     /// Last execution time.
     pub last_run_at: Option<DateTime<Utc>>,
     /// Next due time.
-    pub next_run_at: DateTime<Utc>,
+    pub next_run_at: Option<DateTime<Utc>>,
     /// Run created by the latest execution.
     pub last_run_id: Option<RunId>,
     /// Creation timestamp.
@@ -871,6 +883,12 @@ pg_row!(ScheduledTaskRow, |row| {
     prompt: row.try_get("prompt")?,
     model: row.try_get("model")?,
     interval_minutes: row.try_get("interval_minutes")?,
+    schedule_kind: row.try_get("schedule_kind")?,
+    timezone: row.try_get("timezone")?,
+    run_time: row.try_get("run_time")?,
+    weekdays: row.try_get("weekdays")?,
+    day_of_month: row.try_get("day_of_month")?,
+    run_at: row.try_get("run_at")?,
     enabled: row.try_get("enabled")?,
     last_run_at: row.try_get("last_run_at")?,
     next_run_at: row.try_get("next_run_at")?,

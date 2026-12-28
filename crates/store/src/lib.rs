@@ -101,6 +101,7 @@ pub mod provisioning;
 pub mod pulse;
 pub mod run_steps;
 pub mod runs;
+pub mod schedule;
 pub mod scim_users;
 pub mod sessions;
 pub mod shares;

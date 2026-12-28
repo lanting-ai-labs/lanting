@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver};
 use lanting_computer::{
@@ -36,8 +36,8 @@ use lanting_store::{
     MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, agent_shares,
     agents, approvals, artifacts, audit, collections, compliance, credentials, documents, events,
     feedback, identities, integrations, invitations, media, memberships, memories, messages,
-    notifications, pats, projects, prompts, pulse, runs, scim_users, sessions, shares, spaces,
-    tasks, usage, users,
+    notifications, pats, projects, prompts, pulse, runs, schedule, scim_users, sessions, shares,
+    spaces, tasks, usage, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -393,14 +393,26 @@ pub struct ScheduledTaskView {
     pub project_id: Option<ProjectId>,
     /// Optional existing session to append runs to.
     pub session_id: Option<SessionId>,
-    /// Recurrence interval in minutes.
-    pub interval_minutes: i32,
+    /// Recurrence interval in minutes for interval schedules.
+    pub interval_minutes: Option<i32>,
+    /// Schedule kind.
+    pub schedule_kind: String,
+    /// IANA timezone.
+    pub timezone: String,
+    /// Local wall-clock time in `HH:MM` format.
+    pub run_time: Option<String>,
+    /// ISO weekdays for weekly schedules.
+    pub weekdays: Vec<u8>,
+    /// Day of month for monthly schedules.
+    pub day_of_month: Option<u8>,
+    /// Absolute run time for one-time schedules.
+    pub run_at: Option<DateTime<Utc>>,
     /// Whether the task is active.
     pub enabled: bool,
     /// Last execution time.
     pub last_run_at: Option<DateTime<Utc>>,
     /// Next due time.
-    pub next_run_at: DateTime<Utc>,
+    pub next_run_at: Option<DateTime<Utc>>,
     /// Run created by the latest execution.
     pub last_run_id: Option<RunId>,
     /// Creation timestamp.
@@ -422,8 +434,20 @@ pub struct NewTaskInput {
     pub project_id: Option<ProjectId>,
     /// Optional existing session.
     pub session_id: Option<SessionId>,
+    /// Schedule kind.
+    pub schedule_kind: String,
     /// Recurrence interval in minutes.
-    pub interval_minutes: i32,
+    pub interval_minutes: Option<i32>,
+    /// IANA timezone.
+    pub timezone: String,
+    /// Local run time.
+    pub run_time: Option<NaiveTime>,
+    /// Weekly ISO weekdays.
+    pub weekdays: Vec<u8>,
+    /// Monthly day.
+    pub day_of_month: Option<u8>,
+    /// One-time absolute instant.
+    pub run_at: Option<DateTime<Utc>>,
     /// Whether the task is active.
     pub enabled: bool,
 }
@@ -437,8 +461,20 @@ pub struct TaskPatch {
     pub prompt: Option<String>,
     /// New model; `Some(None)` clears it.
     pub model: Option<Option<String>>,
+    /// New schedule kind.
+    pub schedule_kind: Option<String>,
     /// New interval.
     pub interval_minutes: Option<i32>,
+    /// New timezone.
+    pub timezone: Option<String>,
+    /// New local run time.
+    pub run_time: Option<NaiveTime>,
+    /// New weekly weekdays.
+    pub weekdays: Option<Vec<u8>>,
+    /// New monthly day.
+    pub day_of_month: Option<u8>,
+    /// New one-time instant.
+    pub run_at: Option<DateTime<Utc>>,
     /// New enabled flag.
     pub enabled: Option<bool>,
 }
@@ -2801,6 +2837,16 @@ fn task_view(row: lanting_store::ScheduledTaskRow) -> ScheduledTaskView {
         project_id: row.project_id,
         session_id: row.session_id,
         interval_minutes: row.interval_minutes,
+        schedule_kind: row.schedule_kind,
+        timezone: row.timezone,
+        run_time: row.run_time.map(|time| time.format("%H:%M").to_string()),
+        weekdays: row
+            .weekdays
+            .into_iter()
+            .filter_map(|day| u8::try_from(day).ok())
+            .collect(),
+        day_of_month: row.day_of_month.and_then(|day| u8::try_from(day).ok()),
+        run_at: row.run_at,
         enabled: row.enabled,
         last_run_at: row.last_run_at,
         next_run_at: row.next_run_at,
@@ -3956,7 +4002,22 @@ impl Backend for PgBackend {
                 name: &input.name,
                 prompt: &input.prompt,
                 model: input.model.as_deref(),
-                interval_minutes: input.interval_minutes,
+                schedule: schedule::ScheduleSpec {
+                    kind: schedule::ScheduleKind::from_db(&input.schedule_kind).ok_or_else(
+                        || {
+                            StoreError::Conflict(format!(
+                                "unknown schedule_kind `{}`",
+                                input.schedule_kind
+                            ))
+                        },
+                    )?,
+                    timezone: input.timezone,
+                    interval_minutes: input.interval_minutes,
+                    run_time: input.run_time,
+                    weekdays: input.weekdays,
+                    day_of_month: input.day_of_month,
+                    run_at: input.run_at,
+                },
                 enabled: input.enabled,
             },
         )
@@ -3984,9 +4045,14 @@ impl Backend for PgBackend {
                 name: patch.name.as_deref(),
                 prompt: patch.prompt.as_deref(),
                 model: patch.model.as_ref().map(|value| value.as_deref()),
+                schedule_kind: patch.schedule_kind.as_deref(),
                 interval_minutes: patch.interval_minutes,
+                timezone: patch.timezone.as_deref(),
+                run_time: patch.run_time,
+                weekdays: patch.weekdays.as_deref(),
+                day_of_month: patch.day_of_month,
+                run_at: patch.run_at,
                 enabled: patch.enabled,
-                next_run_at: None,
             },
         )
         .await?;
@@ -4046,7 +4112,7 @@ impl Backend for PgBackend {
         let mut upcoming: Vec<_> = tasks::list(&mut tx, space_id)
             .await?
             .into_iter()
-            .filter(|task| task.enabled)
+            .filter(|task| task.enabled && task.next_run_at.is_some())
             .collect();
         upcoming.sort_by_key(|task| task.next_run_at);
         upcoming.truncate(5);
@@ -4076,7 +4142,12 @@ impl Backend for PgBackend {
             items.push(PulseItemView {
                 kind: "task".to_owned(),
                 title: task.name.clone(),
-                detail: format!("下次运行 · {}", task.next_run_at.format("%m-%d %H:%M")),
+                detail: format!(
+                    "下次运行 · {}",
+                    task.next_run_at
+                        .map(|time| time.format("%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| "待定".to_owned())
+                ),
                 link: Some(format!("task:{}", task.id)),
             });
         }

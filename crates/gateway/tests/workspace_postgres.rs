@@ -9,7 +9,8 @@ use lanting_gateway::{
     ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
-    Store, agents, collections, identities, memberships, messages, sessions, spaces, tenants, users,
+    Store, agents, collections, identities, memberships, messages, schedule, sessions, spaces,
+    tasks, tenants, users,
 };
 use lanting_types::{Part, TenantId, UserId};
 use serde_json::json;
@@ -139,6 +140,54 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         message_tx.commit().await.expect("commit message");
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+
+    let one_time_run = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut task_tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin task transaction");
+    let task = tasks::create(
+        &mut task_tx,
+        tasks::NewTask {
+            space_id: space.id,
+            project_id: None,
+            session_id: Some(session.id),
+            user_id: Some(owner.id),
+            name: "One-time task",
+            prompt: "Run once",
+            model: Some("mock-model"),
+            schedule: schedule::ScheduleSpec {
+                kind: schedule::ScheduleKind::Once,
+                timezone: "UTC".to_owned(),
+                interval_minutes: None,
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: Some(one_time_run),
+            },
+            enabled: true,
+        },
+    )
+    .await
+    .expect("create one-time task");
+    task_tx.commit().await.expect("commit task");
+    let mut claim_tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin claim transaction");
+    let claimed = tasks::claim_due(
+        &mut claim_tx,
+        one_time_run + chrono::Duration::minutes(1),
+        10,
+    )
+    .await
+    .expect("claim one-time task");
+    assert!(
+        claimed
+            .iter()
+            .any(|item| item.id == task.id && !item.enabled)
+    );
+    claim_tx.commit().await.expect("commit claim");
 
     let other_tenant = TenantId::new(Uuid::new_v4());
     let mut other_tx = store

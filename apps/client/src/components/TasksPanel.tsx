@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Input } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
+import type { SelectItem } from "nsh/base";
 
 import {
   createTask,
@@ -19,17 +20,81 @@ const fieldStyle = {
   borderRadius: 8,
 };
 
+const scheduleItems: SelectItem[] = [
+  { value: "interval", title: "间隔重复" },
+  { value: "once", title: "仅一次" },
+  { value: "daily", title: "每天" },
+  { value: "weekdays", title: "工作日" },
+  { value: "weekly", title: "每周" },
+  { value: "monthly", title: "每月" },
+];
+
+const weekdayItems = [
+  { value: 1, label: "一" },
+  { value: 2, label: "二" },
+  { value: 3, label: "三" },
+  { value: 4, label: "四" },
+  { value: 5, label: "五" },
+  { value: 6, label: "六" },
+  { value: 7, label: "日" },
+];
+
+function localTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
 function formatTimestamp(raw?: string | null): string {
   if (!raw) return "尚未执行";
   const parsed = new Date(raw);
   return Number.isNaN(parsed.getTime()) ? raw : parsed.toLocaleString();
 }
 
+function localDateTimeInput(raw?: string | null): string {
+  if (!raw) return "";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function scheduleSummary(task: ScheduledTask): string {
+  const timezone = task.timezone || "UTC";
+  switch (task.schedule_kind) {
+    case "once":
+      return `仅一次 · ${formatTimestamp(task.run_at)}`;
+    case "interval":
+      return `每 ${task.interval_minutes ?? 5} 分钟`;
+    case "daily":
+      return `每天 ${task.run_time ?? "09:00"} · ${timezone}`;
+    case "weekdays":
+      return `工作日 ${task.run_time ?? "09:00"} · ${timezone}`;
+    case "weekly": {
+      const labels = weekdayItems
+        .filter((item) => task.weekdays?.includes(item.value))
+        .map((item) => item.label)
+        .join("、");
+      return `每周 ${labels || "—"} ${task.run_time ?? "09:00"} · ${timezone}`;
+    }
+    case "monthly":
+      return `每月 ${task.day_of_month ?? 1} 日 ${task.run_time ?? "09:00"} · ${timezone}`;
+  }
+}
+
 export function TasksPanel() {
   const tasks = signal<ScheduledTask[]>([]);
   const name = signal("");
   const prompt = signal("");
+  const scheduleKind = signal<ScheduledTask["schedule_kind"]>("interval");
   const intervalMinutes = signal("60");
+  const timezone = signal(localTimezone());
+  const runTime = signal("09:00");
+  const runAt = signal("");
+  const weekdays = signal<number[]>([]);
+  const dayOfMonth = signal("1");
   const model = signal("");
   const editingId = signal<string | null>(null);
   const message = signal<string | null>(null);
@@ -46,7 +111,13 @@ export function TasksPanel() {
   const resetForm = (): void => {
     name.set("");
     prompt.set("");
+    scheduleKind.set("interval");
     intervalMinutes.set("60");
+    timezone.set(localTimezone());
+    runTime.set("09:00");
+    runAt.set("");
+    weekdays.set([]);
+    dayOfMonth.set("1");
     model.set("");
     editingId.set(null);
   };
@@ -54,14 +125,37 @@ export function TasksPanel() {
   const save = async (): Promise<void> => {
     const taskName = name().trim();
     const taskPrompt = prompt().trim();
+    const kind = scheduleKind();
     const interval = Number(intervalMinutes());
     if (!taskName || !taskPrompt) {
       message.set("请填写任务名称和提示词");
       return;
     }
-    if (!Number.isInteger(interval) || interval < 5) {
+    if (kind === "interval" && (!Number.isInteger(interval) || interval < 5)) {
       message.set("间隔必须是不小于 5 的整数分钟");
       return;
+    }
+    if (!timezone().trim()) {
+      message.set("请填写 IANA 时区");
+      return;
+    }
+    if (kind === "weekly" && weekdays().length === 0) {
+      message.set("每周任务至少选择一天");
+      return;
+    }
+    const day = Number(dayOfMonth());
+    if (kind === "monthly" && (!Number.isInteger(day) || day < 1 || day > 31)) {
+      message.set("每月日期需为 1–31");
+      return;
+    }
+    let runAtIso: string | undefined;
+    if (kind === "once") {
+      const parsed = new Date(runAt().trim());
+      if (!runAt().trim() || Number.isNaN(parsed.getTime())) {
+        message.set("请填写有效的一次性运行时间");
+        return;
+      }
+      runAtIso = parsed.toISOString();
     }
     message.set(null);
     busy.set(true);
@@ -69,7 +163,15 @@ export function TasksPanel() {
       const input = {
         name: taskName,
         prompt: taskPrompt,
-        interval_minutes: interval,
+        schedule_kind: kind,
+        timezone: timezone().trim(),
+        ...(kind === "interval" ? { interval_minutes: interval } : {}),
+        ...(["daily", "weekdays", "weekly", "monthly"].includes(kind)
+          ? { run_time: runTime().trim() }
+          : {}),
+        ...(kind === "weekly" ? { weekdays: weekdays() } : {}),
+        ...(kind === "monthly" ? { day_of_month: day } : {}),
+        ...(kind === "once" ? { run_at: runAtIso } : {}),
         model: model().trim() || null,
       };
       const id = editingId();
@@ -94,7 +196,13 @@ export function TasksPanel() {
     editingId.set(task.id);
     name.set(task.name);
     prompt.set(task.prompt);
-    intervalMinutes.set(String(task.interval_minutes));
+    scheduleKind.set(task.schedule_kind);
+    intervalMinutes.set(String(task.interval_minutes ?? 60));
+    timezone.set(task.timezone || "UTC");
+    runTime.set(task.run_time ?? "09:00");
+    runAt.set(localDateTimeInput(task.run_at));
+    weekdays.set([...(task.weekdays ?? [])]);
+    dayOfMonth.set(String(task.day_of_month ?? 1));
     model.set(task.model ?? "");
     message.set(null);
   };
@@ -158,15 +266,109 @@ export function TasksPanel() {
           placeholder="每次执行时发送的提示词"
           style={fieldStyle}
         />
-        <View class="flex-row items-center gap-2">
+        <Select
+          items={scheduleItems}
+          value={scheduleKind()}
+          onChange={({ value }) =>
+            scheduleKind.set(value as ScheduledTask["schedule_kind"])
+          }
+          accessibilityLabel="调度类型"
+          popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+          backdropClass="bg-black/30"
+          itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+          trigger={
+            <View
+              testID="task-schedule-kind"
+              class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+            >
+              <Text class="text-sm text-foreground">
+                {scheduleItems.find((item) => item.value === scheduleKind())?.title ??
+                  "调度类型"}
+              </Text>
+              <Text class="text-xs text-muted-foreground">▾</Text>
+            </View>
+          }
+        />
+        <If when={scheduleKind() === "interval"}>
           <Input
             testID="task-interval"
             value={intervalMinutes()}
             onChange={({ value }) => intervalMinutes.set(value)}
-            placeholder="间隔分钟"
+            placeholder="间隔分钟（至少 5）"
             keyboardType="numeric"
-            style={{ ...fieldStyle, flex: 1 }}
+            style={fieldStyle}
           />
+        </If>
+        <If
+          when={["daily", "weekdays", "weekly", "monthly"].includes(
+            scheduleKind(),
+          )}
+        >
+          <View class="flex-row items-center gap-2">
+            <Input
+              testID="task-timezone"
+              value={timezone()}
+              onChange={({ value }) => timezone.set(value)}
+              placeholder="IANA 时区（如 Asia/Shanghai）"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{ ...fieldStyle, flex: 1 }}
+            />
+            <Input
+              testID="task-run-time"
+              value={runTime()}
+              onChange={({ value }) => runTime.set(value)}
+              placeholder="HH:MM"
+              style={{ ...fieldStyle, width: 110 }}
+            />
+          </View>
+        </If>
+        <If when={scheduleKind() === "weekly"}>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Each of={weekdayItems} key={(item) => String(item.value)}>
+              {(item) => (
+                <Checkbox
+                  testID={`task-weekday-${item().value}`}
+                  checked={weekdays().includes(item().value)}
+                  onChange={({ checked }) =>
+                    weekdays.update((days) =>
+                      checked
+                        ? [...days, item().value]
+                        : days.filter((day) => day !== item().value),
+                    )
+                  }
+                  class="flex-row items-center gap-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="text-xs text-foreground">{item().label}</Text>
+                </Checkbox>
+              )}
+            </Each>
+          </View>
+        </If>
+        <If when={scheduleKind() === "monthly"}>
+          <Input
+            testID="task-day-of-month"
+            value={dayOfMonth()}
+            onChange={({ value }) => dayOfMonth.set(value)}
+            placeholder="每月日期（1–31）"
+            keyboardType="numeric"
+            style={fieldStyle}
+          />
+        </If>
+        <If when={scheduleKind() === "once"}>
+          <Input
+            testID="task-run-at"
+            value={runAt()}
+            onChange={({ value }) => runAt.set(value)}
+            placeholder="运行时间（如 2026-03-01T09:00）"
+            style={fieldStyle}
+          />
+        </If>
+        <View class="flex-row items-center gap-2">
           <Input
             testID="task-model"
             value={model()}
@@ -229,7 +431,7 @@ export function TasksPanel() {
                 </Text>
               </View>
               <Text class="text-xs text-muted-foreground">
-                每 {task().interval_minutes} 分钟 · 下次 {formatTimestamp(task().next_run_at)}
+                {scheduleSummary(task())} · 下次 {formatTimestamp(task().next_run_at)}
               </Text>
               <Text class="text-xs text-muted-foreground">
                 {task().prompt}
