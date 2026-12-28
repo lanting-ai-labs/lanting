@@ -27,7 +27,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称与偏好，凭据页含 OIDC 与 BYOK，Agents 页支持创建/编辑/删除（提示、模型、工具/Skill、预算、启用状态）和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（提示、模型、工具/Skill、预算、启用状态）和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
@@ -72,6 +72,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `DELETE /projects/{id}` → 204
   - `GET /models` → `ModelInfo[]` = `{id,provider,display_name,capabilities}`，`capabilities` = `{tools,vision,reasoning,prompt_cache,max_context_tokens,max_output_tokens}`
   - `GET /usage?from=&to=`（RFC3339）→ `{input_tokens, output_tokens, runs}`
+  - `GET /usage/breakdown?from=&to=` → `{total, by_model, by_day, by_member}`，按模型/UTC 日期/成员拆分用量
   - `POST /credentials` `{provider,label,api_key}` → 201（BYOK 关闭时 `503 {"code":"byok_disabled"}`）
   - `GET /credentials` → `Credential[]`（无明文）
   - `DELETE /credentials/{id}` → 204

@@ -206,6 +206,37 @@ export interface UsageSummary {
   runs: number;
 }
 
+export interface UsageModelSlice {
+  provider: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  runs: number;
+}
+
+export interface UsageDaySlice {
+  date: string;
+  input_tokens: number;
+  output_tokens: number;
+  runs: number;
+}
+
+export interface UsageMemberSlice {
+  user_id?: string | null;
+  display_name: string;
+  email: string;
+  input_tokens: number;
+  output_tokens: number;
+  runs: number;
+}
+
+export interface UsageBreakdown {
+  total: UsageSummary;
+  by_model: UsageModelSlice[];
+  by_day: UsageDaySlice[];
+  by_member: UsageMemberSlice[];
+}
+
 export interface Credential {
   id: string;
   provider: string;
@@ -1407,6 +1438,17 @@ export function getUsage(options: UsageOptions = {}): Promise<UsageSummary> {
     ["to", options.to],
   ]);
   return request<UsageSummary>("GET", path, undefined, options);
+}
+
+/** Usage split by model, day and member. */
+export function getUsageBreakdown(
+  options: UsageOptions = {},
+): Promise<UsageBreakdown> {
+  const path = withQuery("/usage/breakdown", [
+    ["from", options.from],
+    ["to", options.to],
+  ]);
+  return request<UsageBreakdown>("GET", path, undefined, options);
 }
 
 /** Store a BYOK credential (`POST /credentials`). */

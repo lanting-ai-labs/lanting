@@ -9,7 +9,7 @@
 //!   ([`count_runs`]).
 
 use chrono::{DateTime, Utc};
-use lanting_types::{RunId, SessionId, SpaceId};
+use lanting_types::{RunId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -42,6 +42,64 @@ pub struct UsageSummary {
     pub output_tokens: i64,
     /// Number of distinct runs recorded in the window.
     pub runs: i64,
+}
+
+/// Usage totals for one model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageModelSlice {
+    /// Provider adapter.
+    pub provider: String,
+    /// Upstream model id.
+    pub model: String,
+    /// Prompt tokens.
+    pub input_tokens: i64,
+    /// Completion tokens.
+    pub output_tokens: i64,
+    /// Distinct runs.
+    pub runs: i64,
+}
+
+/// Usage totals for one UTC day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageDaySlice {
+    /// `YYYY-MM-DD` date in UTC.
+    pub date: String,
+    /// Prompt tokens.
+    pub input_tokens: i64,
+    /// Completion tokens.
+    pub output_tokens: i64,
+    /// Distinct runs.
+    pub runs: i64,
+}
+
+/// Usage totals attributed to the creator of each session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageMemberSlice {
+    /// Session creator, when known.
+    pub user_id: Option<UserId>,
+    /// Display name.
+    pub display_name: String,
+    /// Email address.
+    pub email: String,
+    /// Prompt tokens.
+    pub input_tokens: i64,
+    /// Completion tokens.
+    pub output_tokens: i64,
+    /// Distinct runs.
+    pub runs: i64,
+}
+
+/// Complete usage breakdown of one space over a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageBreakdown {
+    /// Overall totals.
+    pub total: UsageSummary,
+    /// Totals grouped by provider and model.
+    pub by_model: Vec<UsageModelSlice>,
+    /// Totals grouped by UTC day.
+    pub by_day: Vec<UsageDaySlice>,
+    /// Totals grouped by session creator.
+    pub by_member: Vec<UsageMemberSlice>,
 }
 
 /// Records the usage of one run.
@@ -136,4 +194,116 @@ pub async fn count_runs(
     .await?;
 
     Ok(runs)
+}
+
+/// Aggregates usage by model, UTC day and session creator.
+pub async fn breakdown(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<UsageBreakdown> {
+    let tenant_id = tx.tenant_id();
+    let total = sum_by_space(tx, space_id, from, to).await?;
+    let model_rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT provider, model,
+                COALESCE(SUM(input_tokens), 0)::bigint,
+                COALESCE(SUM(output_tokens), 0)::bigint,
+                COUNT(DISTINCT run_id)::bigint
+           FROM usage_records
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND created_at >= $3
+            AND created_at < $4
+          GROUP BY provider, model
+          ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, provider, model",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(from)
+    .bind(to)
+    .fetch_all(tx.conn())
+    .await?;
+    let day_rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD'),
+                COALESCE(SUM(input_tokens), 0)::bigint,
+                COALESCE(SUM(output_tokens), 0)::bigint,
+                COUNT(DISTINCT run_id)::bigint
+           FROM usage_records
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND created_at >= $3
+            AND created_at < $4
+          GROUP BY 1
+          ORDER BY 1",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(from)
+    .bind(to)
+    .fetch_all(tx.conn())
+    .await?;
+    let member_rows: Vec<(Option<Uuid>, String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT s.created_by_user_id,
+                COALESCE(us.display_name, '未知成员'),
+                COALESCE(us.email, ''),
+                COALESCE(SUM(ur.input_tokens), 0)::bigint,
+                COALESCE(SUM(ur.output_tokens), 0)::bigint,
+                COUNT(DISTINCT ur.run_id)::bigint
+           FROM usage_records AS ur
+           LEFT JOIN sessions AS s
+             ON s.tenant_id = ur.tenant_id AND s.id = ur.session_id
+           LEFT JOIN users AS us ON us.id = s.created_by_user_id
+          WHERE ur.tenant_id = $1
+            AND ur.space_id = $2
+            AND ur.created_at >= $3
+            AND ur.created_at < $4
+          GROUP BY s.created_by_user_id, us.display_name, us.email
+          ORDER BY (SUM(ur.input_tokens) + SUM(ur.output_tokens)) DESC, us.display_name",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(from)
+    .bind(to)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(UsageBreakdown {
+        total,
+        by_model: model_rows
+            .into_iter()
+            .map(
+                |(provider, model, input_tokens, output_tokens, runs)| UsageModelSlice {
+                    provider,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    runs,
+                },
+            )
+            .collect(),
+        by_day: day_rows
+            .into_iter()
+            .map(|(date, input_tokens, output_tokens, runs)| UsageDaySlice {
+                date,
+                input_tokens,
+                output_tokens,
+                runs,
+            })
+            .collect(),
+        by_member: member_rows
+            .into_iter()
+            .map(
+                |(user_id, display_name, email, input_tokens, output_tokens, runs)| {
+                    UsageMemberSlice {
+                        user_id: user_id.map(UserId::new),
+                        display_name,
+                        email,
+                        input_tokens,
+                        output_tokens,
+                        runs,
+                    }
+                },
+            )
+            .collect(),
+    })
 }

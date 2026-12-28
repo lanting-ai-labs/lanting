@@ -263,6 +263,9 @@ export LANTING_MASTER_KEY="$(openssl rand -hex 32)"   # 本地开发用；生产
 一次。计数只统计已经跑完并落库的 run，所以并发高峰期允许短时间轻微超出，详见
 `docs/adr/0008-run-quota.md`。
 
+设置 → 用量展示 `GET /usage/breakdown` 的聚合结果，可按近 7/30 天查看总量以及按
+provider/model、UTC 日期和会话创建者拆分的 token 与 run 数。
+
 ### 云电脑与终端
 
 云电脑是租户和空间内的一等对象，生命周期为 `provisioning → ready → idle →

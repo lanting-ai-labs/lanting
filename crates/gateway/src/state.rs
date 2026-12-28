@@ -510,6 +510,45 @@ pub struct UsageView {
     pub runs: i64,
 }
 
+/// Usage totals for one model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageModelView {
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub runs: i64,
+}
+
+/// Usage totals for one UTC day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageDayView {
+    pub date: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub runs: i64,
+}
+
+/// Usage totals attributed to one session creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageMemberView {
+    pub user_id: Option<UserId>,
+    pub display_name: String,
+    pub email: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub runs: i64,
+}
+
+/// Usage breakdown returned by `GET /usage/breakdown`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBreakdownView {
+    pub total: UsageView,
+    pub by_model: Vec<UsageModelView>,
+    pub by_day: Vec<UsageDayView>,
+    pub by_member: Vec<UsageMemberView>,
+}
+
 /// A BYOK credential as the client sees it.
 ///
 /// The API key is never part of this view: the plaintext only ever travels
@@ -1549,6 +1588,15 @@ pub trait Backend: Send + Sync {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<UsageView, StoreError>;
+
+    /// Aggregates usage by model, UTC day and session creator.
+    async fn usage_breakdown(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<UsageBreakdownView, StoreError>;
 
     /// Whether the backend can seal BYOK credentials (`LANTING_MASTER_KEY` is
     /// configured). When it is `false`, `POST /credentials` answers 503
@@ -4032,6 +4080,58 @@ impl Backend for PgBackend {
             input_tokens: summary.input_tokens,
             output_tokens: summary.output_tokens,
             runs: summary.runs,
+        })
+    }
+
+    async fn usage_breakdown(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<UsageBreakdownView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let breakdown = usage::breakdown(&mut tx, space_id, from, to).await?;
+        tx.commit().await?;
+        Ok(UsageBreakdownView {
+            total: UsageView {
+                input_tokens: breakdown.total.input_tokens,
+                output_tokens: breakdown.total.output_tokens,
+                runs: breakdown.total.runs,
+            },
+            by_model: breakdown
+                .by_model
+                .into_iter()
+                .map(|slice| UsageModelView {
+                    provider: slice.provider,
+                    model: slice.model,
+                    input_tokens: slice.input_tokens,
+                    output_tokens: slice.output_tokens,
+                    runs: slice.runs,
+                })
+                .collect(),
+            by_day: breakdown
+                .by_day
+                .into_iter()
+                .map(|slice| UsageDayView {
+                    date: slice.date,
+                    input_tokens: slice.input_tokens,
+                    output_tokens: slice.output_tokens,
+                    runs: slice.runs,
+                })
+                .collect(),
+            by_member: breakdown
+                .by_member
+                .into_iter()
+                .map(|slice| UsageMemberView {
+                    user_id: slice.user_id,
+                    display_name: slice.display_name,
+                    email: slice.email,
+                    input_tokens: slice.input_tokens,
+                    output_tokens: slice.output_tokens,
+                    runs: slice.runs,
+                })
+                .collect(),
         })
     }
 

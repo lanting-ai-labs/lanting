@@ -101,7 +101,7 @@ use crate::state::{
     PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
     ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
     SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -3147,6 +3147,35 @@ pub async fn usage_summary(
         .await?;
 
     Ok(Json(usage))
+}
+
+/// `GET /usage/breakdown?from=&to=` — usage split by model, day and member.
+pub async fn usage_breakdown(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<UsageBreakdownView>, ApiError> {
+    authorize(&state, principal, Action::ReadUsage)?;
+    let to = match query.to.as_deref() {
+        Some(raw) => parse_timestamp("to", raw)?,
+        None => Utc::now(),
+    };
+    let from = match query.from.as_deref() {
+        Some(raw) => parse_timestamp("from", raw)?,
+        None => to - Duration::days(30),
+    };
+    if from >= to {
+        return Err(ApiError::bad_request(
+            "invalid_range",
+            "`from` must be before `to`",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .usage_breakdown(principal.tenant_id, principal.space_id, from, to)
+            .await?,
+    ))
 }
 
 fn parse_timestamp(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {

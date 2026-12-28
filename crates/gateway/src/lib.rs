@@ -43,7 +43,8 @@ pub use state::{
     PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
     SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
     SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
+    UsageModelView, UsageView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -275,6 +276,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals/{id}", post(routes::decide_approval))
         .route("/models", get(routes::list_models))
         .route("/usage", get(routes::usage_summary))
+        .route("/usage/breakdown", get(routes::usage_breakdown))
         .route(
             "/credentials",
             get(routes::list_credentials).post(routes::create_credential),

@@ -1727,6 +1727,40 @@ impl Backend for MockBackend {
         Ok(*self.usage.lock().unwrap())
     }
 
+    async fn usage_breakdown(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<UsageBreakdownView, StoreError> {
+        let total = *self.usage.lock().unwrap();
+        Ok(UsageBreakdownView {
+            total,
+            by_model: vec![UsageModelView {
+                provider: "openai".to_owned(),
+                model: "gpt-4o".to_owned(),
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                runs: total.runs,
+            }],
+            by_day: vec![UsageDayView {
+                date: "2026-01-01".to_owned(),
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                runs: total.runs,
+            }],
+            by_member: vec![UsageMemberView {
+                user_id: Some(UserId::new(Uuid::from_u128(0x0e))),
+                display_name: "Owner".to_owned(),
+                email: "owner@example.invalid".to_owned(),
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                runs: total.runs,
+            }],
+        })
+    }
+
     fn byok_enabled(&self) -> bool {
         self.byok
     }
@@ -4081,6 +4115,23 @@ async fn the_usage_endpoint_returns_the_totals() {
         body_json(response).await,
         json!({ "input_tokens": 120, "output_tokens": 30, "runs": 3 })
     );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/usage/breakdown?from=2023-11-14T00:00:00Z&to=2023-11-15T00:00:00Z",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let breakdown = body_json(response).await;
+    assert_eq!(breakdown["total"]["runs"], json!(3));
+    assert_eq!(breakdown["by_model"][0]["model"], json!("gpt-4o"));
+    assert_eq!(breakdown["by_day"][0]["date"], json!("2026-01-01"));
+    assert_eq!(breakdown["by_member"][0]["display_name"], json!("Owner"));
 
     // No query parameters defaults to the current UTC day.
     let response = app
