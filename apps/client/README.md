@@ -66,11 +66,12 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PATCH /sessions/{id}` `{title?, pinned?, archived?, project_id?}`（`project_id: null` 清空项目）→ 200 `Session`
   - `DELETE /sessions/{id}` → 204
   - `GET /sessions/search?q=&project_id=&archived=` → `Session[]`（与 `GET /sessions` 同语义：默认只搜未归档会话，`project_id` 限定当前项目，`archived=true` 只搜归档箱）
-  - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,created_at}`
-  - `POST /projects` `{name, instructions?, default_model?}` → 201 `Project`
+  - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,visibility,created_by_user_id,role,created_at}`
+  - `POST /projects` `{name, instructions?, default_model?, visibility?}` → 201 `Project`
   - `PATCH /projects/{id}`（任意子集）→ 200 `Project`
   - `DELETE /projects/{id}` → 204
   - `GET/POST /projects/{id}/shares` → 项目分享记录 / `{share, token, path}`
+  - `GET /projects/{id}/members`、`PUT/DELETE /projects/{id}/members/{user_id}` → 私有项目协作者
   - `GET /project-shares/{token}`、`/json` → 公开项目快照
   - `POST /project-shares/{token}/import` → 201 导入后的 `Project`
   - `DELETE /project-shares/{id}` → 200 已撤销的分享记录
@@ -189,6 +190,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 标题栏“提示词”打开提示词库对话框：列出当前空间已保存的提示词，支持“使用”填入输入框、删除，以及把当前输入保存为新提示词（`GET/POST /prompts`、`DELETE /prompts/{id}`）。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 编辑项目时可打开“分享”对话框，生成、复制并撤销可过期的项目模板链接；公开页只展示项目指令、默认模型、会话标题与文件名，不泄露消息正文和文件内容。
+- 新建/编辑项目可选择“空间成员可见”或“仅协作者可见”；编辑私有项目时可管理协作者，设置“可编辑”或“只读”权限并移除成员。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 
 ## 团队与空间

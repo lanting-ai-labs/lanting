@@ -101,6 +101,22 @@ pub async fn get(tx: &mut TenantTx<'_>, id: Uuid) -> Result<ArtifactRow> {
     row.ok_or_else(|| StoreError::not_found("artifact", id))
 }
 
+/// Returns whether the current transaction actor may edit an artifact.
+pub async fn can_write(tx: &mut TenantTx<'_>, space_id: SpaceId, id: Uuid) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    let can_write = sqlx::query_scalar::<_, bool>(
+        "SELECT app_session_write_access(session_id)
+           FROM artifacts
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?;
+    can_write.ok_or_else(|| StoreError::not_found("artifact", id))
+}
+
 /// Creates an artifact after checking the session and optional message belong
 /// to the caller's space.
 pub async fn create(tx: &mut TenantTx<'_>, new: NewArtifact<'_>) -> Result<ArtifactRow> {

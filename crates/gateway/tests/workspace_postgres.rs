@@ -529,6 +529,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
                 name: "Research".to_owned(),
                 instructions: "Cite every source".to_owned(),
                 default_model: Some("mock-model".to_owned()),
+                visibility: "space".to_owned(),
             },
         )
         .await
@@ -1089,4 +1090,201 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect_err("a session cannot be read through another space");
     assert!(wrong_space.is_not_found());
+}
+
+#[tokio::test]
+async fn private_projects_enforce_collaborator_rls() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("private-{tenant}"), "Private Projects")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("owner-{}@example.invalid", Uuid::new_v4()),
+        "Owner",
+    )
+    .await
+    .expect("create owner");
+    let collaborator = users::upsert_by_email(
+        &mut tx,
+        &format!("collaborator-{}@example.invalid", Uuid::new_v4()),
+        "Collaborator",
+    )
+    .await
+    .expect("create collaborator");
+    let outsider = users::upsert_by_email(
+        &mut tx,
+        &format!("outsider-{}@example.invalid", Uuid::new_v4()),
+        "Outsider",
+    )
+    .await
+    .expect("create outsider");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, collaborator.id, Role::Member)
+        .await
+        .expect("collaborator membership");
+    memberships::upsert(&mut tx, space.id, outsider.id, Role::Member)
+        .await
+        .expect("outsider membership");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store);
+    let owner_principal = lanting_auth::Principal {
+        tenant_id: tenant,
+        space_id: space.id,
+        user_id: owner.id,
+        role: Role::Owner,
+    };
+    let collaborator_principal = lanting_auth::Principal {
+        tenant_id: tenant,
+        space_id: space.id,
+        user_id: collaborator.id,
+        role: Role::Member,
+    };
+    let outsider_principal = lanting_auth::Principal {
+        tenant_id: tenant,
+        space_id: space.id,
+        user_id: outsider.id,
+        role: Role::Member,
+    };
+    let project = lanting_gateway::state::scope_actor(
+        owner_principal,
+        backend.create_project(
+            tenant,
+            space.id,
+            NewProjectInput {
+                name: "Private research".to_owned(),
+                instructions: "Private instructions".to_owned(),
+                default_model: Some("mock-model".to_owned()),
+                visibility: "private".to_owned(),
+            },
+        ),
+    )
+    .await
+    .expect("create private project");
+    let first_session = lanting_gateway::state::scope_actor(
+        owner_principal,
+        backend.create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Private chat",
+                project_id: Some(project.id),
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: owner.id,
+            },
+        ),
+    )
+    .await
+    .expect("create private session");
+
+    let hidden = lanting_gateway::state::scope_actor(
+        outsider_principal,
+        backend.list_projects(tenant, space.id),
+    )
+    .await
+    .expect("list outsider projects");
+    assert!(hidden.is_empty());
+    let hidden_sessions = lanting_gateway::state::scope_actor(
+        outsider_principal,
+        backend.list_sessions(tenant, space.id, SessionFilter::default()),
+    )
+    .await
+    .expect("list outsider sessions");
+    assert!(hidden_sessions.is_empty());
+
+    lanting_gateway::state::scope_actor(
+        owner_principal,
+        backend.set_project_member(tenant, space.id, project.id, collaborator.id, "viewer"),
+    )
+    .await
+    .expect("add viewer");
+    let visible = lanting_gateway::state::scope_actor(
+        collaborator_principal,
+        backend.list_projects(tenant, space.id),
+    )
+    .await
+    .expect("list collaborator projects");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].role, "viewer");
+    let visible_sessions = lanting_gateway::state::scope_actor(
+        collaborator_principal,
+        backend.list_sessions(tenant, space.id, SessionFilter::default()),
+    )
+    .await
+    .expect("list collaborator sessions");
+    assert_eq!(visible_sessions.len(), 1);
+    assert_eq!(visible_sessions[0].id, first_session.id);
+    let denied = lanting_gateway::state::scope_actor(
+        collaborator_principal,
+        backend.create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Viewer write",
+                project_id: Some(project.id),
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: collaborator.id,
+            },
+        ),
+    )
+    .await;
+    assert!(denied.is_err(), "viewer must not insert project sessions");
+
+    lanting_gateway::state::scope_actor(
+        owner_principal,
+        backend.set_project_member(tenant, space.id, project.id, collaborator.id, "editor"),
+    )
+    .await
+    .expect("promote collaborator");
+    let created = lanting_gateway::state::scope_actor(
+        collaborator_principal,
+        backend.create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Editor chat",
+                project_id: Some(project.id),
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: collaborator.id,
+            },
+        ),
+    )
+    .await
+    .expect("editor creates session");
+    assert_eq!(created.project_id, Some(project.id));
+
+    lanting_gateway::state::scope_actor(
+        owner_principal,
+        backend.remove_project_member(tenant, space.id, project.id, collaborator.id),
+    )
+    .await
+    .expect("remove collaborator");
+    let removed = lanting_gateway::state::scope_actor(
+        collaborator_principal,
+        backend.list_projects(tenant, space.id),
+    )
+    .await
+    .expect("list after removal");
+    assert!(removed.is_empty());
 }

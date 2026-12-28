@@ -16,6 +16,8 @@
 //!   transaction and installs `app.tenant_id` for the duration of that
 //!   transaction. The pool is private, so there is no way to query around the
 //!   policies.
+//! * authenticated gateway requests use [`Store::begin_user`], which also
+//!   installs the user and space role used by restrictive Project ACL policies.
 //!
 //! # Repositories
 //!
@@ -99,6 +101,7 @@ pub mod messages;
 pub mod models;
 pub mod notifications;
 pub mod pats;
+pub mod project_members;
 pub mod project_shares;
 pub mod projects;
 pub mod prompts;
@@ -126,10 +129,10 @@ pub use models::{
     CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
     DocumentStatus, DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow, McpServerId,
     McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
-    NotificationRow, OidcIdentityRow, ProjectRow, ProjectShareRow, PromptTemplateRow,
-    PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionRow,
-    SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow,
-    StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
+    PromptTemplateRow, PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
+    SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow,
+    StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
 };
 pub use tx::TenantTx;
 
@@ -191,10 +194,47 @@ impl Store {
     /// leaks into the next checkout of the same pooled connection.
     pub async fn begin_tenant(&self, tenant: TenantId) -> Result<TenantTx<'_>> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant.to_string())
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "SELECT set_config('app.tenant_id', $1, true),
+                    set_config('app.project_acl_bypass', 'on', true)",
+        )
+        .bind(tenant.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        Ok(TenantTx::new(tx, tenant))
+    }
+
+    /// Opens a tenant transaction carrying an authenticated space member.
+    ///
+    /// The project ACL policies read `app.user_id`, `app.space_role`,
+    /// `app.is_space_admin` and `app.project_acl_bypass`. These settings are
+    /// transaction local like `app.tenant_id`, so a pooled connection cannot
+    /// retain one request's identity for the next.
+    pub async fn begin_user(
+        &self,
+        tenant: TenantId,
+        user_id: lanting_types::UserId,
+        space_role: lanting_authz::Role,
+    ) -> Result<TenantTx<'_>> {
+        let mut tx = self.pool.begin().await?;
+        let is_space_admin = matches!(
+            space_role,
+            lanting_authz::Role::Owner | lanting_authz::Role::Admin
+        );
+        sqlx::query(
+            "SELECT set_config('app.tenant_id', $1, true),
+                    set_config('app.user_id', $2, true),
+                    set_config('app.space_role', $3, true),
+                    set_config('app.is_space_admin', $4, true),
+                    set_config('app.project_acl_bypass', 'off', true)",
+        )
+        .bind(tenant.to_string())
+        .bind(user_id.to_string())
+        .bind(space_role.as_db())
+        .bind(if is_space_admin { "on" } else { "off" })
+        .execute(&mut *tx)
+        .await?;
 
         Ok(TenantTx::new(tx, tenant))
     }

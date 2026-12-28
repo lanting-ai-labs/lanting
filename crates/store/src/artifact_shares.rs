@@ -31,7 +31,10 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewArtifactShare<'_>) -> Result<
         "SELECT EXISTS (
              SELECT 1
                FROM artifacts
-              WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND id = $3
+                AND app_session_write_access(session_id)
          )",
     )
     .bind(tenant_id.into_inner())
@@ -92,7 +95,17 @@ pub async fn revoke(
     let row = sqlx::query_as::<_, ArtifactShareRow>(
         "UPDATE artifact_shares
             SET revoked_at = COALESCE(revoked_at, now())
-          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND EXISTS (
+                SELECT 1
+                  FROM artifacts AS a
+                 WHERE a.tenant_id = artifact_shares.tenant_id
+                   AND a.space_id = artifact_shares.space_id
+                   AND a.id = artifact_shares.artifact_id
+                   AND app_session_write_access(a.session_id)
+            )
          RETURNING *",
     )
     .bind(tenant_id.into_inner())

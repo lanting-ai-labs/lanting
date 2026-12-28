@@ -1322,7 +1322,26 @@ pub struct ProjectRow {
     pub instructions: String,
     /// Default model for runs started in the project, when one is chosen.
     pub default_model: Option<String>,
+    /// `space` or `private`.
+    pub visibility: String,
+    /// User who created the project, when known.
+    pub created_by_user_id: Option<UserId>,
     /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// A project collaborator joined with display fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectMemberRow {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// `owner`, `editor` or `viewer`.
+    pub role: String,
+    /// Membership creation time.
     pub created_at: DateTime<Utc>,
 }
 
@@ -1365,6 +1384,18 @@ pg_row!(ProjectRow, |row| {
     name: row.try_get("name")?,
     instructions: row.try_get("instructions")?,
     default_model: row.try_get("default_model")?,
+    visibility: row.try_get("visibility")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+});
+
+pg_row!(ProjectMemberRow, |row| {
+    user_id: UserId::new(row.try_get("user_id")?),
+    email: row.try_get("email")?,
+    display_name: row.try_get("display_name")?,
+    role: row.try_get("role")?,
     created_at: row.try_get("created_at")?,
 });
 

@@ -131,6 +131,7 @@ flowchart LR
 | `0044_space_run_quota.sql` | `space_settings.run_quota_per_day`：空间级每日 run 配额，NULL 继承部署默认，非空限制在 1–1,000,000 |
 | `0045_project_shares.sql` | 全局 `project_shares`：只存 256-bit 项目分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开项目快照和跨空间模板导入 |
 | `0046_artifact_shares.sql` | 全局 `artifact_shares`：只存 256-bit 画布分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开画布快照和跨空间导入 |
+| `0047_project_collaboration.sql` | `projects.visibility` / `created_by_user_id` 与 `project_members`；限制性 RLS 将 `space` / `private` 权限传播到会话、运行、文件、记忆和画布 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -435,10 +436,12 @@ sequenceDiagram
 | `GET` | `/compliance/conversations` | `?q=&from=&to=&user_id=&session_id=&limit=` | 合规检索结果（含完整消息、作者与保全状态） | `ReadAudit`（owner/admin） |
 | `GET` | `/compliance/export` | 同上 + `format=json\|jsonl\|csv` | 附件下载并记录 `compliance.export` 审计 | `ReadAudit`（owner/admin） |
 | `GET` | `/projects` | — | `Project[]` | `ReadProject` |
-| `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
+| `POST` | `/projects` | `{name, instructions?, default_model?, visibility?}` | `Project`（201） | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
 | `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
 | `GET` / `POST` | `/projects/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadProject` / `WriteProject` |
+| `GET` | `/projects/{id}/members` | — | 所有者与协作者列表 | `ReadProject` |
+| `PUT` / `DELETE` | `/projects/{id}/members/{user_id}` | `{role:"editor"\|"viewer"}` | 协作者 / 204 | `WriteProject` + 项目所有者 |
 | `GET` | `/project-shares/{token}`、`/json` | — | 公开项目 HTML / 安全快照 | 无（token） |
 | `POST` | `/project-shares/{token}/import` | — | 导入后的 `Project`（201） | `WriteProject` |
 | `DELETE` | `/project-shares/{id}` | — | 已撤销分享记录 | `WriteProject` |

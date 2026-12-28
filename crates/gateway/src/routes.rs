@@ -106,13 +106,13 @@ use crate::state::{
     McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
     MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProjectShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
-    UserFileView,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
+    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
+    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PulseDigestView,
+    RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1090,6 +1090,14 @@ pub async fn mcp_rpc(
     Json(request): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = mcp_principal(&state, &headers).await?;
+    crate::state::scope_actor(principal, mcp_rpc_for_principal(state, principal, request)).await
+}
+
+async fn mcp_rpc_for_principal(
+    state: AppState,
+    principal: Principal,
+    request: serde_json::Value,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let id = request
         .get("id")
         .cloned()
@@ -2874,7 +2882,10 @@ pub async fn artifact_collab(
         .backend
         .get_artifact(principal.tenant_id, principal.space_id, artifact_id)
         .await?;
-    let can_write = authorize(&state, principal, Action::WriteSession).is_ok();
+    let can_write = state
+        .backend
+        .artifact_can_write(principal.tenant_id, principal.space_id, artifact_id)
+        .await?;
     let ws = ws.map_err(|rejection| {
         let status = rejection.status();
         ApiError::new(status, "upgrade_required", rejection.body_text())
@@ -2882,7 +2893,10 @@ pub async fn artifact_collab(
     let hub = state.collab.clone();
     Ok(ws
         .on_upgrade(move |socket| {
-            crate::collab::serve(socket, state, principal, artifact, can_write, hub)
+            crate::state::scope_actor(
+                principal,
+                crate::collab::serve(socket, state, principal, artifact, can_write, hub),
+            )
         })
         .into_response())
 }
@@ -4025,6 +4039,26 @@ pub struct CreateProjectRequest {
     /// Default model for runs started in the project.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// `space` (default) or `private`.
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+fn normalize_project_visibility(raw: Option<String>) -> Result<String, ApiError> {
+    match raw
+        .as_deref()
+        .unwrap_or("space")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "space" => Ok("space".to_owned()),
+        "private" => Ok("private".to_owned()),
+        _ => Err(ApiError::bad_request(
+            "invalid_project_visibility",
+            "project visibility must be space or private",
+        )),
+    }
 }
 
 /// `POST /projects` — creates a project in the caller's space.
@@ -4039,6 +4073,7 @@ pub async fn create_project(
     if name.is_empty() {
         return Err(ApiError::bad_request("empty_name", "project name is empty"));
     }
+    let visibility = normalize_project_visibility(body.visibility)?;
 
     let project = state
         .backend
@@ -4049,6 +4084,7 @@ pub async fn create_project(
                 name: name.to_owned(),
                 instructions: body.instructions.unwrap_or_default(),
                 default_model: normalize_optional(body.default_model),
+                visibility,
             },
         )
         .await?;
@@ -4068,6 +4104,9 @@ pub struct UpdateProjectRequest {
     /// New default model; `null` clears it, omitting the field leaves it alone.
     #[serde(default, deserialize_with = "double_option")]
     pub default_model: Option<Option<String>>,
+    /// New visibility.
+    #[serde(default)]
+    pub visibility: Option<String>,
 }
 
 /// `PATCH /projects/{id}` — applies a partial update to a project.
@@ -4089,6 +4128,10 @@ pub async fn update_project(
         }
         None => None,
     };
+    let visibility = body
+        .visibility
+        .map(|value| normalize_project_visibility(Some(value)))
+        .transpose()?;
 
     let project = state
         .backend
@@ -4099,6 +4142,7 @@ pub async fn update_project(
                 name,
                 instructions: body.instructions,
                 default_model: body.default_model.map(normalize_optional),
+                visibility,
             },
         )
         .await?;
@@ -4119,6 +4163,88 @@ pub async fn delete_project(
         .delete_project(principal.tenant_id, principal.space_id, project_id)
         .await?;
 
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /projects/{id}/members` — project owner and collaborators.
+pub async fn list_project_members(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(project_id): Path<ProjectId>,
+) -> Result<Json<Vec<ProjectMemberView>>, ApiError> {
+    authorize(&state, principal, Action::ReadProject)?;
+    Ok(Json(
+        state
+            .backend
+            .list_project_members(principal.tenant_id, principal.space_id, project_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /projects/{id}/members/{user_id}`.
+#[derive(Debug, Deserialize)]
+pub struct SetProjectMemberRequest {
+    /// `editor` or `viewer`.
+    pub role: String,
+}
+
+/// `PUT /projects/{id}/members/{user_id}` — adds or updates a collaborator.
+pub async fn set_project_member(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((project_id, user_id)): Path<(ProjectId, lanting_types::UserId)>,
+    Json(body): Json<SetProjectMemberRequest>,
+) -> Result<Json<ProjectMemberView>, ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let role = body.role.trim().to_ascii_lowercase();
+    if !matches!(role.as_str(), "editor" | "viewer") {
+        return Err(ApiError::bad_request(
+            "invalid_project_member_role",
+            "project collaborator role must be editor or viewer",
+        ));
+    }
+    let member = state
+        .backend
+        .set_project_member(
+            principal.tenant_id,
+            principal.space_id,
+            project_id,
+            user_id,
+            &role,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "project.member.set",
+        )
+        .await;
+    Ok(Json(member))
+}
+
+/// `DELETE /projects/{id}/members/{user_id}` — removes a collaborator.
+pub async fn remove_project_member(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((project_id, user_id)): Path<(ProjectId, lanting_types::UserId)>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    state
+        .backend
+        .remove_project_member(principal.tenant_id, principal.space_id, project_id, user_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "project.member.remove",
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

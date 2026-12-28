@@ -33,7 +33,10 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewShare<'_>) -> Result<SessionS
     let tenant_id = tx.tenant_id();
     let session = sqlx::query_as::<_, (bool,)>(
         "SELECT temporary FROM sessions
-          WHERE tenant_id = $1 AND space_id = $2 AND id = $3",
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND app_session_write_access(id)",
     )
     .bind(tenant_id.into_inner())
     .bind(new.space_id.into_inner())
@@ -96,7 +99,17 @@ pub async fn revoke(
     let row = sqlx::query_as::<_, SessionShareRow>(
         "UPDATE session_shares
             SET revoked_at = COALESCE(revoked_at, now())
-          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND EXISTS (
+                SELECT 1
+                  FROM sessions AS s
+                 WHERE s.tenant_id = session_shares.tenant_id
+                   AND s.space_id = session_shares.space_id
+                   AND s.id = session_shares.session_id
+                   AND app_session_write_access(s.id)
+            )
          RETURNING *",
     )
     .bind(tenant_id.into_inner())

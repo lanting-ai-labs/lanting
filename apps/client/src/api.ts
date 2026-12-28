@@ -112,6 +112,17 @@ export interface Project {
   name: string;
   instructions?: string;
   default_model?: string | null;
+  visibility: "space" | "private";
+  created_by_user_id?: string | null;
+  role: "owner" | "editor" | "viewer";
+  created_at?: string;
+}
+
+export interface ProjectMember {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: "owner" | "editor" | "viewer";
   created_at?: string;
 }
 
@@ -939,6 +950,7 @@ export interface CreateProjectInput {
   name: string;
   instructions?: string;
   default_model?: string | null;
+  visibility?: "space" | "private";
 }
 
 export interface UpdateProjectInput {
@@ -946,6 +958,7 @@ export interface UpdateProjectInput {
   instructions?: string;
   /** `null` clears the default model; omitted leaves it alone. */
   default_model?: string | null;
+  visibility?: "space" | "private";
 }
 
 export interface UpdateMeInput {
@@ -1758,6 +1771,7 @@ export function createProject(
     name: input.name,
     instructions: input.instructions,
     default_model: input.default_model,
+    visibility: input.visibility,
   });
   return request<Project>("POST", "/projects", body, options);
 }
@@ -1772,6 +1786,7 @@ export function updateProject(
     name: patch.name,
     instructions: patch.instructions,
     default_model: patch.default_model,
+    visibility: patch.visibility,
   });
   return request<Project>(
     "PATCH",
@@ -1786,6 +1801,48 @@ export function deleteProject(projectId: string, options: ApiOptions = {}): Prom
   return request<void>(
     "DELETE",
     `/projects/${encodeURIComponent(projectId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List the owner and collaborators of a Project. */
+export function listProjectMembers(
+  projectId: string,
+  options: ApiOptions = {},
+): Promise<ProjectMember[]> {
+  return request<ProjectMember[]>(
+    "GET",
+    `/projects/${encodeURIComponent(projectId)}/members`,
+    undefined,
+    options,
+  );
+}
+
+/** Add or update one Project collaborator. */
+export function setProjectMember(
+  projectId: string,
+  userId: string,
+  role: "editor" | "viewer",
+  options: ApiOptions = {},
+): Promise<ProjectMember> {
+  return request<ProjectMember>(
+    "PUT",
+    `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
+    { role },
+    options,
+  );
+}
+
+/** Remove one explicit Project collaborator. */
+export function removeProjectMember(
+  projectId: string,
+  userId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
     undefined,
     options,
   );

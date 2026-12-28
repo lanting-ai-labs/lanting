@@ -3510,6 +3510,8 @@ mod tests {
                 name: "Weekly planning",
                 instructions: "",
                 default_model: None,
+                visibility: "space",
+                created_by_user_id: Some(user.id),
             },
         )
         .await

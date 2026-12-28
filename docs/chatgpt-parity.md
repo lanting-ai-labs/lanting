@@ -27,6 +27,7 @@
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
 | 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
+| 私有项目与协作者 | Projects collaboration | 项目支持 `space` / `private` 可见范围；私有项目仅创建者、空间管理员和显式协作者可见，协作者可设为 `editor` 或 `viewer`。PostgreSQL 限制性 RLS 把项目权限传播到会话、消息、运行、事件、用量、项目集合/文档/分块、项目记忆、画布和定时任务，viewer 不能写入或创建分享链接；设置项目时可添加、改权、移除协作者，创建者可管理可见范围 | 本轮补齐 |
 | 长期记忆 | 自动记忆、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
@@ -116,6 +117,9 @@
 - `GET /project-shares/{token}` 与 `/json`：免登录项目快照页，仅含名称、指令、默认模型、
   非临时根会话标题与项目文件名；`POST /project-shares/{token}/import` 将项目模板复制到
   调用者当前空间并写入 `project.share.import` 审计。
+- `GET /projects/{id}/members`、`PUT/DELETE /projects/{id}/members/{user_id}`：列出项目所有者与
+  协作者，添加/改权/移除 `editor` 或 `viewer`；仅项目所有者或空间管理员可管理。项目访问范围由
+  限制性 RLS 策略统一执行，公开分享解析与 worker 使用显式系统绕过。
 - `GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`：当前用户在当前空间的提示词库 CRUD。
 - `PATCH /me` 的 `preferences` 支持 `save_memories`、`reference_saved_memories` 与
   `reference_chat_history`（默认均为 `true`），以及 `response_style` 与 `tts_voice`：

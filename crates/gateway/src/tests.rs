@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{DateTime, NaiveDate, Utc};
 use lanting_agent::{CancelRegistry, Quota};
-use lanting_auth::{AuthConfig, AuthState, GeneratedIds};
+use lanting_auth::{AuthConfig, AuthState, GeneratedIds, Principal};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_knowledge::S3Store;
@@ -153,6 +153,15 @@ pub(crate) fn auth_state(role: Role) -> AuthState {
     })
 }
 
+fn principal_for(user_id: UserId, role: Role) -> Principal {
+    Principal {
+        tenant_id: tenant_id(),
+        space_id: space_id(),
+        user_id,
+        role,
+    }
+}
+
 /// A credential as the mock stores it: the redacted view plus its revocation
 /// stamp, mirroring the `revoked_at` column of `provider_credentials`.
 #[derive(Clone, Debug)]
@@ -176,6 +185,7 @@ pub(crate) struct MockBackend {
     last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
+    project_members: Mutex<Vec<(ProjectId, ProjectMemberView)>>,
     project_shares: Mutex<Vec<(ProjectShareView, String)>>,
     credentials: Mutex<Vec<StoredCredential>>,
     collections: Mutex<Vec<CollectionView>>,
@@ -255,6 +265,7 @@ impl Default for MockBackend {
             last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
+            project_members: Mutex::new(Vec::new()),
             project_shares: Mutex::new(Vec::new()),
             credentials: Mutex::new(Vec::new()),
             collections: Mutex::new(Vec::new()),
@@ -325,6 +336,52 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
+    fn project_role_for(&self, project: &ProjectView, actor: Principal) -> Option<String> {
+        if matches!(actor.role, Role::Owner | Role::Admin)
+            || project.created_by_user_id == Some(actor.user_id)
+        {
+            return Some("owner".to_owned());
+        }
+        if actor.role == Role::Viewer {
+            return self
+                .project_members
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(project_id, member)| {
+                    *project_id == project.id && member.user_id == actor.user_id
+                })
+                .then(|| "viewer".to_owned())
+                .or_else(|| (project.visibility == "space").then(|| "viewer".to_owned()));
+        }
+        if project.visibility == "space" {
+            return Some("editor".to_owned());
+        }
+        self.project_members
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(project_id, member)| {
+                *project_id == project.id && member.user_id == actor.user_id
+            })
+            .map(|(_, member)| member.role.clone())
+    }
+
+    fn project_role(&self, project_id: ProjectId) -> Option<(ProjectView, String)> {
+        let project = self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()?;
+        let role = match crate::state::current_actor() {
+            Some(actor) => self.project_role_for(&project, actor)?,
+            None => "owner".to_owned(),
+        };
+        Some((project, role))
+    }
+
     fn record_artifact_version(&self, artifact: &ArtifactView, user_id: Option<UserId>) {
         self.artifact_versions.lock().unwrap().push((
             artifact.id,
@@ -484,6 +541,9 @@ impl MockBackend {
             name: name.to_owned(),
             instructions: String::new(),
             default_model: None,
+            visibility: "space".to_owned(),
+            created_by_user_id: None,
+            role: "owner".to_owned(),
             created_at: timestamp(),
         });
         self
@@ -1680,6 +1740,37 @@ impl Backend for MockBackend {
             .ok_or_else(|| StoreError::not_found("artifact", artifact_id))
     }
 
+    async fn artifact_can_write(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        let artifact = self
+            .get_artifact(tenant_id(), space_id(), artifact_id)
+            .await?;
+        let Some(actor) = crate::state::current_actor() else {
+            return Ok(true);
+        };
+        if actor.role == Role::Viewer {
+            return Ok(false);
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == artifact.session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", artifact.session_id))?;
+        Ok(match session.project_id {
+            Some(project_id) => self
+                .project_role(project_id)
+                .is_some_and(|(_, role)| role != "viewer"),
+            None => true,
+        })
+    }
+
     async fn create_artifact(
         &self,
         _tenant_id: TenantId,
@@ -2238,7 +2329,18 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
     ) -> Result<Vec<ProjectView>, StoreError> {
-        Ok(self.projects.lock().unwrap().clone())
+        let projects = self.projects.lock().unwrap().clone();
+        Ok(projects
+            .into_iter()
+            .filter_map(|mut project| {
+                let role = match crate::state::current_actor() {
+                    Some(actor) => self.project_role_for(&project, actor)?,
+                    None => "owner".to_owned(),
+                };
+                project.role = role;
+                Some(project)
+            })
+            .collect())
     }
 
     async fn create_project(
@@ -2247,11 +2349,15 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         new: NewProjectInput,
     ) -> Result<ProjectView, StoreError> {
+        let actor = crate::state::current_actor();
         let view = ProjectView {
             id: project_id(),
             name: new.name,
             instructions: new.instructions,
             default_model: new.default_model,
+            visibility: new.visibility,
+            created_by_user_id: actor.map(|principal| principal.user_id),
+            role: "owner".to_owned(),
             created_at: timestamp(),
         };
         self.projects.lock().unwrap().push(view.clone());
@@ -2264,6 +2370,18 @@ impl Backend for MockBackend {
         project_id: ProjectId,
         patch: ProjectPatch,
     ) -> Result<ProjectView, StoreError> {
+        let role = self
+            .project_role(project_id)
+            .map(|(_, role)| role)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        if role == "viewer" {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        if patch.visibility.is_some() && role != "owner" {
+            return Err(StoreError::Conflict(
+                "only the project owner can change visibility".to_owned(),
+            ));
+        }
         let mut projects = self.projects.lock().unwrap();
         let project = projects
             .iter_mut()
@@ -2278,6 +2396,10 @@ impl Backend for MockBackend {
         if let Some(default_model) = patch.default_model {
             project.default_model = default_model;
         }
+        if let Some(visibility) = patch.visibility {
+            project.visibility = visibility;
+        }
+        project.role = role;
         Ok(project.clone())
     }
 
@@ -2288,6 +2410,12 @@ impl Backend for MockBackend {
         project_id: ProjectId,
     ) -> Result<(), StoreError> {
         self.ensure_deletions_allowed()?;
+        let (_, role) = self
+            .project_role(project_id)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        if role != "owner" {
+            return Err(StoreError::not_found("project", project_id));
+        }
         let mut projects = self.projects.lock().unwrap();
         let before = projects.len();
         projects.retain(|project| project.id != project_id);
@@ -2299,6 +2427,119 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|(share, _)| share.project_id != project_id);
+        self.project_members
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| *id != project_id);
+        Ok(())
+    }
+
+    async fn list_project_members(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectMemberView>, StoreError> {
+        let (project, _) = self
+            .project_role(project_id)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        let mut rows = Vec::new();
+        if let Some(owner_id) = project.created_by_user_id
+            && let Some(member) = self
+                .members
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|member| member.user_id == owner_id)
+        {
+            rows.push(ProjectMemberView {
+                user_id: member.user_id,
+                email: member.email.clone(),
+                display_name: member.display_name.clone(),
+                role: "owner".to_owned(),
+                created_at: project.created_at,
+            });
+        }
+        rows.extend(
+            self.project_members
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, _)| *id == project_id)
+                .map(|(_, member)| member.clone()),
+        );
+        Ok(rows)
+    }
+
+    async fn set_project_member(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
+        role: &str,
+    ) -> Result<ProjectMemberView, StoreError> {
+        let (project, caller_role) = self
+            .project_role(project_id)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        if caller_role != "owner" {
+            return Err(StoreError::Conflict(
+                "only the project owner can manage collaborators".to_owned(),
+            ));
+        }
+        if project.created_by_user_id == Some(user_id) {
+            return Err(StoreError::Conflict(
+                "the project owner already has full access".to_owned(),
+            ));
+        }
+        let member = self
+            .members
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|member| member.user_id == user_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("member", user_id))?;
+        let view = ProjectMemberView {
+            user_id,
+            email: member.email,
+            display_name: member.display_name,
+            role: role.to_owned(),
+            created_at: timestamp(),
+        };
+        let mut rows = self.project_members.lock().unwrap();
+        if let Some((_, existing)) = rows
+            .iter_mut()
+            .find(|(id, member)| *id == project_id && member.user_id == user_id)
+        {
+            *existing = view.clone();
+        } else {
+            rows.push((project_id, view.clone()));
+        }
+        Ok(view)
+    }
+
+    async fn remove_project_member(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let (_, caller_role) = self
+            .project_role(project_id)
+            .ok_or_else(|| StoreError::not_found("project", project_id))?;
+        if caller_role != "owner" {
+            return Err(StoreError::Conflict(
+                "only the project owner can manage collaborators".to_owned(),
+            ));
+        }
+        let mut rows = self.project_members.lock().unwrap();
+        let before = rows.len();
+        rows.retain(|(id, member)| !(*id == project_id && member.user_id == user_id));
+        if rows.len() == before {
+            return Err(StoreError::not_found("project_member", user_id));
+        }
         Ok(())
     }
 
@@ -2463,6 +2704,9 @@ impl Backend for MockBackend {
             name,
             instructions: snapshot.instructions,
             default_model: snapshot.default_model,
+            visibility: "space".to_owned(),
+            created_by_user_id: crate::state::current_actor().map(|actor| actor.user_id),
+            role: "owner".to_owned(),
             created_at: timestamp(),
         };
         self.projects.lock().unwrap().push(project.clone());
@@ -5965,6 +6209,9 @@ async fn shared_projects_expose_safe_templates_and_import_as_copies() {
         name: "Research".to_owned(),
         instructions: "Cite every source".to_owned(),
         default_model: Some("mock-model".to_owned()),
+        visibility: "space".to_owned(),
+        created_by_user_id: None,
+        role: "owner".to_owned(),
         created_at: timestamp(),
     });
     backend.sessions.lock().unwrap().push(SessionView {
@@ -6120,6 +6367,154 @@ async fn shared_projects_expose_safe_templates_and_import_as_copies() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn private_projects_manage_collaborators_and_filter_visibility() {
+    let collaborator_id = UserId::new(Uuid::from_u128(0x22));
+    let backend = MockBackend::default();
+    backend.members.lock().unwrap().push(MemberView {
+        user_id: collaborator_id,
+        email: "collaborator@example.invalid".to_owned(),
+        display_name: "Collaborator".to_owned(),
+        role: Role::Member,
+        created_at: timestamp(),
+    });
+    let app = router(Role::Owner, backend);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Private research",
+                "instructions": "Keep private",
+                "visibility": "private"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let project = body_json(response).await;
+    assert_eq!(project["visibility"], "private");
+    assert_eq!(project["role"], "owner");
+    assert_eq!(
+        project["created_by_user_id"],
+        json!(UserId::new(Uuid::from_u128(0x0e)).to_string())
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/projects/{}/members/{collaborator_id}", project_id()),
+            Some(TOKEN),
+            Some(json!({ "role": "viewer" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["role"], "viewer");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/projects/{}/members", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let members = body_json(response).await;
+    assert_eq!(members.as_array().unwrap().len(), 2);
+    assert!(members.as_array().unwrap().iter().any(|member| {
+        member["user_id"] == json!(collaborator_id.to_string()) && member["role"] == "viewer"
+    }));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/projects/{}/members/{collaborator_id}", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn private_project_access_is_enforced_for_collaborators() {
+    let owner_id = UserId::new(Uuid::from_u128(0x0e));
+    let collaborator_id = UserId::new(Uuid::from_u128(0x22));
+    let backend = MockBackend::default();
+    backend.members.lock().unwrap().push(MemberView {
+        user_id: collaborator_id,
+        email: "collaborator@example.invalid".to_owned(),
+        display_name: "Collaborator".to_owned(),
+        role: Role::Member,
+        created_at: timestamp(),
+    });
+    let owner = principal_for(owner_id, Role::Owner);
+    let collaborator = principal_for(collaborator_id, Role::Member);
+    let project = crate::state::scope_actor(
+        owner,
+        backend.create_project(
+            tenant_id(),
+            space_id(),
+            NewProjectInput {
+                name: "Private".to_owned(),
+                instructions: String::new(),
+                default_model: None,
+                visibility: "private".to_owned(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+
+    let hidden =
+        crate::state::scope_actor(collaborator, backend.list_projects(tenant_id(), space_id()))
+            .await
+            .unwrap();
+    assert!(hidden.is_empty());
+
+    crate::state::scope_actor(
+        owner,
+        backend.set_project_member(
+            tenant_id(),
+            space_id(),
+            project.id,
+            collaborator_id,
+            "viewer",
+        ),
+    )
+    .await
+    .unwrap();
+    let visible =
+        crate::state::scope_actor(collaborator, backend.list_projects(tenant_id(), space_id()))
+            .await
+            .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].role, "viewer");
+
+    let denied = crate::state::scope_actor(
+        collaborator,
+        backend.update_project(
+            tenant_id(),
+            project.id,
+            ProjectPatch {
+                name: Some("Denied".to_owned()),
+                ..ProjectPatch::default()
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.is_not_found());
 }
 
 #[tokio::test]

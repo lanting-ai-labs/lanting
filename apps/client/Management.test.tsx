@@ -13,6 +13,7 @@ import {
   USAGE_SUMMARY,
 } from "./src/api-fixtures";
 import { RUN_COMPLETED_FRAME, RUN_ID, RUN_STARTED_FRAME } from "./src/gateway-frames";
+import type { ProjectMember } from "./src/api";
 
 const BASE = "https://api.lanting.example";
 const SESSIONS_URL = `GET ${BASE}/sessions`;
@@ -299,6 +300,7 @@ test("项目可以编辑并二次确认删除", async () => {
   expect(JSON.parse(patch?.body ?? "{}")).toEqual({
     name: "改名项目",
     instructions: "新指令",
+    visibility: "space",
   });
 
   await app.press("id:edit-project");
@@ -396,6 +398,134 @@ test("可以通过项目分享链接导入模板", async () => {
           request.url === `${BASE}/project-shares/${token}/import`,
       ),
   ).toBe(true);
+});
+
+test("可以创建私有项目并管理协作者权限", async () => {
+  const ownerId = "00000000-0000-0000-0000-0000000000e0";
+  const memberId = "00000000-0000-0000-0000-0000000002c2";
+  const privateProjectId = "00000000-0000-0000-0000-0000000002c1";
+  const owner = {
+    user_id: ownerId,
+    email: "owner@example.invalid",
+    display_name: "Owner",
+    role: "owner" as const,
+    created_at: "2023-11-14T22:13:20Z",
+  };
+  const collaborator = {
+    user_id: memberId,
+    email: "member@example.invalid",
+    display_name: "Member Two",
+    role: "member" as const,
+    created_at: "2023-11-14T22:13:20Z",
+  };
+  let members: ProjectMember[] = [owner];
+  const privateProject = {
+    ...PROJECT_ALPHA,
+    id: privateProjectId,
+    name: "私有研究",
+    instructions: "仅团队可见",
+    visibility: "private" as const,
+    created_by_user_id: ownerId,
+    role: "owner" as const,
+  };
+  const app = await openDesktop({
+    [`GET ${BASE}/members`]: { body: [owner, collaborator] },
+    [`POST ${BASE}/projects`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name?: string;
+        instructions?: string;
+        visibility?: "space" | "private";
+      };
+      return {
+        status: 201,
+        body: {
+          ...privateProject,
+          name: body.name ?? privateProject.name,
+          instructions: body.instructions ?? privateProject.instructions,
+          visibility: body.visibility ?? "space",
+        },
+      };
+    },
+    [`GET ${BASE}/sessions?project_id=${privateProjectId}`]: { body: [] },
+    [`GET ${BASE}/projects/${privateProjectId}/members`]: () => ({ body: members }),
+    [`PUT ${BASE}/projects/${privateProjectId}/members/${memberId}`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        role?: "editor" | "viewer";
+      };
+      const updated = {
+        user_id: memberId,
+        email: collaborator.email,
+        display_name: collaborator.display_name,
+        role: body.role ?? "editor",
+        created_at: collaborator.created_at,
+      };
+      members = [
+        ...members.filter((member) => member.user_id !== memberId),
+        updated,
+      ];
+      return { body: updated };
+    },
+    [`DELETE ${BASE}/projects/${privateProjectId}/members/${memberId}`]: () => {
+      members = members.filter((member) => member.user_id !== memberId);
+      return { status: 204 };
+    },
+  });
+
+  await app.press("id:new-project");
+  await app.waitFor("id:project-dialog");
+  await app.type("id:project-name-input", "私有研究");
+  await app.type("id:project-instructions-input", "仅团队可见");
+  await app.press("id:project-visibility-select");
+  await app.waitFor("text:仅协作者可见");
+  await app.press("text:仅协作者可见");
+  await app.press("id:project-create");
+  await app.waitFor("text:私有研究");
+
+  const create = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/projects`,
+    );
+  expect(JSON.parse(create?.body ?? "{}")).toEqual({
+    name: "私有研究",
+    instructions: "仅团队可见",
+    visibility: "private",
+  });
+
+  await app.press("id:edit-project");
+  await app.waitFor("id:project-members");
+  await app.press("id:project-members");
+  await app.waitFor("id:project-members-dialog");
+  await app.waitFor(`id:project-member-add-${memberId}`);
+  await app.press(`id:project-member-add-${memberId}`);
+  await app.waitFor(`id:project-member-role-${memberId}`);
+
+  await app.press(`id:project-member-role-${memberId}`);
+  await app.waitFor("text:只读");
+  await app.press("text:只读");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PUT" &&
+          request.url === `${BASE}/projects/${privateProjectId}/members/${memberId}` &&
+          JSON.parse(request.body ?? "{}").role === "viewer",
+      ),
+  );
+
+  app.onDialog(() => "移除");
+  await app.press(`id:project-member-remove-${memberId}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/projects/${privateProjectId}/members/${memberId}`,
+      ),
+  );
 });
 
 test("模型选择器按 provider 分组并记住选择", async () => {

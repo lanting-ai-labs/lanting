@@ -4,7 +4,8 @@
 //! that apply to them. Every statement filters on `tenant_id` in addition to
 //! relying on row level security, like the other repositories.
 
-use lanting_types::{ProjectId, SpaceId};
+use lanting_authz::Role;
+use lanting_types::{ProjectId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -25,6 +26,10 @@ pub struct NewProject<'a> {
     pub instructions: &'a str,
     /// Default model for runs started in the project.
     pub default_model: Option<&'a str>,
+    /// `space` or `private`.
+    pub visibility: &'a str,
+    /// User creating the project.
+    pub created_by_user_id: Option<UserId>,
 }
 
 /// A partial update of a project.
@@ -40,6 +45,8 @@ pub struct ProjectUpdate {
     pub instructions: Option<String>,
     /// New default model; `Some(None)` clears it.
     pub default_model: Option<Option<String>>,
+    /// New visibility.
+    pub visibility: Option<String>,
 }
 
 /// Creates a project in the tenant of `tx` and returns the stored row.
@@ -48,8 +55,10 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewProject<'_>) -> Result<Projec
     let tenant_id = tx.tenant_id();
 
     let row = sqlx::query_as::<_, ProjectRow>(
-        "INSERT INTO projects (id, tenant_id, space_id, name, instructions, default_model)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO projects
+             (id, tenant_id, space_id, name, instructions, default_model,
+              visibility, created_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -58,6 +67,8 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewProject<'_>) -> Result<Projec
     .bind(new.name)
     .bind(new.instructions)
     .bind(new.default_model)
+    .bind(new.visibility)
+    .bind(new.created_by_user_id.map(UserId::into_inner))
     .fetch_one(tx.conn())
     .await?;
 
@@ -126,7 +137,8 @@ pub async fn update(
         "UPDATE projects
             SET name = COALESCE($3, name),
                 instructions = COALESCE($4, instructions),
-                default_model = CASE WHEN $5 THEN $6 ELSE default_model END
+                default_model = CASE WHEN $5 THEN $6 ELSE default_model END,
+                visibility = COALESCE($7, visibility)
           WHERE tenant_id = $1 AND id = $2
          RETURNING *",
     )
@@ -136,10 +148,44 @@ pub async fn update(
     .bind(patch.instructions.as_deref())
     .bind(set_default_model)
     .bind(default_model)
+    .bind(patch.visibility.as_deref())
     .fetch_optional(tx.conn())
     .await?;
 
     row.ok_or_else(|| StoreError::not_found("project", id))
+}
+
+/// Returns the caller's effective role on a project.
+pub async fn access_role(
+    tx: &mut TenantTx<'_>,
+    project: &ProjectRow,
+    user_id: UserId,
+    space_role: Role,
+) -> Result<String> {
+    if matches!(space_role, Role::Owner | Role::Admin)
+        || project.created_by_user_id == Some(user_id)
+    {
+        return Ok("owner".to_owned());
+    }
+    if project.visibility == "space" {
+        return Ok(if space_role == Role::Viewer {
+            "viewer".to_owned()
+        } else {
+            "editor".to_owned()
+        });
+    }
+    let tenant_id = tx.tenant_id();
+    let role = sqlx::query_scalar::<_, String>(
+        "SELECT role
+           FROM project_members
+          WHERE tenant_id = $1 AND project_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(project.id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    role.ok_or_else(|| StoreError::not_found("project", project.id))
 }
 
 /// Deletes a project; sessions that referenced it keep existing with

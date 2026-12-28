@@ -6,10 +6,10 @@
 //! run [`Quota`].
 //!
 //! [`Backend`] is the seam between the handlers and PostgreSQL. The production
-//! implementation, [`PgBackend`], opens a `lanting_store::Store::begin_tenant`
-//! transaction for every call, so every statement runs inside the tenant of the
-//! authenticated principal. The trait exists so the HTTP surface — including
-//! the SSE replay path — can be tested without a database.
+//! implementation, [`PgBackend`], opens a tenant transaction carrying the
+//! authenticated principal when one is in request scope, so tenant and project
+//! RLS apply to every statement. The trait exists so the HTTP surface —
+//! including the SSE replay path — can be tested without a database.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,8 +45,9 @@ use lanting_store::{
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifact_shares, artifacts, audit, builder_profiles, collections,
     compliance, credentials, documents, events, feedback, identities, integrations, invitations,
-    media, memberships, memories, messages, notifications, pats, project_shares, projects, prompts,
-    pulse, runs, schedule, scim_users, sessions, shares, spaces, tasks, usage, user_files, users,
+    media, memberships, memories, messages, notifications, pats, project_members, project_shares,
+    projects, prompts, pulse, runs, schedule, scim_users, sessions, shares, spaces, tasks, usage,
+    user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -76,6 +77,23 @@ use crate::speech::{
     AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
 };
 use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
+
+tokio::task_local! {
+    static REQUEST_ACTOR: Principal;
+}
+
+/// Runs a request future with the authenticated principal available to
+/// [`PgBackend`] transactions for project access control.
+pub async fn scope_actor<F, T>(principal: Principal, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    REQUEST_ACTOR.scope(principal, future).await
+}
+
+pub(crate) fn current_actor() -> Option<Principal> {
+    REQUEST_ACTOR.try_with(|principal| *principal).ok()
+}
 
 /// The model runs are created against when the caller does not choose one.
 ///
@@ -722,7 +740,28 @@ pub struct ProjectView {
     pub instructions: String,
     /// Default model for runs started in the project.
     pub default_model: Option<String>,
+    /// `space` or `private`.
+    pub visibility: String,
+    /// User who created the project, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// Caller's effective role: `owner`, `editor` or `viewer`.
+    pub role: String,
     /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// One collaborator or owner of a Project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMemberView {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// `owner`, `editor` or `viewer`.
+    pub role: String,
+    /// Creation timestamp.
     pub created_at: DateTime<Utc>,
 }
 
@@ -1529,6 +1568,8 @@ pub struct NewProjectInput {
     pub instructions: String,
     /// Default model for runs started in the project.
     pub default_model: Option<String>,
+    /// `space` or `private`.
+    pub visibility: String,
 }
 
 /// A partial update of a project (`PATCH /projects/{id}`).
@@ -1542,6 +1583,8 @@ pub struct ProjectPatch {
     pub instructions: Option<String>,
     /// New default model.
     pub default_model: Option<Option<String>>,
+    /// New visibility.
+    pub visibility: Option<String>,
 }
 
 /// A knowledge collection as the client sees it (`GET /collections`).
@@ -2123,6 +2166,14 @@ pub trait Backend: Send + Sync {
         artifact_id: Uuid,
     ) -> Result<ArtifactView, StoreError>;
 
+    /// Returns whether the current request actor may edit an artifact.
+    async fn artifact_can_write(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<bool, StoreError>;
+
     /// Creates an artifact in one session.
     async fn create_artifact(
         &self,
@@ -2332,6 +2383,33 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         project_id: ProjectId,
+    ) -> Result<(), StoreError>;
+
+    /// Lists the owner and explicit collaborators of a project.
+    async fn list_project_members(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectMemberView>, StoreError>;
+
+    /// Adds or updates one project collaborator.
+    async fn set_project_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
+        role: &str,
+    ) -> Result<ProjectMemberView, StoreError>;
+
+    /// Removes one explicit project collaborator.
+    async fn remove_project_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
     ) -> Result<(), StoreError>;
 
     /// Creates a revocable public share link for a Project.
@@ -3203,6 +3281,18 @@ pub struct PgBackend {
 }
 
 impl PgBackend {
+    async fn begin(&self, tenant_id: TenantId) -> Result<TenantTx<'_>, StoreError> {
+        if let Some(actor) = current_actor()
+            && actor.tenant_id == tenant_id
+        {
+            return self
+                .store
+                .begin_user(tenant_id, actor.user_id, actor.role)
+                .await;
+        }
+        self.store.begin_tenant(tenant_id).await
+    }
+
     /// Wraps a [`Store`]; runs are created against [`DEFAULT_MODEL`].
     ///
     /// The BYOK master key is read from `LANTING_MASTER_KEY`. A missing or
@@ -3352,7 +3442,7 @@ impl PgBackend {
             .iter()
             .map(|value| (*value).to_owned())
             .collect::<Vec<_>>();
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let settings = integrations::get_space_settings(&mut tx, space_id).await?;
         if !model_is_allowed(&settings.allowed_models, selector) {
             return Err(AgentDraftError::InvalidInput(format!(
@@ -3479,7 +3569,7 @@ impl PgBackend {
         let refreshed = token.access_token.clone();
         apply_oauth_token(cipher, &mut stored, token)
             .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         integrations::set_mcp_user_oauth(
             &mut tx,
             server_id,
@@ -3504,7 +3594,7 @@ impl PgBackend {
         ]
         .map(str::to_owned)
         .to_vec();
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases).await?;
         tx.commit().await?;
         if let Some(secret) = secret {
@@ -3824,6 +3914,39 @@ fn project_view(row: lanting_store::ProjectRow) -> ProjectView {
         name: row.name,
         instructions: row.instructions,
         default_model: row.default_model,
+        visibility: row.visibility,
+        created_by_user_id: row.created_by_user_id,
+        role: "owner".to_owned(),
+        created_at: row.created_at,
+    }
+}
+
+fn project_view_with_role(row: lanting_store::ProjectRow, role: String) -> ProjectView {
+    ProjectView {
+        role,
+        ..project_view(row)
+    }
+}
+
+async fn project_view_for_actor(
+    tx: &mut TenantTx<'_>,
+    row: lanting_store::ProjectRow,
+) -> Result<ProjectView, StoreError> {
+    let role = match current_actor() {
+        Some(actor) if actor.tenant_id == row.tenant_id => {
+            projects::access_role(tx, &row, actor.user_id, actor.role).await?
+        }
+        _ => "owner".to_owned(),
+    };
+    Ok(project_view_with_role(row, role))
+}
+
+fn project_member_view(row: lanting_store::ProjectMemberRow) -> ProjectMemberView {
+    ProjectMemberView {
+        user_id: row.user_id,
+        email: row.email,
+        display_name: row.display_name,
+        role: row.role,
         created_at: row.created_at,
     }
 }
@@ -4605,7 +4728,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         filter: SessionFilter,
     ) -> Result<Vec<SessionView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = sessions::list(
             &mut tx,
             sessions::SessionFilter {
@@ -4628,7 +4751,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         input: CreateSessionInput<'_>,
     ) -> Result<SessionView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = sessions::create(
             &mut tx,
             sessions::NewSession {
@@ -4662,7 +4785,7 @@ impl Backend for PgBackend {
         session_id: SessionId,
         patch: SessionPatch,
     ) -> Result<SessionView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = sessions::update(
             &mut tx,
             session_id,
@@ -4684,7 +4807,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         ensure_deletions_allowed(&mut tx, session.space_id).await?;
         sessions::delete(&mut tx, session_id).await?;
@@ -4698,7 +4821,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<Vec<SessionParticipantView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = sessions::list_participants(&mut tx, session_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(participant_view).collect())
@@ -4710,7 +4833,7 @@ impl Backend for PgBackend {
         session_id: SessionId,
         user_ids: &[UserId],
     ) -> Result<Vec<SessionParticipantView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if let Some(owner_id) = session
             .created_by_user_id
@@ -4730,7 +4853,7 @@ impl Backend for PgBackend {
         session_id: SessionId,
         user_id: UserId,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let removed = sessions::remove_participant(&mut tx, session_id, user_id).await?;
         tx.commit().await?;
         Ok(removed)
@@ -4742,7 +4865,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<MessageAuthorView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -4765,7 +4888,7 @@ impl Backend for PgBackend {
         filter: SessionFilter,
         query: &str,
     ) -> Result<Vec<SessionView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = sessions::search(
             &mut tx,
             Some(space_id),
@@ -4788,7 +4911,7 @@ impl Backend for PgBackend {
         session_id: SessionId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -4804,7 +4927,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<SessionExportData, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -4823,7 +4946,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         filter: ComplianceSearchFilter,
     ) -> Result<ComplianceExportView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = compliance::search(
             &mut tx,
             space_id,
@@ -4894,7 +5017,7 @@ impl Backend for PgBackend {
         parts: &[Part],
         options: RunOptions,
     ) -> Result<RunView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
 
         // The session has to exist in the caller's space: a principal may not
         // start a run in a session of another space of the same tenant.
@@ -4982,7 +5105,7 @@ impl Backend for PgBackend {
         parts: &[Part],
         options: RunOptions,
     ) -> Result<SessionBranchView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let source = sessions::get(&mut tx, session_id).await?;
         if source.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -5062,7 +5185,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<SessionFamilyView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -5079,7 +5202,7 @@ impl Backend for PgBackend {
         session_id: SessionId,
         user_id: UserId,
     ) -> Result<Vec<MessageFeedbackView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -5098,7 +5221,7 @@ impl Backend for PgBackend {
         rating: Option<i16>,
         reason: &str,
     ) -> Result<Option<MessageFeedbackView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let view = match rating {
             Some(rating) => {
                 let row =
@@ -5123,7 +5246,7 @@ impl Backend for PgBackend {
         token_hash: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<SessionShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = shares::create(
             &mut tx,
             shares::NewShare {
@@ -5145,7 +5268,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<SessionShareView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = shares::list_for_session(&mut tx, space_id, session_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(share_view).collect())
@@ -5157,7 +5280,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         share_id: Uuid,
     ) -> Result<SessionShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = shares::revoke(&mut tx, space_id, share_id).await?;
         tx.commit().await?;
         Ok(share_view(row))
@@ -5227,7 +5350,7 @@ impl Backend for PgBackend {
         let Some(shared) = self.public_session_share(token_hash).await? else {
             return Ok(None);
         };
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::create(
             &mut tx,
             sessions::NewSession {
@@ -5273,7 +5396,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<ScheduledTaskView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = tasks::list(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(task_view).collect())
@@ -5286,7 +5409,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         input: NewTaskInput,
     ) -> Result<ScheduledTaskView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         if let Some(project_id) = input.project_id {
             let project = projects::get(&mut tx, project_id).await?;
             if project.space_id != space_id {
@@ -5340,7 +5463,7 @@ impl Backend for PgBackend {
         task_id: Uuid,
         patch: TaskPatch,
     ) -> Result<ScheduledTaskView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = tasks::get(&mut tx, task_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("scheduled_task", task_id));
@@ -5373,7 +5496,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         task_id: Uuid,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = tasks::get(&mut tx, task_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("scheduled_task", task_id));
@@ -5391,7 +5514,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         limit: i64,
     ) -> Result<Vec<PulseDigestView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = pulse::list_for_user(&mut tx, space_id, user_id, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(pulse_view).collect())
@@ -5403,7 +5526,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<PulseDigestView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let recalled = memories::recall(&mut tx, space_id, Some(user_id), 5).await?;
         let recent_sessions = sessions::list(
             &mut tx,
@@ -5496,7 +5619,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         id: Uuid,
     ) -> Result<PulseDigestView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = pulse::mark_read(&mut tx, space_id, user_id, id).await?;
         tx.commit().await?;
         Ok(pulse_view(row))
@@ -5509,7 +5632,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         limit: i64,
     ) -> Result<Vec<NotificationView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = notifications::list_for_user(&mut tx, space_id, user_id, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(notification_view).collect())
@@ -5522,7 +5645,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         id: Uuid,
     ) -> Result<NotificationView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = notifications::mark_read(&mut tx, space_id, user_id, id).await?;
         tx.commit().await?;
         Ok(notification_view(row))
@@ -5534,7 +5657,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<u64, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let changed = notifications::mark_all_read(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(changed)
@@ -5546,7 +5669,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         task_id: Uuid,
     ) -> Result<ScheduledTaskView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = tasks::get(&mut tx, task_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("scheduled_task", task_id));
@@ -5562,7 +5685,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<ArtifactView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let session = sessions::get(&mut tx, session_id).await?;
         if session.space_id != space_id {
             return Err(StoreError::not_found("session", session_id));
@@ -5578,13 +5701,25 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<ArtifactView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = artifacts::get(&mut tx, artifact_id).await?;
         if row.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
         }
         tx.commit().await?;
         Ok(artifact_view(row))
+    }
+
+    async fn artifact_can_write(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let can_write = artifacts::can_write(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(can_write)
     }
 
     async fn create_artifact(
@@ -5595,7 +5730,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         input: NewArtifactInput,
     ) -> Result<ArtifactView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = artifacts::create(
             &mut tx,
             artifacts::NewArtifact {
@@ -5622,7 +5757,7 @@ impl Backend for PgBackend {
         artifact_id: Uuid,
         patch: ArtifactPatch,
     ) -> Result<ArtifactView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = artifacts::get(&mut tx, artifact_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
@@ -5649,7 +5784,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = artifacts::get(&mut tx, artifact_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
@@ -5666,7 +5801,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<Vec<ArtifactVersionView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let existing = artifacts::get(&mut tx, artifact_id).await?;
         if existing.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
@@ -5684,7 +5819,7 @@ impl Backend for PgBackend {
         artifact_id: Uuid,
         version: i32,
     ) -> Result<ArtifactView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row =
             artifacts::restore_version(&mut tx, space_id, artifact_id, version, Some(user_id))
                 .await?;
@@ -5701,7 +5836,7 @@ impl Backend for PgBackend {
         token_hash: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<ArtifactShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = artifact_shares::create(
             &mut tx,
             artifact_shares::NewArtifactShare {
@@ -5723,7 +5858,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<Vec<ArtifactShareView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let artifact = artifacts::get(&mut tx, artifact_id).await?;
         if artifact.space_id != space_id {
             return Err(StoreError::not_found("artifact", artifact_id));
@@ -5739,7 +5874,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         share_id: Uuid,
     ) -> Result<ArtifactShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = artifact_shares::revoke(&mut tx, space_id, share_id).await?;
         tx.commit().await?;
         Ok(artifact_share_view(row))
@@ -5793,7 +5928,7 @@ impl Backend for PgBackend {
             return Err(StoreError::not_found("artifact_share", share.id));
         }
 
-        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let mut target = self.begin(tenant_id).await?;
         let session = sessions::create(
             &mut target,
             sessions::NewSession {
@@ -5836,7 +5971,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         edit: ArtifactCollabEdit,
     ) -> Result<ArtifactCollabResult, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let result = artifacts::apply_collaborative_edit(
             &mut tx,
             space_id,
@@ -5881,7 +6016,7 @@ impl Backend for PgBackend {
             .map_err(|err| SpeechError::Provider(err.to_string()))?;
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         media::create(
             &mut tx,
             media::NewGeneratedMedia {
@@ -5937,7 +6072,7 @@ impl Backend for PgBackend {
         session_id: Option<SessionId>,
         limit: i64,
     ) -> Result<Vec<MediaItemView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = media::list_for_space(&mut tx, space_id, session_id, limit).await?;
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
@@ -5966,7 +6101,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<Vec<PromptView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = prompts::list(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(prompt_view).collect())
@@ -5980,7 +6115,7 @@ impl Backend for PgBackend {
         title: &str,
         body: &str,
     ) -> Result<PromptView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = prompts::create(&mut tx, space_id, user_id, title, body).await?;
         tx.commit().await?;
         Ok(prompt_view(row))
@@ -5995,7 +6130,7 @@ impl Backend for PgBackend {
         title: Option<&str>,
         body: Option<&str>,
     ) -> Result<PromptView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = prompts::update(&mut tx, space_id, user_id, prompt_id, title, body).await?;
         tx.commit().await?;
         Ok(prompt_view(row))
@@ -6008,7 +6143,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         prompt_id: Uuid,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         prompts::delete(&mut tx, space_id, user_id, prompt_id).await?;
         tx.commit().await?;
@@ -6016,7 +6151,7 @@ impl Backend for PgBackend {
     }
 
     async fn get_run(&self, tenant_id: TenantId, run_id: RunId) -> Result<RunView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = runs::get(&mut tx, run_id).await?;
         tx.commit().await?;
 
@@ -6028,7 +6163,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         run_id: RunId,
     ) -> Result<Vec<RunTreeNodeView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = runs::tree(&mut tx, run_id).await?;
         tx.commit().await?;
         Ok(rows
@@ -6054,7 +6189,7 @@ impl Backend for PgBackend {
         from_seq: i64,
         limit: i64,
     ) -> Result<Vec<EventRow>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = events::list_from(
             &mut tx,
             run_id,
@@ -6072,11 +6207,15 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<ProjectView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = projects::list(&mut tx, Some(space_id), projects::MAX_LIST_LIMIT).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in rows {
+            views.push(project_view_for_actor(&mut tx, row).await?);
+        }
         tx.commit().await?;
 
-        Ok(rows.into_iter().map(project_view).collect())
+        Ok(views)
     }
 
     async fn create_project(
@@ -6085,7 +6224,8 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         new: NewProjectInput,
     ) -> Result<ProjectView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
+        let actor = current_actor();
         let row = projects::create(
             &mut tx,
             projects::NewProject {
@@ -6093,12 +6233,15 @@ impl Backend for PgBackend {
                 name: &new.name,
                 instructions: &new.instructions,
                 default_model: new.default_model.as_deref(),
+                visibility: &new.visibility,
+                created_by_user_id: actor.map(|principal| principal.user_id),
             },
         )
         .await?;
+        let view = project_view_for_actor(&mut tx, row).await?;
         tx.commit().await?;
 
-        Ok(project_view(row))
+        Ok(view)
     }
 
     async fn update_project(
@@ -6107,7 +6250,19 @@ impl Backend for PgBackend {
         project_id: ProjectId,
         patch: ProjectPatch,
     ) -> Result<ProjectView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = projects::get(&mut tx, project_id).await?;
+        let role = match current_actor() {
+            Some(actor) if actor.tenant_id == existing.tenant_id => {
+                projects::access_role(&mut tx, &existing, actor.user_id, actor.role).await?
+            }
+            _ => "owner".to_owned(),
+        };
+        if patch.visibility.is_some() && role != "owner" {
+            return Err(StoreError::Conflict(
+                "only the project owner can change visibility".to_owned(),
+            ));
+        }
         let row = projects::update(
             &mut tx,
             project_id,
@@ -6115,12 +6270,14 @@ impl Backend for PgBackend {
                 name: patch.name,
                 instructions: patch.instructions,
                 default_model: patch.default_model,
+                visibility: patch.visibility,
             },
         )
         .await?;
+        let view = project_view_for_actor(&mut tx, row).await?;
         tx.commit().await?;
 
-        Ok(project_view(row))
+        Ok(view)
     }
 
     async fn delete_project(
@@ -6129,7 +6286,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         project_id: ProjectId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let project = projects::get(&mut tx, project_id).await?;
         if project.space_id != space_id {
             return Err(StoreError::not_found("project", project_id));
@@ -6138,6 +6295,73 @@ impl Backend for PgBackend {
         projects::delete(&mut tx, project_id).await?;
         tx.commit().await?;
 
+        Ok(())
+    }
+
+    async fn list_project_members(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectMemberView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let project = projects::get(&mut tx, project_id).await?;
+        if project.space_id != space_id {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        let rows = project_members::list(&mut tx, space_id, project_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(project_member_view).collect())
+    }
+
+    async fn set_project_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
+        role: &str,
+    ) -> Result<ProjectMemberView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let project = projects::get(&mut tx, project_id).await?;
+        if project.space_id != space_id {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        if let Some(actor) = current_actor()
+            && actor.tenant_id == tenant_id
+            && projects::access_role(&mut tx, &project, actor.user_id, actor.role).await? != "owner"
+        {
+            return Err(StoreError::Conflict(
+                "only the project owner can manage collaborators".to_owned(),
+            ));
+        }
+        let row = project_members::set_role(&mut tx, space_id, project_id, user_id, role).await?;
+        tx.commit().await?;
+        Ok(project_member_view(row))
+    }
+
+    async fn remove_project_member(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+        user_id: UserId,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let project = projects::get(&mut tx, project_id).await?;
+        if project.space_id != space_id {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        if let Some(actor) = current_actor()
+            && actor.tenant_id == tenant_id
+            && projects::access_role(&mut tx, &project, actor.user_id, actor.role).await? != "owner"
+        {
+            return Err(StoreError::Conflict(
+                "only the project owner can manage collaborators".to_owned(),
+            ));
+        }
+        project_members::remove(&mut tx, space_id, project_id, user_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -6150,7 +6374,7 @@ impl Backend for PgBackend {
         token_hash: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<ProjectShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = project_shares::create(
             &mut tx,
             project_shares::NewProjectShare {
@@ -6172,7 +6396,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         project_id: ProjectId,
     ) -> Result<Vec<ProjectShareView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let project = projects::get(&mut tx, project_id).await?;
         if project.space_id != space_id {
             return Err(StoreError::not_found("project", project_id));
@@ -6188,7 +6412,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         share_id: Uuid,
     ) -> Result<ProjectShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = project_shares::revoke(&mut tx, space_id, share_id).await?;
         tx.commit().await?;
         Ok(project_share_view(row))
@@ -6238,7 +6462,7 @@ impl Backend for PgBackend {
             .ok_or_else(|| StoreError::not_found("project_share", share.id))?;
         source.commit().await?;
 
-        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let mut target = self.begin(tenant_id).await?;
         let existing =
             projects::list(&mut target, Some(space_id), projects::MAX_LIST_LIMIT).await?;
         let base_name = snapshot.name.trim();
@@ -6255,11 +6479,14 @@ impl Backend for PgBackend {
                 name: &name,
                 instructions: &snapshot.instructions,
                 default_model: snapshot.default_model.as_deref(),
+                visibility: "space",
+                created_by_user_id: current_actor().map(|principal| principal.user_id),
             },
         )
         .await?;
+        let view = project_view_for_actor(&mut target, row).await?;
         target.commit().await?;
-        Ok(project_view(row))
+        Ok(view)
     }
 
     async fn count_runs_between(
@@ -6269,7 +6496,7 @@ impl Backend for PgBackend {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<i64, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let runs = usage::count_runs(&mut tx, space_id, from, to).await?;
         tx.commit().await?;
 
@@ -6283,7 +6510,7 @@ impl Backend for PgBackend {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<UsageView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let summary = usage::sum_by_space(&mut tx, space_id, from, to).await?;
         tx.commit().await?;
 
@@ -6301,7 +6528,7 @@ impl Backend for PgBackend {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<UsageBreakdownView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let breakdown = usage::breakdown(&mut tx, space_id, from, to).await?;
         tx.commit().await?;
         Ok(UsageBreakdownView {
@@ -6368,7 +6595,7 @@ impl Backend for PgBackend {
             .encrypt(api_key.as_bytes())
             .map_err(|err| StoreError::Conflict(err.to_string()))?;
 
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = credentials::insert(
             &mut tx,
             credentials::NewCredential {
@@ -6390,7 +6617,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<CredentialView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = credentials::list_redacted(&mut tx, Some(space_id), credentials::MAX_LIST_LIMIT)
             .await?;
         tx.commit().await?;
@@ -6403,7 +6630,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         credential_id: Uuid,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         credentials::revoke(&mut tx, credential_id).await?;
         tx.commit().await?;
 
@@ -6416,7 +6643,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         project_id: Option<ProjectId>,
     ) -> Result<Vec<CollectionView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = collections::list(
             &mut tx,
             Some(space_id),
@@ -6436,7 +6663,7 @@ impl Backend for PgBackend {
         project_id: Option<ProjectId>,
         name: &str,
     ) -> Result<CollectionView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = collections::create(
             &mut tx,
             collections::NewCollection {
@@ -6458,7 +6685,7 @@ impl Backend for PgBackend {
         collection_id: CollectionId,
         name: &str,
     ) -> Result<CollectionView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = collections::rename(&mut tx, space_id, collection_id, name).await?;
         tx.commit().await?;
         Ok(collection_view(row))
@@ -6470,7 +6697,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         collection_id: CollectionId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         collections::delete(&mut tx, space_id, collection_id).await?;
         tx.commit().await?;
@@ -6485,7 +6712,7 @@ impl Backend for PgBackend {
         collection_id: Option<CollectionId>,
         project_id: Option<ProjectId>,
     ) -> Result<Vec<DocumentView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = documents::list(
             &mut tx,
             Some(space_id),
@@ -6505,7 +6732,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         new: NewDocumentInput,
     ) -> Result<DocumentView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = documents::create(
             &mut tx,
             documents::NewDocument {
@@ -6530,7 +6757,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         document_id: DocumentId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         documents::delete(&mut tx, space_id, document_id).await?;
         tx.commit().await?;
@@ -6547,7 +6774,7 @@ impl Backend for PgBackend {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<UserFileView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = user_files::list(&mut tx, space_id, user_id, kind, limit, offset).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(user_file_view).collect())
@@ -6560,7 +6787,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         id: UserFileId,
     ) -> Result<UserFileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = user_files::get(&mut tx, space_id, user_id, id).await?;
         tx.commit().await?;
         Ok(user_file_view(row))
@@ -6573,7 +6800,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         input: NewUserFileInput,
     ) -> Result<UserFileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = user_files::create(
             &mut tx,
             user_files::NewUserFile {
@@ -6598,7 +6825,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         id: UserFileId,
     ) -> Result<UserFileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         let row = user_files::delete(&mut tx, space_id, user_id, id).await?;
         tx.commit().await?;
@@ -6650,7 +6877,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         run_id: RunId,
     ) -> Result<Vec<ApprovalView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = approvals::list_by_run(&mut tx, run_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(approval_view).collect())
@@ -6663,7 +6890,7 @@ impl Backend for PgBackend {
         status: ApprovalStatus,
         decided_by: UserId,
     ) -> Result<ApprovalView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = approvals::decide(&mut tx, approval_id, status, decided_by).await?;
         tx.commit().await?;
         Ok(approval_view(row))
@@ -6697,7 +6924,7 @@ impl Backend for PgBackend {
             None => None,
         };
 
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let hits = lanting_knowledge::hybrid_search(
             &mut tx,
             space_id,
@@ -6718,7 +6945,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         chunk_id: ChunkId,
     ) -> Result<CitationView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = lanting_store::chunks::citation(&mut tx, chunk_id).await?;
         tx.commit().await?;
         Ok(citation_view(row))
@@ -6730,7 +6957,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<Vec<MemoryView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = memories::list_for_user(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(memory_view).collect())
@@ -6745,7 +6972,7 @@ impl Backend for PgBackend {
     ) -> Result<MemoryView, StoreError> {
         let content = input.content;
         let embedding = embed_text(&self.embedder, &self.embedding_model, &content).await;
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = memories::create_with_embedding(
             &mut tx,
             memories::NewMemory {
@@ -6771,7 +6998,7 @@ impl Backend for PgBackend {
         memory_id: lanting_store::MemoryId,
         patch: MemoryPatch,
     ) -> Result<MemoryView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = memories::update(
             &mut tx,
             space_id,
@@ -6792,7 +7019,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         memories::delete(&mut tx, space_id, user_id, memory_id).await?;
         tx.commit().await?;
@@ -6805,7 +7032,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = agents::list(&mut tx, space_id).await?;
         let credentials =
             agent_actions::list_agent_action_oauth(&mut tx, space_id, user_id).await?;
@@ -6841,7 +7068,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         input: NewAgentInput,
     ) -> Result<AgentView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_agent_collections(&mut tx, space_id, &input.knowledge_collection_ids).await?;
         let knowledge_collection_ids = input
             .knowledge_collection_ids
@@ -6880,7 +7107,7 @@ impl Backend for PgBackend {
         agent_id: AgentId,
         patch: AgentPatch,
     ) -> Result<AgentView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         if let Some(ids) = patch.knowledge_collection_ids.as_deref() {
             ensure_agent_collections(&mut tx, space_id, ids).await?;
         }
@@ -6942,7 +7169,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<Vec<AgentVersionView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
             return Err(StoreError::not_found("agent", agent_id));
@@ -6960,7 +7187,7 @@ impl Backend for PgBackend {
         agent_id: AgentId,
         version: i32,
     ) -> Result<AgentView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
             return Err(StoreError::not_found("agent", agent_id));
@@ -7032,7 +7259,7 @@ impl Backend for PgBackend {
         token_hash: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<AgentShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = agent_shares::create(
             &mut tx,
             agent_shares::NewAgentShare {
@@ -7054,7 +7281,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<Vec<AgentShareView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
             return Err(StoreError::not_found("agent", agent_id));
@@ -7070,7 +7297,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         share_id: Uuid,
     ) -> Result<AgentShareView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = agent_shares::revoke(&mut tx, space_id, share_id).await?;
         tx.commit().await?;
         Ok(agent_share_view(row))
@@ -7127,7 +7354,7 @@ impl Backend for PgBackend {
             return Err(StoreError::not_found("agent_share", share.id));
         }
 
-        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let mut target = self.begin(tenant_id).await?;
         let existing = agents::list(&mut target, space_id).await?;
         let base_name = source_agent.name.trim();
         let mut name = base_name.to_owned();
@@ -7170,7 +7397,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
@@ -7186,7 +7413,7 @@ impl Backend for PgBackend {
         category: &str,
         tags: &[String],
     ) -> Result<AgentStoreListingView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row =
             agent_store::publish(&mut tx, space_id, agent_id, user_id, category, tags).await?;
         tx.commit().await?;
@@ -7199,7 +7426,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<Option<AgentStoreListingView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = agent_store::get_for_agent(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(row.map(|row| agent_store_listing_view(row, false, false)))
@@ -7211,7 +7438,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         agent_id: AgentId,
     ) -> Result<AgentStoreListingView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = agent_store::unpublish(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(agent_store_listing_view(row, false, false))
@@ -7224,7 +7451,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         filter: AgentStoreFilter,
     ) -> Result<Vec<AgentStoreListingView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
         let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
@@ -7271,7 +7498,7 @@ impl Backend for PgBackend {
             .get_published_agent_listing(listing_id)
             .await?
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
         let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
@@ -7307,7 +7534,7 @@ impl Backend for PgBackend {
             .get_published_agent_listing(listing_id)
             .await?
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
-        let mut source = self.store.begin_tenant(listing.tenant_id).await?;
+        let mut source = self.begin(listing.tenant_id).await?;
         let source_agent = agents::get(&mut source, listing.agent_id).await?;
         source.commit().await?;
         if source_agent.space_id != listing.space_id {
@@ -7319,7 +7546,7 @@ impl Backend for PgBackend {
             ));
         }
 
-        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let mut target = self.begin(tenant_id).await?;
         if let Some(existing) =
             agent_store::find_installed_agent(&mut target, space_id, listing_id).await?
         {
@@ -7371,7 +7598,7 @@ impl Backend for PgBackend {
         listing_id: AgentListingId,
         favorite: bool,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let state = agent_store::set_favorite(&mut tx, user_id, listing_id, favorite).await?;
         tx.commit().await?;
         Ok(state)
@@ -7385,7 +7612,7 @@ impl Backend for PgBackend {
         days: i64,
     ) -> Result<AgentStoreAnalyticsView, StoreError> {
         let days = days.clamp(1, 90);
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let listing = agent_store::get_for_agent(&mut tx, space_id, agent_id)
             .await?
             .ok_or_else(|| StoreError::not_found("agent_listing", agent_id))?;
@@ -7434,7 +7661,7 @@ impl Backend for PgBackend {
                 "LANTING_MASTER_KEY is required to store Agent Action OAuth tokens".to_owned(),
             ));
         }
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
             return Err(StoreError::not_found("agent", agent_id).into());
@@ -7508,7 +7735,7 @@ impl Backend for PgBackend {
             .consume_agent_action_oauth_state(&state_hash)
             .await?
             .ok_or(AgentActionOAuthError::InvalidState)?;
-        let mut tx = self.store.begin_tenant(pending.tenant_id).await?;
+        let mut tx = self.begin(pending.tenant_id).await?;
         let agent = agents::get(&mut tx, pending.agent_id).await?;
         if agent.space_id != pending.space_id {
             return Err(StoreError::not_found("agent", pending.agent_id).into());
@@ -7591,7 +7818,7 @@ impl Backend for PgBackend {
         agent_id: AgentId,
         action_name: &str,
     ) -> Result<AgentView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = agents::get(&mut tx, agent_id).await?;
         if row.space_id != space_id {
             return Err(StoreError::not_found("agent", agent_id));
@@ -7623,7 +7850,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<Vec<McpServerView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = integrations::list_mcp_servers(&mut tx, space_id).await?;
         let credentials = integrations::list_mcp_user_oauth(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
@@ -7667,7 +7894,7 @@ impl Backend for PgBackend {
             ..StoredOAuth::default()
         }
         .to_value();
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = integrations::create_mcp_server(
             &mut tx,
             integrations::NewMcpServer {
@@ -7696,7 +7923,7 @@ impl Backend for PgBackend {
         id: McpServerId,
         patch: McpServerPatchInput,
     ) -> Result<McpServerView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = integrations::update_mcp_server(
             &mut tx,
             id,
@@ -7721,7 +7948,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         id: McpServerId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         integrations::delete_mcp_server(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
@@ -7737,7 +7964,7 @@ impl Backend for PgBackend {
         approved: bool,
     ) -> Result<serde_json::Value, McpAppCallError> {
         let (server_name, tool_name) = parse_mcp_app_tool_name(name)?;
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let servers = integrations::worker_mcp_servers(&mut tx, space_id).await?;
         let server = servers
             .into_iter()
@@ -7848,7 +8075,7 @@ impl Backend for PgBackend {
                 "LANTING_MASTER_KEY is required to store MCP OAuth tokens".to_owned(),
             )
         })?;
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = integrations::get_mcp_server(&mut tx, id).await?;
         if row.space_id != space_id {
             return Err(StoreError::not_found("mcp_server", id).into());
@@ -7945,7 +8172,7 @@ impl Backend for PgBackend {
             .consume_mcp_oauth_state(&state_hash)
             .await?
             .ok_or(McpOAuthError::InvalidState)?;
-        let mut tx = self.store.begin_tenant(pending.tenant_id).await?;
+        let mut tx = self.begin(pending.tenant_id).await?;
         let row = integrations::get_mcp_server(&mut tx, pending.mcp_server_id).await?;
         if row.space_id != pending.space_id {
             return Err(StoreError::not_found("mcp_server", row.id).into());
@@ -8005,7 +8232,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         id: McpServerId,
     ) -> Result<McpServerView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = integrations::get_mcp_server(&mut tx, id).await?;
         integrations::delete_mcp_user_oauth(&mut tx, id, user_id).await?;
         tx.commit().await?;
@@ -8017,7 +8244,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<SkillView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = integrations::list_skills(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(skill_view).collect())
@@ -8029,7 +8256,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         inputs: Vec<NewSkillInput>,
     ) -> Result<Vec<SkillView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let mut rows = Vec::with_capacity(inputs.len());
         for input in inputs {
             let row = integrations::create_skill(
@@ -8054,7 +8281,7 @@ impl Backend for PgBackend {
     }
 
     async fn delete_skill(&self, tenant_id: TenantId, id: SkillId) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         integrations::delete_skill(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
@@ -8065,7 +8292,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<SpaceSettingsView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = integrations::get_space_settings(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(space_settings_view(row))
@@ -8081,7 +8308,7 @@ impl Backend for PgBackend {
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let mut row = integrations::get_space_settings(&mut tx, space_id).await?;
         if let Some(allowed_models) = allowed_models {
             row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
@@ -8124,7 +8351,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         action: &str,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         audit::record(&mut tx, space_id, user_id, action, "", None).await?;
         tx.commit().await?;
         Ok(())
@@ -8135,7 +8362,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         run_id: RunId,
     ) -> Result<Vec<RunId>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let ids = runs::cancel_descendants(&mut tx, run_id).await?;
         tx.commit().await?;
         Ok(ids)
@@ -8242,7 +8469,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<ScimUserView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = scim_users::list(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(scim_user_view).collect())
@@ -8254,7 +8481,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<ScimUserView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = scim_users::get(&mut tx, space_id, user_id)
             .await?
             .ok_or_else(|| StoreError::not_found("scim user", user_id))?;
@@ -8278,7 +8505,7 @@ impl Backend for PgBackend {
         } else {
             display_name
         };
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         if let Some(existing) = users::find_by_email(&mut tx, &email).await?
             && (memberships::get(&mut tx, space_id, existing.id)
                 .await?
@@ -8318,7 +8545,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         update: ScimUserUpdate,
     ) -> Result<ScimUserView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let current = scim_users::get(&mut tx, space_id, user_id)
             .await?
             .ok_or_else(|| StoreError::not_found("scim user", user_id))?;
@@ -8374,7 +8601,7 @@ impl Backend for PgBackend {
     }
 
     async fn me(&self, identity: &AuthenticatedIdentity) -> Result<MeView, StoreError> {
-        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let mut tx = self.begin(identity.tenant_id).await?;
         let user = if identity.is_dev {
             users::get(&mut tx, identity.user_id).await?
         } else {
@@ -8415,7 +8642,7 @@ impl Backend for PgBackend {
         display_name: Option<&str>,
         preferences: Option<serde_json::Value>,
     ) -> Result<MeView, StoreError> {
-        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let mut tx = self.begin(identity.tenant_id).await?;
         let user = if identity.is_dev {
             users::get(&mut tx, identity.user_id).await?
         } else {
@@ -8457,7 +8684,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<BuilderProfileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let user = users::get(&mut tx, user_id).await?;
         let profile = builder_profiles::get(&mut tx, user_id).await?;
         tx.commit().await?;
@@ -8472,7 +8699,7 @@ impl Backend for PgBackend {
         website_url: Option<&str>,
         domain: Option<&str>,
     ) -> Result<BuilderProfileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row =
             builder_profiles::upsert(&mut tx, user_id, display_name, website_url, domain).await?;
         tx.commit().await?;
@@ -8485,7 +8712,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         token: &str,
     ) -> Result<BuilderProfileView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = builder_profiles::mark_verified(&mut tx, user_id, token).await?;
         tx.commit().await?;
         Ok(builder_profile_view(Some(row), ""))
@@ -8497,7 +8724,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<serde_json::Value, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let user = users::get(&mut tx, user_id).await?;
         let memberships = memberships::list_for_user(&mut tx, user_id).await?;
         let session_rows = sessions::list_for_export(&mut tx, space_id).await?;
@@ -8580,7 +8807,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let memberships = memberships::list_for_user(&mut tx, user_id).await?;
         for membership in &memberships {
             ensure_deletions_allowed(&mut tx, membership.space_id).await?;
@@ -8602,7 +8829,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<Vec<MembershipView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = memberships::list_for_user(&mut tx, user_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(membership_view).collect())
@@ -8614,7 +8841,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         name: &str,
     ) -> Result<MembershipView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let space = spaces::create(&mut tx, name).await?;
         let membership =
             memberships::upsert(&mut tx, space.id, user_id, lanting_authz::Role::Owner).await?;
@@ -8628,14 +8855,14 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         name: &str,
     ) -> Result<SpaceView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = spaces::update(&mut tx, space_id, name).await?;
         tx.commit().await?;
         Ok(space_view(row))
     }
 
     async fn delete_space(&self, tenant_id: TenantId, space_id: SpaceId) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
         spaces::delete(&mut tx, space_id).await?;
         tx.commit().await?;
@@ -8647,7 +8874,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<MemberView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = memberships::list(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(member_view).collect())
@@ -8660,7 +8887,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         role: lanting_authz::Role,
     ) -> Result<MemberView, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let current = memberships::get(&mut tx, space_id, user_id)
             .await?
             .ok_or_else(|| StoreError::not_found("membership", user_id))?;
@@ -8683,7 +8910,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         user_id: UserId,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let current = memberships::get(&mut tx, space_id, user_id)
             .await?
             .ok_or_else(|| StoreError::not_found("membership", user_id))?;
@@ -8714,7 +8941,7 @@ impl Backend for PgBackend {
             Uuid::new_v4().simple()
         );
         let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = invitations::create(
             &mut tx,
             invitations::NewInvitation {
@@ -8739,7 +8966,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
     ) -> Result<Vec<InvitationView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = invitations::list(&mut tx, space_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(invitation_view).collect())
@@ -8751,7 +8978,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         invitation_id: Uuid,
     ) -> Result<(), StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let row = invitations::revoke(&mut tx, invitation_id).await?;
         if row.space_id != space_id {
             return Err(StoreError::not_found("invitation", invitation_id));
@@ -8774,7 +9001,7 @@ impl Backend for PgBackend {
         let email = email.to_ascii_lowercase();
         let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
         let now = Utc::now();
-        let mut tx = self.store.begin_tenant(identity.tenant_id).await?;
+        let mut tx = self.begin(identity.tenant_id).await?;
         let invitation = invitations::find_live_for_update(&mut tx, &token_hash, now)
             .await?
             .ok_or_else(|| StoreError::Conflict("invitation is invalid or expired".to_owned()))?;
@@ -8825,7 +9052,7 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         limit: i64,
     ) -> Result<Vec<AuditEventView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = audit::list(&mut tx, space_id, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(audit_event_view).collect())
@@ -8840,7 +9067,7 @@ impl Backend for PgBackend {
         action: Option<&str>,
         limit: i64,
     ) -> Result<Vec<AuditEventView>, StoreError> {
-        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let mut tx = self.begin(tenant_id).await?;
         let rows = audit::list_filtered(&mut tx, space_id, from, to, action, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(audit_event_view).collect())

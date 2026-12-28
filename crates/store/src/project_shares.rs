@@ -49,7 +49,10 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewProjectShare<'_>) -> Result<P
         "SELECT EXISTS (
              SELECT 1
                FROM projects
-              WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND id = $3
+                AND app_project_write_access(id, visibility, created_by_user_id)
          )",
     )
     .bind(tenant_id.into_inner())
@@ -110,7 +113,19 @@ pub async fn revoke(
     let row = sqlx::query_as::<_, ProjectShareRow>(
         "UPDATE project_shares
             SET revoked_at = COALESCE(revoked_at, now())
-          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND EXISTS (
+                SELECT 1
+                  FROM projects AS p
+                 WHERE p.tenant_id = project_shares.tenant_id
+                   AND p.space_id = project_shares.space_id
+                   AND p.id = project_shares.project_id
+                   AND app_project_write_access(
+                       p.id, p.visibility, p.created_by_user_id
+                   )
+            )
          RETURNING *",
     )
     .bind(tenant_id.into_inner())

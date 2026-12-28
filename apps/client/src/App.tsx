@@ -12,7 +12,7 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { AlertDialog, Button, Dialog, Editor, Input, TextView } from "nsh/base";
+import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "nsh/base";
 
 import {
   cancelRun,
@@ -45,6 +45,7 @@ import {
   listArtifactVersions,
   listMessageAuthors,
   listMessageFeedback,
+  listMembers,
   listNotifications,
   listRunApprovals,
   listSessionShares,
@@ -56,6 +57,7 @@ import {
   listPrompts,
   listProjects,
   listProjectShares,
+  listProjectMembers,
   listSessions,
   readActiveSpace,
   readToken,
@@ -65,6 +67,8 @@ import {
   revokeArtifactShare,
   revokeSessionShare,
   restoreArtifactVersion,
+  removeProjectMember,
+  setProjectMember,
   setMessageFeedback,
   updateArtifact,
   updateProject,
@@ -79,10 +83,12 @@ import type {
   ArtifactVersion,
   FeedbackRating,
   Membership,
+  Member,
   MessageAuthor,
   NotificationItem,
   ModelInfo,
   Project,
+  ProjectMember,
   ProjectShare,
   PromptTemplate,
   ReasoningEffort,
@@ -248,6 +254,13 @@ export function App() {
   const projectShareUrl = signal<string | null>(null);
   const projectShareMessage = signal<string | null>(null);
   const projectShareBusy = signal(false);
+  const projectMembersOpen = signal(false);
+  const projectMembersTarget = signal<Project | null>(null);
+  const projectMembers = signal<ProjectMember[]>([]);
+  const projectMemberCandidates = signal<Member[]>([]);
+  const projectMemberRole = signal<"editor" | "viewer">("editor");
+  const projectMembersMessage = signal<string | null>(null);
+  const projectMembersBusy = signal(false);
   const showArchived = signal(false);
   const searchQuery = signal("");
   const models = signal<ModelInfo[]>([]);
@@ -1538,6 +1551,95 @@ export function App() {
     }
   };
 
+  const refreshProjectMembers = async (project: Project): Promise<void> => {
+    projectMembersBusy.set(true);
+    try {
+      const [allMembers, collaborators] = await Promise.all([
+        listMembers(),
+        listProjectMembers(project.id),
+      ]);
+      if (projectMembersTarget()?.id !== project.id) return;
+      projectMembers.set(collaborators);
+      const included = new Set(collaborators.map((member) => member.user_id));
+      projectMemberCandidates.set(
+        allMembers.filter((member) => !included.has(member.user_id)),
+      );
+    } catch (error) {
+      projectMembersMessage.set(describeError(error));
+    } finally {
+      if (projectMembersTarget()?.id === project.id) {
+        projectMembersBusy.set(false);
+      }
+    }
+  };
+
+  const openProjectMembers = (project: Project): void => {
+    projectMembersTarget.set(project);
+    projectMembersOpen.set(true);
+    projectMembers.set([]);
+    projectMemberCandidates.set([]);
+    projectMemberRole.set("editor");
+    projectMembersMessage.set(null);
+    void refreshProjectMembers(project);
+  };
+
+  const closeProjectMembers = (): void => {
+    projectMembersOpen.set(false);
+    projectMembersTarget.set(null);
+    projectMembers.set([]);
+    projectMemberCandidates.set([]);
+    projectMembersMessage.set(null);
+    projectMembersBusy.set(false);
+  };
+
+  const addProjectMember = async (member: Member): Promise<void> => {
+    const project = projectMembersTarget();
+    if (!project) return;
+    projectMembersMessage.set(null);
+    try {
+      await setProjectMember(project.id, member.user_id, projectMemberRole());
+      await refreshProjectMembers(project);
+    } catch (error) {
+      projectMembersMessage.set(describeError(error));
+    }
+  };
+
+  const changeProjectMemberRole = async (
+    member: ProjectMember,
+    role: "editor" | "viewer",
+  ): Promise<void> => {
+    const project = projectMembersTarget();
+    if (!project) return;
+    projectMembersMessage.set(null);
+    try {
+      await setProjectMember(project.id, member.user_id, role);
+      await refreshProjectMembers(project);
+    } catch (error) {
+      projectMembersMessage.set(describeError(error));
+    }
+  };
+
+  const removeProjectMemberAction = async (member: ProjectMember): Promise<void> => {
+    const project = projectMembersTarget();
+    if (!project) return;
+    const result = await AlertDialog.show({
+      title: "移除项目协作者？",
+      description: `${member.display_name || member.email} 将失去这个项目的访问权限。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "remove", label: "移除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "remove") return;
+    projectMembersMessage.set(null);
+    try {
+      await removeProjectMember(project.id, member.user_id);
+      await refreshProjectMembers(project);
+    } catch (error) {
+      projectMembersMessage.set(describeError(error));
+    }
+  };
+
   const resetCollab = (): void => {
     collabSeq += 1;
     if (collabEditTimer !== null) {
@@ -2445,6 +2547,7 @@ export function App() {
     shareMessage.set(null);
     shares.set([]);
     closeProjectShareDialog();
+    closeProjectMembers();
     editMessage.set(null);
     editDraft.set("");
     resetCollab();
@@ -2760,12 +2863,17 @@ export function App() {
     void loadSessions();
   };
 
-  const createProjectAction = async (name: string, instructions: string): Promise<boolean> => {
+  const createProjectAction = async (
+    name: string,
+    instructions: string,
+    visibility: "space" | "private",
+  ): Promise<boolean> => {
     errorText.set(null);
     try {
       const created = await createProject({
         name,
         instructions: instructions.length > 0 ? instructions : undefined,
+        visibility,
       });
       projects.update((list) => [...list, created]);
       activeProjectId.set(created.id);
@@ -2782,10 +2890,11 @@ export function App() {
     id: string,
     name: string,
     instructions: string,
+    visibility: "space" | "private",
   ): Promise<boolean> => {
     errorText.set(null);
     try {
-      const updated = await updateProject(id, { name, instructions });
+      const updated = await updateProject(id, { name, instructions, visibility });
       projects.update((list) =>
         list.map((project) => (project.id === id ? { ...project, ...updated } : project)),
       );
@@ -2808,6 +2917,7 @@ export function App() {
     if (result.action !== "delete") return false;
     errorText.set(null);
     try {
+      if (projectMembersTarget()?.id === project.id) closeProjectMembers();
       await deleteProject(project.id);
       projects.update((list) => list.filter((item) => item.id !== project.id));
       if (activeProjectId() === project.id) {
@@ -2939,6 +3049,7 @@ export function App() {
             onCreateProject={createProjectAction}
             onUpdateProject={updateProjectAction}
             onShareProject={openProjectShareDialog}
+            onManageProjectMembers={openProjectMembers}
             onDeleteProject={deleteProjectAction}
             hasMoreSessions={hasMoreSessions}
             loadingMoreSessions={loadingMoreSessions}
@@ -3430,6 +3541,176 @@ export function App() {
           <If when={projectShareMessage()}>
             {(message) => (
               <Text testID="project-share-message" class="text-xs text-muted-foreground">
+                {message()}
+              </Text>
+            )}
+          </If>
+        </Dialog>
+      </If>
+
+      <If when={projectMembersOpen()}>
+        <Dialog
+          testID="project-members-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeProjectMembers();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="项目成员"
+          class="m-auto w-[620px] gap-3 rounded-(--radius) bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">
+              项目成员 · {projectMembersTarget()?.name ?? ""}
+            </Text>
+            <Button
+              testID="project-members-close"
+              onPress={closeProjectMembers}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            私有项目仅所有者和协作者可见；只有项目所有者可以添加、改权或移除成员。
+          </Text>
+
+          <Scroll style={{ maxHeight: 220 }} contentStyle={{ gap: 6 }}>
+            <Each of={projectMembers()} key={(member) => member.user_id}>
+              {(member) => (
+                <View
+                  testID={`project-member-row-${member().user_id}`}
+                  class="flex-row items-center gap-2 rounded-(--radius) border border-border p-2"
+                >
+                  <View class="flex-1">
+                    <Text class="text-sm text-foreground">
+                      {member().display_name || member().email}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">{member().email}</Text>
+                  </View>
+                  <If
+                    when={member().role === "owner"}
+                    else={
+                      <View class="flex-row items-center gap-2">
+                        <Select
+                          testID={`project-member-role-${member().user_id}`}
+                          items={[
+                            { value: "editor", title: "可编辑" },
+                            { value: "viewer", title: "只读" },
+                          ]}
+                          value={member().role}
+                          onChange={({ value }) => {
+                            if (value === "editor" || value === "viewer") {
+                              void changeProjectMemberRole(member(), value);
+                            }
+                          }}
+                          accessibilityLabel="协作者权限"
+                          popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                          backdropClass="bg-black/30"
+                          itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                          trigger={
+                            <View class="flex-row items-center gap-1 rounded-(--radius) border border-input bg-background px-2 py-1.5">
+                              <Text class="text-xs text-foreground">
+                                {member().role === "editor" ? "可编辑" : "只读"}
+                              </Text>
+                              <Text class="text-xs text-muted-foreground">▾</Text>
+                            </View>
+                          }
+                        />
+                        <Button
+                          testID={`project-member-remove-${member().user_id}`}
+                          disabled={projectMembersBusy()}
+                          onPress={() => {
+                            void removeProjectMemberAction(member());
+                          }}
+                          class="rounded-(--radius) px-2 py-1 active:bg-destructive/10 disabled:opacity-50"
+                        >
+                          <Text class="text-xs text-destructive">移除</Text>
+                        </Button>
+                      </View>
+                    }
+                  >
+                    <Text class="text-xs text-primary">所有者</Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </Scroll>
+
+          <View class="gap-2 border-t border-border pt-3">
+            <View class="flex-row items-center gap-2">
+              <Text class="flex-1 text-sm font-medium text-foreground">添加协作者</Text>
+              <Select
+                testID="project-member-add-role"
+                items={[
+                  { value: "editor", title: "可编辑" },
+                  { value: "viewer", title: "只读" },
+                ]}
+                value={projectMemberRole()}
+                onChange={({ value }) =>
+                  projectMemberRole.set(value === "viewer" ? "viewer" : "editor")
+                }
+                accessibilityLabel="新协作者权限"
+                popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                backdropClass="bg-black/30"
+                itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                trigger={
+                  <View class="flex-row items-center gap-1 rounded-(--radius) border border-input bg-background px-2 py-1.5">
+                    <Text class="text-xs text-foreground">
+                      {projectMemberRole() === "editor" ? "可编辑" : "只读"}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">▾</Text>
+                  </View>
+                }
+              />
+            </View>
+            <If when={projectMemberCandidates().length > 0}>
+              <Scroll style={{ maxHeight: 170 }} contentStyle={{ gap: 6 }}>
+                <Each
+                  of={projectMemberCandidates()}
+                  key={(member) => member.user_id}
+                >
+                  {(member) => (
+                    <View class="flex-row items-center gap-2 rounded-(--radius) border border-border p-2">
+                      <View class="flex-1">
+                        <Text class="text-sm text-foreground">
+                          {member().display_name || member().email}
+                        </Text>
+                        <Text class="text-xs text-muted-foreground">{member().email}</Text>
+                      </View>
+                      <Button
+                        testID={`project-member-add-${member().user_id}`}
+                        disabled={projectMembersBusy()}
+                        onPress={() => {
+                          void addProjectMember(member());
+                        }}
+                        class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+                      >
+                        <Text class="text-xs text-foreground">添加</Text>
+                      </Button>
+                    </View>
+                  )}
+                </Each>
+              </Scroll>
+            </If>
+            <If
+              when={
+                !projectMembersBusy() &&
+                projectMemberCandidates().length === 0
+              }
+            >
+              <Text class="text-xs text-muted-foreground">空间成员均已加入</Text>
+            </If>
+          </View>
+
+          <If when={projectMembersBusy()}>
+            <Text class="text-xs text-muted-foreground">正在更新…</Text>
+          </If>
+          <If when={projectMembersMessage()}>
+            {(message) => (
+              <Text testID="project-members-message" class="text-xs text-destructive">
                 {message()}
               </Text>
             )}

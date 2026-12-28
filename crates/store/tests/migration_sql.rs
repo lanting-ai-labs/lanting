@@ -75,6 +75,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0045_project_shares.sql"),
     "\n",
     include_str!("../migrations/0046_artifact_shares.sql"),
+    "\n",
+    include_str!("../migrations/0047_project_collaboration.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -114,6 +116,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "agent_action_oauth_tokens",
     "user_files",
     "agent_store_favorites",
+    "project_members",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -292,6 +295,38 @@ fn users_is_a_global_table_without_row_level_security() {
 }
 
 #[test]
+fn project_collaboration_uses_restrictive_acl_policies() {
+    let sql = statements(MIGRATION);
+    for policy in [
+        "projects_acl_select",
+        "projects_acl_update",
+        "sessions_project_acl",
+        "collections_project_acl",
+        "documents_project_acl",
+        "messages_project_acl",
+        "runs_project_acl",
+        "artifacts_project_acl",
+        "memories_project_acl",
+    ] {
+        assert!(
+            sql.iter().any(|statement| {
+                statement.contains(&format!("CREATE POLICY {policy}"))
+                    && statement.contains(" AS RESTRICTIVE ")
+            }),
+            "{policy} must be a restrictive project ACL policy"
+        );
+    }
+    assert!(
+        sql.iter()
+            .any(|statement| statement.contains("CREATE FUNCTION app_project_write_access"))
+    );
+    assert!(
+        sql.iter()
+            .any(|statement| statement.contains("app_session_write_access(session_id)"))
+    );
+}
+
+#[test]
 fn every_table_is_created_exactly_once() {
     let tables: Vec<String> = statements(MIGRATION)
         .iter()
@@ -305,7 +340,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 45, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 46, "unexpected extra table in the migration");
 }
 
 #[test]

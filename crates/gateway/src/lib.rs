@@ -56,14 +56,14 @@ pub use state::{
     McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
     MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
     NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
-    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth,
-    ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
-    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
+    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
+    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
+    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
+    PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView,
+    ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -72,11 +72,13 @@ pub use terminal::{
 
 use axum::Extension;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::HeaderValue;
-use axum::http::header::{CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::http::header::{AUTHORIZATION, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
-use lanting_auth::AuthState;
+use lanting_auth::{AuthState, SPACE_HEADER};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -85,6 +87,32 @@ use tower_http::set_header::SetResponseHeaderLayer;
 /// this leaves room for a 25 MiB audio attachment encoded as base64 and a few
 /// compressed images.
 pub const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
+
+async fn scope_request_actor(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let authorization = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let requested_space = request
+        .headers()
+        .get(SPACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok());
+    if let Ok(principal) = state
+        .auth
+        .authenticate_with_space(authorization.as_deref(), requested_space)
+        .await
+    {
+        request.extensions_mut().insert(principal);
+        return state::scope_actor(principal, next.run(request)).await;
+    }
+    next.run(request).await
+}
 
 /// Builds the gateway router.
 ///
@@ -96,6 +124,9 @@ pub const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
 /// POST   /projects
 /// PATCH  /projects/{id}
 /// DELETE /projects/{id}
+/// GET    /projects/{id}/members
+/// PUT    /projects/{id}/members/{user_id}
+/// DELETE /projects/{id}/members/{user_id}
 /// GET    /projects/{id}/shares
 /// POST   /projects/{id}/shares
 /// GET    /project-shares/{token}
@@ -253,6 +284,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/projects/{id}/shares",
             get(routes::list_project_shares).post(routes::create_project_share),
+        )
+        .route("/projects/{id}/members", get(routes::list_project_members))
+        .route(
+            "/projects/{id}/members/{user_id}",
+            put(routes::set_project_member).delete(routes::remove_project_member),
         )
         .route(
             "/project-shares/{id}",
@@ -570,6 +606,10 @@ pub fn build_router(state: AppState) -> Router {
         .layer(SetResponseHeaderLayer::overriding(
             X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            scope_request_actor,
         ))
         .with_state(state);
 

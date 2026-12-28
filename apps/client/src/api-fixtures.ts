@@ -46,6 +46,8 @@ export const PROJECT_ALPHA: Project = {
   name: "研究项目",
   instructions: "回答尽量简短",
   default_model: null,
+  visibility: "space",
+  role: "owner",
   created_at: CREATED_AT,
 };
 
@@ -54,6 +56,8 @@ export const PROJECT_BETA: Project = {
   name: "写作项目",
   instructions: "",
   default_model: null,
+  visibility: "space",
+  role: "owner",
   created_at: CREATED_AT,
 };
 

@@ -7,6 +7,10 @@ import { listMembers } from "../api";
 import type { Member, Project, Session } from "../api";
 
 const ALL_PROJECTS = "__all__";
+const projectVisibilityItems: SelectItem[] = [
+  { value: "space", title: "空间成员可见" },
+  { value: "private", title: "仅协作者可见" },
+];
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -36,9 +40,19 @@ export interface SessionSidebarProps {
   onSearchChange: (query: string) => void;
   onToggleArchived: () => void;
   onSelectProject: (projectId: string | null) => void;
-  onCreateProject: (name: string, instructions: string) => Promise<boolean>;
-  onUpdateProject: (id: string, name: string, instructions: string) => Promise<boolean>;
+  onCreateProject: (
+    name: string,
+    instructions: string,
+    visibility: "space" | "private",
+  ) => Promise<boolean>;
+  onUpdateProject: (
+    id: string,
+    name: string,
+    instructions: string,
+    visibility: "space" | "private",
+  ) => Promise<boolean>;
   onShareProject: (project: Project) => void;
+  onManageProjectMembers: (project: Project) => void;
   onDeleteProject: (project: Project) => Promise<boolean>;
   hasMoreSessions: Accessor<boolean>;
   loadingMoreSessions: Accessor<boolean>;
@@ -53,6 +67,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const editingProjectId = signal<string | null>(null);
   const projectName = signal("");
   const projectInstructions = signal("");
+  const projectVisibility = signal<"space" | "private">("space");
   const groupDialogOpen = signal(false);
   const groupTitle = signal("");
   const groupMembers = signal<Member[]>([]);
@@ -99,11 +114,21 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (!name) return;
     const id = editingProjectId();
     const ok = id
-      ? await props.onUpdateProject(id, name, projectInstructions().trim())
-      : await props.onCreateProject(name, projectInstructions().trim());
+      ? await props.onUpdateProject(
+          id,
+          name,
+          projectInstructions().trim(),
+          projectVisibility(),
+        )
+      : await props.onCreateProject(
+          name,
+          projectInstructions().trim(),
+          projectVisibility(),
+        );
     if (!ok) return;
     projectName.set("");
     projectInstructions.set("");
+    projectVisibility.set("space");
     editingProjectId.set(null);
     projectDialogOpen.set(false);
   };
@@ -112,6 +137,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
     editingProjectId.set(null);
     projectName.set("");
     projectInstructions.set("");
+    projectVisibility.set("space");
     projectDialogOpen.set(true);
   };
 
@@ -121,6 +147,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
     editingProjectId.set(project.id);
     projectName.set(project.name);
     projectInstructions.set(project.instructions ?? "");
+    projectVisibility.set(project.visibility ?? "space");
     projectDialogOpen.set(true);
   };
 
@@ -134,6 +161,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (!project) return;
     closeProjectDialog();
     props.onShareProject(project);
+  };
+
+  const manageProjectMembers = (): void => {
+    const project = props.projects().find((item) => item.id === editingProjectId());
+    if (!project) return;
+    closeProjectDialog();
+    props.onManageProjectMembers(project);
   };
 
   const removeProject = async (): Promise<void> => {
@@ -468,6 +502,41 @@ export function SessionSidebar(props: SessionSidebarProps) {
             placeholder="Instructions（可选）"
             style={fieldStyle}
           />
+          <View class="flex-row items-center gap-2">
+            <View class="flex-1">
+              <Select
+                testID="project-visibility-select"
+                items={projectVisibilityItems}
+                value={projectVisibility()}
+                onChange={({ value }) =>
+                  projectVisibility.set(value === "private" ? "private" : "space")
+                }
+                accessibilityLabel="项目可见范围"
+                popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                backdropClass="bg-black/30"
+                itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                trigger={
+                  <View class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent">
+                    <Text class="text-sm text-foreground">
+                      {projectVisibility() === "private"
+                        ? "仅协作者可见"
+                        : "空间成员可见"}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">▾</Text>
+                  </View>
+                }
+              />
+            </View>
+            <If when={editingProjectId()}>
+              <Button
+                testID="project-members"
+                onPress={manageProjectMembers}
+                class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">成员</Text>
+              </Button>
+            </If>
+          </View>
           <View class="flex-row justify-end gap-2">
             <Button
               testID="project-cancel"
