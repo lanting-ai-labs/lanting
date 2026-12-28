@@ -201,6 +201,48 @@ test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => 
   expect(body.actions[0].auth_secret).toBe("placeholder-secret");
 });
 
+test("可以导入 OpenAPI YAML 并发送给解析接口", async () => {
+  const yaml = [
+    "openapi: 3.0.3",
+    "servers:",
+    "  - url: https://api.example.invalid/v1",
+    "paths:",
+    "  /users:",
+    "    get:",
+    "      operationId: listUsers",
+  ].join("\n");
+  const app = await openAgents({
+    [`POST ${BASE}/agent-actions/openapi`]: {
+      body: [
+        {
+          name: "listUsers",
+          description: "List users",
+          method: "GET",
+          url: "https://api.example.invalid/v1/users",
+          parameters: [],
+          auth_type: "none",
+        },
+      ],
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.type("id:agent-openapi-input", yaml);
+  await app.press("id:agent-openapi-import");
+  await app.waitFor("text:GET · listUsers");
+  const request = app
+    .requests()
+    .find(
+      (item) =>
+        item.method === "POST" &&
+        item.url === `${BASE}/agent-actions/openapi`,
+    );
+  const body = JSON.parse(request?.body ?? "{}");
+  expect(body.openapi).toBe(yaml);
+});
+
 test("可以配置并保存 OAuth 2.1 Agent Actions", async () => {
   const importedAction = {
     name: "oauthLookup",

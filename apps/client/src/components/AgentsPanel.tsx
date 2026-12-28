@@ -182,7 +182,12 @@ export function AgentsPanel() {
     message.set(null);
     busy.set(true);
     try {
-      const document = JSON.parse(raw) as unknown;
+      let document: unknown = raw;
+      try {
+        document = JSON.parse(raw) as unknown;
+      } catch {
+        document = raw;
+      }
       const parsed = await importAgentActions(
         document,
         openapiBaseUrl().trim() || undefined,
@@ -558,7 +563,7 @@ export function AgentsPanel() {
         />
         <View class="gap-2 rounded-(--radius) border border-border p-2">
           <Text class="text-xs font-medium text-muted-foreground">
-            HTTP Actions · OpenAPI 3 JSON
+            HTTP Actions · OpenAPI 3 JSON / YAML
           </Text>
           <Input
             testID="agent-openapi-base-url"
@@ -573,7 +578,7 @@ export function AgentsPanel() {
             testID="agent-openapi-input"
             value={openapi()}
             onChange={({ value }) => openapi.set(value)}
-            placeholder="粘贴 OpenAPI 3 JSON"
+            placeholder="粘贴 OpenAPI 3 JSON / YAML（支持本地 $ref）"
             multiline
             autoCapitalize="none"
             autoCorrect={false}

@@ -2428,7 +2428,7 @@ export function updateAgent(
   );
 }
 
-/** Parse OpenAPI 3 JSON into Agent Action definitions for builder preview. */
+/** Parse an OpenAPI 3 JSON object or JSON/YAML string into Agent Actions. */
 export function importAgentActions(
   openapi: unknown,
   baseUrl?: string,

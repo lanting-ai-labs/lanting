@@ -4979,7 +4979,7 @@ pub async fn update_agent(
 /// Request body of `POST /agent-actions/openapi`.
 #[derive(Debug, Deserialize)]
 pub struct ImportAgentActionsRequest {
-    /// OpenAPI 3 document as a JSON object or JSON-encoded string.
+    /// OpenAPI 3 document as a JSON object or JSON/YAML-encoded string.
     pub openapi: serde_json::Value,
     /// Optional base URL overriding `servers[0].url`.
     #[serde(default)]
@@ -5002,11 +5002,7 @@ fn parse_openapi_actions(
     base_override: Option<String>,
 ) -> Result<Vec<AgentActionInput>, ApiError> {
     let document = match raw {
-        serde_json::Value::String(raw) => {
-            serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
-                ApiError::bad_request("invalid_openapi", "OpenAPI document is not valid JSON")
-            })?
-        }
+        serde_json::Value::String(raw) => parse_openapi_document(&raw)?,
         value => value,
     };
     let root = document.as_object().ok_or_else(|| {
@@ -5019,7 +5015,7 @@ fn parse_openapi_actions(
     if !version.starts_with("3.") {
         return Err(ApiError::bad_request(
             "unsupported_openapi",
-            "only OpenAPI 3.x JSON documents are supported",
+            "only OpenAPI 3.x JSON or YAML documents are supported",
         ));
     }
     let base = base_override
@@ -5048,7 +5044,7 @@ fn parse_openapi_actions(
     let mut actions = Vec::new();
     let mut names = Vec::new();
     for (path, item) in paths {
-        let Some(path_item) = item.as_object() else {
+        let Some(path_item) = resolve_openapi_object(&document, item, "path item")? else {
             continue;
         };
         let shared_parameters = path_item
@@ -5057,7 +5053,10 @@ fn parse_openapi_actions(
             .cloned()
             .unwrap_or_default();
         for method in ["get", "post", "put", "patch", "delete", "head"] {
-            let Some(operation) = path_item.get(method).and_then(serde_json::Value::as_object)
+            let Some(operation_value) = path_item.get(method) else {
+                continue;
+            };
+            let Some(operation) = resolve_openapi_object(&document, operation_value, "operation")?
             else {
                 continue;
             };
@@ -5102,7 +5101,8 @@ fn parse_openapi_actions(
                 .cloned()
                 .unwrap_or_default();
             for parameter in shared_parameters.iter().chain(operation_parameters.iter()) {
-                let Some(object) = parameter.as_object() else {
+                let Some(object) = resolve_openapi_object(&document, parameter, "parameter")?
+                else {
                     continue;
                 };
                 let Some(parameter_name) = object.get("name").and_then(serde_json::Value::as_str)
@@ -5115,6 +5115,11 @@ fn parse_openapi_actions(
                 if !matches!(location, "path" | "query" | "header") {
                     continue;
                 }
+                let schema = object
+                    .get("schema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type": "string"}));
+                let schema = resolve_openapi_schema(&document, &schema)?;
                 let parsed = AgentActionParameter {
                     name: parameter_name.trim().to_owned(),
                     location: location.to_owned(),
@@ -5127,10 +5132,7 @@ fn parse_openapi_actions(
                             .get("required")
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
-                    schema: object
-                        .get("schema")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({"type": "string"})),
+                    schema,
                 };
                 if let Some(existing) = parameters.iter_mut().find(|item| item.name == parsed.name)
                 {
@@ -5139,9 +5141,10 @@ fn parse_openapi_actions(
                     parameters.push(parsed);
                 }
             }
-            let request_body = operation
-                .get("requestBody")
-                .and_then(serde_json::Value::as_object);
+            let request_body = match operation.get("requestBody") {
+                Some(value) => resolve_openapi_object(&document, value, "request body")?,
+                None => None,
+            };
             let request_body_required = request_body
                 .and_then(|body| body.get("required"))
                 .and_then(serde_json::Value::as_bool)
@@ -5155,7 +5158,9 @@ fn parse_openapi_actions(
                         .or_else(|| content.values().next())
                 })
                 .and_then(|media| media.get("schema"))
-                .cloned();
+                .cloned()
+                .map(|schema| resolve_openapi_schema(&document, &schema))
+                .transpose()?;
             actions.push(AgentActionInput {
                 name,
                 description,
@@ -5193,6 +5198,245 @@ fn parse_openapi_actions(
         ));
     }
     normalize_agent_actions(actions)
+}
+
+const MAX_OPENAPI_REF_DEPTH: usize = 32;
+const MAX_OPENAPI_SCHEMA_DEPTH: usize = 64;
+
+fn parse_openapi_document(raw: &str) -> Result<serde_json::Value, ApiError> {
+    serde_yaml_ng::from_str(raw).map_err(|err| {
+        ApiError::bad_request(
+            "invalid_openapi",
+            format!("OpenAPI document is not valid JSON or YAML: {err}"),
+        )
+    })
+}
+
+fn openapi_reference_target<'a>(
+    root: &'a serde_json::Value,
+    reference: &str,
+    context: &str,
+) -> Result<&'a serde_json::Value, ApiError> {
+    let Some(fragment) = reference.strip_prefix('#') else {
+        return Err(ApiError::bad_request(
+            "external_openapi_ref_unsupported",
+            format!("{context} $ref must reference the local document: {reference}"),
+        ));
+    };
+    if fragment.is_empty() {
+        return Ok(root);
+    }
+    if !fragment.starts_with('/') {
+        return Err(ApiError::bad_request(
+            "invalid_openapi_ref",
+            format!("{context} $ref has an invalid JSON pointer: {reference}"),
+        ));
+    }
+    let pointer = decode_openapi_fragment(fragment)?;
+    root.pointer(&pointer).ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_openapi_ref",
+            format!("{context} $ref target does not exist: {reference}"),
+        )
+    })
+}
+
+fn decode_openapi_fragment(fragment: &str) -> Result<String, ApiError> {
+    let bytes = fragment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(ApiError::bad_request(
+                    "invalid_openapi_ref",
+                    "OpenAPI $ref contains an incomplete percent escape",
+                ));
+            }
+            let high = openapi_hex_digit(bytes[index + 1]).ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_openapi_ref",
+                    "OpenAPI $ref contains an invalid percent escape",
+                )
+            })?;
+            let low = openapi_hex_digit(bytes[index + 2]).ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_openapi_ref",
+                    "OpenAPI $ref contains an invalid percent escape",
+                )
+            })?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| {
+        ApiError::bad_request("invalid_openapi_ref", "OpenAPI $ref contains invalid UTF-8")
+    })
+}
+
+fn openapi_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_openapi_object<'a>(
+    root: &'a serde_json::Value,
+    value: &'a serde_json::Value,
+    context: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, ApiError> {
+    let mut current = value;
+    let mut seen = Vec::new();
+    loop {
+        let Some(object) = current.as_object() else {
+            return Ok(None);
+        };
+        let Some(reference_value) = object.get("$ref") else {
+            return Ok(Some(object));
+        };
+        let reference = reference_value.as_str().ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_openapi_ref",
+                format!("{context} $ref must be a string"),
+            )
+        })?;
+        if seen.iter().any(|item| item == reference) {
+            return Err(ApiError::bad_request(
+                "cyclic_openapi_ref",
+                format!("{context} contains a cyclic $ref: {reference}"),
+            ));
+        }
+        if seen.len() >= MAX_OPENAPI_REF_DEPTH {
+            return Err(ApiError::bad_request(
+                "openapi_ref_depth_exceeded",
+                format!("{context} exceeds the maximum $ref depth"),
+            ));
+        }
+        seen.push(reference.to_owned());
+        current = openapi_reference_target(root, reference, context)?;
+    }
+}
+
+fn resolve_openapi_schema(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    resolve_openapi_schema_inner(root, schema, &mut Vec::new(), 0)
+}
+
+fn resolve_openapi_schema_inner(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    refs: &mut Vec<String>,
+    depth: usize,
+) -> Result<serde_json::Value, ApiError> {
+    if depth > MAX_OPENAPI_SCHEMA_DEPTH {
+        return Err(ApiError::bad_request(
+            "openapi_schema_depth_exceeded",
+            "OpenAPI schema exceeds the maximum nesting depth",
+        ));
+    }
+    let Some(object) = schema.as_object() else {
+        return Ok(schema.clone());
+    };
+    if let Some(reference_value) = object.get("$ref") {
+        let reference = reference_value.as_str().ok_or_else(|| {
+            ApiError::bad_request("invalid_openapi_ref", "schema $ref must be a string")
+        })?;
+        if refs.iter().any(|item| item == reference) {
+            let mut fallback = serde_json::Map::new();
+            if let Some(description) = object.get("description") {
+                fallback.insert("description".to_owned(), description.clone());
+            }
+            return Ok(serde_json::Value::Object(fallback));
+        }
+        if refs.len() >= MAX_OPENAPI_REF_DEPTH {
+            return Err(ApiError::bad_request(
+                "openapi_ref_depth_exceeded",
+                "OpenAPI schema exceeds the maximum $ref depth",
+            ));
+        }
+        refs.push(reference.to_owned());
+        let target = openapi_reference_target(root, reference, "schema")?;
+        let mut resolved = resolve_openapi_schema_inner(root, target, refs, depth + 1)?;
+        if let Some(resolved_object) = resolved.as_object_mut() {
+            for (key, value) in object {
+                if key == "$ref" {
+                    continue;
+                }
+                let sibling = resolve_openapi_schema_keyword(root, key, value, refs, depth + 1)?;
+                resolved_object.insert(key.clone(), sibling);
+            }
+        }
+        refs.pop();
+        return Ok(resolved);
+    }
+    let mut resolved = serde_json::Map::with_capacity(object.len());
+    for (key, value) in object {
+        resolved.insert(
+            key.clone(),
+            resolve_openapi_schema_keyword(root, key, value, refs, depth + 1)?,
+        );
+    }
+    Ok(serde_json::Value::Object(resolved))
+}
+
+fn resolve_openapi_schema_keyword(
+    root: &serde_json::Value,
+    key: &str,
+    value: &serde_json::Value,
+    refs: &mut Vec<String>,
+    depth: usize,
+) -> Result<serde_json::Value, ApiError> {
+    match key {
+        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+            let Some(schemas) = value.as_object() else {
+                return Ok(value.clone());
+            };
+            let mut resolved = serde_json::Map::with_capacity(schemas.len());
+            for (name, schema) in schemas {
+                resolved.insert(
+                    name.clone(),
+                    resolve_openapi_schema_inner(root, schema, refs, depth)?,
+                );
+            }
+            Ok(serde_json::Value::Object(resolved))
+        }
+        "allOf" | "oneOf" | "anyOf" | "prefixItems" => {
+            let Some(items) = value.as_array() else {
+                return Ok(value.clone());
+            };
+            let mut resolved = Vec::with_capacity(items.len());
+            for item in items {
+                resolved.push(resolve_openapi_schema_inner(root, item, refs, depth)?);
+            }
+            Ok(serde_json::Value::Array(resolved))
+        }
+        "items"
+        | "contains"
+        | "additionalProperties"
+        | "propertyNames"
+        | "not"
+        | "if"
+        | "then"
+        | "else"
+        | "unevaluatedItems"
+        | "unevaluatedProperties" => {
+            if value.is_boolean() {
+                Ok(value.clone())
+            } else {
+                resolve_openapi_schema_inner(root, value, refs, depth)
+            }
+        }
+        "example" | "examples" | "default" | "enum" | "const" => Ok(value.clone()),
+        _ => resolve_openapi_schema_inner(root, value, refs, depth),
+    }
 }
 
 fn sanitize_action_name(raw: &str) -> String {

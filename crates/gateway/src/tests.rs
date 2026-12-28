@@ -5980,6 +5980,145 @@ async fn openapi_import_builds_agent_actions_without_exposing_secrets() {
 }
 
 #[tokio::test]
+async fn openapi_yaml_import_resolves_local_parameters_request_bodies_and_schemas() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/agent-actions/openapi",
+            Some(TOKEN),
+            Some(json!({
+                "openapi": r#"
+openapi: 3.0.3
+servers:
+  - url: https://api.example.invalid/v1
+paths:
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      operationId: lookupUser
+      summary: Look up a user
+      parameters:
+        - $ref: '#/components/parameters/Verbose'
+      responses:
+        '200':
+          description: ok
+    post:
+      operationId: updateUser
+      summary: Update a user
+      requestBody:
+        $ref: '#/components/requestBodies/UserPatch'
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    UserId:
+      name: id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UserId'
+    Verbose:
+      name: verbose
+      in: query
+      schema:
+        type: boolean
+  requestBodies:
+    UserPatch:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/UserPatch'
+  schemas:
+    UserId:
+      type: string
+      minLength: 1
+    UserPatch:
+      type: object
+      properties:
+        profile:
+          $ref: '#/components/schemas/Profile'
+        parent:
+          $ref: '#/components/schemas/UserPatch'
+    Profile:
+      type: object
+      properties:
+        name:
+          type: string
+"#
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let actions = body_json(response).await;
+    let actions = actions.as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["name"], json!("lookupUser"));
+    assert_eq!(
+        actions[0]["parameters"][0]["schema"]["type"],
+        json!("string")
+    );
+    assert_eq!(actions[0]["parameters"][0]["schema"]["minLength"], json!(1));
+    assert_eq!(
+        actions[0]["parameters"][1]["schema"]["type"],
+        json!("boolean")
+    );
+    assert_eq!(actions[1]["name"], json!("updateUser"));
+    assert_eq!(actions[1]["request_body_required"], json!(true));
+    assert_eq!(
+        actions[1]["request_body"]["properties"]["profile"]["properties"]["name"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        actions[1]["request_body"]["properties"]["parent"],
+        json!({})
+    );
+    assert!(
+        !serde_json::Value::Array(actions.to_vec())
+            .to_string()
+            .contains("\"$ref\"")
+    );
+}
+
+#[tokio::test]
+async fn openapi_import_rejects_external_refs() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/agent-actions/openapi",
+            Some(TOKEN),
+            Some(json!({
+                "openapi": {
+                    "openapi": "3.1.0",
+                    "servers": [{"url": "https://api.example.invalid"}],
+                    "paths": {
+                        "/users": {
+                            "get": {
+                                "operationId": "listUsers",
+                                "parameters": [{
+                                    "$ref": "./common.yaml#/components/parameters/Limit"
+                                }]
+                            }
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("external_openapi_ref_unsupported")
+    );
+}
+
+#[tokio::test]
 async fn agent_action_oauth_start_callback_and_disconnect_work() {
     let (state, _) = state(Role::Owner, MockBackend::default());
     let app = build_router(state.clone());

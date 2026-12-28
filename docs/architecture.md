@@ -483,7 +483,7 @@ sequenceDiagram
 | `GET` | `/agents` | — | `Agent[]` | `ReadAgent` |
 | `POST` | `/agents` | `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?, actions?}` | `Agent`（201） | `WriteAgent` |
 | `PATCH` | `/agents/{id}` | 同上任意子集 + `enabled?` | `Agent` | `WriteAgent` |
-| `POST` | `/agent-actions/openapi` | `{openapi, base_url?}` | OpenAPI 3 operation preview | `WriteAgent` |
+| `POST` | `/agent-actions/openapi` | `{openapi, base_url?}` | OpenAPI 3 JSON/YAML preview（展开本地 `$ref`） | `WriteAgent` |
 | `POST` | `/agents/{id}/actions/{name}/oauth/start` | — | OAuth authorization URL + expiry | `WriteAgent` |
 | `GET` | `/agent-actions/oauth/callback` | `?code=&state=` | public authorization-code callback | public |
 | `DELETE` | `/agents/{id}/actions/{name}/oauth` | — | 断开当前用户的 Action OAuth 并返回 Agent | `WriteAgent` |
