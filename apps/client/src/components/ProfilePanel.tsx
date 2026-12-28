@@ -23,6 +23,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const defaultModel = signal("");
   const customInstructions = signal("");
   const showArchived = signal(false);
+  const saveMemories = signal(true);
   const referenceSavedMemories = signal(true);
   const referenceChatHistory = signal(true);
   const basePreferences = signal<Record<string, unknown>>({});
@@ -50,6 +51,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           : "",
       );
       showArchived.set(Boolean(preferences.show_archived));
+      saveMemories.set(preferences.save_memories !== false);
       referenceSavedMemories.set(preferences.reference_saved_memories !== false);
       referenceChatHistory.set(preferences.reference_chat_history !== false);
     } catch (error) {
@@ -81,6 +83,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         delete preferences.custom_instructions;
       }
       preferences.show_archived = showArchived();
+      preferences.save_memories = saveMemories();
       preferences.reference_saved_memories = referenceSavedMemories();
       preferences.reference_chat_history = referenceChatHistory();
       const updated = await updateMe({
@@ -203,6 +206,16 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
         >
           <Text class="text-sm text-foreground">启动时默认打开归档箱</Text>
+        </Checkbox>
+        <Checkbox
+          testID="profile-save-memories"
+          checked={saveMemories()}
+          onChange={({ checked }) => saveMemories.set(checked)}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-sm text-foreground">自动保存长期记忆</Text>
         </Checkbox>
         <Checkbox
           testID="profile-reference-memories"

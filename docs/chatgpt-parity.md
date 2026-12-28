@@ -25,7 +25,7 @@
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
-| 长期记忆 | 自动记忆、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、显式“记住”抽取、增删改置顶；用户偏好 `reference_saved_memories` 控制是否召回已保存记忆，`reference_chat_history` 控制是否检索同空间其他会话（排除当前会话与临时会话）并注入相关历史片段 | 本轮补齐 |
+| 长期记忆 | 自动记忆、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse 与通知，不包含凭据、PAT、MCP 密钥或 OAuth 令牌；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
@@ -103,8 +103,9 @@
 - `GET /collections?project_id=`、`POST /collections {name, project_id?}`、
   `GET /documents?project_id=`、`GET /knowledge/search?project_id=`：项目级文件与检索过滤。
 - `GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`：当前用户在当前空间的提示词库 CRUD。
-- `PATCH /me` 的 `preferences` 支持 `reference_saved_memories` 与 `reference_chat_history`
-  （默认均为 `true`）：关闭后 run 不再召回对应记忆或历史对话片段；历史检索只查同空间其他
+- `PATCH /me` 的 `preferences` 支持 `save_memories`、`reference_saved_memories` 与
+  `reference_chat_history`（默认均为 `true`）：关闭自动保存后模型不再获得 `save_memory`；
+  关闭记忆引用后 run 不再召回记忆；关闭历史引用后不再注入其他会话片段；历史检索只查同空间其他
   非临时会话，按关键词匹配最近 5 条文本消息。
 - `GET /me/export`：导出当前用户的资料与当前空间数据（不含密钥/令牌）；
   `DELETE /me`：删除账号，唯一 owner 场景返回 `409` 要求先转移空间所有权。
@@ -132,6 +133,8 @@
   `hello` / `presence` / `edit` / `ping` 帧，服务端广播 `sync` / `participants` / `presence` /
   `update` / `error`；`ReadSession` 可旁观，`WriteSession` 才能编辑。
 - Agent 工具 `generate_image`：通过 OpenAI Images 或兼容 BYOK 生成图片，客户端“生图”按钮会明确指示模型调用该工具。
+- Agent 工具 `save_memory`：将用户明确透露的稳定偏好、个人资料或可复用事实保存为仅本人可见的
+  长期记忆；重复内容自动去重，临时会话、关闭自动保存或无用户上下文的 run 不暴露该工具。
 - `GET /media/{token}`：免登录按 256-bit 随机令牌读取生成的视频/音频字节；仅存 SHA-256 摘要，
   `Content-Type` 来自入库 MIME，响应带 `nosniff` 与私有缓存头。
 - `GET /media?session_id=&limit=`：列出当前空间生成的媒体，逐项签发新的 `/media/{token}` URL。

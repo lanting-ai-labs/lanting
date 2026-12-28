@@ -45,6 +45,8 @@ pub struct RunRecord {
     pub custom_instructions: String,
     /// Whether the user allows saved long-term memories to be recalled.
     pub reference_saved_memories: bool,
+    /// Whether the assistant may save new long-term memories automatically.
+    pub save_memories: bool,
     /// Whether the user allows other conversations to be referenced.
     pub reference_chat_history: bool,
     /// Temporary sessions are excluded from long-term memory and summaries.
@@ -207,6 +209,7 @@ pub trait RunStorage: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: Option<UserId>,
         query: &str,
     ) -> Result<Vec<String>, StoreError>;
 
@@ -224,6 +227,7 @@ pub trait RunStorage: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: Option<UserId>,
         content: &str,
     ) -> Result<(), StoreError>;
 }
@@ -251,8 +255,9 @@ impl RunStorage for PgRunStorage {
             Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
             None => String::new(),
         };
-        let (custom_instructions, reference_saved_memories, reference_chat_history) =
-            match session.created_by_user_id {
+        let run_user_id = row.created_by_user_id.or(session.created_by_user_id);
+        let (custom_instructions, reference_saved_memories, save_memories, reference_chat_history) =
+            match run_user_id {
                 Some(user_id) => {
                     let preferences = users::get(&mut tx, user_id).await?.preferences;
                     (
@@ -263,10 +268,11 @@ impl RunStorage for PgRunStorage {
                             .trim()
                             .to_owned(),
                         preference_bool(&preferences, "reference_saved_memories"),
+                        preference_bool(&preferences, "save_memories"),
                         preference_bool(&preferences, "reference_chat_history"),
                     )
                 }
-                None => (String::new(), true, true),
+                None => (String::new(), true, true, true),
             };
         let summary = integrations::get_summary(&mut tx, row.session_id)
             .await?
@@ -290,7 +296,7 @@ impl RunStorage for PgRunStorage {
             space_id: row.space_id,
             session_id: row.session_id,
             parent_run_id: row.parent_run_id,
-            user_id: row.created_by_user_id.or(session.created_by_user_id),
+            user_id: run_user_id,
             model: row.model,
             status: row.status,
             provider: None,
@@ -298,6 +304,7 @@ impl RunStorage for PgRunStorage {
             project_instructions,
             custom_instructions,
             reference_saved_memories,
+            save_memories,
             reference_chat_history,
             temporary: session.temporary,
             summary,
@@ -434,11 +441,13 @@ impl RunStorage for PgRunStorage {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: Option<UserId>,
         query: &str,
     ) -> Result<Vec<String>, StoreError> {
         let embedding = query_embedding(query).await;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows = memories::recall_for_query(&mut tx, space_id, embedding.as_deref(), 20).await?;
+        let rows = memories::recall_for_query(&mut tx, space_id, user_id, embedding.as_deref(), 20)
+            .await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -461,11 +470,13 @@ impl RunStorage for PgRunStorage {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: Option<UserId>,
         content: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let embedding = query_embedding(content).await;
-        memories::create_extracted(&mut tx, space_id, content, embedding.as_deref()).await?;
+        memories::create_extracted(&mut tx, space_id, user_id, content, embedding.as_deref())
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -506,10 +517,12 @@ mod tests {
 
     #[test]
     fn reference_preferences_default_to_enabled() {
-        let preferences = json!({"reference_saved_memories": false});
+        let preferences = json!({"reference_saved_memories": false, "save_memories": false});
         assert!(!preference_bool(&preferences, "reference_saved_memories"));
+        assert!(!preference_bool(&preferences, "save_memories"));
         assert!(preference_bool(&preferences, "reference_chat_history"));
         assert!(preference_bool(&json!({}), "reference_saved_memories"));
+        assert!(preference_bool(&json!({}), "save_memories"));
         assert!(preference_bool(
             &json!({"reference_chat_history": "invalid"}),
             "reference_chat_history"

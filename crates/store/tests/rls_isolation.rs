@@ -19,7 +19,7 @@
 use chrono::{Duration, Utc};
 use lanting_store::{
     Store, agents, compliance, credentials, events, identities, integrations, invitations,
-    memberships, messages, runs, scim_users, sessions, spaces, tenants, usage, users,
+    memberships, memories, messages, runs, scim_users, sessions, spaces, tenants, usage, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -965,4 +965,148 @@ async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
         "a tenant must not attach OAuth credentials to another tenant's MCP server"
     );
     tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn user_scoped_memories_are_private_to_their_owner() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let alice =
+        users::upsert_by_email(&mut tx, &format!("alice-{suffix}@example.invalid"), "Alice")
+            .await
+            .expect("create Alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("bob-{suffix}@example.invalid"), "Bob")
+        .await
+        .expect("create Bob");
+    let alice_memory = memories::create(
+        &mut tx,
+        memories::NewMemory {
+            space_id: a.space,
+            project_id: None,
+            user_id: Some(alice.id),
+            scope: lanting_store::MemoryScope::User,
+            content: "Alice prefers concise answers".to_owned(),
+            pinned: false,
+        },
+    )
+    .await
+    .expect("create Alice memory");
+    let bob_memory = memories::create(
+        &mut tx,
+        memories::NewMemory {
+            space_id: a.space,
+            project_id: None,
+            user_id: Some(bob.id),
+            scope: lanting_store::MemoryScope::User,
+            content: "Bob prefers detailed answers".to_owned(),
+            pinned: false,
+        },
+    )
+    .await
+    .expect("create Bob memory");
+    memories::create(
+        &mut tx,
+        memories::NewMemory {
+            space_id: a.space,
+            project_id: None,
+            user_id: None,
+            scope: lanting_store::MemoryScope::Space,
+            content: "Shared workspace preference".to_owned(),
+            pinned: false,
+        },
+    )
+    .await
+    .expect("create shared memory");
+
+    let alice_visible = memories::list_for_user(&mut tx, a.space, alice.id)
+        .await
+        .expect("list Alice memories");
+    assert_eq!(alice_visible.len(), 2);
+    assert!(
+        alice_visible
+            .iter()
+            .any(|memory| memory.id == alice_memory.id)
+    );
+    assert!(
+        !alice_visible
+            .iter()
+            .any(|memory| memory.id == bob_memory.id)
+    );
+    let alice_recalled = memories::recall(&mut tx, a.space, Some(alice.id), 10)
+        .await
+        .expect("recall Alice memories");
+    assert!(alice_recalled.contains(&"Alice prefers concise answers".to_owned()));
+    assert!(!alice_recalled.contains(&"Bob prefers detailed answers".to_owned()));
+    let shared_only = memories::recall(&mut tx, a.space, None, 10)
+        .await
+        .expect("recall service memories");
+    assert_eq!(shared_only, vec!["Shared workspace preference".to_owned()]);
+    let extracted = memories::create_extracted(
+        &mut tx,
+        a.space,
+        Some(alice.id),
+        "Alice works in Rust",
+        None,
+    )
+    .await
+    .expect("save automatic memory")
+    .expect("automatic memory is new");
+    assert_eq!(extracted.scope, lanting_store::MemoryScope::User);
+    assert_eq!(extracted.user_id, Some(alice.id));
+    assert_eq!(
+        memories::create_extracted(
+            &mut tx,
+            a.space,
+            Some(alice.id),
+            "Alice works in Rust",
+            None,
+        )
+        .await
+        .expect("deduplicate automatic memory"),
+        None
+    );
+
+    assert!(
+        memories::update(
+            &mut tx,
+            a.space,
+            alice.id,
+            bob_memory.id,
+            Some("tampered"),
+            None
+        )
+        .await
+        .expect_err("Alice must not update Bob's memory")
+        .is_not_found()
+    );
+    assert!(
+        memories::delete(&mut tx, a.space, alice.id, bob_memory.id)
+            .await
+            .expect_err("Alice must not delete Bob's memory")
+            .is_not_found()
+    );
+    assert_eq!(
+        memories::update(
+            &mut tx,
+            a.space,
+            bob.id,
+            bob_memory.id,
+            Some("Bob prefers examples"),
+            None
+        )
+        .await
+        .expect("Bob updates own memory")
+        .content,
+        "Bob prefers examples"
+    );
+    tx.commit().await.expect("commit tenant a");
 }

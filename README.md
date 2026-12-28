@@ -301,8 +301,10 @@ PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动�
 `skill_load` 和签名 UI 扩展包；网关 `POST /mcp` 提供外部 JSON-RPC MCP 入口。
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
-run 上下文按置顶优先并用 pgvector 相似度召回，用户消息含 `remember` 或“记住”时
-抽取为去重后的空间记忆。个人设置可分别关闭“引用已保存的记忆”和“引用历史对话”；
+个人记忆仅对所属用户可见，空间/项目记忆对空间成员可见。run 上下文按置顶优先并用
+pgvector 相似度召回；模型可在用户透露长期偏好时调用 `save_memory` 自动保存，用户消息含
+`remember` 或“记住”时也会抽取为去重后的个人记忆。个人设置可分别开关“自动保存长期记忆”、
+“引用已保存的记忆”和“引用历史对话”；
 开启历史引用时会从同空间其他非临时会话检索相关文本片段并注入 system prompt。
 
 M6 Agent 团队：`/agents` 管理可复用 Agent 定义；`spawn_agent` 与 `handoff` 工具在

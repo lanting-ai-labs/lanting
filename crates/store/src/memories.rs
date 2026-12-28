@@ -59,32 +59,40 @@ pub async fn create_with_embedding(
     Ok(row)
 }
 
-/// Inserts an extracted space memory unless the exact text already exists.
+/// Inserts an extracted memory unless the exact text already exists.
+///
+/// Runs with a user save a private user-scoped memory. Service runs without a
+/// user retain the legacy shared-space behavior.
 pub async fn create_extracted(
     tx: &mut TenantTx<'_>,
     space_id: SpaceId,
+    user_id: Option<UserId>,
     content: &str,
     embedding: Option<&[f32]>,
 ) -> Result<Option<MemoryRow>> {
     let id = MemoryId::new(Uuid::new_v4());
     let tenant_id = tx.tenant_id();
     let vector = embedding.map(vector_literal);
+    let scope = if user_id.is_some() { "user" } else { "space" };
     let row = sqlx::query_as::<_, MemoryRow>(
         "INSERT INTO memories
-             (id, tenant_id, space_id, scope, content, embedding)
-         SELECT $1, $2, $3, 'space', $4, $5::vector
+             (id, tenant_id, space_id, user_id, scope, content, embedding)
+         SELECT $1, $2, $3, $4::uuid, $5, $6, $7::vector
           WHERE NOT EXISTS (
                 SELECT 1 FROM memories
                  WHERE tenant_id = $2
                    AND space_id = $3
-                   AND scope = 'space'
-                   AND content = $4
+                   AND scope = $5
+                   AND user_id IS NOT DISTINCT FROM $4::uuid
+                   AND content = $6
           )
          RETURNING *",
     )
     .bind(id.into_inner())
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
+    .bind(user_id.map(UserId::into_inner))
+    .bind(scope)
     .bind(content)
     .bind(vector)
     .fetch_optional(tx.conn())
@@ -92,25 +100,34 @@ pub async fn create_extracted(
     Ok(row)
 }
 
-/// Lists memories of a space, pinned first.
-pub async fn list(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<MemoryRow>> {
+/// Lists memories visible to one user, pinned first.
+pub async fn list_for_user(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Result<Vec<MemoryRow>> {
     let tenant_id = tx.tenant_id();
     let rows = sqlx::query_as::<_, MemoryRow>(
         "SELECT * FROM memories
-          WHERE tenant_id = $1 AND space_id = $2
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND (scope <> 'user' OR user_id = $3)
           ORDER BY pinned DESC, updated_at DESC, id
           LIMIT 200",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
 }
 
-/// Updates one memory's content and pinned flag.
+/// Updates one memory visible to the caller.
 pub async fn update(
     tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
     id: MemoryId,
     content: Option<&str>,
     pinned: Option<bool>,
@@ -118,14 +135,19 @@ pub async fn update(
     let tenant_id = tx.tenant_id();
     let row = sqlx::query_as::<_, MemoryRow>(
         "UPDATE memories
-            SET content = COALESCE($3, content),
-                pinned = COALESCE($4, pinned),
+            SET content = COALESCE($5, content),
+                pinned = COALESCE($6, pinned),
                 updated_at = now()
-          WHERE tenant_id = $1 AND id = $2
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND (scope <> 'user' OR user_id = $4)
          RETURNING *",
     )
     .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
     .bind(id.into_inner())
+    .bind(user_id.into_inner())
     .bind(content)
     .bind(pinned)
     .fetch_optional(tx.conn())
@@ -133,35 +155,57 @@ pub async fn update(
     row.ok_or_else(|| StoreError::not_found("memory", id))
 }
 
-/// Deletes one memory in a space.
-pub async fn delete(tx: &mut TenantTx<'_>, space_id: SpaceId, id: MemoryId) -> Result<()> {
+/// Deletes one memory visible to the caller.
+pub async fn delete(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    id: MemoryId,
+) -> Result<()> {
     let tenant_id = tx.tenant_id();
-    let deleted =
-        sqlx::query("DELETE FROM memories WHERE tenant_id = $1 AND space_id = $2 AND id = $3")
-            .bind(tenant_id.into_inner())
-            .bind(space_id.into_inner())
-            .bind(id.into_inner())
-            .execute(tx.conn())
-            .await?
-            .rows_affected();
+    let deleted = sqlx::query(
+        "DELETE FROM memories
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = $3
+            AND (scope <> 'user' OR user_id = $4)",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(id.into_inner())
+    .bind(user_id.into_inner())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
     if deleted == 0 {
         return Err(StoreError::not_found("memory", id));
     }
     Ok(())
 }
 
-/// Returns pinned/recent memory text for prompt injection.
-pub async fn recall(tx: &mut TenantTx<'_>, space_id: SpaceId, limit: i64) -> Result<Vec<String>> {
+/// Returns pinned/recent memory text visible to one user.
+pub async fn recall(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: Option<UserId>,
+    limit: i64,
+) -> Result<Vec<String>> {
     let tenant_id = tx.tenant_id();
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM memories
-          WHERE tenant_id = $1 AND space_id = $2
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND (
+                scope <> 'user'
+                OR ($4::uuid IS NOT NULL AND user_id = $4::uuid)
+            )
           ORDER BY pinned DESC, updated_at DESC, id
           LIMIT $3",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
     .bind(limit.clamp(1, 50))
+    .bind(user_id.map(UserId::into_inner))
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
@@ -174,27 +218,34 @@ pub async fn recall(tx: &mut TenantTx<'_>, space_id: SpaceId, limit: i64) -> Res
 pub async fn recall_for_query(
     tx: &mut TenantTx<'_>,
     space_id: SpaceId,
+    user_id: Option<UserId>,
     query_embedding: Option<&[f32]>,
     limit: i64,
 ) -> Result<Vec<String>> {
     let Some(embedding) = query_embedding else {
-        return recall(tx, space_id, limit).await;
+        return recall(tx, space_id, user_id, limit).await;
     };
     let tenant_id = tx.tenant_id();
     let vector = vector_literal(embedding);
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT content FROM memories
-          WHERE tenant_id = $1 AND space_id = $2
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND (
+                scope <> 'user'
+                OR ($4::uuid IS NOT NULL AND user_id = $4::uuid)
+            )
           ORDER BY pinned DESC,
                    CASE WHEN embedding IS NULL THEN 1 ELSE 0 END,
                    embedding <=> $3::vector,
                    updated_at DESC,
                    id
-          LIMIT $4",
+          LIMIT $5",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
     .bind(vector)
+    .bind(user_id.map(UserId::into_inner))
     .bind(limit.clamp(1, 50))
     .fetch_all(tx.conn())
     .await?;

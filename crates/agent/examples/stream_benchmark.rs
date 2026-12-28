@@ -15,6 +15,7 @@ use lanting_provider::{
 use lanting_store::{ApprovalId, ApprovalStatus, StoreError};
 use lanting_types::{
     EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
+    UserId,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -88,6 +89,7 @@ impl RunStorage for BenchStorage {
             project_instructions: String::new(),
             custom_instructions: String::new(),
             reference_saved_memories: true,
+            save_memories: true,
             reference_chat_history: true,
             temporary: false,
             summary: None,
@@ -185,6 +187,7 @@ impl RunStorage for BenchStorage {
         &self,
         _tenant: TenantId,
         _space: SpaceId,
+        _user: Option<UserId>,
         _query: &str,
     ) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
@@ -204,6 +207,7 @@ impl RunStorage for BenchStorage {
         &self,
         _tenant: TenantId,
         _space: SpaceId,
+        _user: Option<UserId>,
         _content: &str,
     ) -> Result<(), StoreError> {
         Ok(())

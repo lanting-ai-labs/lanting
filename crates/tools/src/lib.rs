@@ -12,7 +12,7 @@ use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
 use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::ComputerId;
-use lanting_store::{CollectionId, Store, agents, artifacts, messages, runs, sessions};
+use lanting_store::{CollectionId, Store, agents, artifacts, memories, messages, runs, sessions};
 use lanting_types::{RunId, SessionId, SpaceId, TenantId, UserId};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -204,6 +204,16 @@ impl ToolRegistry {
     /// Registers the persistent canvas/artifact tool.
     pub fn with_artifacts(mut self, store: Store) -> Self {
         self = self.register(Arc::new(ArtifactTool::new(store)));
+        self
+    }
+
+    /// Registers the user-scoped automatic long-term memory tool.
+    pub fn with_memory_tools(
+        mut self,
+        store: Store,
+        embedder: Option<Arc<dyn ModelProvider>>,
+    ) -> Self {
+        self = self.register(Arc::new(SaveMemoryTool::new(store, embedder)));
         self
     }
 
@@ -783,6 +793,100 @@ fn strip_element(input: &str, tag: &str) -> String {
 struct KnowledgeSearchTool {
     store: Store,
     embedder: Option<Arc<dyn ModelProvider>>,
+}
+
+struct SaveMemoryTool {
+    store: Store,
+    embedder: Option<Arc<dyn ModelProvider>>,
+}
+
+impl SaveMemoryTool {
+    fn new(store: Store, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
+        Self { store, embedder }
+    }
+}
+
+#[async_trait]
+impl Tool for SaveMemoryTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "save_memory".to_owned(),
+            description: "Save a durable user preference or reusable fact to private long-term memory for future conversations".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "A concise, standalone memory. Never include passwords, API keys, authentication secrets, or financial account numbers.",
+                        "minLength": 1,
+                        "maxLength": 1000
+                    }
+                },
+                "required": ["content"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let user_id = ctx.user_id.ok_or_else(|| {
+            ToolError::InvalidArguments("save_memory requires an authenticated user".to_owned())
+        })?;
+        let content = args
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("content is required".to_owned()))?;
+        if content.chars().count() > 1000 {
+            return Err(ToolError::InvalidArguments(
+                "memory content must be at most 1000 characters".to_owned(),
+            ));
+        }
+        let embedding = match &self.embedder {
+            Some(provider) => provider
+                .embed(EmbedRequest {
+                    model: embedding_model(),
+                    input: vec![content.to_owned()],
+                })
+                .await
+                .ok()
+                .and_then(|mut vectors| vectors.pop())
+                .filter(|vector| vector.len() == SCHEMA_EMBEDDING_DIM),
+            None => None,
+        };
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let row = memories::create_extracted(
+            &mut tx,
+            ctx.space_id,
+            Some(user_id),
+            content,
+            embedding.as_deref(),
+        )
+        .await
+        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "saved": row.is_some(),
+                "duplicate": row.is_none(),
+                "content": content
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
 }
 
 impl KnowledgeSearchTool {

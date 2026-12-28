@@ -2284,8 +2284,18 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<MemoryView>, StoreError> {
-        Ok(self.memories.lock().unwrap().clone())
+        Ok(self
+            .memories
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|memory| {
+                memory.scope != lanting_store::MemoryScope::User || memory.user_id == Some(user_id)
+            })
+            .cloned()
+            .collect())
     }
 
     async fn create_memory(
@@ -2312,13 +2322,19 @@ impl Backend for MockBackend {
     async fn update_memory(
         &self,
         _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
         patch: MemoryPatch,
     ) -> Result<MemoryView, StoreError> {
         let mut memories = self.memories.lock().unwrap();
         let memory = memories
             .iter_mut()
-            .find(|memory| memory.id == memory_id)
+            .find(|memory| {
+                memory.id == memory_id
+                    && (memory.scope != lanting_store::MemoryScope::User
+                        || memory.user_id == Some(user_id))
+            })
             .ok_or_else(|| StoreError::not_found("memory", memory_id))?;
         if let Some(content) = patch.content {
             memory.content = content;
@@ -2333,15 +2349,20 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError> {
         self.ensure_deletions_allowed()?;
         let mut memories = self.memories.lock().unwrap();
-        let before = memories.len();
-        memories.retain(|memory| memory.id != memory_id);
-        if memories.len() == before {
-            return Err(StoreError::not_found("memory", memory_id));
-        }
+        let index = memories
+            .iter()
+            .position(|memory| {
+                memory.id == memory_id
+                    && (memory.scope != lanting_store::MemoryScope::User
+                        || memory.user_id == Some(user_id))
+            })
+            .ok_or_else(|| StoreError::not_found("memory", memory_id))?;
+        memories.remove(index);
         Ok(())
     }
 
@@ -3881,7 +3902,19 @@ async fn scim_requires_a_scoped_admin_pat() {
 
 #[tokio::test]
 async fn memories_can_be_created_pinned_and_deleted() {
-    let app = router(Role::Member, MockBackend::default());
+    let backend = MockBackend::default();
+    let foreign_id = lanting_store::MemoryId::new(Uuid::from_u128(0xbeef_1000));
+    backend.memories.lock().unwrap().push(MemoryView {
+        id: foreign_id,
+        scope: lanting_store::MemoryScope::User,
+        content: "another member's private memory".to_owned(),
+        pinned: false,
+        project_id: None,
+        user_id: Some(UserId::new(Uuid::from_u128(0xdead))),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    });
+    let app = build_router(state(Role::Member, backend).0);
     let response = app
         .clone()
         .oneshot(request(
@@ -3901,7 +3934,21 @@ async fn memories_can_be_created_pinned_and_deleted() {
         .oneshot(request("GET", "/memories", Some(TOKEN), None))
         .await
         .unwrap();
-    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+    let listed = body_json(response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["content"], "prefer concise answers");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/memories/{foreign_id}"),
+            Some(TOKEN),
+            Some(json!({"pinned": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = app
         .clone()

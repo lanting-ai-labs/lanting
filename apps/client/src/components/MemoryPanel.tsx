@@ -13,6 +13,17 @@ const fieldStyle = {
   borderRadius: 8,
 };
 
+function scopeLabel(scope: MemoryScope): string {
+  switch (scope) {
+    case "user":
+      return "个人";
+    case "project":
+      return "项目";
+    default:
+      return "空间";
+  }
+}
+
 export function MemoryPanel() {
   const memories = signal<Memory[]>([]);
   const content = signal("");
@@ -127,7 +138,7 @@ export function MemoryPanel() {
           >
             <Text class="text-sm text-foreground">{memory().content}</Text>
             <Text class="text-xs text-muted-foreground">
-              {memory().scope} · {memory().pinned ? "已置顶" : "普通"}
+              {scopeLabel(memory().scope)} · {memory().pinned ? "已置顶" : "普通"}
             </Text>
             <View class="flex-row items-center gap-2">
               <Button

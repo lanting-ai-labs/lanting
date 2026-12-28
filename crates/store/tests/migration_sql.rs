@@ -55,6 +55,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0035_run_actor.sql"),
     "\n",
     include_str!("../migrations/0036_mcp_user_oauth.sql"),
+    "\n",
+    include_str!("../migrations/0037_memory_user_scope.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

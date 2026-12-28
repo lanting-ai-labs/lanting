@@ -2052,6 +2052,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<MemoryView>, StoreError>;
 
     /// Creates one memory.
@@ -2067,6 +2068,8 @@ pub trait Backend: Send + Sync {
     async fn update_memory(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
         patch: MemoryPatch,
     ) -> Result<MemoryView, StoreError>;
@@ -2076,6 +2079,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError>;
 
@@ -4106,7 +4110,7 @@ impl Backend for PgBackend {
         user_id: UserId,
     ) -> Result<PulseDigestView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let recalled = memories::recall(&mut tx, space_id, 5).await?;
+        let recalled = memories::recall(&mut tx, space_id, Some(user_id), 5).await?;
         let recent_sessions = sessions::list(
             &mut tx,
             sessions::SessionFilter {
@@ -5090,9 +5094,10 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
     ) -> Result<Vec<MemoryView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows = memories::list(&mut tx, space_id).await?;
+        let rows = memories::list_for_user(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(memory_view).collect())
     }
@@ -5127,12 +5132,21 @@ impl Backend for PgBackend {
     async fn update_memory(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
         patch: MemoryPatch,
     ) -> Result<MemoryView, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let row =
-            memories::update(&mut tx, memory_id, patch.content.as_deref(), patch.pinned).await?;
+        let row = memories::update(
+            &mut tx,
+            space_id,
+            user_id,
+            memory_id,
+            patch.content.as_deref(),
+            patch.pinned,
+        )
+        .await?;
         tx.commit().await?;
         Ok(memory_view(row))
     }
@@ -5141,11 +5155,12 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         memory_id: lanting_store::MemoryId,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
-        memories::delete(&mut tx, space_id, memory_id).await?;
+        memories::delete(&mut tx, space_id, user_id, memory_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6190,7 +6205,7 @@ impl Backend for PgBackend {
                 "messages": rows.into_iter().map(message_view).collect::<Vec<_>>(),
             }));
         }
-        let memories = memories::list(&mut tx, space_id)
+        let memories = memories::list_for_user(&mut tx, space_id, user_id)
             .await?
             .into_iter()
             .map(memory_view)

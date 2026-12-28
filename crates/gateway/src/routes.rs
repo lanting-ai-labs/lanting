@@ -4223,7 +4223,7 @@ pub async fn list_memories(
     Ok(Json(
         state
             .backend
-            .list_memories(principal.tenant_id, principal.space_id)
+            .list_memories(principal.tenant_id, principal.space_id, principal.user_id)
             .await?,
     ))
 }
@@ -4309,6 +4309,8 @@ pub async fn update_memory(
             .backend
             .update_memory(
                 principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
                 memory_id,
                 MemoryPatch {
                     content,
@@ -4328,7 +4330,12 @@ pub async fn delete_memory(
     authorize(&state, principal, Action::WriteMemory)?;
     state
         .backend
-        .delete_memory(principal.tenant_id, principal.space_id, memory_id)
+        .delete_memory(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            memory_id,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
