@@ -87,6 +87,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0051_saml_sso.sql"),
     "\n",
     include_str!("../migrations/0052_user_file_video.sql"),
+    "\n",
+    include_str!("../migrations/0053_artifact_comments.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -120,6 +122,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "message_feedback",
     "scheduled_tasks",
     "artifacts",
+    "artifact_comments",
     "scim_users",
     "agent_versions",
     "mcp_user_oauth",
@@ -356,7 +359,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 51, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 52, "unexpected extra table in the migration");
 }
 
 #[test]

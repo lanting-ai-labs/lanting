@@ -136,6 +136,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}`、`POST /shares/{token}/fork` → 只读分享链接管理与导入继续对话
   - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
   - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}` → 持久化画布
+  - `GET/POST /artifacts/{id}/comments`、`PATCH/DELETE /artifacts/{id}/comments/{comment_id}` → 画布评论、解决/重开与 `@ChatGPT` 修改请求
   - `GET /artifacts/{id}/versions`、`POST /artifacts/{id}/versions/{version}/restore` → 版本历史与非破坏性恢复
   - `POST /artifacts/{id}/exports`、`GET /artifact-exports/{token}` → 画布短期下载票据与附件下载
   - `GET/POST /artifacts/{id}/shares`、`GET /artifact-shares/{token}`、`POST /artifact-shares/{token}/import`、`DELETE /artifact-shares/{id}` → 画布分享与导入
@@ -177,6 +178,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 长会话默认加载最近 200 条消息，顶部“加载更早消息”按最旧消息 id 继续翻页，并保留已经加载的历史页。
 - 助手回复完成后异步请求 `POST /sessions/{id}/prediction`，在输入框为空时显示下一条用户消息预测；桌面/Web 按 `Tab` 或点击、手机按空格或点击填入输入框，继续编辑后发送；切换会话、发送消息或已有输入时自动隐藏。
 - 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、下载、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；下载会为已保存画布申请短期票据并通过系统浏览器打开附件，文件名按语言推导扩展名；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
+- 画布“评论”按钮打开评论区：可添加、解决/重开与删除评论；评论包含 `@ChatGPT` 时网关创建 run，Agent 通过 `artifact` 工具 `get` 读取当前画布并用 `update` 应用修改。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。
 - 生成视频的上游任务标识会随媒体入库；在同一会话中可让模型调用 `remix_video` 重混最新视频（或指定 `video_id`），也可用 `video_storyboard` 按顺序生成 2–4 个分镜片段。

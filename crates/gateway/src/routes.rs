@@ -105,17 +105,17 @@ use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
     AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactExportView, ArtifactPatch, ArtifactShareView, ArtifactVersionView,
-    ArtifactView, AuditEventView, BuilderProfileView, CitationView, CollectionView,
-    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
-    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
-    CreatedSessionShareView, CredentialView, DocumentView, ImportedArtifactShareView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
-    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
+    ApprovalView, ArtifactCommentView, ArtifactExportView, ArtifactPatch, ArtifactShareView,
+    ArtifactVersionView, ArtifactView, AuditEventView, BuilderProfileView, CitationView,
+    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
+    CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
+    CreatedProjectShareView, CreatedSessionShareView, CredentialView, DocumentView,
+    ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView,
+    ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
     PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
     SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
     SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
@@ -3160,6 +3160,153 @@ pub async fn update_artifact(
         )
         .await?;
     Ok(Json(artifact))
+}
+
+const MAX_ARTIFACT_COMMENT_CHARS: usize = 4_000;
+
+/// Request body of `POST /artifacts/{id}/comments`.
+#[derive(Debug, Deserialize)]
+pub struct CreateArtifactCommentRequest {
+    pub body: String,
+}
+
+/// Result of creating one comment, including a run triggered by `@ChatGPT`.
+#[derive(Debug, Serialize)]
+pub struct CreateArtifactCommentResponse {
+    pub comment: ArtifactCommentView,
+    pub triggered_run_id: Option<RunId>,
+}
+
+/// Request body of `PATCH /artifacts/{id}/comments/{comment_id}`.
+#[derive(Debug, Deserialize)]
+pub struct ResolveArtifactCommentRequest {
+    pub resolved: bool,
+}
+
+/// `GET /artifacts/{id}/comments` — comments on one canvas page.
+pub async fn list_artifact_comments(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Json<Vec<ArtifactCommentView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_artifact_comments(principal.tenant_id, principal.space_id, artifact_id)
+            .await?,
+    ))
+}
+
+/// `POST /artifacts/{id}/comments` — adds a comment and triggers a run on `@ChatGPT`.
+pub async fn create_artifact_comment(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+    Json(body): Json<CreateArtifactCommentRequest>,
+) -> Result<(StatusCode, Json<CreateArtifactCommentResponse>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let comment_body = body.body.trim();
+    if comment_body.is_empty() || comment_body.chars().count() > MAX_ARTIFACT_COMMENT_CHARS {
+        return Err(ApiError::bad_request(
+            "invalid_comment_body",
+            format!("comment must be 1..={MAX_ARTIFACT_COMMENT_CHARS} characters"),
+        ));
+    }
+    let comment = state
+        .backend
+        .create_artifact_comment(
+            principal.tenant_id,
+            principal.space_id,
+            artifact_id,
+            principal.user_id,
+            comment_body,
+        )
+        .await?;
+    let triggered_run_id = if comment_body.to_ascii_lowercase().contains("@chatgpt") {
+        let artifact = state
+            .backend
+            .get_artifact(principal.tenant_id, principal.space_id, artifact_id)
+            .await
+            .ok();
+        if let Some(artifact) = artifact {
+            let prompt = format!(
+                "A collaborator commented on canvas artifact {} (\"{}\", version {}):\n{}\n\nUse the `artifact` tool with action \"get\" to read the current artifact, apply the requested changes, then call `artifact` with action \"update\" using the full revised content. Preserve unrelated content and reply with a concise summary.",
+                artifact.id, artifact.title, artifact.version, comment_body
+            );
+            let parts = vec![Part::Text { text: prompt }];
+            state
+                .backend
+                .create_run(
+                    principal.tenant_id,
+                    principal.space_id,
+                    artifact.session_id,
+                    &parts,
+                    RunOptions {
+                        model: None,
+                        agent_id: None,
+                        budget: None,
+                        actor_user_id: Some(principal.user_id),
+                    },
+                )
+                .await
+                .ok()
+                .map(|run| run.id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateArtifactCommentResponse {
+            comment,
+            triggered_run_id,
+        }),
+    ))
+}
+
+/// `PATCH /artifacts/{id}/comments/{comment_id}` — resolves or reopens a comment.
+pub async fn resolve_artifact_comment(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((artifact_id, comment_id)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ResolveArtifactCommentRequest>,
+) -> Result<Json<ArtifactCommentView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .resolve_artifact_comment(
+                principal.tenant_id,
+                principal.space_id,
+                artifact_id,
+                comment_id,
+                body.resolved,
+                principal.user_id,
+            )
+            .await?,
+    ))
+}
+
+/// `DELETE /artifacts/{id}/comments/{comment_id}` — removes a comment.
+pub async fn delete_artifact_comment(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((artifact_id, comment_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    state
+        .backend
+        .delete_artifact_comment(
+            principal.tenant_id,
+            principal.space_id,
+            artifact_id,
+            comment_id,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /artifacts/{id}/versions` — stored revisions, newest first.

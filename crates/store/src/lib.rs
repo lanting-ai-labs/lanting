@@ -76,6 +76,7 @@ pub mod agent_shares;
 pub mod agent_store;
 pub mod agents;
 pub mod approvals;
+pub mod artifact_comments;
 pub mod artifact_exports;
 pub mod artifact_shares;
 pub mod artifacts;
@@ -127,16 +128,17 @@ pub mod users;
 pub use error::{Result, StoreError};
 pub use models::{
     AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow, AgentShareRow,
-    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactExportTokenRow, ArtifactRow,
-    ArtifactShareRow, ArtifactVersionRow, AuditEventRow, BuilderProfileRow, ChunkId, CitationRow,
-    CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId,
-    DocumentRow, DocumentStatus, DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow,
-    McpServerId, McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow,
-    MessageRow, NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
-    PromptTemplateRow, PulseDigestRow, RunRow, SamlAuthCodeRow, SamlAuthRequestRow,
-    ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionDraftRow, SessionRow, SessionShareRow,
-    SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus,
-    TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactCommentRow,
+    ArtifactExportTokenRow, ArtifactRow, ArtifactShareRow, ArtifactVersionRow, AuditEventRow,
+    BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
+    ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
+    EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
+    MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
+    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PulseDigestRow, RunRow,
+    SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
+    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow,
+    SpaceSettingsRow, StepRow, StepStatus, TenantRow, UsageRecordRow, UserFileId, UserFileRow,
+    UserRow,
 };
 pub use tx::TenantTx;
 

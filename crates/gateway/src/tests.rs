@@ -210,6 +210,7 @@ pub(crate) struct MockBackend {
     pulses: Mutex<Vec<PulseDigestView>>,
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
+    artifact_comments: Mutex<Vec<ArtifactCommentView>>,
     artifact_versions: Mutex<Vec<(Uuid, ArtifactVersionView)>>,
     artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
     artifact_exports: Mutex<HashMap<String, StoredArtifactExport>>,
@@ -296,6 +297,7 @@ impl Default for MockBackend {
             pulses: Mutex::new(Vec::new()),
             notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
+            artifact_comments: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
             artifact_shares: Mutex::new(Vec::new()),
             artifact_exports: Mutex::new(HashMap::new()),
@@ -2344,6 +2346,99 @@ impl Backend for MockBackend {
             .lock()
             .unwrap()
             .retain(|(id, _)| *id != artifact_id);
+        Ok(())
+    }
+
+    async fn list_artifact_comments(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentView>, StoreError> {
+        Ok(self
+            .artifact_comments
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|comment| comment.artifact_id == artifact_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn create_artifact_comment(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        body: &str,
+    ) -> Result<ArtifactCommentView, StoreError> {
+        if !self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|artifact| artifact.id == artifact_id)
+        {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let author_name = self
+            .display_name
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "Member".to_owned());
+        let comment = ArtifactCommentView {
+            id: Uuid::new_v4(),
+            artifact_id,
+            user_id,
+            author_name,
+            body: body.to_owned(),
+            resolved: false,
+            resolved_by_user_id: None,
+            resolved_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        self.artifact_comments.lock().unwrap().push(comment.clone());
+        Ok(comment)
+    }
+
+    async fn resolve_artifact_comment(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        resolved: bool,
+        user_id: UserId,
+    ) -> Result<ArtifactCommentView, StoreError> {
+        let mut comments = self.artifact_comments.lock().unwrap();
+        let comment = comments
+            .iter_mut()
+            .find(|comment| comment.artifact_id == artifact_id && comment.id == comment_id)
+            .ok_or_else(|| StoreError::not_found("artifact_comment", comment_id))?;
+        comment.resolved = resolved;
+        comment.resolved_by_user_id = resolved.then_some(user_id);
+        comment.resolved_at = resolved.then(Utc::now);
+        comment.updated_at = Utc::now();
+        Ok(comment.clone())
+    }
+
+    async fn delete_artifact_comment(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut comments = self.artifact_comments.lock().unwrap();
+        let before = comments.len();
+        comments
+            .retain(|comment| !(comment.artifact_id == artifact_id && comment.id == comment_id));
+        if comments.len() == before {
+            return Err(StoreError::not_found("artifact_comment", comment_id));
+        }
         Ok(())
     }
 
@@ -13036,6 +13131,104 @@ async fn space_artifact_list_returns_pages_and_honours_limit() {
     let limited = body_json(response).await;
     assert_eq!(limited.as_array().unwrap().len(), 1);
     assert_eq!(limited[0]["title"], json!("First page"));
+}
+
+#[tokio::test]
+async fn artifact_comments_roundtrip_and_mention_triggers_a_run() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Release notes",
+                "kind": "document",
+                "language": "markdown",
+                "content": "# Long draft"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let artifact_id = body_json(created).await["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/comments"),
+            Some(TOKEN),
+            Some(json!({"body": "@ChatGPT make this shorter"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    assert_eq!(
+        created["comment"]["body"],
+        json!("@ChatGPT make this shorter")
+    );
+    assert_eq!(created["comment"]["author_name"], json!("Member"));
+    assert!(created["triggered_run_id"].is_string());
+    let comment_id = created["comment"]["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{artifact_id}/comments"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/artifacts/{artifact_id}/comments/{comment_id}"),
+            Some(TOKEN),
+            Some(json!({"resolved": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["resolved"], json!(true));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/comments"),
+            Some(TOKEN),
+            Some(json!({"body": "  "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_comment_body")
+    );
+
+    let response = app
+        .oneshot(request(
+            "DELETE",
+            &format!("/artifacts/{artifact_id}/comments/{comment_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

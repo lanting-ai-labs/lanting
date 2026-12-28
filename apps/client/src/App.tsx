@@ -20,6 +20,7 @@ import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "ns
 import {
   cancelRun,
   createArtifact,
+  createArtifactComment,
   createArtifactExport,
   createArtifactShare,
   createBranch,
@@ -31,6 +32,7 @@ import {
   createSessionShare,
   decideApproval,
   deleteArtifact,
+  deleteArtifactComment,
   deletePrompt,
   deleteProject,
   deleteSession,
@@ -46,6 +48,7 @@ import {
   importProjectShare,
   listAgents,
   listArtifacts,
+  listArtifactComments,
   listArtifactShares,
   listArtifactVersions,
   listMessageAuthors,
@@ -74,6 +77,7 @@ import {
   revokeArtifactShare,
   revokeSessionShare,
   restoreArtifactVersion,
+  resolveArtifactComment,
   removeProjectMember,
   setProjectMember,
   setMessageFeedback,
@@ -86,6 +90,7 @@ import type {
   Agent,
   Approval,
   Artifact,
+  ArtifactComment,
   ArtifactShare,
   ArtifactVersion,
   FeedbackRating,
@@ -336,6 +341,11 @@ export function App() {
   const artifactVersions = signal<ArtifactVersion[]>([]);
   const artifactHistoryMessage = signal<string | null>(null);
   const artifactHistoryBusy = signal(false);
+  const artifactComments = signal<ArtifactComment[]>([]);
+  const artifactCommentsOpen = signal(false);
+  const artifactCommentBody = signal("");
+  const artifactCommentMessage = signal<string | null>(null);
+  const artifactCommentBusy = signal(false);
   const collabParticipants = signal<CollabParticipant[]>([]);
   const collabConnected = signal(false);
   const collabCanWrite = signal(false);
@@ -2302,14 +2312,79 @@ export function App() {
     });
   };
 
+  const loadArtifactComments = async (artifactId: string): Promise<void> => {
+    try {
+      const rows = await listArtifactComments(artifactId);
+      if (activeArtifactId() === artifactId) artifactComments.set(rows);
+    } catch (error) {
+      if (activeArtifactId() === artifactId) {
+        artifactCommentMessage.set(describeError(error));
+      }
+    }
+  };
+
+  const addArtifactComment = async (): Promise<void> => {
+    const artifactId = activeArtifactId();
+    const body = artifactCommentBody().trim();
+    if (!artifactId || !body) return;
+    artifactCommentBusy.set(true);
+    artifactCommentMessage.set(null);
+    try {
+      const result = await createArtifactComment(artifactId, body);
+      if (activeArtifactId() !== artifactId) return;
+      artifactComments.update((list) => [...list, result.comment]);
+      artifactCommentBody.set("");
+      artifactCommentMessage.set(
+        result.triggered_run_id ? "已请求 ChatGPT 修改画布" : "评论已添加",
+      );
+    } catch (error) {
+      artifactCommentMessage.set(describeError(error));
+    } finally {
+      artifactCommentBusy.set(false);
+    }
+  };
+
+  const resolveArtifactCommentAction = async (
+    comment: ArtifactComment,
+    resolved: boolean,
+  ): Promise<void> => {
+    const artifactId = activeArtifactId();
+    if (!artifactId) return;
+    try {
+      const updated = await resolveArtifactComment(artifactId, comment.id, resolved);
+      artifactComments.update((list) =>
+        list.map((item) => (item.id === comment.id ? updated : item)),
+      );
+      artifactCommentMessage.set(resolved ? "评论已解决" : "评论已重新打开");
+    } catch (error) {
+      artifactCommentMessage.set(describeError(error));
+    }
+  };
+
+  const removeArtifactComment = async (comment: ArtifactComment): Promise<void> => {
+    const artifactId = activeArtifactId();
+    if (!artifactId) return;
+    try {
+      await deleteArtifactComment(artifactId, comment.id);
+      artifactComments.update((list) => list.filter((item) => item.id !== comment.id));
+      artifactCommentMessage.set("评论已删除");
+    } catch (error) {
+      artifactCommentMessage.set(describeError(error));
+    }
+  };
+
   const selectArtifact = (artifact: Artifact | null): void => {
     activeArtifactId.set(artifact?.id ?? null);
     artifactTitle.set(artifact?.title ?? "");
     artifactLanguage.set(artifact?.language ?? "markdown");
     artifactContent.set(artifact?.content ?? "");
     artifactMessage.set(null);
+    artifactComments.set([]);
+    artifactCommentBody.set("");
+    artifactCommentMessage.set(null);
     if (artifact) {
       void connectCollab(artifact);
+      void loadArtifactComments(artifact.id);
     } else {
       resetCollab();
     }
@@ -2490,12 +2565,17 @@ export function App() {
     closeArtifactShareDialog();
     closeArtifactHistory();
     resetCollab();
+    artifactCommentsOpen.set(false);
+    artifactComments.set([]);
+    artifactCommentBody.set("");
+    artifactCommentMessage.set(null);
     artifactDownloadBusy.set(false);
     canvasOpen.set(false);
   };
 
   const newArtifactDraft = (): void => {
     selectArtifact(null);
+    artifactCommentsOpen.set(false);
     artifactMessage.set(null);
   };
 
@@ -4336,7 +4416,7 @@ export function App() {
 
           <View
             class="overflow-hidden rounded-(--radius) border border-border"
-            style={{ height: 320 }}
+            style={{ height: artifactCommentsOpen() ? 240 : 320 }}
           >
             <Editor
               testID="artifact-editor"
@@ -4357,6 +4437,113 @@ export function App() {
               style={{ flex: 1 }}
             />
           </View>
+
+          <If when={artifactCommentsOpen() && Boolean(activeArtifactId())}>
+            <View
+              testID="artifact-comments-panel"
+              class="gap-2 rounded-(--radius) border border-border bg-muted/10 p-2"
+            >
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-xs font-medium text-foreground">
+                  评论 · {artifactComments().length}
+                </Text>
+                <Text class="text-[11px] text-muted-foreground">
+                  @ChatGPT 可请求修改
+                </Text>
+              </View>
+              <If when={artifactComments().length === 0}>
+                <Text testID="artifact-comments-empty" class="text-xs text-muted-foreground">
+                  还没有评论
+                </Text>
+              </If>
+              <Scroll style={{ maxHeight: 150 }} contentStyle={{ gap: 6 }}>
+                <Each of={artifactComments()} key={(comment) => comment.id}>
+                  {(comment) => (
+                    <View
+                      testID={`artifact-comment-${comment().id}`}
+                      class={
+                        comment().resolved
+                          ? "gap-1 rounded-(--radius) border border-border bg-background p-2 opacity-60"
+                          : "gap-1 rounded-(--radius) border border-border bg-background p-2"
+                      }
+                    >
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-[11px] font-medium text-foreground">
+                          {comment().author_name}
+                          {comment().resolved ? " · 已解决" : ""}
+                        </Text>
+                        <View class="flex-row items-center gap-1">
+                          <Button
+                            testID={`artifact-comment-resolve-${comment().id}`}
+                            onPress={() => {
+                              void resolveArtifactCommentAction(
+                                comment(),
+                                !comment().resolved,
+                              );
+                            }}
+                            class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                          >
+                            <Text class="text-[11px] text-primary">
+                              {comment().resolved ? "重开" : "解决"}
+                            </Text>
+                          </Button>
+                          <Button
+                            testID={`artifact-comment-delete-${comment().id}`}
+                            onPress={() => {
+                              void removeArtifactComment(comment());
+                            }}
+                            class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                          >
+                            <Text class="text-[11px] text-destructive">删除</Text>
+                          </Button>
+                        </View>
+                      </View>
+                      <Text class="text-xs text-foreground">{comment().body}</Text>
+                    </View>
+                  )}
+                </Each>
+              </Scroll>
+              <View class="flex-row items-center gap-2">
+                <Input
+                  testID="artifact-comment-input"
+                  value={artifactCommentBody()}
+                  onChange={({ value }) => artifactCommentBody.set(value)}
+                  onSubmit={() => {
+                    void addArtifactComment();
+                  }}
+                  placeholder="@ChatGPT 可请求修改画布"
+                  style={{
+                    flex: 1,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderWidth: 1,
+                    borderColor: "#d0d7de",
+                    borderRadius: 8,
+                  }}
+                />
+                <Button
+                  testID="artifact-comment-send"
+                  disabled={artifactCommentBusy() || !artifactCommentBody().trim()}
+                  onPress={() => {
+                    void addArtifactComment();
+                  }}
+                  class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+                >
+                  <Text class="text-xs text-primary-foreground">发送</Text>
+                </Button>
+              </View>
+              <If when={artifactCommentMessage()}>
+                {(text) => (
+                  <Text
+                    testID="artifact-comment-message"
+                    class="text-xs text-muted-foreground"
+                  >
+                    {text()}
+                  </Text>
+                )}
+              </If>
+            </View>
+          </If>
 
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <View class="flex-row items-center gap-2">
@@ -4392,6 +4579,23 @@ export function App() {
                 >
                   <Text class="text-sm text-foreground">
                     {artifactDownloadBusy() ? "准备中…" : "下载"}
+                  </Text>
+                </Button>
+                <Button
+                  testID="artifact-comments"
+                  onPress={() => {
+                    artifactCommentsOpen.update((value) => !value);
+                    if (artifactCommentsOpen()) {
+                      const artifact = artifacts().find(
+                        (item) => item.id === activeArtifactId(),
+                      );
+                      if (artifact) void loadArtifactComments(artifact.id);
+                    }
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                >
+                  <Text class="text-sm text-foreground">
+                    评论{artifactComments().length > 0 ? ` (${artifactComments().length})` : ""}
                   </Text>
                 </Button>
                 <Button

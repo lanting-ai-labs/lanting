@@ -1259,6 +1259,46 @@ pg_row!(ArtifactRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A row of `artifact_comments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactCommentRow {
+    /// Comment identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the artifact.
+    pub space_id: SpaceId,
+    /// Artifact being discussed.
+    pub artifact_id: Uuid,
+    /// Comment author.
+    pub user_id: UserId,
+    /// Comment body.
+    pub body: String,
+    /// Resolution timestamp, when resolved.
+    pub resolved_at: Option<DateTime<Utc>>,
+    /// User who resolved the comment.
+    pub resolved_by_user_id: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ArtifactCommentRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    artifact_id: row.try_get("artifact_id")?,
+    user_id: UserId::new(row.try_get("user_id")?),
+    body: row.try_get("body")?,
+    resolved_at: row.try_get("resolved_at")?,
+    resolved_by_user_id: row
+        .try_get::<Option<Uuid>, _>("resolved_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `artifact_versions`: one persisted revision of an artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactVersionRow {

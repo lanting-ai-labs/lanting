@@ -846,6 +846,24 @@ export interface ArtifactVersion {
   created_at?: string;
 }
 
+export interface ArtifactComment {
+  id: string;
+  artifact_id: string;
+  user_id: string;
+  author_name: string;
+  body: string;
+  resolved: boolean;
+  resolved_by_user_id?: string | null;
+  resolved_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CreateArtifactCommentResult {
+  comment: ArtifactComment;
+  triggered_run_id?: string | null;
+}
+
 export interface ArtifactShare {
   id: string;
   artifact_id: string;
@@ -2223,6 +2241,62 @@ export async function listArtifacts(
     options,
   );
   return Array.isArray(data) ? data : (data?.artifacts ?? []);
+}
+
+/** List collaborative comments on one canvas artifact. */
+export function listArtifactComments(
+  artifactId: string,
+  options: ApiOptions = {},
+): Promise<ArtifactComment[]> {
+  return request<ArtifactComment[]>(
+    "GET",
+    `/artifacts/${encodeURIComponent(artifactId)}/comments`,
+    undefined,
+    options,
+  );
+}
+
+/** Add a comment; mentioning @ChatGPT triggers an agent run. */
+export function createArtifactComment(
+  artifactId: string,
+  body: string,
+  options: ApiOptions = {},
+): Promise<CreateArtifactCommentResult> {
+  return request<CreateArtifactCommentResult>(
+    "POST",
+    `/artifacts/${encodeURIComponent(artifactId)}/comments`,
+    { body },
+    options,
+  );
+}
+
+/** Resolve or reopen one artifact comment. */
+export function resolveArtifactComment(
+  artifactId: string,
+  commentId: string,
+  resolved: boolean,
+  options: ApiOptions = {},
+): Promise<ArtifactComment> {
+  return request<ArtifactComment>(
+    "PATCH",
+    `/artifacts/${encodeURIComponent(artifactId)}/comments/${encodeURIComponent(commentId)}`,
+    { resolved },
+    options,
+  );
+}
+
+/** Delete one artifact comment. */
+export function deleteArtifactComment(
+  artifactId: string,
+  commentId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/artifacts/${encodeURIComponent(artifactId)}/comments/${encodeURIComponent(commentId)}`,
+    undefined,
+    options,
+  );
 }
 
 /** List recent canvas pages across the caller's space. */

@@ -11,8 +11,8 @@ use lanting_gateway::{
     ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
-    Store, agents, collections, crypto::Cipher, identities, memberships, memories, messages,
-    schedule, sessions, spaces, tasks, tenants, users,
+    Store, agents, artifacts, collections, crypto::Cipher, identities, memberships, memories,
+    messages, schedule, sessions, spaces, tasks, tenants, users,
 };
 use lanting_types::{Part, TenantId, UserId};
 use serde_json::json;
@@ -322,6 +322,98 @@ async fn skill_edits_roundtrip_in_postgres() {
     assert_eq!(updated.version, "2.0.0");
     assert_eq!(updated.body, "New instructions");
     assert!(!updated.enabled);
+}
+
+#[tokio::test]
+async fn artifact_comments_roundtrip_in_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("comments-{tenant}"), "Comments Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("comments-{}@example.invalid", Uuid::new_v4()),
+        "Commenter",
+    )
+    .await
+    .expect("create user");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Comments",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create session");
+    let artifact = artifacts::create(
+        &mut tx,
+        artifacts::NewArtifact {
+            space_id: space.id,
+            session_id: session.id,
+            run_id: None,
+            message_id: None,
+            user_id: Some(user.id),
+            title: "Notes",
+            kind: "document",
+            language: "markdown",
+            content: "body",
+        },
+    )
+    .await
+    .expect("create artifact");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store);
+    let comment = backend
+        .create_artifact_comment(
+            tenant,
+            space.id,
+            artifact.id,
+            user.id,
+            "@ChatGPT shorten this",
+        )
+        .await
+        .expect("create comment");
+    assert_eq!(comment.author_name, "Commenter");
+    assert!(!comment.resolved);
+    let listed = backend
+        .list_artifact_comments(tenant, space.id, artifact.id)
+        .await
+        .expect("list comments");
+    assert_eq!(listed.len(), 1);
+    let resolved = backend
+        .resolve_artifact_comment(tenant, space.id, artifact.id, comment.id, true, user.id)
+        .await
+        .expect("resolve comment");
+    assert!(resolved.resolved);
+    backend
+        .delete_artifact_comment(tenant, space.id, artifact.id, comment.id)
+        .await
+        .expect("delete comment");
+    assert!(
+        backend
+            .list_artifact_comments(tenant, space.id, artifact.id)
+            .await
+            .expect("list after delete")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

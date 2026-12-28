@@ -33,21 +33,21 @@ use lanting_provider::{
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
-    AgentId, AgentListingId, AgentListingRow, ApprovalId, ApprovalStatus, ChunkId, CitationRow,
-    CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus, EventRow, InvitationRow,
-    McpServerId, McpServerRow, MembershipRow, SkillId, SkillRow, SpaceSettingsRow, Store,
-    StoreError, TenantTx, UserFileId, UserFileRow,
+    AgentId, AgentListingId, AgentListingRow, ApprovalId, ApprovalStatus, ArtifactCommentRow,
+    ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus,
+    EventRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, SkillId, SkillRow,
+    SpaceSettingsRow, Store, StoreError, TenantTx, UserFileId, UserFileRow,
     agent_actions::{
         self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
         StoredAgentAction,
     },
     agent_shares,
     agent_store::{self, AgentListingFilter, AgentListingSort},
-    agents, approvals, artifact_exports, artifact_shares, artifacts, audit, builder_profiles,
-    collections, compliance, credentials, documents, events, feedback, identities, integrations,
-    invitations, media, memberships, memories, messages, notifications, pats, project_members,
-    project_shares, projects, prompts, pulse, runs, saml, schedule, scim_users, session_drafts,
-    sessions, shares, spaces, tasks, usage, user_files, users,
+    agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
+    builder_profiles, collections, compliance, credentials, documents, events, feedback,
+    identities, integrations, invitations, media, memberships, memories, messages, notifications,
+    pats, project_members, project_shares, projects, prompts, pulse, runs, saml, schedule,
+    scim_users, session_drafts, sessions, shares, spaces, tasks, usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -567,6 +567,31 @@ pub struct ArtifactView {
     pub content: String,
     /// Monotonic version number.
     pub version: i32,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A collaborative comment on a canvas artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactCommentView {
+    /// Comment identifier.
+    pub id: Uuid,
+    /// Artifact being discussed.
+    pub artifact_id: Uuid,
+    /// Author identifier.
+    pub user_id: UserId,
+    /// Author display name.
+    pub author_name: String,
+    /// Comment body.
+    pub body: String,
+    /// Whether the comment is resolved.
+    pub resolved: bool,
+    /// User who resolved the comment.
+    pub resolved_by_user_id: Option<UserId>,
+    /// Resolution timestamp.
+    pub resolved_at: Option<DateTime<Utc>>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
@@ -2362,6 +2387,44 @@ pub trait Backend: Send + Sync {
         artifact_id: Uuid,
     ) -> Result<(), StoreError>;
 
+    /// Lists comments of one artifact.
+    async fn list_artifact_comments(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentView>, StoreError>;
+
+    /// Adds a comment to one artifact.
+    async fn create_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        body: &str,
+    ) -> Result<ArtifactCommentView, StoreError>;
+
+    /// Resolves or reopens one comment.
+    async fn resolve_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        resolved: bool,
+        user_id: UserId,
+    ) -> Result<ArtifactCommentView, StoreError>;
+
+    /// Deletes one comment.
+    async fn delete_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<(), StoreError>;
+
     /// Lists the stored revisions of one artifact, newest first.
     async fn list_artifact_versions(
         &self,
@@ -4080,6 +4143,21 @@ fn artifact_view(row: lanting_store::ArtifactRow) -> ArtifactView {
         language: row.language,
         content: row.content,
         version: row.version,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn artifact_comment_view(row: ArtifactCommentRow, author_name: String) -> ArtifactCommentView {
+    ArtifactCommentView {
+        id: row.id,
+        artifact_id: row.artifact_id,
+        user_id: row.user_id,
+        author_name,
+        body: row.body,
+        resolved: row.resolved_at.is_some(),
+        resolved_by_user_id: row.resolved_by_user_id,
+        resolved_at: row.resolved_at,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -6133,6 +6211,84 @@ impl Backend for PgBackend {
         }
         ensure_deletions_allowed(&mut tx, space_id).await?;
         artifacts::delete(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_artifact_comments(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactCommentView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = artifact_comments::list(&mut tx, space_id, artifact_id).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in rows {
+            let author_name = users::get(&mut tx, row.user_id)
+                .await
+                .map(|user| user.display_name)
+                .unwrap_or_else(|_| "Unknown".to_owned());
+            views.push(artifact_comment_view(row, author_name));
+        }
+        tx.commit().await?;
+        Ok(views)
+    }
+
+    async fn create_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        user_id: UserId,
+        body: &str,
+    ) -> Result<ArtifactCommentView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = artifact_comments::create(&mut tx, space_id, artifact_id, user_id, body).await?;
+        let author_name = users::get(&mut tx, user_id)
+            .await
+            .map(|user| user.display_name)
+            .unwrap_or_else(|_| "Unknown".to_owned());
+        tx.commit().await?;
+        Ok(artifact_comment_view(row, author_name))
+    }
+
+    async fn resolve_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+        resolved: bool,
+        user_id: UserId,
+    ) -> Result<ArtifactCommentView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = artifact_comments::set_resolved(
+            &mut tx,
+            space_id,
+            artifact_id,
+            comment_id,
+            resolved,
+            user_id,
+        )
+        .await?;
+        let author_name = users::get(&mut tx, row.user_id)
+            .await
+            .map(|user| user.display_name)
+            .unwrap_or_else(|_| "Unknown".to_owned());
+        tx.commit().await?;
+        Ok(artifact_comment_view(row, author_name))
+    }
+
+    async fn delete_artifact_comment(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+        comment_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        artifact_comments::delete(&mut tx, space_id, artifact_id, comment_id).await?;
         tx.commit().await?;
         Ok(())
     }

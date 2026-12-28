@@ -2275,12 +2275,12 @@ impl Tool for ArtifactTool {
         ToolSpec {
             name: "artifact".to_owned(),
             description:
-                "Create or update a persistent editable canvas artifact for this conversation"
+                "Create, read or update a persistent editable canvas artifact for this conversation"
                     .to_owned(),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"enum": ["create", "update"]},
+                    "action": {"enum": ["create", "update", "get"]},
                     "id": {"type": "string"},
                     "title": {"type": "string"},
                     "kind": {"enum": ["document", "code"]},
@@ -2306,7 +2306,7 @@ impl Tool for ArtifactTool {
             .begin_tenant(ctx.tenant_id)
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
-        let row = match action {
+        let output = match action {
             "create" => {
                 let title = args
                     .get("title")
@@ -2328,7 +2328,7 @@ impl Tool for ArtifactTool {
                     ));
                 }
                 let language = args.get("language").and_then(Value::as_str).unwrap_or("");
-                artifacts::create(
+                let row = artifacts::create(
                     &mut tx,
                     artifacts::NewArtifact {
                         space_id: ctx.space_id,
@@ -2343,7 +2343,14 @@ impl Tool for ArtifactTool {
                     },
                 )
                 .await
-                .map_err(|err| ToolError::Daemon(err.to_string()))?
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                json!({
+                    "id": row.id,
+                    "title": row.title,
+                    "kind": row.kind,
+                    "language": row.language,
+                    "version": row.version
+                })
             }
             "update" => {
                 let id = args
@@ -2360,7 +2367,7 @@ impl Tool for ArtifactTool {
                         "artifact belongs to another conversation".to_owned(),
                     ));
                 }
-                artifacts::update(
+                let row = artifacts::update(
                     &mut tx,
                     ctx.space_id,
                     id,
@@ -2372,7 +2379,38 @@ impl Tool for ArtifactTool {
                     },
                 )
                 .await
-                .map_err(|err| ToolError::Daemon(err.to_string()))?
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                json!({
+                    "id": row.id,
+                    "title": row.title,
+                    "kind": row.kind,
+                    "language": row.language,
+                    "version": row.version
+                })
+            }
+            "get" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArguments("id is required".to_owned()))?
+                    .parse::<uuid::Uuid>()
+                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                let existing = artifacts::get(&mut tx, id)
+                    .await
+                    .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                if existing.space_id != ctx.space_id || existing.session_id != ctx.session_id {
+                    return Err(ToolError::InvalidArguments(
+                        "artifact belongs to another conversation".to_owned(),
+                    ));
+                }
+                json!({
+                    "id": existing.id,
+                    "title": existing.title,
+                    "kind": existing.kind,
+                    "language": existing.language,
+                    "content": existing.content,
+                    "version": existing.version
+                })
             }
             other => {
                 return Err(ToolError::InvalidArguments(format!(
@@ -2384,14 +2422,7 @@ impl Tool for ArtifactTool {
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
         Ok(ToolOutput {
-            content: json!({
-                "id": row.id,
-                "title": row.title,
-                "kind": row.kind,
-                "language": row.language,
-                "version": row.version
-            })
-            .to_string(),
+            content: output.to_string(),
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
