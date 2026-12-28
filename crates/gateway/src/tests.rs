@@ -1800,6 +1800,116 @@ impl Backend for MockBackend {
             .collect())
     }
 
+    async fn get_activity(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        limit: i64,
+    ) -> Result<ActivityView, StoreError> {
+        let limit = limit.clamp(1, 50) as usize;
+        let sessions = self.sessions.lock().unwrap().clone();
+        let mut working = Vec::new();
+        let mut done = Vec::new();
+        for run in self.runs.lock().unwrap().iter() {
+            let title = sessions
+                .iter()
+                .find(|session| session.id == run.session_id)
+                .map(|session| session.title.clone())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "会话运行".to_owned());
+            let (status, active) = match run.status {
+                RunStatus::Queued => ("queued", true),
+                RunStatus::Streaming => ("streaming", true),
+                RunStatus::ToolCall => ("tool_call", true),
+                RunStatus::WaitingApproval => ("waiting_approval", true),
+                RunStatus::Completed => ("completed", false),
+                RunStatus::Failed => ("failed", false),
+                RunStatus::Cancelled => ("cancelled", false),
+            };
+            let item = ActivityItemView {
+                id: run.id.to_string(),
+                kind: "run".to_owned(),
+                title,
+                detail: status.to_owned(),
+                status: status.to_owned(),
+                session_id: Some(run.session_id),
+                run_id: Some(run.id),
+                task_id: None,
+                link: Some(format!("session:{}", run.session_id)),
+                occurred_at: run.created_at,
+                due_at: None,
+            };
+            if active {
+                working.push(item);
+            } else {
+                done.push(item);
+            }
+        }
+        working.truncate(limit);
+        done.truncate(limit);
+
+        let watching = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|task| task.enabled)
+            .take(limit)
+            .map(|task| ActivityItemView {
+                id: task.id.to_string(),
+                kind: "task".to_owned(),
+                title: task.name.clone(),
+                detail: format!(
+                    "{} · 下次 {}",
+                    task.schedule_kind,
+                    task.next_run_at
+                        .map(|value| value.to_rfc3339())
+                        .unwrap_or_else(|| "未安排".to_owned())
+                ),
+                status: "watching".to_owned(),
+                session_id: task.session_id,
+                run_id: task.last_run_id,
+                task_id: Some(task.id),
+                link: None,
+                occurred_at: task.created_at,
+                due_at: task.next_run_at,
+            })
+            .collect();
+
+        let reminders = self
+            .notifications
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit)
+            .map(|item| ActivityItemView {
+                id: item.id.to_string(),
+                kind: "notification".to_owned(),
+                title: item.title.clone(),
+                detail: item.body.clone(),
+                status: if item.read_at.is_some() {
+                    "read".to_owned()
+                } else {
+                    "unread".to_owned()
+                },
+                session_id: None,
+                run_id: None,
+                task_id: None,
+                link: item.link.clone(),
+                occurred_at: item.created_at,
+                due_at: None,
+            })
+            .collect();
+
+        Ok(ActivityView {
+            working,
+            done,
+            watching,
+            reminders,
+        })
+    }
+
     async fn mark_notification_read(
         &self,
         _tenant_id: TenantId,
@@ -12989,6 +13099,90 @@ async fn notifications_list_mark_one_and_mark_all_read() {
         .await
         .unwrap();
     assert_eq!(body_json(response).await["updated"], json!(1));
+}
+
+#[tokio::test]
+async fn activity_groups_runs_tasks_and_notifications() {
+    let backend = MockBackend::default().with_session(session_id());
+    let active_run = RunId::new(Uuid::from_u128(0x911));
+    let finished_run = RunId::new(Uuid::from_u128(0x912));
+    {
+        let mut runs = backend.runs.lock().unwrap();
+        runs.push(RunView {
+            id: active_run,
+            session_id: session_id(),
+            status: RunStatus::Streaming,
+            created_at: timestamp(),
+        });
+        runs.push(RunView {
+            id: finished_run,
+            session_id: session_id(),
+            status: RunStatus::Completed,
+            created_at: timestamp(),
+        });
+    }
+    let task_id = Uuid::from_u128(0x913);
+    backend.tasks.lock().unwrap().push(ScheduledTaskView {
+        id: task_id,
+        name: "Daily brief".to_owned(),
+        prompt: "Summarize updates".to_owned(),
+        model: None,
+        project_id: None,
+        session_id: Some(session_id()),
+        interval_minutes: Some(60),
+        schedule_kind: "interval".to_owned(),
+        timezone: "UTC".to_owned(),
+        run_time: None,
+        weekdays: Vec::new(),
+        day_of_month: None,
+        run_at: None,
+        enabled: true,
+        last_run_at: None,
+        next_run_at: Some(timestamp()),
+        last_run_id: None,
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    });
+    let notification_id = Uuid::from_u128(0x914);
+    backend
+        .notifications
+        .lock()
+        .unwrap()
+        .push(NotificationView {
+            id: notification_id,
+            kind: "task".to_owned(),
+            title: "任务已运行".to_owned(),
+            body: "Daily brief 已完成".to_owned(),
+            link: Some(format!("session:{}", session_id())),
+            read_at: None,
+            created_at: timestamp(),
+        });
+
+    let app = router(Role::Owner, backend);
+    let response = app
+        .oneshot(request("GET", "/activity?limit=5", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let activity = body_json(response).await;
+    assert_eq!(activity["working"].as_array().unwrap().len(), 1);
+    assert_eq!(activity["working"][0]["run_id"], json!(active_run));
+    assert_eq!(activity["working"][0]["status"], json!("streaming"));
+    assert_eq!(
+        activity["working"][0]["link"],
+        json!(format!("session:{}", session_id()))
+    );
+    assert_eq!(activity["done"].as_array().unwrap().len(), 1);
+    assert_eq!(activity["done"][0]["run_id"], json!(finished_run));
+    assert_eq!(activity["done"][0]["status"], json!("completed"));
+    assert_eq!(activity["watching"].as_array().unwrap().len(), 1);
+    assert_eq!(activity["watching"][0]["task_id"], json!(task_id));
+    assert_eq!(activity["reminders"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        activity["reminders"][0]["id"],
+        json!(notification_id.to_string())
+    );
+    assert_eq!(activity["reminders"][0]["status"], json!("unread"));
 }
 
 #[tokio::test]

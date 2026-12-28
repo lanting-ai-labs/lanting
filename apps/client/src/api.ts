@@ -97,6 +97,27 @@ export interface NotificationItem {
   created_at: string;
 }
 
+export interface ActivityItem {
+  id: string;
+  kind: string;
+  title: string;
+  detail: string;
+  status: string;
+  session_id?: string | null;
+  run_id?: string | null;
+  task_id?: string | null;
+  link?: string | null;
+  occurred_at: string;
+  due_at?: string | null;
+}
+
+export interface Activity {
+  working: ActivityItem[];
+  done: ActivityItem[];
+  watching: ActivityItem[];
+  reminders: ActivityItem[];
+}
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type MessagePart =
@@ -1721,6 +1742,16 @@ export function markAllNotificationsRead(
   return request<{ updated: number }>(
     "POST",
     "/notifications/read-all",
+    undefined,
+    options,
+  );
+}
+
+/** Background activity of the authenticated user in the active space. */
+export function getActivity(limit = 20, options: ApiOptions = {}): Promise<Activity> {
+  return request<Activity>(
+    "GET",
+    `/activity?limit=${encodeURIComponent(String(limit))}`,
     undefined,
     options,
   );

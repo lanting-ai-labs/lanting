@@ -46,30 +46,30 @@ pub use predictions::{PredictionError, PredictionView};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
-    AGENT_STORE_CATEGORIES, AgentActionInput, AgentActionView, AgentPatch, AgentShareView,
-    AgentStoreAnalyticsDayView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
-    AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit,
-    ArtifactCollabResult, ArtifactCommentView, ArtifactExportDownloadView, ArtifactExportInput,
-    ArtifactExportView, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
-    AuditEventView, Backend, BuilderProfileView, CitationView, CollectionView,
-    ComplianceConversationView, ComplianceExportView, ComplianceFilterView, ComplianceMessageView,
-    ComplianceSearchFilter, ComputerView, CreateSessionInput, CreatedAgentShareView,
-    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
-    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
-    ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
-    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
-    PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow,
-    SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView,
-    ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView,
-    SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView,
-    UsageView, UserFileView,
+    AGENT_STORE_CATEGORIES, ActivityItemView, ActivityView, AgentActionInput, AgentActionView,
+    AgentPatch, AgentShareView, AgentStoreAnalyticsDayView, AgentStoreAnalyticsView,
+    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
+    ApprovalView, ArtifactCollabEdit, ArtifactCollabResult, ArtifactCommentView,
+    ArtifactExportDownloadView, ArtifactExportInput, ArtifactExportView, ArtifactPatch,
+    ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView, Backend,
+    BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
+    ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
+    ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
+    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CredentialView,
+    DEFAULT_MODEL, DocumentView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, PgBackend,
+    PgPrincipalResolver, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
+    PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView, RunOptions,
+    RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
+    SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
+    SearchHitView, SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView,
+    SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -208,6 +208,7 @@ async fn scope_request_actor(
 /// GET    /computers/{id}/fs
 /// GET    /computers/{id}/fs/read
 /// PUT    /computers/{id}/fs/write
+/// GET    /activity?limit=
 /// ```
 pub fn build_router(state: AppState) -> Router {
     // The `Auth` extractor reads `AuthState` from the request extensions, so
@@ -375,6 +376,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pulse", get(routes::list_pulse))
         .route("/pulse/generate", post(routes::generate_pulse))
         .route("/pulse/{id}/read", post(routes::mark_pulse_read))
+        .route("/activity", get(routes::get_activity))
         .route("/notifications", get(routes::list_notifications))
         .route(
             "/notifications/read-all",

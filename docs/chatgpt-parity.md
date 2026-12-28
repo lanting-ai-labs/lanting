@@ -67,6 +67,7 @@
 | 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可通过 `schedule_task` 创建、`list_tasks` 查询、`manage_task` 修改/暂停/恢复/立即运行/删除本人任务（写操作经审批、创建继承当前项目、触发时新建会话） | 本轮补齐 |
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
+| 后台活动 | Activity / Dots | `GET /activity?limit=` 聚合当前用户在当前空间的最近运行、已启用定时任务与最近通知；`queued`/`streaming`/`tool_call`/`waiting_approval` 归入“正在执行”，其余运行归入“已完成”，定时任务归入“持续关注”，通知归入“最近提醒”；TopBar “活动”面板分四区展示状态、模型、详情与时间，支持刷新、空状态和打开关联会话 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
 | SAML 2.0 SSO | Enterprise SSO | 部署可通过环境变量接入 SAML IdP；`samael` 校验响应/断言签名、条件、受众、Recipient、Destination 与 `InResponseTo`，要求断言签名并校验证书有效期；一次性 RelayState 请求与断言 ID 重放缓存落库，ACS 成功后创建或复用邮箱用户并绑定 `saml:<IdP entityID>` 身份，再签发 60 秒一次性授权码换取 8 小时 Lanting 会话令牌；客户端设置页自动显示企业 SSO 登录入口，Web/桌面 loopback/移动自定义 scheme 均复用 `/auth/callback` 完成换票 | 本轮补齐 |
 | SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
@@ -111,6 +112,8 @@
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：
   应用内通知列表、单条已读与全部已读；群聊新消息与定时任务触发会产生通知。
+- `GET /activity?limit=`：聚合当前用户在当前空间的最近运行、已启用定时任务与最近通知，
+  按 `working`、`done`、`watching`、`reminders` 四区返回；`limit` 限制每区条数（1–50）。
 - `GET /scim/v2/ServiceProviderConfig`、`GET /scim/v2/ResourceTypes`、`GET /scim/v2/Schemas`：
   SCIM 2.0 能力发现；`GET/POST /scim/v2/Users` 与
   `GET/PUT/PATCH/DELETE /scim/v2/Users/{id}` 支持 `userName`、`externalId`、`displayName`、

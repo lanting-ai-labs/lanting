@@ -12,9 +12,9 @@ use lanting_gateway::{
 };
 use lanting_store::{
     Store, agents, artifacts, collections, crypto::Cipher, identities, memberships, memories,
-    messages, schedule, sessions, spaces, tasks, tenants, users,
+    messages, notifications, runs, schedule, sessions, spaces, tasks, tenants, users,
 };
-use lanting_types::{Part, TenantId, UserId};
+use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -1623,4 +1623,201 @@ async fn private_projects_enforce_collaborator_rls() {
     .await
     .expect("list after removal");
     assert!(removed.is_empty());
+}
+
+#[tokio::test]
+async fn activity_aggregates_current_user_runs_tasks_and_notifications() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("activity-{tenant}"), "Activity Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("activity-{}@example.invalid", Uuid::new_v4()),
+        "Activity User",
+    )
+    .await
+    .expect("create user");
+    let other_user = users::upsert_by_email(
+        &mut tx,
+        &format!("activity-other-{}@example.invalid", Uuid::new_v4()),
+        "Other User",
+    )
+    .await
+    .expect("create other user");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Activity session",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create session");
+
+    let active_run = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(user.id),
+            model: "mock-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create active run");
+    let finished_run = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(user.id),
+            model: "mock-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create finished run");
+    runs::set_status(&mut tx, finished_run.id, RunStatus::Completed, None)
+        .await
+        .expect("complete run");
+    let other_run = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(other_user.id),
+            model: "mock-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create other user's run");
+
+    let task = tasks::create(
+        &mut tx,
+        tasks::NewTask {
+            space_id: space.id,
+            project_id: None,
+            session_id: Some(session.id),
+            user_id: Some(user.id),
+            name: "Daily brief",
+            prompt: "Summarize updates",
+            model: None,
+            schedule: schedule::ScheduleSpec {
+                kind: schedule::ScheduleKind::Interval,
+                timezone: "UTC".to_owned(),
+                interval_minutes: Some(60),
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+            },
+            enabled: true,
+        },
+    )
+    .await
+    .expect("create watched task");
+    tasks::create(
+        &mut tx,
+        tasks::NewTask {
+            space_id: space.id,
+            project_id: None,
+            session_id: Some(session.id),
+            user_id: Some(user.id),
+            name: "Paused task",
+            prompt: "Do not show",
+            model: None,
+            schedule: schedule::ScheduleSpec {
+                kind: schedule::ScheduleKind::Interval,
+                timezone: "UTC".to_owned(),
+                interval_minutes: Some(60),
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+            },
+            enabled: false,
+        },
+    )
+    .await
+    .expect("create paused task");
+    let link = format!("session:{}", session.id);
+    let notification = notifications::create(
+        &mut tx,
+        notifications::NewNotification {
+            space_id: space.id,
+            user_id: user.id,
+            kind: "task",
+            title: "Task finished",
+            body: "Daily brief completed",
+            link: Some(link.as_str()),
+        },
+    )
+    .await
+    .expect("create notification");
+    notifications::create(
+        &mut tx,
+        notifications::NewNotification {
+            space_id: space.id,
+            user_id: other_user.id,
+            kind: "task",
+            title: "Other user's notification",
+            body: "Private",
+            link: None,
+        },
+    )
+    .await
+    .expect("create other user's notification");
+    tx.commit().await.expect("commit activity fixture");
+
+    let backend = PgBackend::new(store);
+    let activity = backend
+        .get_activity(tenant, space.id, user.id, 10)
+        .await
+        .expect("load activity");
+    assert_eq!(activity.working.len(), 1);
+    assert_eq!(activity.working[0].run_id, Some(active_run.id));
+    assert_eq!(activity.working[0].status, "queued");
+    assert_eq!(activity.working[0].title, "Activity session");
+    assert_eq!(
+        activity.working[0].link,
+        Some(format!("session:{}", session.id))
+    );
+    assert_eq!(activity.done.len(), 1);
+    assert_eq!(activity.done[0].run_id, Some(finished_run.id));
+    assert_eq!(activity.done[0].status, "completed");
+    assert_eq!(activity.watching.len(), 1);
+    assert_eq!(activity.watching[0].task_id, Some(task.id));
+    assert!(activity.watching[0].due_at.is_some());
+    assert_eq!(activity.reminders.len(), 1);
+    assert_eq!(activity.reminders[0].id, notification.id.to_string());
+    assert_eq!(activity.reminders[0].status, "unread");
+    assert!(
+        activity
+            .working
+            .iter()
+            .all(|item| item.run_id != Some(other_run.id)),
+        "another user's run must not appear"
+    );
 }

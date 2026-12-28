@@ -22,6 +22,7 @@ export interface TopBarProps {
   onSelectReasoning: (value: ReasoningEffort | null) => void;
   onSelectSpace: (value: string) => void;
   onOpenPulse: () => void;
+  onOpenActivity: () => void;
   onOpenNotifications: () => void;
   onOpenSettings: () => void;
 }
@@ -141,6 +142,13 @@ export function TopBar(props: TopBarProps) {
       </View>
 
       <If when={!props.narrow()}>
+        <Button
+          testID="activity-button"
+          onPress={props.onOpenActivity}
+          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
+        >
+          <Text class="text-sm text-foreground">活动</Text>
+        </Button>
         <Button
           testID="notifications-button"
           onPress={props.onOpenNotifications}

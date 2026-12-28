@@ -1,7 +1,7 @@
 //! Repository for `runs` and the append only event log.
 
 use chrono::{DateTime, Utc};
-use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId, UserId};
+use lanting_types::{EventSeq, RunEventKind, RunId, RunStatus, SessionId, SpaceId, UserId};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -97,6 +97,32 @@ pub async fn get(tx: &mut TenantTx<'_>, run_id: RunId) -> Result<RunRow> {
         .await?;
 
     row.ok_or_else(|| StoreError::not_found("run", run_id))
+}
+
+/// Lists recent runs of one user in a space, newest first.
+pub async fn list_recent_for_space(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    limit: i64,
+) -> Result<Vec<RunRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, RunRow>(
+        "SELECT *
+           FROM runs
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND created_by_user_id = $3
+          ORDER BY created_at DESC, id DESC
+          LIMIT $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(limit.clamp(1, 200))
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
 }
 
 /// Moves a run to `status`.

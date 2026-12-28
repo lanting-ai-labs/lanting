@@ -1018,6 +1018,46 @@ pub struct RunView {
     pub created_at: DateTime<Utc>,
 }
 
+/// One background activity entry shown in the Activity view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivityItemView {
+    /// Stable item identifier.
+    pub id: String,
+    /// `run`, `task` or `notification`.
+    pub kind: String,
+    /// Primary label.
+    pub title: String,
+    /// Secondary detail.
+    pub detail: String,
+    /// Lifecycle or read status.
+    pub status: String,
+    /// Related session.
+    pub session_id: Option<SessionId>,
+    /// Related run.
+    pub run_id: Option<RunId>,
+    /// Related scheduled task.
+    pub task_id: Option<Uuid>,
+    /// Optional client link such as `session:<id>`.
+    pub link: Option<String>,
+    /// Event time.
+    pub occurred_at: DateTime<Utc>,
+    /// Next due time for watched tasks.
+    pub due_at: Option<DateTime<Utc>>,
+}
+
+/// Background activity grouped for the Activity dialog.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivityView {
+    /// Runs currently queued, streaming or waiting.
+    pub working: Vec<ActivityItemView>,
+    /// Recent completed, failed or cancelled runs.
+    pub done: Vec<ActivityItemView>,
+    /// Enabled scheduled tasks the agent is watching.
+    pub watching: Vec<ActivityItemView>,
+    /// Recent in-app notifications.
+    pub reminders: Vec<ActivityItemView>,
+}
+
 /// One node of a run tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunTreeNodeView {
@@ -2302,6 +2342,15 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
         limit: i64,
     ) -> Result<Vec<NotificationView>, StoreError>;
+
+    /// Aggregates active runs, recent runs, watched tasks and notifications.
+    async fn get_activity(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<ActivityView, StoreError>;
 
     /// Marks one notification read.
     async fn mark_notification_read(
@@ -4266,6 +4315,25 @@ fn run_view(row: lanting_store::RunRow) -> RunView {
     }
 }
 
+fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "queued",
+        RunStatus::Streaming => "streaming",
+        RunStatus::ToolCall => "tool_call",
+        RunStatus::WaitingApproval => "waiting_approval",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn run_is_active(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Queued | RunStatus::Streaming | RunStatus::ToolCall | RunStatus::WaitingApproval
+    )
+}
+
 fn computer_view(row: ComputerRow) -> ComputerView {
     ComputerView {
         id: row.id,
@@ -6040,6 +6108,109 @@ impl Backend for PgBackend {
         let rows = notifications::list_for_user(&mut tx, space_id, user_id, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(notification_view).collect())
+    }
+
+    async fn get_activity(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        limit: i64,
+    ) -> Result<ActivityView, StoreError> {
+        let limit = limit.clamp(1, 50) as usize;
+        let mut tx = self.begin(tenant_id).await?;
+        let run_rows =
+            runs::list_recent_for_space(&mut tx, space_id, user_id, (limit * 2) as i64).await?;
+        let task_rows = tasks::list(&mut tx, space_id).await?;
+        let notification_rows =
+            notifications::list_for_user(&mut tx, space_id, user_id, limit as i64).await?;
+
+        let mut working = Vec::new();
+        let mut done = Vec::new();
+        for row in run_rows {
+            let title = sessions::get(&mut tx, row.session_id)
+                .await
+                .map(|session| session.title)
+                .ok()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "会话运行".to_owned());
+            let status = run_status_label(row.status);
+            let item = ActivityItemView {
+                id: row.id.to_string(),
+                kind: "run".to_owned(),
+                title,
+                detail: format!("{} · {}", row.model, status),
+                status: status.to_owned(),
+                session_id: Some(row.session_id),
+                run_id: Some(row.id),
+                task_id: None,
+                link: Some(format!("session:{}", row.session_id)),
+                occurred_at: row.finished_at.unwrap_or(row.created_at),
+                due_at: None,
+            };
+            if run_is_active(row.status) {
+                working.push(item);
+            } else {
+                done.push(item);
+            }
+        }
+        working.truncate(limit);
+        done.truncate(limit);
+
+        let mut watching = Vec::new();
+        for row in task_rows
+            .into_iter()
+            .filter(|row| row.user_id == Some(user_id) && row.enabled)
+        {
+            let next = row
+                .next_run_at
+                .map(|value| value.to_rfc3339())
+                .unwrap_or_else(|| "未安排".to_owned());
+            watching.push(ActivityItemView {
+                id: row.id.to_string(),
+                kind: "task".to_owned(),
+                title: row.name,
+                detail: format!("{} · 下次 {}", row.schedule_kind, next),
+                status: "watching".to_owned(),
+                session_id: row.session_id,
+                run_id: row.last_run_id,
+                task_id: Some(row.id),
+                link: None,
+                occurred_at: row.created_at,
+                due_at: row.next_run_at,
+            });
+        }
+        watching.truncate(limit);
+
+        let reminders = notification_rows
+            .into_iter()
+            .take(limit)
+            .map(|row| ActivityItemView {
+                id: row.id.to_string(),
+                kind: "notification".to_owned(),
+                title: row.title,
+                detail: row.body,
+                status: if row.read_at.is_some() {
+                    "read".to_owned()
+                } else {
+                    "unread".to_owned()
+                },
+                session_id: None,
+                run_id: None,
+                task_id: None,
+                link: row.link,
+                occurred_at: row.created_at,
+                due_at: None,
+            })
+            .collect();
+
+        tx.commit().await?;
+        Ok(ActivityView {
+            working,
+            done,
+            watching,
+            reminders,
+        })
     }
 
     async fn mark_notification_read(

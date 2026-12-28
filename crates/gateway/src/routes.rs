@@ -103,12 +103,12 @@ use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
-    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactCommentView, ArtifactExportView, ArtifactPatch, ArtifactShareView,
-    ArtifactVersionView, ArtifactView, AuditEventView, BuilderProfileView, CitationView,
-    CollectionView, ComplianceExportView, ComplianceSearchFilter, ComputerView,
-    CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
+    AGENT_STORE_CATEGORIES, ActivityView, AgentActionInput, AgentPatch, AgentShareView,
+    AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView, AgentStoreSort,
+    AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCommentView, ArtifactExportView,
+    ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView,
+    BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
+    ComputerView, CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
     CreatedProjectShareView, CreatedSessionShareView, CredentialView, DocumentView,
     ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
     McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
@@ -2917,6 +2917,34 @@ pub struct NotificationQuery {
     /// Maximum number of notifications to return.
     #[serde(default)]
     pub limit: Option<i64>,
+}
+
+/// Query of `GET /activity`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ActivityQuery {
+    /// Maximum number of entries per activity section.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /activity` — active runs, recent runs, watched tasks and reminders.
+pub async fn get_activity(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<ActivityQuery>,
+) -> Result<Json<ActivityView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .get_activity(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                query.limit.unwrap_or(20),
+            )
+            .await?,
+    ))
 }
 
 /// `GET /notifications` — in-app notifications of the authenticated user.

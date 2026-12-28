@@ -155,6 +155,7 @@ import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
+import { ActivityPanel } from "./components/ActivityPanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -411,6 +412,7 @@ export function App() {
   const promptMessage = signal<string | null>(null);
   const promptBusy = signal(false);
   const pulseOpen = signal(false);
+  const activityOpen = signal(false);
   const notifications = signal<NotificationItem[]>([]);
   const notificationsOpen = signal(false);
   const spaceOpen = signal(false);
@@ -3055,6 +3057,13 @@ export function App() {
     if (sessionId) selectSession(sessionId);
   };
 
+  const openActivityLink = (link: string): void => {
+    if (!link.startsWith("session:")) return;
+    const sessionId = link.slice("session:".length);
+    activityOpen.set(false);
+    if (sessionId) selectSession(sessionId);
+  };
+
   const loadWorkspaceData = async (): Promise<void> => {
     await Promise.all([
       loadSessions(),
@@ -3125,6 +3134,7 @@ export function App() {
       activeProjectId.set(null);
       closeProjectShareDialog();
       spaceOpen.set(false);
+      activityOpen.set(false);
       pendingAttachments.set([]);
       editMessage.set(null);
       clearMessages();
@@ -3141,6 +3151,7 @@ export function App() {
     notifications.set([]);
     notificationsOpen.set(false);
     spaceOpen.set(false);
+    activityOpen.set(false);
     void Notifications.closeAll().catch(() => {});
     void Notifications.setBadge(0).catch(() => {});
     await clearOidcSession();
@@ -3724,6 +3735,7 @@ export function App() {
               onSelectReasoning={selectReasoning}
               onSelectSpace={selectSpace}
               onOpenPulse={() => pulseOpen.set(true)}
+              onOpenActivity={() => activityOpen.set(true)}
               onOpenNotifications={() => {
                 notificationsOpen.set(true);
                 void loadNotifications();
@@ -5278,6 +5290,12 @@ export function App() {
       </If>
       <If when={pulseOpen()}>
         <PulsePanel onClose={() => pulseOpen.set(false)} />
+      </If>
+      <If when={activityOpen()}>
+        <ActivityPanel
+          onOpenLink={openActivityLink}
+          onClose={() => activityOpen.set(false)}
+        />
       </If>
       <If when={spaceOpen()}>
         <SpacePanel
