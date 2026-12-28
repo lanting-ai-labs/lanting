@@ -2062,6 +2062,17 @@ pub trait Backend: Send + Sync {
         limit: i64,
     ) -> Result<Vec<AuditEventView>, StoreError>;
 
+    /// Lists audit events with optional time/action filters.
+    async fn list_audit_events_filtered(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        action: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError>;
+
     /// Readiness probe for backing storage.
     async fn ready(&self) -> Result<(), StoreError>;
 }
@@ -5414,6 +5425,21 @@ impl Backend for PgBackend {
     ) -> Result<Vec<AuditEventView>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let rows = audit::list(&mut tx, space_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(audit_event_view).collect())
+    }
+
+    async fn list_audit_events_filtered(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        action: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let rows = audit::list_filtered(&mut tx, space_id, from, to, action, limit).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(audit_event_view).collect())
     }

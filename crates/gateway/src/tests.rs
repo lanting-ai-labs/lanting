@@ -2817,6 +2817,25 @@ impl Backend for MockBackend {
             .cloned()
             .collect())
     }
+
+    async fn list_audit_events_filtered(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _from: Option<DateTime<Utc>>,
+        _to: Option<DateTime<Utc>>,
+        action: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditEventView>, StoreError> {
+        let events = self.audit_events.lock().unwrap();
+        Ok(events
+            .iter()
+            .rev()
+            .filter(|event| action.is_none_or(|action| event.action == action))
+            .take(limit.clamp(1, 5000) as usize)
+            .cloned()
+            .collect())
+    }
 }
 
 fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {
@@ -6005,6 +6024,52 @@ async fn members_and_viewers_cannot_manage_workspace_members() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn audit_events_export_filters_and_renders_json_or_csv() {
+    let backend = MockBackend::default();
+    for (action, resource) in [("space.update", "space"), ("member.invite", "member")] {
+        backend.audit_events.lock().unwrap().push(AuditEventView {
+            id: 1,
+            user_id: Some(UserId::new(Uuid::from_u128(0x0e))),
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            metadata: json!({"note": "a,b"}),
+            created_at: timestamp(),
+        });
+    }
+    let app = router(Role::Owner, backend);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/audit-events/export?format=json&action=space.update",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported = body_json(response).await;
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+    assert_eq!(exported[0]["action"], json!("space.update"));
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/audit-events/export?format=csv&action=member.invite",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let csv = body_text(response).await;
+    assert!(csv.starts_with("id,created_at,user_id,action,resource,metadata"));
+    assert!(csv.contains("member.invite"));
+    assert!(csv.contains("\"{\"\"note\"\":\"\"a,b\"\"}\""));
 }
 
 #[test]

@@ -560,6 +560,122 @@ pub async fn list_audit_events(
     ))
 }
 
+/// Query parameters of `GET /audit-events/export`.
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditExportQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /audit-events/export` — exports filtered audit events as JSON or CSV.
+pub async fn export_audit_events(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<AuditExportQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, principal, Action::ReadAudit)?;
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    let from = query
+        .from
+        .as_deref()
+        .map(|raw| parse_timestamp("from", raw))
+        .transpose()?;
+    let to = query
+        .to
+        .as_deref()
+        .map(|raw| parse_timestamp("to", raw))
+        .transpose()?;
+    if from.is_some() && to.is_some() && from >= to {
+        return Err(ApiError::bad_request(
+            "invalid_range",
+            "`from` must be before `to`",
+        ));
+    }
+    let action = query
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let events = state
+        .backend
+        .list_audit_events_filtered(
+            principal.tenant_id,
+            principal.space_id,
+            from,
+            to,
+            action,
+            query.limit.unwrap_or(1000),
+        )
+        .await?;
+    let (content_type, extension, body) = match format.as_str() {
+        "json" => (
+            "application/json; charset=utf-8",
+            "json",
+            serde_json::to_string_pretty(&events)
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        ),
+        "csv" => ("text/csv; charset=utf-8", "csv", render_audit_csv(&events)),
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_export_format",
+                "format must be json or csv",
+            ));
+        }
+    };
+    let disposition = format!("attachment; filename=\"audit-events.{extension}\"");
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn render_audit_csv(events: &[AuditEventView]) -> String {
+    let mut out = String::from("id,created_at,user_id,action,resource,metadata\n");
+    for event in events {
+        let row = [
+            event.id.to_string(),
+            event.created_at.to_rfc3339(),
+            event.user_id.map(|id| id.to_string()).unwrap_or_default(),
+            event.action.clone(),
+            event.resource.clone(),
+            event.metadata.to_string(),
+        ];
+        out.push_str(
+            &row.iter()
+                .map(|value| csv_escape(value))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
 /// `POST /mcp` — minimal streamable-HTTP JSON-RPC endpoint exposing platform
 /// session and knowledge tools to external agents.
 pub async fn mcp_rpc(

@@ -129,6 +129,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）
   - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
+  - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 
@@ -175,7 +176,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 客户端从 `GET /auth/config` 自动发现 OIDC issuer/client id；Web 使用同源地址与 `/auth/callback`，桌面继续使用 RFC 8252 loopback。
 - `GET /me` 返回成员可访问的 spaces；顶部空间选择器把当前 `space_id` 存入本地并通过 `X-Lanting-Space` 发送。SSE 和 WebSocket 也携带同一空间，服务端每次重新校验 membership。
 - 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
-- 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，member/viewer 不显示入口且 API 返回 403。
+- 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，支持按 action 过滤、切换 JSON/CSV 并导出复制；member/viewer 不显示入口且 API 返回 403。
 - 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
 - 设置 → 个人页签编辑显示名称、默认模型和“启动时默认打开归档箱”；保存后 `PATCH /me` 写回 `users.preferences`，客户端立即刷新工作区。
 - OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。

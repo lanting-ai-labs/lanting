@@ -1107,6 +1107,28 @@ export function listAuditEvents(limit = 100, options: ApiOptions = {}): Promise<
   );
 }
 
+export interface AuditExportOptions extends ApiOptions {
+  format?: "json" | "csv";
+  from?: string;
+  to?: string;
+  action?: string;
+  limit?: number;
+}
+
+/** Export audit events as JSON or CSV text. */
+export function exportAuditEvents(options: AuditExportOptions = {}): Promise<string> {
+  return requestText(
+    withQuery("/audit-events/export", [
+      ["format", options.format ?? "json"],
+      ["from", options.from],
+      ["to", options.to],
+      ["action", options.action],
+      ["limit", options.limit ?? 1000],
+    ]),
+    options,
+  );
+}
+
 /** Drop keys whose value is `undefined`, keeping an explicit `null`. */
 function definedFields<T extends object>(input: T): Record<string, unknown> {
   const out: Record<string, unknown> = {};

@@ -265,6 +265,7 @@ export LANTING_MASTER_KEY="$(openssl rand -hex 32)"   # 本地开发用；生产
 
 设置 → 用量展示 `GET /usage/breakdown` 的聚合结果，可按近 7/30 天查看总量以及按
 provider/model、UTC 日期和会话创建者拆分的 token 与 run 数。
+设置 → 审计支持按 action 过滤并将审计事件导出为 JSON/CSV 后复制。
 
 ### 云电脑与终端
 

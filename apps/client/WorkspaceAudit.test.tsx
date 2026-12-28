@@ -89,6 +89,31 @@ test("owner 可以在设置中查看当前空间的审计事件", async () => {
   expect(app.texts().some((text) => text.includes(`user=${USER_ID}`))).toBe(true);
 });
 
+test("owner 可以导出并复制审计事件", async () => {
+  const app = await openApp("owner", {
+    [`GET ${BASE}/audit-events?limit=200`]: { body: [AUDIT_EVENT] },
+    [`GET ${BASE}/audit-events/export?format=json&limit=1000`]: {
+      body: JSON.stringify([AUDIT_EVENT]),
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-audit");
+  await app.press("id:settings-tab-audit");
+  await app.waitFor("id:audit-export");
+  await app.press("id:audit-export");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/audit-events/export?format=json&limit=1000`,
+      ),
+  );
+  await app.waitFor("id:audit-export-message");
+});
+
 test("member 不显示审计入口", async () => {
   const app = await openApp("member");
 

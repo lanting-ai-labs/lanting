@@ -173,6 +173,7 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::accept_invitation),
         )
         .route("/audit-events", get(routes::list_audit_events))
+        .route("/audit-events/export", get(routes::export_audit_events))
         .route("/mcp", post(routes::mcp_rpc))
         .route(
             "/projects",
