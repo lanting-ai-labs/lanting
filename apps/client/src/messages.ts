@@ -25,11 +25,29 @@ function parseToolApp(content: string): { detail: string; app?: ChatAppData } {
               mimeType: typeof item.mimeType === "string" ? item.mimeType : undefined,
             }))
         : [];
+      const rawUi =
+        value.ui && typeof value.ui === "object"
+          ? (value.ui as Record<string, unknown>)
+          : null;
+      const ui =
+        rawUi &&
+        typeof rawUi.resourceUri === "string" &&
+        typeof rawUi.mimeType === "string" &&
+        typeof rawUi.html === "string"
+          ? {
+              resourceUri: rawUi.resourceUri,
+              mimeType: rawUi.mimeType,
+              html: rawUi.html,
+              toolInput: rawUi.toolInput,
+              toolResult: rawUi.toolResult,
+            }
+          : undefined;
       return {
         detail: typeof value.text === "string" ? value.text : content,
         app: {
           structured: value.structuredContent,
           resources,
+          ui,
         },
       };
     }

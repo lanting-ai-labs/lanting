@@ -49,6 +49,9 @@ pub struct McpTool {
     /// JSON input schema.
     #[serde(default)]
     pub input_schema: Value,
+    /// Optional MCP extension metadata, including `ui.resourceUri`.
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// A resource link returned by an MCP tool result.
@@ -140,6 +143,8 @@ struct ParsedToolResult {
     structured: Option<Value>,
 }
 
+const MAX_MCP_APP_HTML_BYTES: usize = 256 * 1024;
+
 fn parse_tool_result(result: &Value) -> ParsedToolResult {
     let mut parsed = ParsedToolResult {
         texts: Vec::new(),
@@ -226,6 +231,42 @@ fn parse_tool_result(result: &Value) -> ParsedToolResult {
         }
     }
     parsed
+}
+
+fn tool_ui_resource_uri(tool: &McpTool) -> Option<&str> {
+    let meta = tool.meta.as_ref()?;
+    meta.get("ui")
+        .and_then(|ui| ui.get("resourceUri"))
+        .or_else(|| meta.get("ui/resourceUri"))
+        .or_else(|| meta.get("ui.resourceUri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uri| !uri.is_empty())
+}
+
+fn extract_ui_resource(value: &Value) -> Option<(String, String)> {
+    let contents = value.get("contents")?.as_array()?;
+    for item in contents {
+        let mime = item
+            .get("mimeType")
+            .or_else(|| item.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !mime.starts_with("text/html") {
+            continue;
+        }
+        let html = item.get("text").and_then(Value::as_str)?;
+        if html.len() > MAX_MCP_APP_HTML_BYTES {
+            tracing::warn!(
+                bytes = html.len(),
+                limit = MAX_MCP_APP_HTML_BYTES,
+                "MCP App HTML resource exceeds the size limit"
+            );
+            return None;
+        }
+        return Some((mime.to_owned(), html.to_owned()));
+    }
+    None
 }
 
 /// JSON-RPC MCP client.
@@ -607,6 +648,38 @@ impl McpToolset {
         self.allowed_tools.is_empty() || self.allowed_tools.iter().any(|item| item == tool)
     }
 
+    async fn ui_payload(
+        &self,
+        local: &str,
+        args: &Value,
+        parsed: &ParsedToolResult,
+        is_error: bool,
+    ) -> Option<Value> {
+        let tools = self.tools().await.ok()?;
+        let uri = tools
+            .iter()
+            .find(|tool| tool.name == local)
+            .and_then(tool_ui_resource_uri)?
+            .to_owned();
+        let resource = self
+            .client
+            .request("resources/read", json!({"uri": uri}))
+            .await
+            .ok()?;
+        let (mime_type, html) = extract_ui_resource(&resource)?;
+        Some(json!({
+            "resourceUri": uri,
+            "mimeType": mime_type,
+            "html": html,
+            "toolInput": args,
+            "toolResult": {
+                "content": parsed.texts,
+                "structuredContent": parsed.structured,
+                "isError": is_error
+            }
+        }))
+    }
+
     async fn execute_resource(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         let content = match action {
@@ -781,15 +854,20 @@ impl ToolExecutor for McpToolset {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let parsed = parse_tool_result(&result);
+        let ui = self.ui_payload(local, &args, &parsed, is_error).await;
         let text = parsed.texts.join("\n");
-        let has_app_data = parsed.structured.is_some() || !parsed.resources.is_empty();
+        let has_app_data =
+            parsed.structured.is_some() || !parsed.resources.is_empty() || ui.is_some();
         let content = if has_app_data {
-            json!({
+            let mut envelope = json!({
                 "text": text,
                 "structuredContent": parsed.structured,
                 "resources": parsed.resources,
-            })
-            .to_string()
+            });
+            if let Some(ui) = ui {
+                envelope["ui"] = ui;
+            }
+            envelope.to_string()
         } else if text.is_empty() {
             result.to_string()
         } else {
@@ -950,6 +1028,7 @@ mod tests {
             name: "search".to_owned(),
             description: "Search docs".to_owned(),
             input_schema: json!({"type":"object"}),
+            meta: None,
         }]));
         let set = Arc::new(McpToolset::new("docs", client));
         set.tools().await.unwrap();
@@ -981,11 +1060,13 @@ mod tests {
                 name: "search".to_owned(),
                 description: "Search".to_owned(),
                 input_schema: json!({"type":"object"}),
+                meta: None,
             },
             McpTool {
                 name: "delete".to_owned(),
                 description: "Delete".to_owned(),
                 input_schema: json!({"type":"object"}),
+                meta: None,
             },
         ]));
         let set = McpToolset::new("docs", client)
@@ -1210,5 +1291,77 @@ mod tests {
         assert_eq!(payload["structuredContent"]["temperature"], json!(21));
         assert_eq!(payload["resources"][0]["uri"], json!("ui://weather/card"));
         assert_eq!(payload["resources"][0]["name"], json!("Weather card"));
+    }
+
+    struct AppMcpClient;
+
+    #[async_trait]
+    impl McpClient for AppMcpClient {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+            match method {
+                "tools/list" => Ok(json!({
+                    "tools": [{
+                        "name": "forecast",
+                        "description": "Interactive forecast",
+                        "inputSchema": {"type": "object"},
+                        "_meta": {"ui": {"resourceUri": "ui://weather/app"}}
+                    }]
+                })),
+                "resources/read" => {
+                    assert_eq!(params["uri"], json!("ui://weather/app"));
+                    Ok(json!({
+                        "contents": [{
+                            "uri": "ui://weather/app",
+                            "mimeType": "text/html;profile=mcp-app",
+                            "text": "<!doctype html><html><body>Weather app</body></html>"
+                        }]
+                    }))
+                }
+                "tools/call" => Ok(json!({
+                    "content": [{"type": "text", "text": "Sunny"}],
+                    "structuredContent": {"temperature": 21},
+                    "isError": false
+                })),
+                other => Err(McpError::Protocol(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_metadata_loads_sandboxed_app_html_and_initial_result() {
+        let set = McpToolset::new("weather", Arc::new(AppMcpClient));
+        let output = set
+            .execute(
+                &ToolContext {
+                    tenant_id: lanting_types::TenantId::new(uuid::Uuid::from_u128(1)),
+                    space_id: lanting_types::SpaceId::new(uuid::Uuid::from_u128(2)),
+                    session_id: lanting_types::SessionId::new(uuid::Uuid::from_u128(3)),
+                    run_id: lanting_types::RunId::new(uuid::Uuid::from_u128(4)),
+                    user_id: None,
+                    agent_id: None,
+                    computer_id: None,
+                },
+                "mcp:weather:forecast",
+                json!({"city": "Shanghai"}),
+            )
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(payload["ui"]["resourceUri"], json!("ui://weather/app"));
+        assert_eq!(
+            payload["ui"]["mimeType"],
+            json!("text/html;profile=mcp-app")
+        );
+        assert!(
+            payload["ui"]["html"]
+                .as_str()
+                .unwrap()
+                .contains("Weather app")
+        );
+        assert_eq!(payload["ui"]["toolInput"]["city"], json!("Shanghai"));
+        assert_eq!(
+            payload["ui"]["toolResult"]["structuredContent"]["temperature"],
+            json!(21)
+        );
     }
 }

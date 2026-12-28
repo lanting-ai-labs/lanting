@@ -51,6 +51,9 @@ Use this list before exposing a lanting deployment to untrusted users.
   metadata addresses.
 - Builder domain verification only queries the configured DNS-over-HTTPS
   endpoint for public hostnames; it never fetches the user-supplied website.
+- MCP App HTML is untrusted: render it only inside the nested sandboxed WebView
+  without same-origin access, popups or network navigation, with a restrictive
+  CSP and no application credentials injected into the frame.
 - S3 presigned URLs are short-lived and scoped to one object.
 - Delete or redact user content according to retention policy; audit events
   contain action metadata, not credentials.

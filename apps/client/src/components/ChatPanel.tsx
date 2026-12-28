@@ -1,4 +1,15 @@
-import { Image, List, openUrl, platform, Scroll, signal, Text, Video, View } from "nsh";
+import {
+  Image,
+  List,
+  openUrl,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  Video,
+  View,
+  WebView,
+} from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
@@ -15,6 +26,7 @@ import type {
 } from "../api";
 import { describeError, formatDetail, formatScore, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
+import { mcpAppDocument } from "../mcp-app";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 
 export interface ChatPanelProps {
@@ -848,6 +860,43 @@ function HitCard(props: { hit: Accessor<SearchHit> }) {
 }
 
 function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => void }) {
+  const appMessage = signal<string | null>(null);
+
+  const handleAppMessage = (data: string): void => {
+    try {
+      const event = JSON.parse(data) as {
+        type?: unknown;
+        url?: unknown;
+        message?: { method?: unknown };
+      };
+      if (
+        event.type === "mcp-app/open-link" &&
+        typeof event.url === "string" &&
+        /^https:\/\//i.test(event.url)
+      ) {
+        appMessage.set("正在打开链接…");
+        void openUrl(event.url).catch(() => appMessage.set("无法打开链接"));
+        return;
+      }
+      if (event.type === "mcp-app/request") {
+        const method =
+          typeof event.message?.method === "string"
+            ? event.message.method
+            : "unknown";
+        appMessage.set(`Widget 请求：${method}`);
+        return;
+      }
+      if (
+        event.type === "mcp-app/notification" &&
+        typeof event.message?.method === "string"
+      ) {
+        appMessage.set(`Widget 通知：${event.message.method}`);
+      }
+    } catch {
+      appMessage.set(truncateText(data, 200));
+    }
+  };
+
   return (
     <View class="rounded-(--radius) border border-border bg-muted/40">
       <View
@@ -863,6 +912,38 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
         <View class="gap-2 border-t border-border px-3 py-2">
           <If when={Boolean(props.message().detail)}>
             <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
+          </If>
+          <If when={Boolean(props.message().app?.ui?.html)}>
+            <View
+              testID={`tool-app-widget-${props.message().id}`}
+              class="gap-1 rounded-(--radius) bg-background p-2"
+            >
+              <View
+                style={{ height: 320 }}
+                class="overflow-hidden rounded-(--radius) border border-border bg-background"
+              >
+                <WebView
+                  testID={`tool-app-webview-${props.message().id}`}
+                  html={mcpAppDocument(props.message().app!.ui!)}
+                  incognito
+                  allowNavigation={[]}
+                  javaScriptEnabled
+                  scrollable
+                  onMessage={(event) => handleAppMessage(event.data)}
+                  style={{ flex: 1 }}
+                />
+              </View>
+              <If when={appMessage()}>
+                {(text) => (
+                  <Text
+                    testID={`tool-app-message-${props.message().id}`}
+                    class="text-[11px] text-muted-foreground"
+                  >
+                    {text()}
+                  </Text>
+                )}
+              </If>
+            </View>
           </If>
           <If when={props.message().app?.structured !== undefined}>
             <View

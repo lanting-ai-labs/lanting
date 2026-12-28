@@ -38,6 +38,13 @@ export interface McpResourceLink {
 export interface ChatAppData {
   structured?: unknown;
   resources?: McpResourceLink[];
+  ui?: {
+    resourceUri: string;
+    mimeType: string;
+    html: string;
+    toolInput?: unknown;
+    toolResult?: unknown;
+  };
 }
 
 /** One web source cited by a search or deep-research tool result. */
