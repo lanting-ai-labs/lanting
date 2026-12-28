@@ -980,6 +980,39 @@ export interface ImportedArtifactShare {
   artifact: Artifact;
 }
 
+export interface Site {
+  id: string;
+  artifact_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  kind: Artifact["kind"];
+  language: string;
+  artifact_version: number;
+  path: string;
+  published_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicSite {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  kind: Artifact["kind"];
+  language: string;
+  artifact_version: number;
+  content: string;
+  published_at: string;
+  updated_at: string;
+}
+
+export interface PublishSiteInput {
+  title?: string;
+  description?: string;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -2663,6 +2696,67 @@ export function importArtifactShare(
   return request<ImportedArtifactShare>(
     "POST",
     `/artifact-shares/${encodeURIComponent(token)}/import`,
+    {},
+    options,
+  );
+}
+
+/** Load the Site metadata published for an artifact. */
+export function getArtifactSite(
+  artifactId: string,
+  options: ApiOptions = {},
+): Promise<Site | null> {
+  return request<Site | null>(
+    "GET",
+    `/artifacts/${encodeURIComponent(artifactId)}/site`,
+    undefined,
+    options,
+  );
+}
+
+/** Publish or update a Site from the saved artifact. */
+export function publishArtifactSite(
+  artifactId: string,
+  input: PublishSiteInput = {},
+  options: ApiOptions = {},
+): Promise<Site> {
+  return request<Site>(
+    "POST",
+    `/artifacts/${encodeURIComponent(artifactId)}/site`,
+    definedFields({
+      title: input.title,
+      description: input.description,
+    }),
+    options,
+  );
+}
+
+/** Unpublish the Site of an artifact. */
+export function unpublishArtifactSite(
+  artifactId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/artifacts/${encodeURIComponent(artifactId)}/site`,
+    undefined,
+    options,
+  );
+}
+
+/** List published Sites in the active space. */
+export function listSites(options: ApiOptions = {}): Promise<Site[]> {
+  return request<Site[]>("GET", "/sites", undefined, options);
+}
+
+/** Remix a public Site into a new session and editable artifact. */
+export function remixSite(
+  slug: string,
+  options: ApiOptions = {},
+): Promise<ImportedArtifactShare> {
+  return request<ImportedArtifactShare>(
+    "POST",
+    `/sites/${encodeURIComponent(slug)}/remix`,
     {},
     options,
   );

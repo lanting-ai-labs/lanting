@@ -116,13 +116,13 @@ use crate::state::{
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
     ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicTaskShareView,
-    PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
-    SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
-    WorkspaceSearchView,
+    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
+    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
+    UsageView, UserFileView, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -4234,6 +4234,227 @@ fn render_public_artifact_share(profile: &PublicArtifactShareView, token: &str) 
         version = profile.version,
         content = escape_html(&profile.content),
         token = escape_html(token),
+    )
+}
+
+/// Request body of `POST /artifacts/{id}/site`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PublishSiteRequest {
+    /// Optional title override; defaults to the artifact title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional short description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn validate_site_fields(title: Option<&str>, description: Option<&str>) -> Result<(), ApiError> {
+    if title.is_some_and(|value| value.trim().chars().count() > 200) {
+        return Err(ApiError::bad_request(
+            "invalid_site_title",
+            "site title must be at most 200 characters",
+        ));
+    }
+    if description.is_some_and(|value| value.trim().chars().count() > 1_000) {
+        return Err(ApiError::bad_request(
+            "invalid_site_description",
+            "site description must be at most 1000 characters",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /artifacts/{id}/site` — Site metadata for one artifact.
+pub async fn get_artifact_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Json<Option<SiteView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .get_artifact_site(principal.tenant_id, principal.space_id, artifact_id)
+            .await?,
+    ))
+}
+
+/// `POST /artifacts/{id}/site` — publish or update a Site from an artifact.
+pub async fn publish_artifact_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+    Json(body): Json<PublishSiteRequest>,
+) -> Result<Json<SiteView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    validate_site_fields(body.title.as_deref(), body.description.as_deref())?;
+    let slug = Uuid::new_v4().simple().to_string();
+    let site = state
+        .backend
+        .publish_site(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            PublishSiteInput {
+                artifact_id,
+                slug: &slug,
+                title: body.title.as_deref(),
+                description: body.description.as_deref(),
+            },
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "site.publish",
+        )
+        .await;
+    Ok(Json(site))
+}
+
+/// `DELETE /artifacts/{id}/site` — unpublish the Site of one artifact.
+pub async fn unpublish_artifact_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    state
+        .backend
+        .unpublish_site(principal.tenant_id, principal.space_id, artifact_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "site.unpublish",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /sites` — published Sites in the current space.
+pub async fn list_sites(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<SiteView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_sites(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+async fn resolve_public_site(state: &AppState, slug: &str) -> Result<PublicSiteView, ApiError> {
+    if !valid_share_token(slug) {
+        return Err(ApiError::not_found("Site not found"));
+    }
+    state
+        .backend
+        .public_site(slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Site not found"))
+}
+
+/// `GET /sites/{slug}` — public HTML page for a published Site.
+pub async fn public_site(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    let site = resolve_public_site(&state, &slug).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_site(&site)),
+    )
+        .into_response())
+}
+
+/// `GET /sites/{slug}/json` — public snapshot of a published Site.
+pub async fn public_site_json(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    let site = resolve_public_site(&state, &slug).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(site)).into_response())
+}
+
+/// `POST /sites/{slug}/remix` — clones a published Site into a new session and
+/// editable Canvas artifact in the caller's current space.
+pub async fn remix_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(slug): Path<String>,
+) -> Result<(StatusCode, Json<ImportedArtifactShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if !valid_share_token(&slug) {
+        return Err(ApiError::not_found("Site not found"));
+    }
+    let imported = state
+        .backend
+        .remix_site(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &slug,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "site.remix",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(imported)))
+}
+
+fn render_public_site(site: &PublicSiteView) -> String {
+    let looks_like_html = site
+        .content
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("<!doctype html")
+        || site
+            .content
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("<html");
+    if site.language.eq_ignore_ascii_case("html") || looks_like_html {
+        return site.content.clone();
+    }
+    let description = if site.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"description\">{}</p>",
+            escape_html(&site.description)
+        )
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex,nofollow\"><title>{title}</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:900px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:32px;margin:0 0 8px}}\
+         .description{{color:#6b7280;margin:0 0 20px}}article{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:20px}}\
+         pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:15px/1.6 ui-monospace,monospace}}\
+         footer{{color:#6b7280;font-size:13px;margin-top:28px}}a{{color:#2563eb}}</style></head><body><main>\
+         <h1>{title}</h1>{description}<article><pre>{content}</pre></article>\
+         <footer>Published with Lanting. Remix this site by importing this URL in Lanting: /sites/{slug}</footer>\
+         </main></body></html>",
+        title = escape_html(&site.title),
+        description = description,
+        content = escape_html(&site.content),
+        slug = escape_html(&site.slug),
     )
 }
 

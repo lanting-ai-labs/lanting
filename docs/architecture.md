@@ -141,6 +141,7 @@ flowchart LR
 | `0054_artifact_presentations.sql` | 扩展 `artifacts.kind` 约束以支持 `presentation`，幻灯片内容以结构化 JSON 保存并复用版本、分享、导出与协作 |
 | `0055_task_webhooks.sql` | `scheduled_tasks` 支持无日程的 `webhook` 类型；全局 `task_webhooks` 仅存 256-bit Webhook token 的 SHA-256 摘要、撤销时间与最近触发时间，供免登录 Webhook 触发 |
 | `0056_task_shares.sql` | 全局 `task_shares`：仅存 256-bit 任务分享 token 的 SHA-256 摘要、可选过期与撤销时间，供公开任务模板快照和跨空间导入 |
+| `0057_sites.sql` | 全局 `sites`：保存 Canvas 发布站点的公开 slug、标题/描述、内容快照与画布版本，供稳定网址访问与 Remix |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -496,6 +497,10 @@ sequenceDiagram
 | `GET` | `/task-shares/{token}`、`/json` | — | 公开任务模板 HTML / JSON | 无（token） |
 | `POST` | `/task-shares/{token}/import` | — | 导入后的任务（201） | `WriteSession` |
 | `DELETE` | `/task-shares/{id}` | — | 已撤销分享记录 | `WriteSession` |
+| `GET` / `POST` / `DELETE` | `/artifacts/{id}/site` | `{title?, description?}` | Site 元数据 / 发布或更新 / 204 下线 | `ReadSession` / `WriteSession` |
+| `GET` | `/sites` | — | 当前空间已发布 Site 列表 | `ReadSession` |
+| `GET` | `/sites/{slug}`、`/sites/{slug}/json` | — | 公开 Site HTML / JSON 快照 | 无（slug） |
+| `POST` | `/sites/{slug}/remix` | — | 新会话与可编辑画布副本（201） | `WriteSession` |
 | `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
 | `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
 | `GET` | `/artifacts/{id}/versions` | — | `ArtifactVersionView[]`（版本倒序） | `ReadSession` |

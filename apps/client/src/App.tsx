@@ -80,6 +80,7 @@ import {
   restoreArtifactVersion,
   resolveArtifactComment,
   removeProjectMember,
+  remixSite,
   setProjectMember,
   setMessageFeedback,
   updateArtifact,
@@ -164,6 +165,7 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import type { SettingsTab } from "./components/SettingsPanel";
 import { SpacePanel } from "./components/SpacePanel";
 import type { SpaceTab } from "./components/SpacePanel";
+import { SitePanel } from "./components/SitePanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
@@ -200,6 +202,12 @@ function artifactShareTokenFromInput(raw: string): string | null {
 function taskShareTokenFromInput(raw: string): string | null {
   const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
   if (!/(?:^|\/)task-shares\//i.test(path)) return null;
+  return shareTokenFromInput(raw);
+}
+
+function siteSlugFromInput(raw: string): string | null {
+  const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
+  if (!/(?:^|\/)sites\//i.test(path)) return null;
   return shareTokenFromInput(raw);
 }
 
@@ -376,6 +384,7 @@ export function App() {
   const editDraft = signal("");
   const editBusy = signal(false);
   const canvasOpen = signal(false);
+  const siteTarget = signal<Artifact | null>(null);
   const artifacts = signal<Artifact[]>([]);
   const activeArtifactId = signal<string | null>(null);
   const artifactTitle = signal("");
@@ -2666,6 +2675,7 @@ export function App() {
   const closeCanvas = (): void => {
     closeArtifactShareDialog();
     closeArtifactHistory();
+    siteTarget.set(null);
     resetCollab();
     artifactCommentsOpen.set(false);
     artifactComments.set([]);
@@ -3199,6 +3209,7 @@ export function App() {
     resetCollab();
     closeArtifactShareDialog();
     closeArtifactHistory();
+    siteTarget.set(null);
     canvasOpen.set(false);
     artifacts.set([]);
     activeArtifactId.set(null);
@@ -3516,6 +3527,22 @@ export function App() {
         artifacts.set([imported.artifact]);
         canvasOpen.set(true);
         selectArtifact(imported.artifact);
+        return true;
+      }
+      if (siteSlugFromInput(input)) {
+        const imported = await remixSite(token);
+        sessions.update((list) => [
+          imported.session,
+          ...list.filter((session) => session.id !== imported.session.id),
+        ]);
+        searchQuery.set("");
+        activeProjectId.set(null);
+        showArchived.set(false);
+        selectSession(imported.session.id);
+        artifacts.set([imported.artifact]);
+        canvasOpen.set(true);
+        selectArtifact(imported.artifact);
+        statusText.set(`已 Remix 网站：${imported.artifact.title}`);
         return true;
       }
       if (projectShareTokenFromInput(input)) {
@@ -4921,6 +4948,18 @@ export function App() {
                   <Text class="text-sm text-foreground">分享</Text>
                 </Button>
                 <Button
+                  testID="artifact-site"
+                  onPress={() => {
+                    const artifact = artifacts().find(
+                      (item) => item.id === activeArtifactId(),
+                    );
+                    if (artifact) siteTarget.set(artifact);
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                >
+                  <Text class="text-sm text-foreground">网站</Text>
+                </Button>
+                <Button
                   testID="artifact-delete"
                   onPress={() => {
                     void removeArtifact();
@@ -5044,6 +5083,15 @@ export function App() {
             )}
           </If>
         </Dialog>
+      </If>
+
+      <If when={siteTarget()}>
+        {(artifact) => (
+          <SitePanel
+            artifact={artifact()}
+            onClose={() => siteTarget.set(null)}
+          />
+        )}
       </If>
 
       <If when={artifactHistoryOpen()}>

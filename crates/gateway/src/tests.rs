@@ -209,6 +209,7 @@ pub(crate) struct MockBackend {
     tasks: Mutex<Vec<ScheduledTaskView>>,
     task_webhooks: Mutex<HashMap<Uuid, MockTaskWebhook>>,
     task_shares: Mutex<Vec<MockTaskShare>>,
+    sites: Mutex<Vec<MockSite>>,
     pulses: Mutex<Vec<PulseDigestView>>,
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
@@ -272,6 +273,12 @@ struct MockTaskShare {
     task_id: Uuid,
 }
 
+#[derive(Clone, Debug)]
+struct MockSite {
+    view: SiteView,
+    content: String,
+}
+
 impl Default for MockBackend {
     fn default() -> Self {
         Self {
@@ -312,6 +319,7 @@ impl Default for MockBackend {
             tasks: Mutex::new(Vec::new()),
             task_webhooks: Mutex::new(HashMap::new()),
             task_shares: Mutex::new(Vec::new()),
+            sites: Mutex::new(Vec::new()),
             pulses: Mutex::new(Vec::new()),
             notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
@@ -2829,6 +2837,180 @@ impl Backend for MockBackend {
             kind: profile.kind,
             language: profile.language,
             content: profile.content,
+            version: 1,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.artifacts.lock().unwrap().push(artifact.clone());
+        self.record_artifact_version(&artifact, Some(user_id));
+        Ok(ImportedArtifactShareView { session, artifact })
+    }
+
+    async fn get_artifact_site(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Option<SiteView>, StoreError> {
+        Ok(self
+            .sites
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|site| site.view.artifact_id == artifact_id)
+            .map(|site| site.view.clone()))
+    }
+
+    async fn publish_site(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        input: PublishSiteInput<'_>,
+    ) -> Result<SiteView, StoreError> {
+        let PublishSiteInput {
+            artifact_id,
+            slug,
+            title,
+            description,
+        } = input;
+        let artifact = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact.id == artifact_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("artifact", artifact_id))?;
+        let mut sites = self.sites.lock().unwrap();
+        let title = title.map(str::trim).filter(|value| !value.is_empty());
+        let description = description.map(str::trim);
+        if let Some(site) = sites
+            .iter_mut()
+            .find(|site| site.view.artifact_id == artifact_id)
+        {
+            if let Some(title) = title {
+                site.view.title = title.to_owned();
+            }
+            if let Some(description) = description {
+                site.view.description = description.to_owned();
+            }
+            site.view.kind = artifact.kind;
+            site.view.language = artifact.language;
+            site.view.artifact_version = artifact.version;
+            site.view.published_at = timestamp();
+            site.view.updated_at = timestamp();
+            site.content = artifact.content;
+            return Ok(site.view.clone());
+        }
+        let view = SiteView {
+            id: Uuid::new_v4(),
+            artifact_id,
+            slug: slug.to_owned(),
+            title: title.unwrap_or(&artifact.title).to_owned(),
+            description: description.unwrap_or("").to_owned(),
+            kind: artifact.kind,
+            language: artifact.language,
+            artifact_version: artifact.version,
+            path: format!("/sites/{slug}"),
+            published_at: timestamp(),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        sites.push(MockSite {
+            view: view.clone(),
+            content: artifact.content,
+        });
+        Ok(view)
+    }
+
+    async fn unpublish_site(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut sites = self.sites.lock().unwrap();
+        let before = sites.len();
+        sites.retain(|site| site.view.artifact_id != artifact_id);
+        if sites.len() == before {
+            return Err(StoreError::not_found("site", artifact_id));
+        }
+        Ok(())
+    }
+
+    async fn list_sites(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<SiteView>, StoreError> {
+        Ok(self
+            .sites
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|site| site.view.clone())
+            .collect())
+    }
+
+    async fn public_site(&self, slug: &str) -> Result<Option<PublicSiteView>, StoreError> {
+        let site = self
+            .sites
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|site| site.view.slug == slug)
+            .cloned();
+        Ok(site.map(|site| PublicSiteView {
+            id: site.view.id,
+            slug: site.view.slug,
+            title: site.view.title,
+            description: site.view.description,
+            kind: site.view.kind,
+            language: site.view.language,
+            artifact_version: site.view.artifact_version,
+            content: site.content,
+            published_at: site.view.published_at,
+            updated_at: site.view.updated_at,
+        }))
+    }
+
+    async fn remix_site(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        slug: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError> {
+        let site = self
+            .sites
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|site| site.view.slug == slug)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("site", slug))?;
+        let session = SessionView {
+            id: SessionId::new(Uuid::new_v4()),
+            title: site.view.title.clone(),
+            pinned: false,
+            archived: false,
+            temporary: false,
+            group_chat: false,
+            project_id: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.sessions.lock().unwrap().push(session.clone());
+        let artifact = ArtifactView {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            run_id: None,
+            message_id: None,
+            title: site.view.title,
+            kind: site.view.kind,
+            language: site.view.language,
+            content: site.content,
             version: 1,
             created_at: timestamp(),
             updated_at: timestamp(),
@@ -14074,6 +14256,164 @@ async fn activity_groups_runs_tasks_and_notifications() {
         json!(notification_id.to_string())
     );
     assert_eq!(activity["reminders"][0]["status"], json!("unread"));
+}
+
+#[tokio::test]
+async fn sites_publish_update_remix_and_unpublish_an_artifact() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Landing",
+                "kind": "code",
+                "language": "html",
+                "content": "<h1>Hello</h1>"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let artifact = body_json(created).await;
+    let artifact_id = artifact["id"].as_str().unwrap().to_owned();
+
+    let empty = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(body_json(empty).await.is_null());
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            Some(json!({"title": "My site", "description": "Landing page"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    let published = body_json(published).await;
+    let slug = published["slug"].as_str().unwrap().to_owned();
+    assert_eq!(published["title"], json!("My site"));
+    assert_eq!(published["description"], json!("Landing page"));
+    assert_eq!(published["artifact_version"], json!(1));
+    assert_eq!(published["path"], json!(format!("/sites/{slug}")));
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/sites", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let html = app
+        .clone()
+        .oneshot(request("GET", &format!("/sites/{slug}"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(html.status(), StatusCode::OK);
+    assert!(body_text(html).await.contains("<h1>Hello</h1>"));
+
+    let public_json = app
+        .clone()
+        .oneshot(request("GET", &format!("/sites/{slug}/json"), None, None))
+        .await
+        .unwrap();
+    let public_json = body_json(public_json).await;
+    assert_eq!(public_json["title"], json!("My site"));
+    assert_eq!(public_json["content"], json!("<h1>Hello</h1>"));
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/artifacts/{artifact_id}"),
+            Some(TOKEN),
+            Some(json!({"content": "<h1>Updated</h1>"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(updated).await["version"], json!(2));
+
+    let republished = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    let republished = body_json(republished).await;
+    assert_eq!(republished["slug"], json!(slug));
+    assert_eq!(republished["title"], json!("My site"));
+    assert_eq!(republished["description"], json!("Landing page"));
+    assert_eq!(republished["artifact_version"], json!(2));
+
+    let updated_html = app
+        .clone()
+        .oneshot(request("GET", &format!("/sites/{slug}"), None, None))
+        .await
+        .unwrap();
+    assert!(body_text(updated_html).await.contains("<h1>Updated</h1>"));
+
+    let remixed = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sites/{slug}/remix"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remixed.status(), StatusCode::CREATED);
+    let remixed = body_json(remixed).await;
+    assert_ne!(remixed["artifact"]["id"], json!(artifact_id));
+    assert_eq!(remixed["artifact"]["content"], json!("<h1>Updated</h1>"));
+
+    let unpublished = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unpublished.status(), StatusCode::NO_CONTENT);
+    let gone = app
+        .clone()
+        .oneshot(request("GET", &format!("/sites/{slug}"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    let site = app
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(body_json(site).await.is_null());
 }
 
 #[tokio::test]

@@ -1,14 +1,15 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { openUrl, Scroll, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Dialog } from "nsh/base";
 
-import { listSpaceArtifacts } from "../api";
-import type { Artifact } from "../api";
+import { getArtifact, listSites, listSpaceArtifacts } from "../api";
+import type { Artifact, Site } from "../api";
+import { API_BASE_URL } from "../config";
 import { describeError } from "../format";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 import { MediaPanel } from "./MediaPanel";
 
-export type SpaceTab = "pages" | "media" | "files";
+export type SpaceTab = "pages" | "media" | "files" | "sites";
 
 export interface SpacePanelProps {
   initialTab?: SpaceTab;
@@ -33,8 +34,11 @@ function formatDate(raw?: string): string {
 export function SpacePanel(props: SpacePanelProps) {
   const tab = signal<SpaceTab>(props.initialTab ?? "pages");
   const artifacts = signal<Artifact[]>([]);
+  const sites = signal<Site[]>([]);
   const loading = signal(false);
+  const sitesLoading = signal(false);
   const message = signal<string | null>(null);
+  const sitesMessage = signal<string | null>(null);
 
   const loadArtifacts = async (): Promise<void> => {
     loading.set(true);
@@ -45,6 +49,27 @@ export function SpacePanel(props: SpacePanelProps) {
       message.set(describeError(error));
     } finally {
       loading.set(false);
+    }
+  };
+
+  const loadSites = async (): Promise<void> => {
+    sitesLoading.set(true);
+    sitesMessage.set(null);
+    try {
+      sites.set(await listSites());
+    } catch (error) {
+      sitesMessage.set(describeError(error));
+    } finally {
+      sitesLoading.set(false);
+    }
+  };
+
+  const editSite = async (site: Site): Promise<void> => {
+    try {
+      const artifact = await getArtifact(site.artifact_id);
+      props.onOpenArtifact(artifact);
+    } catch (error) {
+      sitesMessage.set(describeError(error));
     }
   };
 
@@ -66,7 +91,7 @@ export function SpacePanel(props: SpacePanelProps) {
       <View class="flex-row items-center justify-between border-b border-border pb-2">
         <View class="gap-0.5">
           <Text class="text-base font-semibold text-foreground">Space</Text>
-          <Text class="text-xs text-muted-foreground">页面、媒体与文件</Text>
+          <Text class="text-xs text-muted-foreground">页面、媒体、文件与网站</Text>
         </View>
         <Button
           testID="space-close"
@@ -133,6 +158,28 @@ export function SpacePanel(props: SpacePanelProps) {
             }
           >
             文件
+          </Text>
+        </Button>
+        <Button
+          testID="space-tab-sites"
+          onPress={() => {
+            tab.set("sites");
+            void loadSites();
+          }}
+          class={
+            tab() === "sites"
+              ? "rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
+              : "rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+          }
+        >
+          <Text
+            class={
+              tab() === "sites"
+                ? "text-xs text-primary-foreground"
+                : "text-xs text-foreground"
+            }
+          >
+            网站
           </Text>
         </Button>
       </View>
@@ -220,6 +267,80 @@ export function SpacePanel(props: SpacePanelProps) {
       <If when={tab() === "files"}>
         <View style={{ height: 500 }}>
           <FileLibraryPanel />
+        </View>
+      </If>
+
+      <If when={tab() === "sites"}>
+        <View class="gap-2" style={{ height: 500 }}>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-foreground">
+              网站（{sites().length}）
+            </Text>
+            <Button
+              testID="space-sites-refresh"
+              disabled={sitesLoading()}
+              onPress={() => {
+                void loadSites();
+              }}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-xs text-foreground">
+                {sitesLoading() ? "加载中…" : "刷新"}
+              </Text>
+            </Button>
+          </View>
+          <If when={sitesMessage()}>
+            {(text) => (
+              <Text testID="space-sites-message" class="text-xs text-destructive">
+                {text()}
+              </Text>
+            )}
+          </If>
+          <If when={!sitesLoading() && sites().length === 0}>
+            <Text testID="space-sites-empty" class="text-sm text-muted-foreground">
+              还没有已发布网站。在画布工具栏点击“网站”即可发布。
+            </Text>
+          </If>
+          <Scroll style={{ flex: 1 }} contentStyle={{ gap: 8 }}>
+            <Each of={sites()} key={(site) => site.id}>
+              {(site) => (
+                <View
+                  testID={`space-site-${site().id}`}
+                  class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-background p-2"
+                >
+                  <View class="flex-1">
+                    <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                      {site().title}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {site().path} · 画布 v{site().artifact_version} ·{" "}
+                      {formatDate(site().published_at)}
+                    </Text>
+                  </View>
+                  <Button
+                    testID={`space-site-open-${site().id}`}
+                    onPress={() => {
+                      void openUrl(
+                        `${API_BASE_URL.replace(/\/+$/, "")}${site().path}`,
+                      );
+                    }}
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                  >
+                    <Text class="text-xs text-primary">打开</Text>
+                  </Button>
+                  <Button
+                    testID={`space-site-edit-${site().id}`}
+                    onPress={() => {
+                      void editSite(site());
+                    }}
+                    class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                  >
+                    <Text class="text-xs text-primary">编辑</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </Scroll>
         </View>
       </If>
     </Dialog>

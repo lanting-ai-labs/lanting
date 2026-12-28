@@ -1208,6 +1208,61 @@ pg_row!(TaskShareRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// A row of `sites`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteRow {
+    /// Site identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the source artifact.
+    pub space_id: SpaceId,
+    /// Source Canvas artifact.
+    pub artifact_id: Uuid,
+    /// User who published the site.
+    pub created_by_user_id: Option<UserId>,
+    /// Public URL slug.
+    pub slug: String,
+    /// Published page title.
+    pub title: String,
+    /// Published page description.
+    pub description: String,
+    /// Source artifact kind.
+    pub kind: String,
+    /// Source artifact language.
+    pub language: String,
+    /// Source artifact version at publish time.
+    pub artifact_version: i32,
+    /// Published page content snapshot.
+    pub content: String,
+    /// Last publish timestamp.
+    pub published_at: DateTime<Utc>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(SiteRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    artifact_id: row.try_get("artifact_id")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    slug: row.try_get("slug")?,
+    title: row.try_get("title")?,
+    description: row.try_get("description")?,
+    kind: row.try_get("kind")?,
+    language: row.try_get("language")?,
+    artifact_version: row.try_get("artifact_version")?,
+    content: row.try_get("content")?,
+    published_at: row.try_get("published_at")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// A row of `pulse_digests`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PulseDigestRow {

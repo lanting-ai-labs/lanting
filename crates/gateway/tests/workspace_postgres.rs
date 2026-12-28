@@ -7,7 +7,7 @@ use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
     CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions,
+    NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions,
     SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
@@ -2284,5 +2284,163 @@ async fn task_share_imports_scheduled_and_webhook_templates_into_another_space()
             .import_task_share(tenant, target_space.id, user.id, &scheduled_hash)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn site_publishes_updates_remixes_and_unpublishes_an_artifact() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("site-{tenant}"), "Site Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("site-{}@example.invalid", Uuid::new_v4()),
+        "Site User",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store);
+    let session = backend
+        .create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Site source",
+                project_id: None,
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("create session");
+    let artifact = backend
+        .create_artifact(
+            tenant,
+            space.id,
+            session.id,
+            user.id,
+            NewArtifactInput {
+                title: "Landing".to_owned(),
+                kind: "code".to_owned(),
+                language: "html".to_owned(),
+                content: "<h1>Hello</h1>".to_owned(),
+                message_id: None,
+            },
+        )
+        .await
+        .expect("create artifact");
+    let slug = Uuid::new_v4().simple().to_string();
+    let site = backend
+        .publish_site(
+            tenant,
+            space.id,
+            user.id,
+            PublishSiteInput {
+                artifact_id: artifact.id,
+                slug: &slug,
+                title: Some("My site"),
+                description: Some("Landing page"),
+            },
+        )
+        .await
+        .expect("publish site");
+    assert_eq!(site.slug, slug);
+    assert_eq!(site.title, "My site");
+    assert_eq!(site.artifact_version, 1);
+    assert_eq!(site.path, format!("/sites/{slug}"));
+    assert!(
+        backend
+            .get_artifact_site(tenant, space.id, artifact.id)
+            .await
+            .expect("load artifact site")
+            .is_some()
+    );
+    let public = backend
+        .public_site(&slug)
+        .await
+        .expect("load public site")
+        .expect("public site");
+    assert_eq!(public.content, "<h1>Hello</h1>");
+    assert_eq!(backend.list_sites(tenant, space.id).await.unwrap().len(), 1);
+
+    backend
+        .update_artifact(
+            tenant,
+            space.id,
+            artifact.id,
+            ArtifactPatch {
+                title: None,
+                language: None,
+                content: Some("<h1>Updated</h1>".to_owned()),
+                user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("update artifact");
+    let updated = backend
+        .publish_site(
+            tenant,
+            space.id,
+            user.id,
+            PublishSiteInput {
+                artifact_id: artifact.id,
+                slug: &slug,
+                title: None,
+                description: None,
+            },
+        )
+        .await
+        .expect("republish site");
+    assert_eq!(updated.slug, slug);
+    assert_eq!(updated.title, "My site");
+    assert_eq!(updated.description, "Landing page");
+    assert_eq!(updated.artifact_version, 2);
+    assert_eq!(
+        backend.public_site(&slug).await.unwrap().unwrap().content,
+        "<h1>Updated</h1>"
+    );
+
+    let remixed = backend
+        .remix_site(tenant, space.id, user.id, &slug)
+        .await
+        .expect("remix site");
+    assert_ne!(remixed.artifact.id, artifact.id);
+    assert_eq!(remixed.artifact.content, "<h1>Updated</h1>");
+    assert_eq!(remixed.session.title, "My site");
+
+    backend
+        .unpublish_site(tenant, space.id, artifact.id)
+        .await
+        .expect("unpublish site");
+    assert!(
+        backend
+            .public_site(&slug)
+            .await
+            .expect("load unpublished site")
+            .is_none()
+    );
+    assert!(
+        backend
+            .get_artifact_site(tenant, space.id, artifact.id)
+            .await
+            .expect("load artifact site after unpublish")
+            .is_none()
     );
 }

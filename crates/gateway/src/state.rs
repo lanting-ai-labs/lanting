@@ -47,8 +47,8 @@ use lanting_store::{
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
     identities, integrations, invitations, media, memberships, memories, messages, notifications,
     pats, project_members, project_shares, projects, prompts, pulse, runs, saml, schedule,
-    scim_users, session_drafts, sessions, shares, spaces, task_shares, task_webhooks, tasks, usage,
-    user_files, users,
+    scim_users, session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks,
+    usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -659,6 +659,60 @@ pub struct ArtifactView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Management metadata for a Site published from a Canvas artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteView {
+    /// Site identifier.
+    pub id: Uuid,
+    /// Source Canvas artifact.
+    pub artifact_id: Uuid,
+    /// Public URL slug.
+    pub slug: String,
+    /// Published title.
+    pub title: String,
+    /// Published description.
+    pub description: String,
+    /// Source artifact kind.
+    pub kind: String,
+    /// Source artifact language.
+    pub language: String,
+    /// Source artifact version at publish time.
+    pub artifact_version: i32,
+    /// Relative public path.
+    pub path: String,
+    /// Last publish timestamp.
+    pub published_at: DateTime<Utc>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Public snapshot of a published Site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicSiteView {
+    /// Site identifier.
+    pub id: Uuid,
+    /// Public URL slug.
+    pub slug: String,
+    /// Published title.
+    pub title: String,
+    /// Published description.
+    pub description: String,
+    /// Source artifact kind.
+    pub kind: String,
+    /// Source artifact language.
+    pub language: String,
+    /// Source artifact version at publish time.
+    pub artifact_version: i32,
+    /// Published content snapshot.
+    pub content: String,
+    /// Last publish timestamp.
+    pub published_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// A collaborative comment on a canvas artifact.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactCommentView {
@@ -697,6 +751,19 @@ pub struct NewArtifactInput {
     pub content: String,
     /// Source message.
     pub message_id: Option<MessageId>,
+}
+
+/// Fields required to publish or update a Site from an artifact.
+#[derive(Clone, Debug)]
+pub struct PublishSiteInput<'a> {
+    /// Source Canvas artifact.
+    pub artifact_id: Uuid,
+    /// Public URL slug.
+    pub slug: &'a str,
+    /// Optional title override.
+    pub title: Option<&'a str>,
+    /// Optional description.
+    pub description: Option<&'a str>,
 }
 
 /// Partial update of an artifact.
@@ -2731,6 +2798,50 @@ pub trait Backend: Send + Sync {
         token_hash: &str,
     ) -> Result<ImportedArtifactShareView, StoreError>;
 
+    /// Loads the Site published for an artifact, when one exists.
+    async fn get_artifact_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Option<SiteView>, StoreError>;
+
+    /// Publishes or updates a Site from the current saved artifact.
+    async fn publish_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: PublishSiteInput<'_>,
+    ) -> Result<SiteView, StoreError>;
+
+    /// Unpublishes the Site of one artifact.
+    async fn unpublish_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// Lists published Sites in one space.
+    async fn list_sites(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<SiteView>, StoreError>;
+
+    /// Resolves a public Site snapshot by slug.
+    async fn public_site(&self, slug: &str) -> Result<Option<PublicSiteView>, StoreError>;
+
+    /// Remixes a public Site into a new session and editable artifact.
+    async fn remix_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        slug: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError>;
+
     /// Applies a collaborative edit, merging stale edits against history.
     async fn apply_artifact_edit(
         &self,
@@ -4436,6 +4547,38 @@ fn artifact_view(row: lanting_store::ArtifactRow) -> ArtifactView {
         content: row.content,
         version: row.version,
         created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn site_view(row: lanting_store::SiteRow) -> SiteView {
+    SiteView {
+        id: row.id,
+        artifact_id: row.artifact_id,
+        path: format!("/sites/{}", row.slug),
+        slug: row.slug,
+        title: row.title,
+        description: row.description,
+        kind: row.kind,
+        language: row.language,
+        artifact_version: row.artifact_version,
+        published_at: row.published_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn public_site_view(row: lanting_store::SiteRow) -> PublicSiteView {
+    PublicSiteView {
+        id: row.id,
+        slug: row.slug,
+        title: row.title,
+        description: row.description,
+        kind: row.kind,
+        language: row.language,
+        artifact_version: row.artifact_version,
+        content: row.content,
+        published_at: row.published_at,
         updated_at: row.updated_at,
     }
 }
@@ -7396,6 +7539,116 @@ impl Backend for PgBackend {
                 kind: &artifact.kind,
                 language: &artifact.language,
                 content: &artifact.content,
+            },
+        )
+        .await?;
+        target.commit().await?;
+        Ok(ImportedArtifactShareView {
+            session: session_view(session),
+            artifact: artifact_view(imported),
+        })
+    }
+
+    async fn get_artifact_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Option<SiteView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = sites::get_for_artifact(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(row.map(site_view))
+    }
+
+    async fn publish_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: PublishSiteInput<'_>,
+    ) -> Result<SiteView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = sites::publish(
+            &mut tx,
+            sites::NewSite {
+                space_id,
+                artifact_id: input.artifact_id,
+                created_by_user_id: Some(user_id),
+                slug: input.slug,
+                title: input.title,
+                description: input.description,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(site_view(row))
+    }
+
+    async fn unpublish_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        sites::unpublish(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_sites(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<SiteView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = sites::list_for_space(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(site_view).collect())
+    }
+
+    async fn public_site(&self, slug: &str) -> Result<Option<PublicSiteView>, StoreError> {
+        Ok(self.store.lookup_site(slug).await?.map(public_site_view))
+    }
+
+    async fn remix_site(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        slug: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError> {
+        let site = self
+            .store
+            .lookup_site(slug)
+            .await?
+            .ok_or_else(|| StoreError::not_found("site", slug))?;
+        let mut target = self.begin(tenant_id).await?;
+        let session = sessions::create(
+            &mut target,
+            sessions::NewSession {
+                space_id,
+                project_id: None,
+                title: &site.title,
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user_id),
+            },
+        )
+        .await?;
+        let imported = artifacts::create(
+            &mut target,
+            artifacts::NewArtifact {
+                space_id,
+                session_id: session.id,
+                run_id: None,
+                message_id: None,
+                user_id: Some(user_id),
+                title: &site.title,
+                kind: &site.kind,
+                language: &site.language,
+                content: &site.content,
             },
         )
         .await?;
