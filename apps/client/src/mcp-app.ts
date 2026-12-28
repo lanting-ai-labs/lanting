@@ -43,6 +43,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 const config=${config};
 const frame=document.getElementById("frame");
 let ready=false;
+let requestSequence=0;
+const pendingRequests=new Map();
 function send(message){
   try{frame.contentWindow&&frame.contentWindow.postMessage(message,"*")}catch(error){}
 }
@@ -57,6 +59,26 @@ function deliverResult(){
 }
 frame.addEventListener("load",()=>setTimeout(deliverResult,800));
 window.addEventListener("message",(event)=>{
+  let hostResponse=event.data;
+  if(typeof hostResponse==="string"){
+    try{hostResponse=JSON.parse(hostResponse)}catch(error){}
+  }
+  if(
+    hostResponse&&
+    typeof hostResponse==="object"&&
+    hostResponse.type==="mcp-app/response"&&
+    typeof hostResponse.id==="string"&&
+    pendingRequests.has(hostResponse.id)
+  ){
+    const requestId=pendingRequests.get(hostResponse.id);
+    pendingRequests.delete(hostResponse.id);
+    if(hostResponse.error){
+      send({jsonrpc:"2.0",id:requestId,error:hostResponse.error});
+    }else{
+      send({jsonrpc:"2.0",id:requestId,result:hostResponse.result});
+    }
+    return;
+  }
   if(event.source!==frame.contentWindow)return;
   const message=event.data;
   if(!message||typeof message!=="object")return;
@@ -83,12 +105,18 @@ window.addEventListener("message",(event)=>{
       send({jsonrpc:"2.0",id:message.id,result:{}});
       return;
     }
-    notifyHost({type:"mcp-app/request",message});
-    send({
-      jsonrpc:"2.0",
-      id:message.id,
-      error:{code:-32601,message:"Interactive tool calls are unavailable in this preview"}
-    });
+    const requestId="request-"+(++requestSequence);
+    pendingRequests.set(requestId,message.id);
+    notifyHost({type:"mcp-app/request",id:requestId,message});
+    setTimeout(()=>{
+      if(pendingRequests.delete(requestId)){
+        send({
+          jsonrpc:"2.0",
+          id:message.id,
+          error:{code:-32000,message:"MCP App host request timed out"}
+        });
+      }
+    },30000);
     return;
   }
   notifyHost({type:"mcp-app/notification",message});

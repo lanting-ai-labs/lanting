@@ -3585,6 +3585,41 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn call_mcp_app_tool(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, McpAppCallError> {
+        let rest = name
+            .strip_prefix("mcp:")
+            .ok_or_else(|| McpAppCallError::InvalidName(name.to_owned()))?;
+        let (server_name, tool_name) = rest
+            .split_once(':')
+            .ok_or_else(|| McpAppCallError::InvalidName(name.to_owned()))?;
+        let servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .iter()
+            .find(|server| server.name == server_name)
+            .ok_or_else(|| McpAppCallError::NotFound(server_name.to_owned()))?;
+        if !server.enabled
+            || (!server.allowed_tools.is_empty()
+                && !server.allowed_tools.iter().any(|tool| tool == tool_name))
+        {
+            return Err(McpAppCallError::NotAllowed(tool_name.to_owned()));
+        }
+        if server.approval_policy != "auto" {
+            return Err(McpAppCallError::ApprovalRequired(tool_name.to_owned()));
+        }
+        Ok(json!({
+            "content": [{"type": "text", "text": format!("called {tool_name}")}],
+            "structuredContent": {"arguments": arguments},
+            "isError": false
+        }))
+    }
+
     async fn start_mcp_oauth(
         &self,
         _tenant_id: TenantId,
@@ -8591,6 +8626,118 @@ async fn mcp_registration_redacts_bearer_and_honours_admin_write() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mcp_app_widget_calls_execute_allowed_auto_tools_and_surface_policy_errors() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "weather",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/tools",
+                "allowed_tools": ["forecast"],
+                "approval_policy": "auto"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let server = body_json(response).await;
+    let server_id = server["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-apps/call",
+            Some(TOKEN),
+            Some(json!({
+                "name": "mcp:weather:forecast",
+                "arguments": {"city": "Shanghai"}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = body_json(response).await;
+    assert_eq!(result["content"][0]["text"], json!("called forecast"));
+    assert_eq!(
+        result["structuredContent"]["arguments"]["city"],
+        json!("Shanghai")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-apps/call",
+            Some(TOKEN),
+            Some(json!({
+                "name": "mcp:weather:delete",
+                "arguments": {}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("mcp_app_tool_forbidden")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/mcp-servers/{server_id}"),
+            Some(TOKEN),
+            Some(json!({"approval_policy": "ask"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-apps/call",
+            Some(TOKEN),
+            Some(json!({
+                "name": "mcp:weather:forecast",
+                "arguments": {}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("mcp_app_approval_required")
+    );
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/mcp-apps/call",
+            Some(TOKEN),
+            Some(json!({
+                "name": "mcp:weather:forecast",
+                "arguments": []
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_mcp_app_arguments")
+    );
 }
 
 #[tokio::test]

@@ -41,7 +41,7 @@
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
 | MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256，access/refresh token 按用户加密隔离并绑定 run 发起者，到期前自动刷新；设置页只显示并管理当前账号的连接状态 | 本轮补齐 |
 | MCP Resources / Prompts | Connector resources / prompt templates | MCP 客户端在工具之外自动发现 `resources/list`、`resources/templates/list` 与 `prompts/list`，支持游标分页、`resources/read` 与 `prompts/get`；通过 `mcp:<server>:resources` 和 `mcp:<server>:prompts` 暴露给 Agent，支持 allowlist/审批策略；不支持可选能力或返回 `-32601` 的服务器仍可正常使用工具，三类 `list_changed` 通知分别失效对应缓存 | 本轮补齐 |
-| MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；工具 `_meta.ui.resourceUri` 指向的 `text/html;profile=mcp-app` 资源会在执行后读取并连同工具输入/结果写入 `ui` 信封（HTML ≤256 KB）；客户端在无同源、无网络导航、CSP 禁止外部资源的沙箱 WebView 中完成 `ui/initialize` 握手并渲染 Widget，支持 `ui/open-link` 与宿主消息转发，同时保留结构化字段与资源链接卡片；Widget 发起的额外工具调用目前只上报宿主并返回明确的不支持响应 | 本轮补齐 |
+| MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；工具 `_meta.ui.resourceUri` 指向的 `text/html;profile=mcp-app` 资源会在执行后读取并连同工具输入/结果写入 `ui` 信封（HTML ≤256 KB）；客户端在无同源、无网络导航、CSP 禁止外部资源的沙箱 WebView 中完成 `ui/initialize` 握手并渲染 Widget，支持 `ui/open-link`、宿主消息转发和 Widget `tools/call`：客户端经 `POST /mcp-apps/call` 由网关校验角色、Server allowlist、审批策略及当前用户 OAuth/静态 Bearer 后执行 MCP 工具并回传结果；同时保留结构化字段与资源链接卡片 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
@@ -202,6 +202,10 @@
   `_meta.ui.resourceUri` 对应的 MCP App HTML；结果以
   `{text, structuredContent, resources, ui}` JSON 返回，客户端在沙箱 WebView 中渲染 Widget
   并保留结构化字段与资源按钮。
+- `POST /mcp-apps/call`：MCP App Widget 的 `tools/call` 宿主代理，接收
+  `{name:"mcp:<server>:<tool>", arguments:{}}`；只允许 `auto` 审批策略和 Server 工具白名单，
+  使用当前用户的 OAuth access token（到期自动 refresh 并持久化）或加密静态 Bearer，返回原始
+  MCP `CallToolResult`；`ask`/`deny`、未连接 OAuth、非白名单和跨空间 Server 返回明确错误。
 - MCP 资源与提示词：worker 连接服务器时同时预热 tools、resources/templates 与 prompts 清单；
   Agent 可用 `mcp:<server>:resources` 执行 `list` / `read`，用 `mcp:<server>:prompts` 执行
   `list` / `get`。分页游标最多跟随 20 页，`-32601` 视为服务器未实现该可选能力，不阻断工具发现。

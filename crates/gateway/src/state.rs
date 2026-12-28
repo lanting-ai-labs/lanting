@@ -26,6 +26,7 @@ use lanting_computer::{
 };
 use lanting_knowledge::S3Store;
 use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
+use lanting_mcp::{HttpMcpClient, McpClient, StdioMcpClient};
 use lanting_provider::{
     EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
     TranscriptionRequest as ProviderTranscriptionRequest, build_provider, provider_for_model,
@@ -68,6 +69,7 @@ use crate::builder_profile::{
 };
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
+use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 use crate::rate_limit::RateLimiter;
 use crate::speech::{
@@ -2667,6 +2669,16 @@ pub trait Backend: Send + Sync {
         id: McpServerId,
     ) -> Result<(), StoreError>;
 
+    /// Calls one MCP tool on behalf of an interactive MCP App Widget.
+    async fn call_mcp_app_tool(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpAppCallError>;
+
     /// Starts an OAuth authorization-code flow for one MCP server.
     async fn start_mcp_oauth(
         &self,
@@ -3178,6 +3190,99 @@ impl PgBackend {
             .filter(|value| !value.trim().is_empty());
         build_provider(&provider, api_key, base_url)
             .map_err(|err| AgentDraftError::NotConfigured(err.to_string()))
+    }
+
+    async fn resolve_mcp_app_oauth_token(
+        &self,
+        tenant_id: TenantId,
+        server_id: McpServerId,
+        user_id: UserId,
+        metadata: &StoredOAuth,
+        user_oauth: &serde_json::Value,
+    ) -> Result<String, McpAppCallError> {
+        let mut stored = metadata.clone();
+        stored.clear_tokens();
+        stored.copy_tokens_from(&StoredOAuth::from_value(user_oauth));
+        if !stored.connected() {
+            return Err(McpAppCallError::OAuthRequired(
+                "connect this MCP server for the current account before using the Widget"
+                    .to_owned(),
+            ));
+        }
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            McpAppCallError::Credential(
+                "LANTING_MASTER_KEY is unavailable for MCP OAuth decryption".to_owned(),
+            )
+        })?;
+        let access_token = decrypt_oauth_field(
+            cipher,
+            stored.access_token_ciphertext.as_deref().ok_or_else(|| {
+                McpAppCallError::Credential("MCP OAuth access token is missing".to_owned())
+            })?,
+            stored.access_token_nonce.as_deref().ok_or_else(|| {
+                McpAppCallError::Credential("MCP OAuth access token nonce is missing".to_owned())
+            })?,
+        )
+        .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
+        let now = Utc::now().timestamp();
+        let expiring = stored
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= now + 60);
+        if !expiring {
+            return Ok(access_token);
+        }
+        let refresh_token = match (
+            stored.refresh_token_ciphertext.as_deref(),
+            stored.refresh_token_nonce.as_deref(),
+        ) {
+            (Some(ciphertext), Some(nonce)) => Some(
+                decrypt_oauth_field(cipher, ciphertext, nonce)
+                    .map_err(|err| McpAppCallError::Credential(err.to_string()))?,
+            ),
+            _ => None,
+        };
+        let Some(refresh_token) = refresh_token else {
+            return Err(McpAppCallError::OAuthRequired(
+                "the MCP OAuth token expired and has no refresh token".to_owned(),
+            ));
+        };
+        let metadata = stored_oauth_metadata(&stored)
+            .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
+        let client_id = stored.client_id.clone().ok_or_else(|| {
+            McpAppCallError::Credential("MCP OAuth client id is missing".to_owned())
+        })?;
+        let client_secret = match (
+            stored.client_secret_ciphertext.as_deref(),
+            stored.client_secret_nonce.as_deref(),
+        ) {
+            (Some(ciphertext), Some(nonce)) => Some(
+                decrypt_oauth_field(cipher, ciphertext, nonce)
+                    .map_err(|err| McpAppCallError::Credential(err.to_string()))?,
+            ),
+            _ => None,
+        };
+        let token = oauth::refresh_access_token(
+            &metadata,
+            &client_id,
+            client_secret.as_deref(),
+            stored.token_endpoint_auth_method.as_deref(),
+            &refresh_token,
+        )
+        .await
+        .map_err(|err| McpAppCallError::Protocol(format!("MCP OAuth refresh failed: {err}")))?;
+        let refreshed = token.access_token.clone();
+        apply_oauth_token(cipher, &mut stored, token)
+            .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        integrations::set_mcp_user_oauth(
+            &mut tx,
+            server_id,
+            user_id,
+            &stored.tokens_only().to_value(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(refreshed)
     }
 
     async fn speech_api_key(
@@ -3955,6 +4060,19 @@ fn mcp_server_view(row: McpServerRow, user_oauth: Option<&serde_json::Value>) ->
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
+}
+
+fn parse_mcp_app_tool_name(name: &str) -> Result<(&str, &str), McpAppCallError> {
+    let rest = name
+        .strip_prefix("mcp:")
+        .ok_or_else(|| McpAppCallError::InvalidName(name.to_owned()))?;
+    let (server, tool) = rest
+        .split_once(':')
+        .ok_or_else(|| McpAppCallError::InvalidName(name.to_owned()))?;
+    if server.trim().is_empty() || tool.trim().is_empty() {
+        return Err(McpAppCallError::InvalidName(name.to_owned()));
+    }
+    Ok((server, tool))
 }
 
 fn stored_oauth_metadata(
@@ -7095,6 +7213,112 @@ impl Backend for PgBackend {
         integrations::delete_mcp_server(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn call_mcp_app_tool(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpAppCallError> {
+        let (server_name, tool_name) = parse_mcp_app_tool_name(name)?;
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let servers = integrations::worker_mcp_servers(&mut tx, space_id).await?;
+        let server = servers
+            .into_iter()
+            .find(|server| server.row.name == server_name)
+            .ok_or_else(|| McpAppCallError::NotFound(server_name.to_owned()))?;
+        if !server.row.allowed_tools.is_empty()
+            && !server
+                .row
+                .allowed_tools
+                .iter()
+                .any(|tool| tool == tool_name)
+        {
+            return Err(McpAppCallError::NotAllowed(tool_name.to_owned()));
+        }
+        match server.row.approval_policy.as_str() {
+            "auto" => {}
+            "deny" => return Err(McpAppCallError::NotAllowed(tool_name.to_owned())),
+            _ => return Err(McpAppCallError::ApprovalRequired(tool_name.to_owned())),
+        }
+        let metadata = StoredOAuth::from_value(&server.oauth);
+        let user_oauth = if metadata.enabled {
+            integrations::get_mcp_user_oauth(&mut tx, server.row.id, user_id).await?
+        } else {
+            None
+        };
+        tx.commit().await?;
+        let bearer =
+            if metadata.enabled {
+                let user_oauth = user_oauth
+                    .ok_or_else(|| McpAppCallError::OAuthRequired(server.row.name.clone()))?;
+                Some(
+                    self.resolve_mcp_app_oauth_token(
+                        tenant_id,
+                        server.row.id,
+                        user_id,
+                        &metadata,
+                        &user_oauth,
+                    )
+                    .await?,
+                )
+            } else if server.row.has_bearer {
+                let cipher = self.cipher.as_ref().ok_or_else(|| {
+                    McpAppCallError::Credential(
+                        "LANTING_MASTER_KEY is unavailable for MCP bearer decryption".to_owned(),
+                    )
+                })?;
+                let ciphertext = server.bearer_ciphertext.as_deref().ok_or_else(|| {
+                    McpAppCallError::Credential("MCP bearer ciphertext is missing".to_owned())
+                })?;
+                let nonce = server.bearer_nonce.as_deref().ok_or_else(|| {
+                    McpAppCallError::Credential("MCP bearer nonce is missing".to_owned())
+                })?;
+                let plaintext = cipher
+                    .decrypt(ciphertext, nonce)
+                    .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
+                Some(String::from_utf8(plaintext).map_err(|_| {
+                    McpAppCallError::Credential("MCP bearer is not UTF-8".to_owned())
+                })?)
+            } else {
+                None
+            };
+        let client: Arc<dyn McpClient> = if server.row.transport == "http" {
+            let endpoint = server.row.endpoint.ok_or_else(|| {
+                McpAppCallError::Protocol("MCP HTTP endpoint is missing".to_owned())
+            })?;
+            Arc::new(HttpMcpClient::new(endpoint, bearer))
+        } else {
+            let command = server.row.command.ok_or_else(|| {
+                McpAppCallError::Protocol("MCP stdio command is missing".to_owned())
+            })?;
+            let args = server
+                .row
+                .args
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Arc::new(
+                StdioMcpClient::spawn(&command, &args)
+                    .map_err(|err| McpAppCallError::Protocol(err.to_string()))?,
+            )
+        };
+        client
+            .request(
+                "tools/call",
+                serde_json::json!({"name": tool_name, "arguments": arguments}),
+            )
+            .await
+            .map_err(|err| McpAppCallError::Protocol(err.to_string()))
     }
 
     async fn start_mcp_oauth(

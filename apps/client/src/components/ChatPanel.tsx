@@ -10,10 +10,10 @@ import {
   View,
   WebView,
 } from "nsh";
-import type { Accessor } from "nsh";
+import type { Accessor, WebViewRef } from "nsh";
 import { Button, Input, TextView } from "nsh/base";
 
-import { getCitation, searchKnowledge } from "../api";
+import { callMcpAppTool, getCitation, searchKnowledge } from "../api";
 import type {
   Agent,
   Approval,
@@ -861,13 +861,15 @@ function HitCard(props: { hit: Accessor<SearchHit> }) {
 
 function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => void }) {
   const appMessage = signal<string | null>(null);
+  let webView: WebViewRef | null = null;
 
   const handleAppMessage = (data: string): void => {
     try {
       const event = JSON.parse(data) as {
         type?: unknown;
+        id?: unknown;
         url?: unknown;
-        message?: { method?: unknown };
+        message?: { method?: unknown; params?: unknown };
       };
       if (
         event.type === "mcp-app/open-link" &&
@@ -883,6 +885,75 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
           typeof event.message?.method === "string"
             ? event.message.method
             : "unknown";
+        if (
+          method === "tools/call" &&
+          typeof event.id === "string"
+        ) {
+          const params =
+            event.message?.params &&
+            typeof event.message.params === "object" &&
+            !Array.isArray(event.message.params)
+              ? (event.message.params as Record<string, unknown>)
+              : {};
+          const name =
+            typeof params.name === "string" ? params.name.trim() : "";
+          const args =
+            params.arguments &&
+            typeof params.arguments === "object" &&
+            !Array.isArray(params.arguments)
+              ? (params.arguments as Record<string, unknown>)
+              : {};
+          if (!name) {
+            webView?.postMessage(
+              JSON.stringify({
+                type: "mcp-app/response",
+                id: event.id,
+                error: {
+                  code: -32602,
+                  message: "MCP App tool name is missing",
+                },
+              }),
+            );
+            appMessage.set("Widget 工具名无效");
+            return;
+          }
+          appMessage.set(`正在调用 ${name}…`);
+          void callMcpAppTool({ name, arguments: args })
+            .then((result) => {
+              webView?.postMessage(
+                JSON.stringify({
+                  type: "mcp-app/response",
+                  id: event.id,
+                  result,
+                }),
+              );
+              appMessage.set("Widget 工具调用完成");
+            })
+            .catch((error) => {
+              const message = describeError(error);
+              webView?.postMessage(
+                JSON.stringify({
+                  type: "mcp-app/response",
+                  id: event.id,
+                  error: { code: -32000, message },
+                }),
+              );
+              appMessage.set(message);
+            });
+          return;
+        }
+        if (typeof event.id === "string") {
+          webView?.postMessage(
+            JSON.stringify({
+              type: "mcp-app/response",
+              id: event.id,
+              error: {
+                code: -32601,
+                message: `Unsupported MCP App request: ${method}`,
+              },
+            }),
+          );
+        }
         appMessage.set(`Widget 请求：${method}`);
         return;
       }
@@ -923,6 +994,9 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
                 class="overflow-hidden rounded-(--radius) border border-border bg-background"
               >
                 <WebView
+                  ref={(ref) => {
+                    webView = ref;
+                  }}
                   testID={`tool-app-webview-${props.message().id}`}
                   html={mcpAppDocument(props.message().app!.ui!)}
                   incognito

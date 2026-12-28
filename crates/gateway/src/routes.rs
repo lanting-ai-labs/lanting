@@ -6833,6 +6833,43 @@ pub async fn delete_mcp_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Request body of `POST /mcp-apps/call`.
+#[derive(Debug, Deserialize)]
+pub struct McpAppCallRequest {
+    /// Namespaced MCP tool name (`mcp:<server>:<tool>`).
+    pub name: String,
+    /// JSON object passed as MCP tool arguments.
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+/// `POST /mcp-apps/call` — executes an MCP tool requested by a Widget host.
+pub async fn call_mcp_app_tool(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<McpAppCallRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, principal, Action::CreateRun)?;
+    if !body.arguments.is_object() {
+        return Err(ApiError::bad_request(
+            "invalid_mcp_app_arguments",
+            "arguments must be a JSON object",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .call_mcp_app_tool(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                body.name.trim(),
+                body.arguments,
+            )
+            .await?,
+    ))
+}
+
 /// `POST /mcp-servers/{id}/oauth/start` — starts an OAuth authorization flow.
 pub async fn start_mcp_oauth(
     State(state): State<AppState>,

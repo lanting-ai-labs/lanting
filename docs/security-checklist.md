@@ -54,6 +54,9 @@ Use this list before exposing a lanting deployment to untrusted users.
 - MCP App HTML is untrusted: render it only inside the nested sandboxed WebView
   without same-origin access, popups or network navigation, with a restrictive
   CSP and no application credentials injected into the frame.
+- MCP App `tools/call` requests are re-authorized by the gateway against the
+  caller's role, Server allowlist, approval policy and per-user OAuth grant;
+  Widget HTML never receives MCP tokens.
 - S3 presigned URLs are short-lived and scoped to one object.
 - Delete or redact user content according to retention policy; audit events
   contain action metadata, not credentials.

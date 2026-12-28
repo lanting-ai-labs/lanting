@@ -16,6 +16,7 @@ pub mod builder_profile;
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
+pub mod mcp_app;
 pub mod mcp_oauth;
 pub mod rate_limit;
 pub mod routes;
@@ -37,6 +38,7 @@ pub use computer_ops::{
     HttpComputerOps,
 };
 pub use error::ApiError;
+pub use mcp_app::McpAppCallError;
 pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
@@ -378,6 +380,7 @@ pub fn build_router(state: AppState) -> Router {
             "/mcp-servers",
             get(routes::list_mcp_servers).post(routes::create_mcp_server),
         )
+        .route("/mcp-apps/call", post(routes::call_mcp_app_tool))
         .route(
             "/mcp-servers/{id}",
             patch(routes::update_mcp_server).delete(routes::delete_mcp_server),

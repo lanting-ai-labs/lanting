@@ -6,18 +6,116 @@ use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
-    CreateSessionInput, NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions,
-    ScimTokenAuth, ScimUserUpdate, SessionFilter,
+    CreateSessionInput, NewMcpServerInput, NewUserFileInput, PgBackend, PgPrincipalResolver,
+    RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
-    Store, agents, collections, identities, memberships, messages, schedule, sessions, spaces,
-    tasks, tenants, users,
+    Store, agents, collections, crypto::Cipher, identities, memberships, messages, schedule,
+    sessions, spaces, tasks, tenants, users,
 };
 use lanting_types::{Part, TenantId, UserId};
 use serde_json::json;
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
+
+#[tokio::test]
+async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("mcp-{tenant}"), "MCP Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("mcp-{}@example.invalid", Uuid::new_v4()),
+        "MCP User",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind MCP test server");
+    let address = listener.local_addr().expect("MCP test server address");
+    let app =
+        axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(
+                |headers: axum::http::HeaderMap,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer placeholder-token")
+                    );
+                    assert_eq!(body["method"], json!("tools/call"));
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": "called forecast"}],
+                            "structuredContent": {"arguments": body["params"]["arguments"]},
+                            "isError": false
+                        }
+                    }))
+                },
+            ),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let backend = PgBackend::new(store).with_cipher(Some(Cipher::from_bytes(&[0x22; 32]).unwrap()));
+    backend
+        .create_mcp_server(
+            tenant,
+            space.id,
+            NewMcpServerInput {
+                name: "weather".to_owned(),
+                transport: "http".to_owned(),
+                endpoint: Some(format!("http://{address}/mcp")),
+                command: None,
+                args: json!([]),
+                bearer: Some("placeholder-token".to_owned()),
+                oauth_enabled: false,
+                oauth_client_id: None,
+                allowed_tools: vec!["forecast".to_owned()],
+                approval_policy: "auto".to_owned(),
+                enabled: true,
+            },
+        )
+        .await
+        .expect("register MCP server");
+    let result = backend
+        .call_mcp_app_tool(
+            tenant,
+            space.id,
+            user.id,
+            "mcp:weather:forecast",
+            json!({"city": "Shanghai"}),
+        )
+        .await
+        .expect("call MCP App tool");
+    assert_eq!(result["content"][0]["text"], json!("called forecast"));
+    assert_eq!(
+        result["structuredContent"]["arguments"]["city"],
+        json!("Shanghai")
+    );
+}
 
 #[tokio::test]
 async fn oidc_membership_and_invitation_flow_uses_postgres() {

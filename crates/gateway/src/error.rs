@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::agent_builder::AgentDraftError;
 use crate::agent_oauth::AgentActionOAuthError;
+use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::speech::SpeechError;
 
@@ -150,6 +151,35 @@ impl From<McpOAuthError> for ApiError {
                 "mcp_oauth_invalid_state",
                 err.to_string(),
             ),
+        }
+    }
+}
+
+impl From<McpAppCallError> for ApiError {
+    fn from(err: McpAppCallError) -> Self {
+        match err {
+            McpAppCallError::Store(store_err) => Self::from(store_err),
+            McpAppCallError::InvalidName(message) => {
+                Self::bad_request("invalid_mcp_app_tool", message)
+            }
+            McpAppCallError::NotFound(message) => Self::not_found(message),
+            McpAppCallError::NotAllowed(message) => {
+                Self::new(StatusCode::FORBIDDEN, "mcp_app_tool_forbidden", message)
+            }
+            McpAppCallError::ApprovalRequired(message) => {
+                Self::new(StatusCode::FORBIDDEN, "mcp_app_approval_required", message)
+            }
+            McpAppCallError::OAuthRequired(message) => {
+                Self::new(StatusCode::FORBIDDEN, "mcp_app_oauth_required", message)
+            }
+            McpAppCallError::Credential(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_app_credential_error",
+                message,
+            ),
+            McpAppCallError::Protocol(message) => {
+                Self::new(StatusCode::BAD_GATEWAY, "mcp_app_tool_failed", message)
+            }
         }
     }
 }
