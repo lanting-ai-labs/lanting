@@ -449,6 +449,32 @@ pub async fn rename(tx: &mut TenantTx<'_>, id: SessionId, title: &str) -> Result
     row.ok_or_else(|| StoreError::not_found("session", id))
 }
 
+/// Sets the title only when the session still has no non-whitespace title.
+///
+/// This lets the worker generate a title without ever overwriting a title the
+/// user or a previous run already assigned.
+pub async fn set_title_if_empty(
+    tx: &mut TenantTx<'_>,
+    id: SessionId,
+    title: &str,
+) -> Result<Option<SessionRow>> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SessionRow>(
+        "UPDATE sessions
+            SET title = $3, updated_at = now()
+          WHERE tenant_id = $1
+            AND id = $2
+            AND btrim(title) = ''
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(title)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(row)
+}
+
 /// Archives or restores a session and bumps `updated_at`.
 pub async fn set_archived(
     tx: &mut TenantTx<'_>,

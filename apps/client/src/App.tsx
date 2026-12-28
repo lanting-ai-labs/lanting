@@ -905,6 +905,7 @@ export function App() {
         approvals.set([]);
         void refreshUsage();
         if (event.runId) void refreshRunTree(event.runId);
+        void loadSessions();
         void loadSessionMessages(activeSessionId(), true);
         if (voiceOpen() && voiceAutoSpeak() && !speechMutedForRun) {
           if (speechStream) {

@@ -1110,3 +1110,49 @@ async fn user_scoped_memories_are_private_to_their_owner() {
     );
     tx.commit().await.expect("commit tenant a");
 }
+
+#[tokio::test]
+async fn generated_session_titles_never_overwrite_existing_titles() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: None,
+            title: "   ",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: None,
+        },
+    )
+    .await
+    .expect("create untitled session");
+    let updated = sessions::set_title_if_empty(&mut tx, session.id, "Rust async runtime")
+        .await
+        .expect("generate title")
+        .expect("empty title was updated");
+    assert_eq!(updated.title, "Rust async runtime");
+    assert_eq!(
+        sessions::set_title_if_empty(&mut tx, session.id, "Replacement")
+            .await
+            .expect("second title update"),
+        None
+    );
+    assert_eq!(
+        sessions::get(&mut tx, session.id)
+            .await
+            .expect("reload session")
+            .title,
+        "Rust async runtime"
+    );
+    tx.commit().await.expect("commit tenant");
+}

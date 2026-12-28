@@ -80,6 +80,7 @@ impl RunStorage for BenchStorage {
         Ok(RunRecord {
             space_id: SpaceId::new(Uuid::from_u128(2)),
             session_id: SessionId::new(Uuid::from_u128(3)),
+            session_title: "benchmark".to_owned(),
             parent_run_id: None,
             user_id: None,
             model: "mock-model".to_owned(),
@@ -211,6 +212,15 @@ impl RunStorage for BenchStorage {
         _content: &str,
     ) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    async fn set_session_title_if_empty(
+        &self,
+        _tenant: TenantId,
+        _session: SessionId,
+        _title: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
     }
 }
 

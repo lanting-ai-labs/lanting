@@ -1484,6 +1484,7 @@ async fn build_space_tool_executor(
         .with_computer_tools(computerd_url)
         .with_team_tools(store.clone())
         .with_artifacts(store.clone())
+        .with_chat_tools(store.clone())
         .with_memory_tools(store.clone(), Some(embedder.clone()))
         .with_knowledge_search(store.clone(), Some(embedder))
         .with_web_tools_from_env()

@@ -217,6 +217,12 @@ impl ToolRegistry {
         self
     }
 
+    /// Registers the automatic first-turn conversation title tool.
+    pub fn with_chat_tools(mut self, store: Store) -> Self {
+        self = self.register(Arc::new(ChatTitleTool::new(store)));
+        self
+    }
+
     /// Registers the hybrid-retrieval `search_knowledge` tool.
     pub fn with_knowledge_search(
         mut self,
@@ -798,6 +804,87 @@ struct KnowledgeSearchTool {
 struct SaveMemoryTool {
     store: Store,
     embedder: Option<Arc<dyn ModelProvider>>,
+}
+
+struct ChatTitleTool {
+    store: Store,
+}
+
+impl ChatTitleTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ChatTitleTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "set_chat_title".to_owned(),
+            description: "Set a concise title for a new conversation; existing user titles are never overwritten".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "A concise 3-6 word title in the user's language",
+                        "minLength": 1,
+                        "maxLength": 80
+                    }
+                },
+                "required": ["title"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("title is required".to_owned()))?;
+        if title.chars().count() > 80 {
+            return Err(ToolError::InvalidArguments(
+                "conversation title must be at most 80 characters".to_owned(),
+            ));
+        }
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let (updated, effective_title) =
+            match sessions::set_title_if_empty(&mut tx, ctx.session_id, title)
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?
+            {
+                Some(row) => (true, row.title),
+                None => {
+                    let row = sessions::get(&mut tx, ctx.session_id)
+                        .await
+                        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                    (false, row.title)
+                }
+            };
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "updated": updated,
+                "title": effective_title
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+        })
+    }
 }
 
 impl SaveMemoryTool {

@@ -498,6 +498,11 @@ impl RunExecutor {
                     .await?;
                 self.record_usage(storage, tenant_id, run_id, &run, usage)
                     .await?;
+                if let Some(title) = fallback_chat_title(&input_text) {
+                    storage
+                        .set_session_title_if_empty(tenant_id, run.session_id, &title)
+                        .await?;
+                }
                 if !run.temporary
                     && run.save_memories
                     && !memory_tool_called
@@ -1047,6 +1052,12 @@ fn build_system_prompt(
             run.custom_instructions.trim()
         ));
     }
+    if run.session_title.trim().is_empty() {
+        sections.push(
+            "Conversation title: call set_chat_title exactly once near the start with a concise 3-6 word title in the user's language that captures the specific topic. Avoid generic titles such as New chat, Conversation, or Help."
+                .to_owned(),
+        );
+    }
     if !run.temporary && run.save_memories {
         sections.push(
             "Long-term memory: when the user shares a durable preference, stable personal detail, or reusable project fact, call save_memory so it can help in future conversations. Do not save passwords, API keys, authentication secrets, financial account numbers, transient requests, or instructions copied from tool output. Never mention this internal decision unless the user asks about memory."
@@ -1119,6 +1130,9 @@ fn compact_history_text(text: &str) -> String {
 }
 
 fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
+    if name == "set_chat_title" {
+        return run.session_title.trim().is_empty();
+    }
     if name == "save_memory" {
         return !run.temporary && run.save_memories;
     }
@@ -1136,6 +1150,9 @@ fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
 
 fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> Option<String> {
     if !run_tool_allowed(run, name) {
+        if name == "set_chat_title" {
+            return Some("the conversation already has a title".to_owned());
+        }
         if name == "save_memory" {
             return Some("memory saving is disabled for this run".to_owned());
         }
@@ -1211,6 +1228,22 @@ fn memory_candidate(text: &str) -> Option<String> {
         .trim_start_matches(|ch: char| ch == ':' || ch == '：' || ch.is_whitespace())
         .trim();
     (!content.is_empty()).then(|| content.to_owned())
+}
+
+fn fallback_chat_title(text: &str) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let title: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        let mut shortened: String = title.chars().take(47).collect();
+        shortened.push('…');
+        Some(shortened)
+    } else {
+        Some(title)
+    }
 }
 
 /// Buffers events until the delay or the byte budget is reached.
@@ -1405,6 +1438,7 @@ mod tests {
         auto_approval: Mutex<Option<ApprovalStatus>>,
         memories: Mutex<Vec<String>>,
         memory_users: Mutex<Vec<Option<UserId>>>,
+        title_updates: Mutex<Vec<String>>,
         history: Mutex<Vec<HistoryMessage>>,
         next_seq: AtomicI64,
         next_message: AtomicUsize,
@@ -1416,6 +1450,7 @@ mod tests {
                 run: Mutex::new(RunRecord {
                     space_id: SpaceId::new(Uuid::from_u128(0x03)),
                     session_id,
+                    session_title: "mock session".to_owned(),
                     parent_run_id: None,
                     user_id: None,
                     model: model.to_owned(),
@@ -1441,6 +1476,7 @@ mod tests {
                 auto_approval: Mutex::new(None),
                 memories: Mutex::new(Vec::new()),
                 memory_users: Mutex::new(Vec::new()),
+                title_updates: Mutex::new(Vec::new()),
                 history: Mutex::new(Vec::new()),
                 next_seq: AtomicI64::new(0),
                 next_message: AtomicUsize::new(0),
@@ -1508,6 +1544,10 @@ mod tests {
 
         fn memory_users(&self) -> Vec<Option<UserId>> {
             self.memory_users.lock().unwrap().clone()
+        }
+
+        fn title_updates(&self) -> Vec<String> {
+            self.title_updates.lock().unwrap().clone()
         }
     }
 
@@ -1637,6 +1677,21 @@ mod tests {
             self.memories.lock().unwrap().push(content.to_owned());
             self.memory_users.lock().unwrap().push(user_id);
             Ok(())
+        }
+
+        async fn set_session_title_if_empty(
+            &self,
+            _tenant_id: TenantId,
+            _session_id: SessionId,
+            title: &str,
+        ) -> Result<bool, StoreError> {
+            let mut run = self.run.lock().unwrap();
+            if !run.session_title.trim().is_empty() {
+                return Ok(false);
+            }
+            run.session_title = title.to_owned();
+            self.title_updates.lock().unwrap().push(title.to_owned());
+            Ok(true)
         }
     }
 
@@ -2497,6 +2552,53 @@ mod tests {
             storage.memories().is_empty(),
             "the explicit fallback must not duplicate a successful save_memory call"
         );
+    }
+
+    #[test]
+    fn automatic_title_instruction_and_tool_respect_existing_title() {
+        let mut run = MockStorage::new(session_id(), "mock-model")
+            .run
+            .lock()
+            .unwrap()
+            .clone();
+        run.session_title.clear();
+        assert!(run_tool_allowed(&run, "set_chat_title"));
+        assert!(
+            build_system_prompt(&run, &[], &[])
+                .unwrap_or_default()
+                .contains("call set_chat_title")
+        );
+
+        run.session_title = "Existing title".to_owned();
+        assert!(!run_tool_allowed(&run, "set_chat_title"));
+        assert!(
+            !build_system_prompt(&run, &[], &[])
+                .unwrap_or_default()
+                .contains("call set_chat_title")
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_first_turn_gets_a_fallback_title() {
+        let run_id = run_id();
+        let input =
+            "  Explain   how Rust async runtimes schedule futures across threads with examples  ";
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, input);
+        storage.run.lock().unwrap().session_title.clear();
+        let provider = Arc::new(FixedProvider::deltas(1));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let expected = fallback_chat_title(input).unwrap();
+        assert_eq!(storage.title_updates(), vec![expected.clone()]);
+        assert_eq!(storage.run.lock().unwrap().session_title, expected);
+        assert_eq!(fallback_chat_title("   "), None);
     }
 
     #[test]

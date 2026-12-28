@@ -67,6 +67,35 @@ test("按网关真实信封流式渲染回复", async () => {
   expect(app.texts()).toContain("hello");
 });
 
+test("run 完成后刷新自动生成的会话标题", async () => {
+  let sessionLoads = 0;
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: {
+      ...routes({ body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME }),
+      [SESSIONS_URL]: () => {
+        sessionLoads += 1;
+        return {
+          body: [
+            {
+              id: SESSION_ID,
+              title: sessionLoads === 1 ? "" : "Future 调度与线程模型",
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  await app.type("id:message-input", "解释 Rust 异步运行时");
+  await app.press("id:send-message");
+  await app.waitFor("id:send-message");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("Future 调度与线程模型")),
+  );
+  expect(sessionLoads).toBeGreaterThanOrEqual(2);
+});
+
 test("tool_result 的 is_error 渲染成失败提示", async () => {
   const app = await open("./App.tsx", {
     storage: { "auth.token": "test-token" },

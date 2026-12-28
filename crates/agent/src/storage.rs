@@ -27,6 +27,8 @@ pub struct RunRecord {
     pub space_id: SpaceId,
     /// Session the run belongs to.
     pub session_id: SessionId,
+    /// Current session title; empty means the assistant may generate one.
+    pub session_title: String,
     /// Parent run, when this is a spawned teammate.
     pub parent_run_id: Option<RunId>,
     /// User on whose behalf the run executes.
@@ -230,6 +232,14 @@ pub trait RunStorage: Send + Sync {
         user_id: Option<UserId>,
         content: &str,
     ) -> Result<(), StoreError>;
+
+    /// Sets the session title only when it is still empty.
+    async fn set_session_title_if_empty(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        title: &str,
+    ) -> Result<bool, StoreError>;
 }
 
 /// [`RunStorage`] backed by PostgreSQL.
@@ -295,6 +305,7 @@ impl RunStorage for PgRunStorage {
         Ok(RunRecord {
             space_id: row.space_id,
             session_id: row.session_id,
+            session_title: session.title,
             parent_run_id: row.parent_run_id,
             user_id: run_user_id,
             model: row.model,
@@ -479,6 +490,20 @@ impl RunStorage for PgRunStorage {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn set_session_title_if_empty(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        title: &str,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let updated = sessions::set_title_if_empty(&mut tx, session_id, title)
+            .await?
+            .is_some();
+        tx.commit().await?;
+        Ok(updated)
     }
 }
 
