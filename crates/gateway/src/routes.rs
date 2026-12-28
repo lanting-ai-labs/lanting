@@ -3814,6 +3814,12 @@ pub enum RunAttachmentInput {
         mime: String,
         data_base64: String,
     },
+    /// A base64 encoded video understood through sampled frames and audio.
+    Video {
+        name: String,
+        mime: String,
+        data_base64: String,
+    },
     /// A file previously uploaded to the caller's personal library.
     File { file_id: UserFileId },
 }
@@ -3871,10 +3877,12 @@ const MAX_TEXT_ATTACHMENTS_TOTAL_CHARS: usize = 500_000;
 const MAX_DATA_IMAGE_URL_CHARS: usize = 4_000_000;
 const MAX_DOCUMENT_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AUDIO_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const MAX_VIDEO_ATTACHMENT_BYTES: usize = crate::video::MAX_VIDEO_BYTES;
 const MAX_USER_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_USER_IMAGE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_USER_DOCUMENT_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_USER_AUDIO_FILE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_USER_VIDEO_FILE_BYTES: usize = crate::video::MAX_VIDEO_BYTES;
 
 fn user_file_kind_and_limit(mime: &str) -> Option<(&'static str, usize)> {
     if matches!(
@@ -3884,6 +3892,8 @@ fn user_file_kind_and_limit(mime: &str) -> Option<(&'static str, usize)> {
         Some(("image", MAX_USER_IMAGE_FILE_BYTES))
     } else if is_audio_mime(mime) {
         Some(("audio", MAX_USER_AUDIO_FILE_BYTES))
+    } else if is_video_mime(mime) {
+        Some(("video", MAX_USER_VIDEO_FILE_BYTES))
     } else if is_extractable_document_mime(mime) {
         Some(("document", MAX_USER_DOCUMENT_FILE_BYTES))
     } else if is_text_mime(mime) {
@@ -3899,6 +3909,7 @@ fn user_file_max_bytes(kind: &str) -> usize {
         "image" => MAX_USER_IMAGE_FILE_BYTES,
         "document" => MAX_USER_DOCUMENT_FILE_BYTES,
         "audio" => MAX_USER_AUDIO_FILE_BYTES,
+        "video" => MAX_USER_VIDEO_FILE_BYTES,
         _ => 0,
     }
 }
@@ -4110,6 +4121,56 @@ async fn build_run_parts(
                     text,
                 });
             }
+            RunAttachmentInput::Video {
+                name,
+                mime,
+                data_base64,
+            } => {
+                let name = name.trim();
+                let mime = mime.trim().to_ascii_lowercase();
+                if name.is_empty() || name.chars().count() > 200 {
+                    return Err(ApiError::bad_request(
+                        "invalid_attachment_name",
+                        "video name must be 1..=200 characters",
+                    ));
+                }
+                if !is_video_mime(&mime) {
+                    return Err(ApiError::bad_request(
+                        "unsupported_attachment_type",
+                        format!("unsupported video attachment MIME type {mime:?}"),
+                    ));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64.trim())
+                    .map_err(|err| {
+                        ApiError::bad_request(
+                            "invalid_attachment_data",
+                            format!("video is not valid base64: {err}"),
+                        )
+                    })?;
+                if bytes.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "empty_attachment",
+                        "video attachment is empty",
+                    ));
+                }
+                if bytes.len() > MAX_VIDEO_ATTACHMENT_BYTES {
+                    return Err(ApiError::bad_request(
+                        "attachment_too_large",
+                        format!("video attachment exceeds {MAX_VIDEO_ATTACHMENT_BYTES} bytes"),
+                    ));
+                }
+                append_video_parts(
+                    &mut parts,
+                    &mut total_text,
+                    state,
+                    principal,
+                    name.to_owned(),
+                    mime,
+                    bytes,
+                )
+                .await?;
+            }
             RunAttachmentInput::File { file_id } => {
                 let file = state
                     .backend
@@ -4218,6 +4279,18 @@ async fn build_run_parts(
                             text,
                         });
                     }
+                    "video" => {
+                        append_video_parts(
+                            &mut parts,
+                            &mut total_text,
+                            state,
+                            principal,
+                            file.name,
+                            file.mime,
+                            bytes,
+                        )
+                        .await?;
+                    }
                     _ => {
                         return Err(ApiError::bad_request(
                             "unsupported_attachment_type",
@@ -4273,6 +4346,88 @@ fn is_audio_mime(mime: &str) -> bool {
             | "audio/flac"
             | "audio/aac"
     )
+}
+
+fn is_video_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "video/mp4"
+            | "video/quicktime"
+            | "video/webm"
+            | "video/x-matroska"
+            | "video/x-msvideo"
+            | "video/mpeg"
+            | "video/x-m4v"
+            | "video/ogg"
+    )
+}
+
+async fn append_video_parts(
+    parts: &mut Vec<Part>,
+    total_text: &mut usize,
+    state: &AppState,
+    principal: Principal,
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
+    let processed = state.video_processor.process(&mime, &bytes).await?;
+    let frames: Vec<String> = processed
+        .frames
+        .into_iter()
+        .filter(|url| valid_image_url(url))
+        .collect();
+    if frames.is_empty() {
+        return Err(ApiError::bad_request(
+            "video_processing_failed",
+            "video did not produce usable frames",
+        ));
+    }
+    let mut lines = vec![format!("Video attachment: {name} ({mime})")];
+    if let Some(duration) = processed.duration_seconds {
+        lines.push(format!("Duration: {duration:.1}s"));
+    }
+    if let (Some(width), Some(height)) = (processed.width, processed.height) {
+        lines.push(format!("Resolution: {width}x{height}"));
+    }
+    if let Some(audio) = processed.audio
+        && let Ok(transcript) = state
+            .backend
+            .transcribe_audio(
+                principal.tenant_id,
+                principal.space_id,
+                AudioTranscriptionInput {
+                    filename: format!("{name}.mp3"),
+                    mime: audio.mime,
+                    bytes: audio.bytes,
+                },
+            )
+            .await
+    {
+        let transcript = bounded_attachment_text(transcript);
+        if !transcript.trim().is_empty() {
+            lines.push(format!("Audio transcript:\n{transcript}"));
+        }
+    }
+    lines.push(format!(
+        "{} frames were sampled evenly across the video and attached as images.",
+        frames.len()
+    ));
+    let text = bounded_attachment_text(lines.join("\n\n"));
+    *total_text += text.chars().count();
+    if *total_text > MAX_TEXT_ATTACHMENTS_TOTAL_CHARS {
+        return Err(ApiError::bad_request(
+            "attachments_too_large",
+            format!(
+                "combined attachment text exceeds {MAX_TEXT_ATTACHMENTS_TOTAL_CHARS} characters"
+            ),
+        ));
+    }
+    parts.push(Part::Attachment { name, mime, text });
+    for url in frames {
+        parts.push(Part::Image { url });
+    }
+    Ok(())
 }
 
 fn bounded_attachment_text(text: String) -> String {
@@ -9707,8 +9862,43 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod attachment_tests {
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::video::{ExtractedAudio, ProcessedVideo, VideoError, VideoProcessor};
     use lanting_types::UserId;
+
+    struct FixedVideoProcessor;
+
+    #[async_trait]
+    impl VideoProcessor for FixedVideoProcessor {
+        async fn process(&self, _mime: &str, _bytes: &[u8]) -> Result<ProcessedVideo, VideoError> {
+            Ok(ProcessedVideo {
+                duration_seconds: Some(12.5),
+                width: Some(640),
+                height: Some(360),
+                frames: vec![
+                    "data:image/jpeg;base64,AAAA".to_owned(),
+                    "data:image/jpeg;base64,BBBB".to_owned(),
+                ],
+                audio: Some(ExtractedAudio {
+                    mime: "audio/mpeg".to_owned(),
+                    bytes: vec![1, 2, 3, 4],
+                }),
+            })
+        }
+    }
+
+    struct UnavailableVideoProcessor;
+
+    #[async_trait]
+    impl VideoProcessor for UnavailableVideoProcessor {
+        async fn process(&self, _mime: &str, _bytes: &[u8]) -> Result<ProcessedVideo, VideoError> {
+            Err(VideoError::Unavailable(
+                "ffmpeg is not installed".to_owned(),
+            ))
+        }
+    }
 
     fn test_state_and_principal() -> (AppState, Principal) {
         let state = AppState::new(
@@ -9808,6 +9998,85 @@ mod attachment_tests {
         .await
         .unwrap_err();
         assert_eq!(error.code, "unsupported_attachment_type");
+    }
+
+    #[tokio::test]
+    async fn video_attachments_extract_frames_and_transcript() {
+        let (state, principal) = test_state_and_principal();
+        let state = state.with_video_processor(std::sync::Arc::new(FixedVideoProcessor));
+        let data = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4]);
+        let parts = build_run_parts(
+            &state,
+            principal,
+            "what happens in this video?",
+            vec![RunAttachmentInput::Video {
+                name: "demo.mp4".to_owned(),
+                mime: "video/mp4".to_owned(),
+                data_base64: data,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &parts[1],
+            Part::Attachment { name, mime, text }
+                if name == "demo.mp4"
+                    && mime == "video/mp4"
+                    && text.contains("Video attachment: demo.mp4")
+                    && text.contains("Duration: 12.5s")
+                    && text.contains("Resolution: 640x360")
+                    && text.contains("Audio transcript:\ntranscript of demo.mp4.mp3")
+        ));
+        assert!(matches!(
+            &parts[2],
+            Part::Image { url } if url == "data:image/jpeg;base64,AAAA"
+        ));
+        assert!(matches!(
+            &parts[3],
+            Part::Image { url } if url == "data:image/jpeg;base64,BBBB"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_video_mime_and_missing_processor_are_rejected() {
+        let (state, principal) = test_state_and_principal();
+        let error = build_run_parts(
+            &state,
+            principal,
+            "watch this",
+            vec![RunAttachmentInput::Video {
+                name: "clip.bin".to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                data_base64: "AQID".to_owned(),
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "unsupported_attachment_type");
+
+        let state = state.with_video_processor(std::sync::Arc::new(UnavailableVideoProcessor));
+        let error = build_run_parts(
+            &state,
+            principal,
+            "watch this",
+            vec![RunAttachmentInput::Video {
+                name: "clip.mp4".to_owned(),
+                mime: "video/mp4".to_owned(),
+                data_base64: "AQID".to_owned(),
+            }],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "video_processor_unavailable");
+    }
+
+    #[test]
+    fn video_library_files_use_the_video_kind_and_limit() {
+        assert_eq!(
+            user_file_kind_and_limit("video/mp4"),
+            Some(("video", MAX_USER_VIDEO_FILE_BYTES))
+        );
+        assert_eq!(user_file_max_bytes("video"), MAX_USER_VIDEO_FILE_BYTES);
     }
 }
 

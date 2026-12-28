@@ -20,13 +20,14 @@
 | 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
 | 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
 | PDF/Office 附件 | 原生解析 | 输入框直接选择 PDF/DOCX/PPTX/XLSX（≤8 MB），服务端用 `lanting-knowledge::extract_text` 同步提取并作为附件上下文；知识库仍提供持久化索引与引用 | 本轮补齐 |
+| 视频理解 | 分析上传视频的画面与声音 | 输入框“视频文件”选择 mp4/mov/m4v/webm/mkv/avi/mpeg/ogv（单个 ≤25 MB、≤10 分钟）→ base64 → 网关用 `ffprobe` 读取时长/分辨率并用 `ffmpeg` 均匀抽取最多 4 帧 JPEG 与单声道 MP3 音轨；帧作为 `Part::Image` 进入视觉上下文，音轨复用现有转写链路生成 `Part::Attachment`，无转写密钥时仍保留帧与元数据；个人文件库支持 `kind=video` 跨会话复用；Docker 运行镜像内置 ffmpeg，`LANTING_FFMPEG_BIN`/`LANTING_FFPROBE_BIN` 可覆盖路径 | 本轮补齐 |
 | Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符；`web_search`/`deep_research` 工具结果解析为可点击来源卡片（标题 + 摘要，点击用系统浏览器打开） | 本轮补齐 |
 | 搜索模式 | ChatGPT Search | 输入框“搜索”按钮以 `mode: "search"` 创建 run；网关写入 `runs.budget.mode`，Agent 注入搜索模式系统提示，要求先调用 `web_search`、必要时用 `web_fetch` 深读、综合多来源并以 `[n]` 引用结果顺序；工具结果在消息中渲染为可点击来源卡片 | 本轮补齐 |
 | 学习模式 | Study mode | 输入框“学习”按钮以 `mode: "study"` 创建 run；Agent 注入苏格拉底式辅导提示，先诊断理解、分步讲解、一次只问一个聚焦问题、使用主动回忆与间隔练习，不提前给出最终答案，并可生成小测验/闪卡与保存学习计划画布；内置 Study Coach 模板 | 本轮补齐 |
 | 编码 Agent | Codex / Coding agent | 输入框“代码”按钮以 `mode: "code"` 创建 run；Agent 注入编码模式提示，要求先检查工作区与既有约定、做最小完整修改、运行聚焦测试并禁止编造命令输出，最后汇总变更文件与验证结果；内置 Coding Agent 模板，配备云电脑、浏览器、画布、知识库与子 Agent 工具 | 本轮补齐 |
 | 购物研究 | Shopping research | 输入框“购物”按钮以 `mode: "shopping"` 创建 run；Agent 注入购物研究提示，要求先明确需求/预算/地区，使用 `web_search`、`web_fetch` 与浏览器比较价格、规格、运费、退货与卖家可信度，标注币种/抓取时间与不确定价格，引用来源，未经确认不得下单或填写支付信息；内置 Shopping Researcher 模板 | 本轮补齐 |
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
-| 文件库 / Library | 跨会话复用上传文件 | 个人文件库按 tenant/space/user 隔离并强制 RLS，支持文本、图片、PDF/Office 和音频；文件经网关上传到 S3，列表/详情只返回元数据，内容通过鉴权网关代理读取；会话附件可发送 `{type:"file", file_id}`，服务端按类型提取文本、转写音频或转成图片输入；设置 → 文件库与输入框“文件库”支持上传、查看、复用和删除 | 本轮补齐 |
+| 文件库 / Library | 跨会话复用上传文件 | 个人文件库按 tenant/space/user 隔离并强制 RLS，支持文本、图片、PDF/Office、音频和视频；文件经网关上传到 S3，列表/详情只返回元数据，内容通过鉴权网关代理读取；会话附件可发送 `{type:"file", file_id}`，服务端按类型提取文本、转写音频、抽帧理解视频或转成图片输入；设置 → 文件库与输入框“文件库”支持上传、查看、复用和删除 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
 | 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
@@ -233,6 +234,13 @@
 - Agent 工具 `video_storyboard`：`{scenes: [{prompt, seconds?}], model?, size?}`，
   要求 2–4 个场景，按顺序逐个生成并发布片段，返回多条 `video_urls` 与逐场景元数据；
   任一场景失败会标明场景序号。
+- 视频理解：`POST /sessions/{id}/runs` 与 `/branches` 新增 `{type:"video", name, mime,
+  data_base64}` 附件，限制 25 MB、10 分钟与 mp4/mov/m4v/webm/mkv/avi/mpeg/ogv；网关通过
+  `ffprobe` 读取时长/分辨率，`ffmpeg` 抽取最多 4 帧 JPEG 与 16 kHz 单声道 MP3，帧以
+  `Part::Image` 注入视觉上下文，音轨复用 `POST /audio/transcriptions` 转写为附件文本；
+  每个媒体命令有 30 秒超时，缺少 ffmpeg 时返回 `503 video_processor_unavailable`。
+- 个人文件库新增 `kind=video`（迁移 `0052_user_file_video.sql`），支持上传视频并通过
+  `{type:"file", file_id}` 跨会话复用同一视频理解链路。
 - `POST /audio/speech`：`{input, voice?, model?, format?, session_id?}`，调用 OpenAI
   `/audio/speech`（默认 `gpt-4o-mini-tts` / `alloy`），音频字节写入 `generated_media` 并返回
   `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。

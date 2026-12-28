@@ -26,7 +26,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
-- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机可点击填入。
+- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
 - `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
@@ -158,7 +158,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴会话分享链接或 token，将公开文本复制到当前空间的新会话并继续对话；粘贴 `/project-shares/` 项目链接时则把项目指令与默认模型导入为当前空间的新项目。
 - 消息操作支持复制、用户消息编辑后 fork 新分支、助手消息重新生成，以及赞/踩反馈；原会话历史保持不动。
 - 输入框支持“文件”和“图片”：文本文件读取 UTF-8，PDF/DOCX/PPTX/XLSX（≤8 MB）以 base64 上传并由服务端同步提取，图片经系统选择器压缩后作为视觉输入；每个 run 最多 8 个附件。
-- 设置 → 文件库与输入框“文件库”共享当前账号的个人文件：支持上传文本、图片、PDF/Office 和音频，删除后同步清理对象存储；选择文件后以 `file_id` 随消息发送，可跨会话复用。
+- 设置 → 文件库与输入框“文件库”共享当前账号的个人文件：支持上传文本、图片、PDF/Office、音频和视频，删除后同步清理对象存储；选择文件后以 `file_id` 随消息发送，可跨会话复用。
 - 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。
 - 普通新会话在首轮回复完成后自动获得主题标题；已有标题不会被自动覆盖，run 完成时侧栏立即刷新。
 - 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息。
@@ -187,6 +187,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - Agents 构建器可粘贴 OpenAPI 3 JSON 或 YAML（支持本地 `$ref`）并指定 Base URL，解析为 Actions；支持 Bearer、API Key 与 OAuth 2.1（Authorization/Token URL、Client ID/Secret、Scopes、Default/Basic token exchange），密钥输入后仅显示“已保存”状态，编辑时可留空保留旧值。已保存的 OAuth Action 在 Agent 列表显示当前账号连接状态，可打开授权页或断开当前账号，不影响其他成员。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
+- 输入框“视频文件”按钮支持 mp4/mov/m4v/webm/mkv/avi/mpeg/ogv（单个 ≤25 MB），以 base64 随 run 发送；网关抽帧并转写音轨，文件库也支持上传并复用 `kind=video` 文件。
 - 输入框“搜索”按钮以 `mode: "search"` 创建 run，保留原始问题并让 Agent 先调用 `web_search`、必要时 `web_fetch`，再综合多个来源以 `[n]` 引用；来源以可点击卡片展示。
 - 输入框“学习”按钮以 `mode: "study"` 创建 run，启用苏格拉底式辅导、分步提问、主动回忆与小测验；Study Coach 模板可保存学习计划或复习卡片画布。
 - 输入框“代码”按钮以 `mode: "code"` 创建 run，启用工作区检查、最小修改、测试与验证提示；Coding Agent 模板配备云电脑、浏览器、画布、知识库与子 Agent 工具。

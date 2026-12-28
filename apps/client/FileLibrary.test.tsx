@@ -112,6 +112,49 @@ test("设置文件库可以上传并删除个人文件", async () => {
   ).toBe(true);
 });
 
+test("文件库支持上传视频文件", async () => {
+  const videoFile = {
+    id: "00000000-0000-0000-0000-0000000008f2",
+    name: "clip.mp4",
+    mime: "video/mp4",
+    kind: "video",
+    byte_size: 4,
+    created_at: "2023-11-14T22:13:20Z",
+  };
+  let files: Array<typeof videoFile> = [];
+  const app = await openLibrary({
+    [`GET ${BASE}/files?limit=200`]: () => ({ body: files }),
+    [`POST ${BASE}/files?name=clip.mp4&mime=video%2Fmp4`]: () => {
+      files = [videoFile];
+      return { status: 201, body: videoFile };
+    },
+  });
+  app.onPick(() => [
+    {
+      name: "clip.mp4",
+      type: "video/mp4",
+      data: new Uint8Array([1, 2, 3, 4]),
+    },
+  ]);
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-files");
+  await app.press("id:settings-tab-files");
+  await app.waitFor("id:file-library-upload");
+  await app.press("id:file-library-upload");
+  await app.waitFor(`id:file-library-row-${videoFile.id}`);
+  expect(app.texts().some((text) => text.includes("视频"))).toBe(true);
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/files?name=clip.mp4&mime=video%2Fmp4`,
+      ),
+  ).toBe(true);
+});
+
 test("可以从文件库选择文件并随消息发送 file_id", async () => {
   const app = await openLibrary({
     [`GET ${BASE}/files?limit=200`]: { body: [FILE] },

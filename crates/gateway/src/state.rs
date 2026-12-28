@@ -81,6 +81,7 @@ use crate::speech::{
     AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
 };
 use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
+use crate::video::{FfmpegVideoProcessor, VideoProcessor};
 
 tokio::task_local! {
     static REQUEST_ACTOR: Principal;
@@ -9544,6 +9545,8 @@ pub struct AppState {
     pub collab: Arc<CollabHub>,
     /// DNS verifier for public builder domains.
     pub builder_verifier: Arc<dyn BuilderDomainVerifier>,
+    /// Bounded video frame and audio extraction for uploaded videos.
+    pub video_processor: Arc<dyn VideoProcessor>,
 }
 
 impl AppState {
@@ -9570,6 +9573,7 @@ impl AppState {
             object_store: S3Store::from_env(),
             collab: Arc::new(CollabHub::new()),
             builder_verifier: Arc::new(HttpBuilderDomainVerifier::from_env()),
+            video_processor: Arc::new(FfmpegVideoProcessor::from_env()),
         }
     }
 
@@ -9603,6 +9607,12 @@ impl AppState {
         builder_verifier: Arc<dyn BuilderDomainVerifier>,
     ) -> Self {
         self.builder_verifier = builder_verifier;
+        self
+    }
+
+    /// Replaces the video processor (tests use a deterministic double).
+    pub fn with_video_processor(mut self, video_processor: Arc<dyn VideoProcessor>) -> Self {
+        self.video_processor = video_processor;
         self
     }
 

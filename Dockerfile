@@ -24,7 +24,7 @@ RUN mkdir -p /out/web \
 FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 \
+    && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home lanting
 

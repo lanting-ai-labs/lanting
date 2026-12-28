@@ -19,6 +19,8 @@ function kindLabel(kind: UserFile["kind"]): string {
       return "文档";
     case "audio":
       return "音频";
+    case "video":
+      return "视频";
     default:
       return "文本";
   }
@@ -54,6 +56,7 @@ export function FileLibraryPanel(props: FileLibraryPanelProps) {
               "pdf", "docx", "pptx", "xlsx", "htm",
               "png", "jpg", "jpeg", "webp", "gif",
               "mp3", "wav", "m4a", "ogg", "webm", "flac", "aac",
+              "mp4", "mov", "m4v", "mkv", "avi", "mpeg", "mpg", "ogv",
             ],
           },
         ],

@@ -107,6 +107,8 @@ services:
       LANTING_EXPERIMENTAL_FEATURES: ${LANTING_EXPERIMENTAL_FEATURES:-false}
       LANTING_OPENAI_API_KEY: ${LANTING_OPENAI_API_KEY:-}
       LANTING_OPENAI_BASE_URL: ${LANTING_OPENAI_BASE_URL:-}
+      LANTING_FFMPEG_BIN: ${LANTING_FFMPEG_BIN:-ffmpeg}
+      LANTING_FFPROBE_BIN: ${LANTING_FFPROBE_BIN:-ffprobe}
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -372,7 +372,7 @@ export interface Document {
   created_at?: string;
 }
 
-export type UserFileKind = "text" | "image" | "document" | "audio";
+export type UserFileKind = "text" | "image" | "document" | "audio" | "video";
 
 export interface UserFile {
   id: string;
@@ -720,6 +720,7 @@ export type RunAttachment =
   | { type: "image"; name: string; mime: string; url: string }
   | { type: "document"; name: string; mime: string; data_base64: string }
   | { type: "audio"; name: string; mime: string; data_base64: string }
+  | { type: "video"; name: string; mime: string; data_base64: string }
   | { type: "file"; file_id: string };
 
 export type FeedbackRating = "up" | "down";

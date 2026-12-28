@@ -25,6 +25,10 @@ Use this list before exposing a lanting deployment to untrusted users.
 - PAT plaintext is returned once and only its SHA-256 hash is stored.
 - Canvas download tickets are random bearer tokens stored only as SHA-256 hashes,
   expire after 30–600 seconds, and are purged by the worker.
+- Video understanding accepts at most 25 MiB / 10 minutes per attachment, runs
+  `ffprobe`/`ffmpeg` with per-command timeouts and bounded output, and is only
+  exposed by the server process; run untrusted media workloads behind the same
+  egress and container isolation as the rest of the gateway.
 - Release private keys stay outside the repository; CI writes them only to
   `$RUNNER_TEMP` with mode `0600`.
 

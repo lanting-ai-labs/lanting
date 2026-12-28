@@ -57,6 +57,14 @@ include the configured email attribute (or an email-shaped NameID). Assertion
 IDs are retained until their replay window ends; RelayState and exchanged
 codes are one-time and short-lived.
 
+Video understanding uses `ffprobe` and `ffmpeg` on the server to extract bounded
+frames and an audio track from uploaded videos (up to 25 MB and 10 minutes).
+The official container image installs both tools. For a binary deployment,
+install `ffmpeg` and `ffprobe` on the host or set `LANTING_FFMPEG_BIN` and
+`LANTING_FFPROBE_BIN` to their absolute paths. Audio transcription is optional:
+when no OpenAI transcription credential is configured, frames and video
+metadata still reach the model.
+
 ## 2. Start the stack
 
 ```bash

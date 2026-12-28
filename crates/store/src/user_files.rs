@@ -21,7 +21,7 @@ pub struct NewUserFile<'a> {
     pub name: &'a str,
     /// MIME type.
     pub mime: &'a str,
-    /// `text`, `image`, `document` or `audio`.
+    /// `text`, `image`, `document`, `audio` or `video`.
     pub kind: &'a str,
     /// Object size in bytes.
     pub byte_size: i64,

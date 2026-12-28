@@ -177,6 +177,9 @@ scripts/perf-baseline.sh
   contain the guest init and `computerd`/Selkies processes. Host tap/egress
   wiring stays disabled until the deployment supplies an audited network policy.
 - Enable audit-log shipping and retention before exposing the service.
+- Keep `ffmpeg` and `ffprobe` available in the server image or point
+  `LANTING_FFMPEG_BIN`/`LANTING_FFPROBE_BIN` at trusted binaries; video
+  understanding caps uploads at 25 MiB and 10 minutes with per-command timeouts.
 - Build and sign NSH artifacts in CI; keep signing keys outside the repository.
 - Set `LANTING_STREAM_URL` to the Selkies sidecar WebSocket service; the
   gateway exposes it as `/computers/{id}/stream` with the same bearer/PAT

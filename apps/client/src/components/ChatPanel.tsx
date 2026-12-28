@@ -89,6 +89,7 @@ export interface ChatPanelProps {
   onPickFiles: () => void;
   onPickImages: () => void;
   onPickAudio?: () => void;
+  onPickVideo?: () => void;
   onAttachLibraryFile?: (file: UserFile) => void;
   onRemoveAttachment: (index: number) => void;
   onRemoveQueued: (id: string) => void;
@@ -462,11 +463,13 @@ export function ChatPanel(props: ChatPanelProps) {
                       ? "图片"
                       : attachment().type === "file"
                         ? "文件库"
-                      : attachment().type === "document"
-                        ? "PDF / Office"
-                        : attachment().type === "audio"
-                          ? "音频"
-                          : "文本文件"}
+                        : attachment().type === "document"
+                          ? "PDF / Office"
+                          : attachment().type === "audio"
+                            ? "音频"
+                            : attachment().type === "video"
+                              ? "视频"
+                              : "文本文件"}
                   </Text>
                 </View>
                 <Button
@@ -587,6 +590,15 @@ export function ChatPanel(props: ChatPanelProps) {
             class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
           >
             <Text class="text-xs text-foreground">音频</Text>
+          </Button>
+        </If>
+        <If when={Boolean(props.onPickVideo)}>
+          <Button
+            testID="attach-video"
+            onPress={() => props.onPickVideo?.()}
+            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">视频文件</Text>
           </Button>
         </If>
         <If when={Boolean(props.onSendSearch)}>

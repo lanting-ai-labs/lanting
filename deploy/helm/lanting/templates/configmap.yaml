@@ -35,3 +35,5 @@ data:
   LANTING_FIRECRACKER_ROOTFS: {{ .Values.config.firecrackerRootfs | quote }}
   LANTING_FIRECRACKER_WORKDIR: {{ .Values.config.firecrackerWorkdir | quote }}
   LANTING_SKILLS_DIR: {{ .Values.config.skillsDir | quote }}
+  LANTING_FFMPEG_BIN: {{ .Values.config.ffmpegBin | quote }}
+  LANTING_FFPROBE_BIN: {{ .Values.config.ffprobeBin | quote }}

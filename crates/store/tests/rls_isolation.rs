@@ -1440,6 +1440,30 @@ async fn personal_file_library_is_private_per_user_and_tenant() {
             .collect::<Vec<_>>(),
         vec![alice_file.id]
     );
+    let video_key = format!("{}/library/alice-video", Uuid::new_v4());
+    let video_file = user_files::create(
+        &mut tx,
+        user_files::NewUserFile {
+            space_id: a.space,
+            user_id: alice.id,
+            name: "alice.mp4",
+            mime: "video/mp4",
+            kind: "video",
+            byte_size: 4,
+            object_key: &video_key,
+        },
+    )
+    .await
+    .expect("create Alice video file");
+    assert_eq!(
+        user_files::list(&mut tx, a.space, alice.id, Some("video"), 50, 0)
+            .await
+            .expect("list Alice video files")
+            .iter()
+            .map(|file| file.id)
+            .collect::<Vec<_>>(),
+        vec![video_file.id]
+    );
     assert!(
         user_files::get(&mut tx, a.space, alice.id, bob_file.id)
             .await

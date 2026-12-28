@@ -133,6 +133,10 @@ flowchart LR
 | `0046_artifact_shares.sql` | 全局 `artifact_shares`：只存 256-bit 画布分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开画布快照和跨空间导入 |
 | `0047_project_collaboration.sql` | `projects.visibility` / `created_by_user_id` 与 `project_members`；限制性 RLS 将 `space` / `private` 权限传播到会话、运行、文件、记忆和画布 |
 | `0048_memory_sources.sql` | `memories.source_session_id` / `source_message_id`：自动记忆可追溯来源对话，来源删除时 `SET NULL` |
+| `0049_session_drafts.sql` | `session_drafts`：按 tenant/space/session/user 保存私有输入草稿，带 RLS、项目 ACL 与更新时间 |
+| `0050_artifact_export_tokens.sql` | `artifact_export_tokens`：画布短期下载票据仅存 SHA-256 摘要，带过期与消费状态 |
+| `0051_saml_sso.sql` | `saml_assertions` / `saml_auth_requests` / `saml_auth_codes`：SAML 断言重放缓存、一次性 RelayState 与 60 秒授权码 |
+| `0052_user_file_video.sql` | 扩展 `user_files.kind` 约束以支持 `video`，供文件库跨会话复用视频理解附件 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -154,6 +158,7 @@ flowchart LR
 | `LANTING_WEB_DIR` | `lanting-gateway` | 可选的 NSH Web 静态目录；应用镜像默认 `/usr/share/lanting/web` |
 | `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP 与 Agent Action OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
 | `LANTING_DOH_URL` | `lanting-gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点；缺省 `https://cloudflare-dns.com/dns-query` |
+| `LANTING_FFMPEG_BIN` / `LANTING_FFPROBE_BIN` | `lanting-gateway` | 视频理解使用的 ffmpeg / ffprobe 可执行文件；缺省从 `PATH` 查找 `ffmpeg` / `ffprobe` |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
 | `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |

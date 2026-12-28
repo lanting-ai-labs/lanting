@@ -26,6 +26,7 @@ pub mod speech;
 pub mod sse;
 pub mod state;
 pub mod terminal;
+pub mod video;
 
 pub use agent_builder::{AgentDraftError, AgentDraftView};
 pub use agent_oauth::{AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart};
@@ -72,6 +73,10 @@ pub use state::{
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
     TerminalConnector, TerminalError, TerminalStream, WsTerminalConnector,
+};
+pub use video::{
+    ExtractedAudio, FfmpegVideoProcessor, MAX_VIDEO_BYTES, ProcessedVideo, VideoError,
+    VideoProcessor,
 };
 
 use axum::Extension;

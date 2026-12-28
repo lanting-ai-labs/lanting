@@ -19,6 +19,7 @@ use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::predictions::PredictionError;
 use crate::speech::SpeechError;
+use crate::video::VideoError;
 
 /// An error that maps onto an HTTP status and a stable code.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,6 +283,24 @@ impl From<PredictionError> for ApiError {
                 "prediction_invalid_output",
                 message,
             ),
+        }
+    }
+}
+
+impl From<VideoError> for ApiError {
+    fn from(err: VideoError) -> Self {
+        match err {
+            VideoError::InvalidInput(message) => {
+                Self::bad_request("invalid_video_attachment", message)
+            }
+            VideoError::Unavailable(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "video_processor_unavailable",
+                message,
+            ),
+            VideoError::Processing(message) => {
+                Self::bad_request("video_processing_failed", message)
+            }
         }
     }
 }

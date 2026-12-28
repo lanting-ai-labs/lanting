@@ -131,7 +131,7 @@ import {
 import type { CollabParticipant, CursorPosition } from "./collab-protocol";
 import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
-import { audioMime, documentMime, isDocumentMime } from "./file-types";
+import { audioMime, documentMime, isDocumentMime, videoMime } from "./file-types";
 import { storedMessagesToChat } from "./messages";
 import {
   speakableText,
@@ -227,6 +227,14 @@ function toRunAttachment(attachment: ChatAttachment): RunAttachment {
   if (attachment.type === "audio") {
     return {
       type: "audio",
+      name: attachment.name,
+      mime: attachment.mime,
+      data_base64: attachment.dataBase64 ?? "",
+    };
+  }
+  if (attachment.type === "video") {
+    return {
+      type: "video",
       name: attachment.name,
       mime: attachment.mime,
       data_base64: attachment.dataBase64 ?? "",
@@ -1754,6 +1762,39 @@ export function App() {
           type: "audio",
           name: item.name,
           mime: audioMime(item.type || "", item.name),
+          dataBase64: await fileToBase64(item.file),
+        });
+      }
+      pendingAttachments.update((list) => [...list, ...additions].slice(0, 8));
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const pickVideo = async (): Promise<void> => {
+    errorText.set(null);
+    try {
+      const picked = await Picker.pickFiles({
+        multiple: true,
+        limit: 2,
+        maxSize: 25 * 1024 * 1024,
+        filters: [
+          {
+            name: "Video",
+            extensions: ["mp4", "mov", "m4v", "webm", "mkv", "avi", "mpeg", "mpg", "ogv"],
+          },
+        ],
+      });
+      const additions: ChatAttachment[] = [];
+      for (const item of picked) {
+        if (!item.file || item.status === "tooLarge") {
+          errorText.set(`视频 ${item.name} 超过 25 MB，未添加`);
+          continue;
+        }
+        additions.push({
+          type: "video",
+          name: item.name,
+          mime: videoMime(item.type || "", item.name),
           dataBase64: await fileToBase64(item.file),
         });
       }
@@ -3563,6 +3604,9 @@ export function App() {
               }}
               onPickAudio={() => {
                 void pickAudio();
+              }}
+              onPickVideo={() => {
+                void pickVideo();
               }}
               onAttachLibraryFile={attachLibraryFile}
               onRemoveAttachment={removePendingAttachment}

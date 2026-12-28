@@ -64,6 +64,8 @@ config:
   firecrackerRootfs: /var/lib/lanting/rootfs.ext4
   firecrackerWorkdir: /var/lib/lanting/vms
   skillsDir: ""
+  ffmpegBin: ffmpeg
+  ffprobeBin: ffprobe
 
 secrets:
   devToken: change-me

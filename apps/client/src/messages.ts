@@ -89,7 +89,7 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             break;
           case "attachment":
             attachments.push({
-              type: "text",
+              type: part.mime.startsWith("video/") ? "video" : "text",
               name: part.name,
               mime: part.mime,
               text: part.text,

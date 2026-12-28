@@ -67,15 +67,48 @@ export function audioMime(mime: string, name: string): string {
   }
 }
 
+export function isVideoMime(mime: string, name: string): boolean {
+  const normalized = mime.toLowerCase();
+  if (normalized.startsWith("video/")) return true;
+  return /\.(mp4|mov|m4v|webm|mkv|avi|mpeg|mpg|ogv)$/i.test(name);
+}
+
+export function videoMime(mime: string, name: string): string {
+  const normalized = mime.toLowerCase();
+  if (normalized.startsWith("video/")) return normalized;
+  const extension = name.toLowerCase().split(".").pop() ?? "";
+  switch (extension) {
+    case "mov":
+      return "video/quicktime";
+    case "m4v":
+      return "video/x-m4v";
+    case "webm":
+      return "video/webm";
+    case "mkv":
+      return "video/x-matroska";
+    case "avi":
+      return "video/x-msvideo";
+    case "mpeg":
+    case "mpg":
+      return "video/mpeg";
+    case "ogv":
+      return "video/ogg";
+    default:
+      return normalized || "video/mp4";
+  }
+}
+
 export function libraryFileMime(mime: string, name: string): string {
   const normalized = mime.toLowerCase();
   const extension = name.toLowerCase().split(".").pop() ?? "";
+  if (normalized.startsWith("audio/")) return audioMime(normalized, name);
+  if (normalized.startsWith("video/")) return normalized;
+  if (normalized.startsWith("image/")) return normalized;
   if (
-    normalized.startsWith("audio/") ||
     ["mp3", "wav", "m4a", "ogg", "webm", "flac", "aac"].includes(extension)
   ) {
     return audioMime(normalized, name);
   }
-  if (normalized.startsWith("image/")) return normalized;
+  if (isVideoMime(normalized, name)) return videoMime(normalized, name);
   return documentMime(normalized, name);
 }
