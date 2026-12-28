@@ -45,6 +45,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
 uuid.workspace = true
+samael = { workspace = true, features = ["idp"] }
 
 [lints]
 workspace = true

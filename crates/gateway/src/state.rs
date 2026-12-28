@@ -46,9 +46,10 @@ use lanting_store::{
     agents, approvals, artifact_exports, artifact_shares, artifacts, audit, builder_profiles,
     collections, compliance, credentials, documents, events, feedback, identities, integrations,
     invitations, media, memberships, memories, messages, notifications, pats, project_members,
-    project_shares, projects, prompts, pulse, runs, schedule, scim_users, session_drafts, sessions,
-    shares, spaces, tasks, usage, user_files, users,
+    project_shares, projects, prompts, pulse, runs, saml, schedule, scim_users, session_drafts,
+    sessions, shares, spaces, tasks, usage, user_files, users,
 };
+pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
     UserId,
@@ -678,6 +679,50 @@ pub struct ArtifactExportDownloadView {
     pub artifact: ArtifactView,
     /// `original` or `json`.
     pub format: String,
+}
+
+/// Input for completing one verified SAML assertion atomically.
+#[derive(Clone, Debug)]
+pub struct SamlLoginCompletion {
+    /// Tenant selected for the login.
+    pub tenant_id: TenantId,
+    /// Bound identity issuer.
+    pub issuer: String,
+    /// SAML NameID subject.
+    pub subject: String,
+    /// Verified email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Assertion id retained for replay protection.
+    pub assertion_id: String,
+    /// End of the assertion replay window.
+    pub replay_until: DateTime<Utc>,
+    /// SHA-256 digest of the one-time authorization code.
+    pub code_hash: String,
+    /// Client callback URL.
+    pub redirect_uri: String,
+    /// Opaque client-side state.
+    pub client_state: String,
+    /// Authorization-code expiration.
+    pub code_expires_at: DateTime<Utc>,
+}
+
+/// Input for persisting one pending SAML login request.
+#[derive(Clone, Debug)]
+pub struct SamlAuthRequestInput {
+    /// Tenant used to scope the transaction.
+    pub tenant_id: TenantId,
+    /// Opaque RelayState value.
+    pub relay_state: String,
+    /// AuthnRequest id.
+    pub request_id: String,
+    /// Client callback URL.
+    pub redirect_uri: String,
+    /// Opaque client-side state.
+    pub client_state: String,
+    /// Request expiration.
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Public, read-only representation of a shared Canvas artifact.
@@ -3344,6 +3389,31 @@ pub trait Backend: Send + Sync {
         identity: &lanting_auth::AuthenticatedIdentity,
         token: &str,
     ) -> Result<MeView, StoreError>;
+
+    /// Records assertion replay protection, provisions a SAML identity and
+    /// mints a one-time authorization code. Returns `None` for a replay.
+    async fn complete_saml_login(
+        &self,
+        input: SamlLoginCompletion,
+    ) -> Result<Option<UserId>, StoreError>;
+
+    /// Atomically consumes an unexpired SAML authorization code.
+    async fn consume_saml_auth_code(
+        &self,
+        code_hash: &str,
+    ) -> Result<Option<SamlAuthCodeRow>, StoreError>;
+
+    /// Persists a pending SP-initiated SAML login request.
+    async fn create_saml_auth_request(
+        &self,
+        input: SamlAuthRequestInput,
+    ) -> Result<SamlAuthRequestRow, StoreError>;
+
+    /// Atomically consumes an unexpired pending SAML login request.
+    async fn consume_saml_auth_request(
+        &self,
+        relay_state: &str,
+    ) -> Result<Option<SamlAuthRequestRow>, StoreError>;
 
     /// Lists recent audit events of one space.
     async fn list_audit_events(
@@ -9270,6 +9340,83 @@ impl Backend for PgBackend {
             memberships: rows.into_iter().map(membership_view).collect(),
             preferences: user.preferences,
         })
+    }
+
+    async fn complete_saml_login(
+        &self,
+        input: SamlLoginCompletion,
+    ) -> Result<Option<UserId>, StoreError> {
+        let mut tx = self.store.begin_tenant(input.tenant_id).await?;
+        if !saml::record_assertion(&mut tx, &input.assertion_id, input.replay_until).await? {
+            return Ok(None);
+        }
+        let user = if let Some(existing) =
+            identities::find_user(&mut tx, &input.issuer, &input.subject).await?
+        {
+            existing
+        } else {
+            users::upsert_by_email(&mut tx, &input.email, &input.display_name).await?
+        };
+        identities::upsert(
+            &mut tx,
+            user.id,
+            &input.issuer,
+            &input.subject,
+            Some(&input.email),
+        )
+        .await?;
+        saml::create_auth_code(
+            &mut tx,
+            saml::NewSamlAuthCode {
+                code_hash: &input.code_hash,
+                tenant_id: input.tenant_id,
+                user_id: user.id,
+                issuer: &input.issuer,
+                subject: &input.subject,
+                email: &input.email,
+                display_name: &input.display_name,
+                redirect_uri: &input.redirect_uri,
+                client_state: &input.client_state,
+                expires_at: input.code_expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(user.id))
+    }
+
+    async fn consume_saml_auth_code(
+        &self,
+        code_hash: &str,
+    ) -> Result<Option<SamlAuthCodeRow>, StoreError> {
+        self.store.consume_saml_auth_code(code_hash).await
+    }
+
+    async fn create_saml_auth_request(
+        &self,
+        input: SamlAuthRequestInput,
+    ) -> Result<SamlAuthRequestRow, StoreError> {
+        let mut tx = self.store.begin_tenant(input.tenant_id).await?;
+        let row = saml::create_auth_request(
+            &mut tx,
+            saml::NewSamlAuthRequest {
+                relay_state: &input.relay_state,
+                request_id: &input.request_id,
+                redirect_uri: &input.redirect_uri,
+                client_state: &input.client_state,
+                expires_at: input.expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    async fn consume_saml_auth_request(
+        &self,
+        relay_state: &str,
+    ) -> Result<Option<SamlAuthRequestRow>, StoreError> {
+        self.store.consume_saml_auth_request(relay_state).await
     }
 
     async fn ready(&self) -> Result<(), StoreError> {

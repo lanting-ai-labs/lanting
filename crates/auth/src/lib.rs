@@ -47,6 +47,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod saml;
+
+pub use saml::{
+    PublicSamlConfig, SamlAssertion, SamlConfig, SamlLoginAction, SamlLoginStart, SamlRuntime,
+    SamlSessionIdentity, SamlTokenResponse,
+};
+
 /// Environment variable holding the expected development bearer token.
 pub const ENV_DEV_TOKEN: &str = "LANTING_DEV_TOKEN";
 /// Environment variable holding the tenant the dev principal belongs to.
@@ -65,6 +72,22 @@ pub const ENV_OIDC_AUDIENCE: &str = "LANTING_OIDC_AUDIENCE";
 pub const ENV_OIDC_JWKS_URL: &str = "LANTING_OIDC_JWKS_URL";
 /// OIDC public client identifier exposed to NSH clients.
 pub const ENV_OIDC_CLIENT_ID: &str = "LANTING_OIDC_CLIENT_ID";
+/// Inline IdP metadata XML for environment-configured SAML SSO.
+pub const ENV_SAML_IDP_METADATA: &str = "LANTING_SAML_IDP_METADATA";
+/// Path to an IdP metadata XML file for SAML SSO.
+pub const ENV_SAML_IDP_METADATA_FILE: &str = "LANTING_SAML_IDP_METADATA_FILE";
+/// SP entity id advertised to the SAML IdP.
+pub const ENV_SAML_ENTITY_ID: &str = "LANTING_SAML_ENTITY_ID";
+/// Assertion Consumer Service URL registered with the SAML IdP.
+pub const ENV_SAML_ACS_URL: &str = "LANTING_SAML_ACS_URL";
+/// Tenant assigned to SAML logins when no separate default is configured.
+pub const ENV_SAML_DEFAULT_TENANT_ID: &str = "LANTING_SAML_DEFAULT_TENANT_ID";
+/// HMAC secret used to sign Lanting SAML session tokens.
+pub const ENV_SAML_SESSION_SECRET: &str = "LANTING_SAML_SESSION_SECRET";
+/// SAML attribute carrying the verified email address.
+pub const ENV_SAML_EMAIL_ATTRIBUTE: &str = "LANTING_SAML_EMAIL_ATTRIBUTE";
+/// SAML attribute carrying the display name.
+pub const ENV_SAML_DISPLAY_NAME_ATTRIBUTE: &str = "LANTING_SAML_DISPLAY_NAME_ATTRIBUTE";
 /// Fallback tenant for single-tenant self-hosted deployments.
 pub const ENV_DEFAULT_TENANT_ID: &str = "LANTING_DEFAULT_TENANT_ID";
 /// Header selecting the active space for a request.
@@ -184,6 +207,8 @@ pub struct AuthConfig {
     pub generated: GeneratedIds,
     /// OIDC settings; `Some` switches authentication from dev tokens to JWTs.
     pub oidc: Option<OidcConfig>,
+    /// SAML Service Provider settings; `Some` enables SAML SSO.
+    pub saml: Option<SamlConfig>,
 }
 
 impl fmt::Debug for AuthConfig {
@@ -196,6 +221,7 @@ impl fmt::Debug for AuthConfig {
             .field("role", &self.role)
             .field("generated", &self.generated)
             .field("oidc", &self.oidc)
+            .field("saml", &self.saml)
             .finish()
     }
 }
@@ -277,6 +303,59 @@ impl AuthConfig {
             }
         };
 
+        let saml_metadata = var(ENV_SAML_IDP_METADATA).or_else(|| {
+            var(ENV_SAML_IDP_METADATA_FILE).and_then(|path| match std::fs::read_to_string(&path) {
+                Ok(xml) => Some(xml),
+                Err(error) => {
+                    tracing::warn!(path = %path, error = %error, "could not read SAML IdP metadata file");
+                    None
+                }
+            })
+        });
+        let saml_entity_id = var(ENV_SAML_ENTITY_ID);
+        let saml_acs_url = var(ENV_SAML_ACS_URL);
+        let saml_tenant = var(ENV_SAML_DEFAULT_TENANT_ID)
+            .and_then(|raw| Uuid::parse_str(&raw).ok())
+            .map(TenantId::new)
+            .or(default_tenant_id);
+        let saml_secret = var(ENV_SAML_SESSION_SECRET);
+        let saml_email_attribute =
+            var(ENV_SAML_EMAIL_ATTRIBUTE).unwrap_or_else(|| "email".to_owned());
+        let saml_display_name_attribute =
+            var(ENV_SAML_DISPLAY_NAME_ATTRIBUTE).unwrap_or_else(|| "displayName".to_owned());
+        let saml = match (
+            saml_metadata,
+            saml_entity_id,
+            saml_acs_url,
+            saml_tenant,
+            saml_secret,
+        ) {
+            (Some(metadata), Some(entity_id), Some(acs_url), Some(tenant_id), Some(secret)) => {
+                match SamlConfig::new(
+                    entity_id,
+                    acs_url,
+                    tenant_id,
+                    saml_email_attribute,
+                    saml_display_name_attribute,
+                    metadata,
+                    secret,
+                ) {
+                    Ok(config) => Some(config),
+                    Err(error) => {
+                        tracing::warn!(%error, "SAML SSO disabled");
+                        None
+                    }
+                }
+            }
+            (None, None, None, _, None) => None,
+            _ => {
+                tracing::warn!(
+                    "SAML SSO requires IdP metadata, LANTING_SAML_ENTITY_ID, LANTING_SAML_ACS_URL, a default tenant and LANTING_SAML_SESSION_SECRET"
+                );
+                None
+            }
+        };
+
         Self {
             token,
             tenant_id: TenantId::new(tenant_id),
@@ -289,6 +368,7 @@ impl AuthConfig {
                 user_id: generated_user,
             },
             oidc,
+            saml,
         }
     }
 
@@ -311,6 +391,15 @@ impl AuthConfig {
         })
     }
 
+    /// Returns non-secret SAML settings for the NSH client.
+    pub fn public_saml(&self) -> Option<PublicSamlConfig> {
+        self.saml.as_ref().map(|_| PublicSamlConfig {
+            login_path: "/auth/saml/login".to_owned(),
+            exchange_path: "/auth/saml/exchange".to_owned(),
+            metadata_path: "/auth/saml/metadata".to_owned(),
+        })
+    }
+
     /// Emits the single startup log line describing the dev principal.
     ///
     /// The identifiers are logged so a developer can point a client at the
@@ -322,7 +411,16 @@ impl AuthConfig {
                 audience = %oidc.audience,
                 "OIDC authentication enabled"
             );
-        } else {
+        }
+        if let Some(saml) = &self.saml {
+            tracing::info!(
+                entity_id = %saml.entity_id,
+                acs_url = %saml.acs_url,
+                tenant_id = %saml.default_tenant_id,
+                "SAML authentication enabled"
+            );
+        }
+        if self.oidc.is_none() && self.saml.is_none() {
             tracing::info!(
                 tenant_id = %self.tenant_id,
                 space_id = %self.space_id,
@@ -460,6 +558,8 @@ pub struct AuthState {
     http: reqwest::Client,
     jwks: Arc<Mutex<Option<CachedJwks>>>,
     resolver: Option<Arc<dyn PrincipalResolver>>,
+    saml: Option<SamlRuntime>,
+    saml_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -489,11 +589,23 @@ struct OidcClaims {
 impl AuthState {
     /// Wraps an [`AuthConfig`].
     pub fn new(config: AuthConfig) -> Self {
+        let (saml, saml_error) = match config.saml.clone() {
+            Some(saml) => match SamlRuntime::new(saml) {
+                Ok(runtime) => (Some(runtime), None),
+                Err(error) => {
+                    tracing::warn!(%error, "SAML SSO runtime could not be initialized");
+                    (None, Some(error))
+                }
+            },
+            None => (None, None),
+        };
         Self {
             config: Arc::new(config),
             http: reqwest::Client::new(),
             jwks: Arc::new(Mutex::new(None)),
             resolver: None,
+            saml,
+            saml_error,
         }
     }
 
@@ -516,6 +628,26 @@ impl AuthState {
     /// Returns non-secret OIDC configuration for clients.
     pub fn public_oidc(&self) -> Option<PublicOidcConfig> {
         self.config.public_oidc()
+    }
+
+    /// Returns non-secret SAML settings when the runtime is ready.
+    pub fn public_saml(&self) -> Option<PublicSamlConfig> {
+        self.saml.as_ref().map(|_| PublicSamlConfig {
+            login_path: "/auth/saml/login".to_owned(),
+            exchange_path: "/auth/saml/exchange".to_owned(),
+            metadata_path: "/auth/saml/metadata".to_owned(),
+        })
+    }
+
+    /// Returns the initialized SAML runtime, or a configuration error.
+    pub fn saml_runtime(&self) -> Result<&SamlRuntime, AuthError> {
+        self.saml.as_ref().ok_or_else(|| {
+            if self.saml_error.is_some() {
+                AuthError::Misconfigured
+            } else {
+                AuthError::ProviderUnavailable
+            }
+        })
     }
 
     /// Turns an `Authorization` header value into a [`Principal`].
@@ -546,8 +678,18 @@ impl AuthState {
         let header = authorization.ok_or(AuthError::MissingToken)?;
         let token = bearer_token(header).ok_or(AuthError::MissingToken)?;
 
+        if let Some(saml) = &self.saml
+            && let Ok(identity) = saml.authenticate_session(token)
+        {
+            return Ok(identity);
+        }
+
         if let Some(oidc) = &self.config.oidc {
             return self.authenticate_oidc_identity(token, oidc).await;
+        }
+
+        if self.config.saml.is_some() {
+            return Err(AuthError::InvalidToken);
         }
 
         if constant_time_eq(token.as_bytes(), self.config.token.as_bytes()) {

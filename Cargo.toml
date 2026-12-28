@@ -55,6 +55,7 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 redis = "1"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+samael = { version = "0.1.0", default-features = false, features = ["sp"] }
 base64 = "0.22"
 rand = "0.9"
 sha2 = "0.10"

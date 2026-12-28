@@ -7,6 +7,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use lanting_auth::AuthError;
 use lanting_authz::{Action, Role};
 use lanting_computer::ComputerError;
 use lanting_store::StoreError;
@@ -80,6 +81,21 @@ impl From<StoreError> for ApiError {
             tracing::error!(error = %err, "storage failure while serving a request");
             Self::internal("storage failure")
         }
+    }
+}
+
+impl From<AuthError> for ApiError {
+    fn from(err: AuthError) -> Self {
+        let (status, code) = match err {
+            AuthError::MissingToken | AuthError::InvalidToken => {
+                (StatusCode::UNAUTHORIZED, "unauthorized")
+            }
+            AuthError::Misconfigured => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            AuthError::ProviderUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable"),
+            AuthError::MembershipRequired => (StatusCode::FORBIDDEN, "membership_required"),
+            AuthError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        };
+        Self::new(status, code, err.to_string())
     }
 }
 

@@ -40,6 +40,13 @@ config:
   oidcIssuer: ""
   oidcAudience: lanting
   oidcClientId: lanting-client
+  samlIdpMetadata: ""
+  samlIdpMetadataFile: ""
+  samlEntityId: ""
+  samlAcsUrl: ""
+  samlDefaultTenantId: ""
+  samlEmailAttribute: email
+  samlDisplayNameAttribute: displayName
   defaultTenantId: ""
   computerdUrl: ws://computerd:7777/terminal
   computerdHttpUrl: http://computerd:7777
@@ -61,6 +68,7 @@ config:
 secrets:
   devToken: change-me
   masterKey: ""
+  samlSessionSecret: ""
   openaiApiKey: ""
   anthropicApiKey: ""
   geminiApiKey: ""

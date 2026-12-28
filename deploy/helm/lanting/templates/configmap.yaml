@@ -11,6 +11,13 @@ data:
   LANTING_OIDC_ISSUER: {{ .Values.config.oidcIssuer | quote }}
   LANTING_OIDC_AUDIENCE: {{ .Values.config.oidcAudience | quote }}
   LANTING_OIDC_CLIENT_ID: {{ .Values.config.oidcClientId | quote }}
+  LANTING_SAML_IDP_METADATA: {{ .Values.config.samlIdpMetadata | quote }}
+  LANTING_SAML_IDP_METADATA_FILE: {{ .Values.config.samlIdpMetadataFile | quote }}
+  LANTING_SAML_ENTITY_ID: {{ .Values.config.samlEntityId | quote }}
+  LANTING_SAML_ACS_URL: {{ .Values.config.samlAcsUrl | quote }}
+  LANTING_SAML_DEFAULT_TENANT_ID: {{ .Values.config.samlDefaultTenantId | quote }}
+  LANTING_SAML_EMAIL_ATTRIBUTE: {{ .Values.config.samlEmailAttribute | quote }}
+  LANTING_SAML_DISPLAY_NAME_ATTRIBUTE: {{ .Values.config.samlDisplayNameAttribute | quote }}
   LANTING_DEFAULT_TENANT_ID: {{ .Values.config.defaultTenantId | quote }}
   LANTING_COMPUTERD_URL: {{ .Values.config.computerdUrl | quote }}
   LANTING_COMPUTERD_HTTP_URL: {{ .Values.config.computerdHttpUrl | quote }}

@@ -163,9 +163,16 @@ export interface PublicOidcConfig {
   scopes: string;
 }
 
+export interface PublicSamlConfig {
+  login_path: string;
+  exchange_path: string;
+  metadata_path: string;
+}
+
 export interface AuthConfig {
-  mode: "oidc" | "dev";
+  mode: "oidc" | "saml" | "dev";
   oidc?: PublicOidcConfig | null;
+  saml?: PublicSamlConfig | null;
   features?: {
     experimental?: boolean;
   };

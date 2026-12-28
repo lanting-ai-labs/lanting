@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{DateTime, NaiveDate, Utc};
 use lanting_agent::{CancelRegistry, Quota};
-use lanting_auth::{AuthConfig, AuthState, GeneratedIds, Principal};
+use lanting_auth::{AuthConfig, AuthState, GeneratedIds, Principal, PrincipalResolver, SamlConfig};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_knowledge::S3Store;
@@ -150,6 +150,7 @@ pub(crate) fn auth_state(role: Role) -> AuthState {
         role,
         generated: GeneratedIds::default(),
         oidc: None,
+        saml: None,
     })
 }
 
@@ -211,6 +212,10 @@ pub(crate) struct MockBackend {
     artifact_versions: Mutex<Vec<(Uuid, ArtifactVersionView)>>,
     artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
     artifact_exports: Mutex<HashMap<String, StoredArtifactExport>>,
+    saml_identities: Mutex<HashMap<(String, String), UserId>>,
+    saml_assertions: Mutex<HashSet<String>>,
+    saml_requests: Mutex<HashMap<String, SamlAuthRequestRow>>,
+    saml_codes: Mutex<HashMap<String, SamlAuthCodeRow>>,
     memories: Mutex<Vec<MemoryView>>,
     user_files: Mutex<Vec<UserFileView>>,
     agents: Mutex<Vec<AgentView>>,
@@ -293,6 +298,10 @@ impl Default for MockBackend {
             artifact_versions: Mutex::new(Vec::new()),
             artifact_shares: Mutex::new(Vec::new()),
             artifact_exports: Mutex::new(HashMap::new()),
+            saml_identities: Mutex::new(HashMap::new()),
+            saml_assertions: Mutex::new(HashSet::new()),
+            saml_requests: Mutex::new(HashMap::new()),
+            saml_codes: Mutex::new(HashMap::new()),
             memories: Mutex::new(Vec::new()),
             user_files: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
@@ -5160,6 +5169,85 @@ impl Backend for MockBackend {
         })
     }
 
+    async fn complete_saml_login(
+        &self,
+        input: SamlLoginCompletion,
+    ) -> Result<Option<UserId>, StoreError> {
+        if !self
+            .saml_assertions
+            .lock()
+            .unwrap()
+            .insert(input.assertion_id.clone())
+        {
+            return Ok(None);
+        }
+        let user_id = *self
+            .saml_identities
+            .lock()
+            .unwrap()
+            .entry((input.issuer.clone(), input.subject.clone()))
+            .or_insert_with(|| UserId::new(Uuid::new_v4()));
+        self.saml_codes.lock().unwrap().insert(
+            input.code_hash.clone(),
+            SamlAuthCodeRow {
+                tenant_id: input.tenant_id,
+                user_id,
+                issuer: input.issuer,
+                subject: input.subject,
+                email: input.email,
+                display_name: input.display_name,
+                redirect_uri: input.redirect_uri,
+                client_state: input.client_state,
+                expires_at: input.code_expires_at,
+                consumed_at: None,
+                created_at: Utc::now(),
+            },
+        );
+        Ok(Some(user_id))
+    }
+
+    async fn consume_saml_auth_code(
+        &self,
+        code_hash: &str,
+    ) -> Result<Option<SamlAuthCodeRow>, StoreError> {
+        let mut codes = self.saml_codes.lock().unwrap();
+        let Some(row) = codes.get_mut(code_hash) else {
+            return Ok(None);
+        };
+        if row.consumed_at.is_some() || row.expires_at <= Utc::now() {
+            return Ok(None);
+        }
+        row.consumed_at = Some(Utc::now());
+        Ok(Some(row.clone()))
+    }
+
+    async fn create_saml_auth_request(
+        &self,
+        input: SamlAuthRequestInput,
+    ) -> Result<SamlAuthRequestRow, StoreError> {
+        let row = SamlAuthRequestRow {
+            relay_state: input.relay_state.clone(),
+            request_id: input.request_id,
+            redirect_uri: input.redirect_uri,
+            client_state: input.client_state,
+            expires_at: input.expires_at,
+            created_at: Utc::now(),
+        };
+        self.saml_requests
+            .lock()
+            .unwrap()
+            .insert(input.relay_state, row.clone());
+        Ok(row)
+    }
+
+    async fn consume_saml_auth_request(
+        &self,
+        relay_state: &str,
+    ) -> Result<Option<SamlAuthRequestRow>, StoreError> {
+        let row = self.saml_requests.lock().unwrap().remove(relay_state);
+        Ok(row.filter(|row| row.expires_at > Utc::now()))
+    }
+
     async fn ready(&self) -> Result<(), StoreError> {
         Ok(())
     }
@@ -5203,6 +5291,24 @@ fn state(role: Role, backend: MockBackend) -> (AppState, Arc<CancelRegistry>) {
     let cancel = Arc::new(CancelRegistry::memory());
     let state = AppState::new(Arc::new(backend), auth_state(role), None, cancel.clone());
     (state, cancel)
+}
+
+struct SamlTestResolver;
+
+#[async_trait]
+impl PrincipalResolver for SamlTestResolver {
+    async fn resolve(
+        &self,
+        identity: &lanting_auth::AuthenticatedIdentity,
+        _requested_space: Option<SpaceId>,
+    ) -> Result<Principal, lanting_auth::AuthError> {
+        Ok(Principal {
+            tenant_id: identity.tenant_id,
+            space_id: space_id(),
+            user_id: identity.user_id,
+            role: Role::Owner,
+        })
+    }
 }
 
 fn state_with_quota(role: Role, backend: MockBackend, quota: Quota) -> AppState {
@@ -10776,6 +10882,228 @@ async fn desktop_playback_page_authenticates_and_detects_webcodecs() {
     assert!(html.contains("VideoDecoder"));
     assert!(html.contains("image/jpeg"));
     assert!(html.contains(&id.to_string()));
+}
+
+#[tokio::test]
+async fn saml_sso_login_exchange_and_replay_protection_work() {
+    use base64::Engine as _;
+    use samael::prelude::*;
+
+    const SP_ENTITY: &str = "https://lanting.example.test/auth/saml/metadata";
+    const SP_ACS: &str = "https://lanting.example.test/auth/saml/acs";
+    const IDP_ENTITY: &str = "https://idp.example.test";
+    const IDP_SSO: &str = "https://idp.example.test/sso";
+
+    let idp = IdentityProvider::with_self_signed(
+        PrivateKey::generate(KeySpec::Rsa2048).expect("generate IdP key"),
+        &CertificateParams::new(IDP_ENTITY, 365),
+    )
+    .expect("self-signed IdP");
+    let metadata = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{IDP_ENTITY}">
+  <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:KeyDescriptor use="signing">
+      <ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+        <ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data>
+      </ds:KeyInfo>
+    </md:KeyDescriptor>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="{IDP_SSO}"/>
+  </md:IDPSSODescriptor>
+</md:EntityDescriptor>"#,
+        idp.certificate().to_base64()
+    );
+    let saml = SamlConfig::new(
+        SP_ENTITY,
+        SP_ACS,
+        tenant_id(),
+        "email",
+        "displayName",
+        metadata,
+        "gateway-saml-session-secret-32-bytes",
+    )
+    .expect("SAML config");
+    let auth = AuthState::new(AuthConfig {
+        token: TOKEN.to_owned(),
+        tenant_id: tenant_id(),
+        space_id: space_id(),
+        user_id: UserId::new(Uuid::from_u128(0x0e)),
+        role: Role::Owner,
+        generated: GeneratedIds::default(),
+        oidc: None,
+        saml: Some(saml),
+    })
+    .with_principal_resolver(Arc::new(SamlTestResolver));
+    let backend = Arc::new(MockBackend::default());
+    let app = build_router(AppState::new(
+        backend.clone(),
+        auth,
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/auth/config", None, None))
+        .await
+        .unwrap();
+    let config = body_json(response).await;
+    assert_eq!(config["mode"], json!("saml"));
+    assert_eq!(config["saml"]["login_path"], json!("/auth/saml/login"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/auth/saml/metadata", None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let metadata_xml = body_text(response).await;
+    assert!(metadata_xml.contains(SP_ENTITY));
+    assert!(metadata_xml.contains(SP_ACS));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/auth/saml/login?redirect_uri=https%3A%2F%2Fevil.example%2Fcallback&state=client-state-123456",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_saml_redirect_uri")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/auth/saml/login?redirect_uri=lanting%3A%2F%2Fauth%2Fcallback&state=client-state-123456",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let location = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(location.starts_with(IDP_SSO));
+    let login_url = url::Url::parse(&location).unwrap();
+    let relay_state = login_url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "RelayState").then(|| value.into_owned()))
+        .expect("RelayState");
+    let pending = backend
+        .saml_requests
+        .lock()
+        .unwrap()
+        .get(&relay_state)
+        .cloned()
+        .expect("pending SAML request");
+    assert_eq!(pending.redirect_uri, "lanting://auth/callback");
+    assert_eq!(pending.client_state, "client-state-123456");
+
+    let attributes = [
+        ResponseAttribute::new("email", "saml.user@example.invalid"),
+        ResponseAttribute::new("displayName", "SAML User"),
+    ];
+    let params = AuthnResponseParams::new(IDP_ENTITY, SP_ENTITY, SP_ACS, "saml-subject")
+        .in_response_to(&pending.request_id)
+        .attributes(&attributes)
+        .signing(ResponseSigning::ResponseAndAssertion);
+    let signed = idp
+        .sign_authn_response(&params)
+        .expect("sign SAML response");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(signed.as_bytes());
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("SAMLResponse", &encoded)
+        .append_pair("RelayState", &relay_state)
+        .finish();
+    let acs = Request::builder()
+        .method("POST")
+        .uri("/auth/saml/acs")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    let response = app.clone().oneshot(acs).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let callback = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let callback = url::Url::parse(&callback).unwrap();
+    assert_eq!(callback.scheme(), "lanting");
+    let code = callback
+        .query_pairs()
+        .find_map(|(key, value)| (key == "saml_code").then(|| value.into_owned()))
+        .expect("saml_code");
+    assert_eq!(
+        callback
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .as_deref(),
+        Some("client-state-123456")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/auth/saml/exchange",
+            None,
+            Some(json!({ "code": code })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = body_json(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/me", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["email"],
+        json!("saml.user@example.invalid")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/auth/saml/exchange",
+            None,
+            Some(json!({ "code": code })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/auth/saml/exchange",
+            None,
+            Some(json!({ "code": "f".repeat(64) })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

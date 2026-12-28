@@ -39,6 +39,15 @@ fallbacks are `secrets.openaiApiKey`, `secrets.anthropicApiKey`,
 `config.*BaseUrl` overrides. `config.defaultProvider` selects the provider for
 models outside the built-in catalogue.
 
+SAML SSO is configured with `config.samlIdpMetadata` (inline XML) or
+`config.samlIdpMetadataFile` (a path mounted into the server pod),
+`config.samlEntityId`, `config.samlAcsUrl`, `config.samlDefaultTenantId` and
+`secrets.samlSessionSecret` (at least 32 bytes). The email and display-name
+attribute names default to `email` and `displayName` through
+`config.samlEmailAttribute` and `config.samlDisplayNameAttribute`. Register the
+SP metadata endpoint at `/auth/saml/metadata` with the IdP and send users to
+`/auth/saml/login`.
+
 ## Client release and OTA
 
 Release keys are generated outside the repository:

@@ -60,7 +60,8 @@ pub use state::{
     PgPrincipalResolver, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
     PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
     PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView, RunOptions,
-    RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
+    RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
+    SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
     SearchHitView, SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView,
     SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
     SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
@@ -121,6 +122,11 @@ async fn scope_request_actor(
 ///
 /// ```text
 /// GET    /healthz
+/// GET    /auth/config
+/// GET    /auth/saml/metadata
+/// GET    /auth/saml/login?redirect_uri=&state=
+/// POST   /auth/saml/acs
+/// POST   /auth/saml/exchange
 /// GET    /projects
 /// POST   /projects
 /// PATCH  /projects/{id}
@@ -203,6 +209,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(routes::healthz))
         .route("/readyz", get(routes::readyz))
         .route("/auth/config", get(routes::auth_config))
+        .route("/auth/saml/metadata", get(routes::saml_metadata))
+        .route("/auth/saml/login", get(routes::saml_login))
+        .route("/auth/saml/acs", post(routes::saml_acs))
+        .route("/auth/saml/exchange", post(routes::saml_exchange))
         .route(
             "/me",
             get(routes::me)

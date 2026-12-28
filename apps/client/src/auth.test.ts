@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 
 import {
   buildAuthorizationUrl,
+  buildSamlLoginUrl,
   createPkcePair,
   isWebOidcCallbackPath,
   pkceChallenge,
@@ -47,7 +48,24 @@ test("授权地址包含 state、nonce 与 PKCE 参数", async () => {
 
 test("Web OIDC 回调路径只消费 code/error 响应", () => {
   expect(isWebOidcCallbackPath("/auth/callback", "?code=abc&state=1")).toBe(true);
+  expect(isWebOidcCallbackPath("/auth/callback", "?saml_code=abc&state=1")).toBe(true);
   expect(isWebOidcCallbackPath("/auth/callback", "?error=access_denied")).toBe(true);
   expect(isWebOidcCallbackPath("/auth/callback", "")).toBe(false);
   expect(isWebOidcCallbackPath("/", "?code=abc")).toBe(false);
+});
+
+test("SAML 登录地址携带网关路径、回调与 state", () => {
+  const url = buildSamlLoginUrl(
+    {
+      loginPath: "/auth/saml/login",
+      exchangePath: "/auth/saml/exchange",
+      metadataPath: "/auth/saml/metadata",
+    },
+    "lanting://auth/callback",
+    "state-1234567890",
+    "https://api.lanting.example",
+  );
+  expect(url).toContain("https://api.lanting.example/auth/saml/login?");
+  expect(url).toContain("redirect_uri=lanting%3A%2F%2Fauth%2Fcallback");
+  expect(url).toContain("state=state-1234567890");
 });

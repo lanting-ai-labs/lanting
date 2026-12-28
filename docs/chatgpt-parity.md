@@ -62,6 +62,7 @@
 | Pulse 每日摘要 | Pulse | `pulse_digests` 按用户/空间保存摘要与已读时间；`POST /pulse/generate` 聚合最近 5 个会话、长期记忆与即将运行的定时任务生成结构化卡片；`GET /pulse` 列出历史摘要，`POST /pulse/{id}/read` 标记已读；TopBar “Pulse” 面板可生成、查看与标记已读 | 本轮补齐 |
 | 通知中心 | Notifications | `notifications` 按用户/空间保存群聊消息与定时任务通知；群聊新消息通知其他参与者，worker 触发定时任务时通知任务所有者；`GET /notifications` 列出通知，`POST /notifications/{id}/read` 单条已读，`POST /notifications/read-all` 全部已读；TopBar 铃铛显示未读数并可打开会话；客户端每 20 秒轮询新通知，通过 NSH `Notifications` 显示系统通知与图标角标，支持权限请求、点击通知跳转会话、登出清理 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
+| SAML 2.0 SSO | Enterprise SSO | 部署可通过环境变量接入 SAML IdP；`samael` 校验响应/断言签名、条件、受众、Recipient、Destination 与 `InResponseTo`，要求断言签名并校验证书有效期；一次性 RelayState 请求与断言 ID 重放缓存落库，ACS 成功后创建或复用邮箱用户并绑定 `saml:<IdP entityID>` 身份，再签发 60 秒一次性授权码换取 8 小时 Lanting 会话令牌；客户端设置页自动显示企业 SSO 登录入口，Web/桌面 loopback/移动自定义 scheme 均复用 `/auth/callback` 完成换票 | 本轮补齐 |
 | SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
 | 合规保全与 eDiscovery | Legal hold / Compliance API | `space_settings.legal_hold_enabled` 支持带原因的保全开关；保全期间禁止删除会话、项目、知识文档、画布、记忆、提示词、Agent、定时任务、空间或账号，并暂停临时会话与保留期清理；`GET /compliance/conversations` 支持关键词、时间、成员、会话过滤，`GET /compliance/export` 导出完整会话为 JSON、JSONL 或防止公式注入的 CSV；仅 owner/admin 可访问并记录 `compliance.export` 审计 | 本轮补齐 |
 
@@ -114,6 +115,10 @@
   开头的单元格加前缀防止电子表格公式注入，导出动作写入审计日志。
 - `PATCH /space/settings` 新增 `legal_hold` 与 `legal_hold_reason`：保全状态变化记录
   `compliance.legal_hold.enable|disable|update` 审计；Legal Hold 会覆盖保留策略并阻止所有内容删除入口。
+- `GET /auth/saml/metadata`：公开 SP metadata；`GET /auth/saml/login?redirect_uri=&state=`
+  生成 SP 发起登录请求并持久化一次性 RelayState；`POST /auth/saml/acs` 校验 SAMLResponse 后创建
+  60 秒一次性授权码并回调客户端；`POST /auth/saml/exchange` 原子消费授权码并返回 8 小时
+  `Bearer` 会话令牌。`GET /auth/config` 返回 `saml` 端点配置，设置页据此显示“使用 SAML SSO 登录”。
 - 客户端系统通知：请求 `notifications` 能力后使用 NSH `Notifications.show`/`setBadge`/`on("press")`，
   新通知到达时弹出系统通知并更新角标，点击通知打开对应会话，登出时 `closeAll`。
 - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}`：

@@ -83,6 +83,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0049_session_drafts.sql"),
     "\n",
     include_str!("../migrations/0050_artifact_export_tokens.sql"),
+    "\n",
+    include_str!("../migrations/0051_saml_sso.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -138,6 +140,9 @@ const GLOBAL_TABLES: &[&str] = &[
     "project_shares",
     "artifact_shares",
     "artifact_export_tokens",
+    "saml_assertions",
+    "saml_auth_requests",
+    "saml_auth_codes",
     "agent_action_oauth_states",
     "agent_listings",
     "agent_listing_metrics",
@@ -349,7 +354,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 48, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 51, "unexpected extra table in the migration");
 }
 
 #[test]

@@ -7,7 +7,8 @@ use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
     CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewUserFileInput,
-    PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
+    PgBackend, PgPrincipalResolver, RunOptions, SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate,
+    SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, crypto::Cipher, identities, memberships, memories, messages,
@@ -19,6 +20,76 @@ use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
 const TEST_APP_DATABASE_URL_ENV: &str = "LANTING_TEST_APP_DATABASE_URL";
+
+#[tokio::test]
+async fn saml_login_provisions_identity_and_consumes_code_once() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("saml-{tenant}"), "SAML Test")
+        .await
+        .expect("create tenant");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store.clone());
+    let code_hash = "a".repeat(64);
+    let input = SamlLoginCompletion {
+        tenant_id: tenant,
+        issuer: "saml:https://idp.example.invalid".to_owned(),
+        subject: "subject-123".to_owned(),
+        email: format!("saml-{tenant}@example.invalid"),
+        display_name: "SAML User".to_owned(),
+        assertion_id: format!("assertion-{tenant}"),
+        replay_until: chrono::Utc::now() + chrono::Duration::minutes(5),
+        code_hash: code_hash.clone(),
+        redirect_uri: "lanting://auth/callback".to_owned(),
+        client_state: "client-state-123456".to_owned(),
+        code_expires_at: chrono::Utc::now() + chrono::Duration::minutes(1),
+    };
+    let user_id = backend
+        .complete_saml_login(input.clone())
+        .await
+        .expect("complete SAML login")
+        .expect("first assertion is accepted");
+    assert!(
+        backend
+            .complete_saml_login(input)
+            .await
+            .expect("replay attempt")
+            .is_none(),
+        "the same assertion id must be rejected as a replay"
+    );
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    let user = identities::find_user(&mut tx, "saml:https://idp.example.invalid", "subject-123")
+        .await
+        .expect("find SAML identity")
+        .expect("SAML identity is bound");
+    assert_eq!(user.id, user_id);
+    tx.commit().await.expect("commit identity read");
+
+    let code = backend
+        .consume_saml_auth_code(&code_hash)
+        .await
+        .expect("consume code")
+        .expect("first code exchange succeeds");
+    assert_eq!(code.user_id, user_id);
+    assert!(
+        backend
+            .consume_saml_auth_code(&code_hash)
+            .await
+            .expect("consume code again")
+            .is_none(),
+        "SAML codes must be one-time"
+    );
+}
 
 #[tokio::test]
 async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {

@@ -60,6 +60,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 ## 认证与接口约定
 
 - 登录：设置页填写 OIDC issuer/client_id；桌面使用系统浏览器 + loopback + 系统凭据库，移动/Web 使用 `lanting://auth/callback`。旧 `Storage.auth.token` 仍兼容读取。
+- SAML SSO：`GET /auth/config` 返回 `saml` 时设置页显示“使用 SAML SSO 登录”；桌面使用 loopback、Web 使用同源 `/auth/callback`、移动使用自定义 scheme，回调中的一次性 `saml_code` 经 `/auth/saml/exchange` 换成 Lanting 会话令牌。
 - 接口（占位基址 `https://api.lanting.example`）：
   - `GET /sessions`（可选 `?project_id=&archived=`）→ `Session[]` = `{id,title,pinned,archived,project_id,created_at,updated_at}`；不带 query 时只返回未归档会话
   - `POST /sessions` `{title?, project_id?}` → 201 `Session`
@@ -122,6 +123,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /runs/{id}/approvals` → `Approval[]`
   - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
   - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
+  - `GET /auth/saml/metadata`、`GET /auth/saml/login?redirect_uri=&state=`、`POST /auth/saml/acs`、`POST /auth/saml/exchange` → SAML 2.0 SP 登录与一次性 code 换票
   - `GET/PATCH /me` → `{user_id,email,display_name,tenant_id,memberships,preferences}`（显示名称与偏好）
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页

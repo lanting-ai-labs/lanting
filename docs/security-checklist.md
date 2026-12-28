@@ -14,6 +14,9 @@ Use this list before exposing a lanting deployment to untrusted users.
 
 - Configure OIDC issuer/audience; never expose the dev bearer token in
   production.
+- SAML SSO requires signed assertions, bounded metadata, short-lived one-time
+  RelayState/code records, assertion-ID replay protection and a 32-byte session
+  signing secret.
 - Desktop access tokens live in Keychain/Credential Manager/Secret Service.
   Mobile/web Storage is only the documented fallback where no native vault API
   exists.

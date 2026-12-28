@@ -11,6 +11,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 jsonwebtoken.workspace = true
+samael.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +23,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+samael = { workspace = true, features = ["idp"] }
 tokio.workspace = true
 
 [lints]

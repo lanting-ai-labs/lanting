@@ -66,13 +66,17 @@ use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use lanting_agent::Quota;
-use lanting_auth::{Auth, AuthError, IdentityAuth, Principal};
+use lanting_auth::{
+    Auth, AuthError, IdentityAuth, Principal, SamlLoginAction, SamlSessionIdentity,
+};
 use lanting_authz::{Action, Role};
 use lanting_computer::{
     ComputerState, CreateComputer, DEFAULT_CPU_LIMIT, DEFAULT_IMAGE, DEFAULT_MEMORY_MB,
@@ -112,10 +116,10 @@ use crate::state::{
     NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
     PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProjectShareView,
     PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
-    UserFileView,
+    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -135,10 +139,12 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Va
 /// Public, non-secret OIDC configuration consumed by the NSH client.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuthConfigView {
-    /// `oidc` when an external provider is enabled, otherwise `dev`.
+    /// `oidc`, `saml`, or `dev`.
     pub mode: &'static str,
     /// Public OIDC settings when enabled.
     pub oidc: Option<lanting_auth::PublicOidcConfig>,
+    /// Public SAML endpoints when enabled.
+    pub saml: Option<lanting_auth::PublicSamlConfig>,
     /// Product feature switches for the NSH client.
     pub features: FeatureFlagsView,
 }
@@ -153,13 +159,260 @@ pub struct FeatureFlagsView {
 /// `GET /auth/config` — unauthenticated client bootstrap configuration.
 pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> {
     let oidc = state.auth.public_oidc();
+    let saml = state.auth.public_saml();
     Json(AuthConfigView {
-        mode: if oidc.is_some() { "oidc" } else { "dev" },
+        mode: if oidc.is_some() {
+            "oidc"
+        } else if saml.is_some() {
+            "saml"
+        } else {
+            "dev"
+        },
         oidc,
+        saml,
         features: FeatureFlagsView {
             experimental: experimental_features_enabled(),
         },
     })
+}
+
+/// `GET /auth/saml/metadata` — SAML 2.0 Service Provider metadata.
+pub async fn saml_metadata(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let metadata = state.auth.saml_runtime()?.metadata_xml()?;
+    Ok((
+        [
+            (CONTENT_TYPE, "application/samlmetadata+xml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+        ],
+        metadata,
+    )
+        .into_response())
+}
+
+/// Query of `GET /auth/saml/login`.
+#[derive(Debug, Deserialize)]
+pub struct SamlLoginQuery {
+    /// Client callback URL.
+    pub redirect_uri: String,
+    /// Opaque client-side state value.
+    pub state: String,
+}
+
+fn valid_saml_state(state: &str) -> bool {
+    (16..=256).contains(&state.len())
+        && state
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+fn valid_saml_redirect_uri(uri: &str, headers: &HeaderMap) -> Result<(), ApiError> {
+    if uri == "lanting://auth/callback" {
+        return Ok(());
+    }
+    if let Ok(parsed) = url::Url::parse(uri)
+        && parsed.scheme() == "http"
+        && parsed.path() == "/callback"
+        && parsed.port().is_some()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "::1"))
+    {
+        return Ok(());
+    }
+    let Ok(web_callback) = oauth_redirect_uri(headers, "/auth/callback") else {
+        return Err(ApiError::bad_request(
+            "invalid_saml_redirect_uri",
+            "SAML redirect_uri must be the Lanting web callback, lanting://auth/callback, or a loopback callback",
+        ));
+    };
+    if uri == web_callback {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "invalid_saml_redirect_uri",
+        "SAML redirect_uri must be the Lanting web callback, lanting://auth/callback, or a loopback callback",
+    ))
+}
+
+/// `GET /auth/saml/login` — starts SP-initiated SAML SSO.
+pub async fn saml_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SamlLoginQuery>,
+) -> Result<Response, ApiError> {
+    if !valid_saml_state(&query.state) {
+        return Err(ApiError::bad_request(
+            "invalid_saml_state",
+            "SAML state must be 16..=256 URL-safe characters",
+        ));
+    }
+    valid_saml_redirect_uri(&query.redirect_uri, &headers)?;
+    let runtime = state.auth.saml_runtime()?;
+    let start = runtime.start_login()?;
+    let tenant_id = state
+        .auth
+        .config()
+        .saml
+        .as_ref()
+        .ok_or(AuthError::Misconfigured)?
+        .default_tenant_id;
+    state
+        .backend
+        .create_saml_auth_request(SamlAuthRequestInput {
+            tenant_id,
+            relay_state: start.relay_state,
+            request_id: start.request_id,
+            redirect_uri: query.redirect_uri,
+            client_state: query.state,
+            expires_at: start.expires_at,
+        })
+        .await?;
+    match start.action {
+        SamlLoginAction::Redirect(url) => Ok((
+            StatusCode::FOUND,
+            [(
+                LOCATION,
+                HeaderValue::from_str(&url)
+                    .map_err(|_| ApiError::internal("SAML redirect URL is not a valid header"))?,
+            )],
+        )
+            .into_response()),
+        SamlLoginAction::Post(html) => Ok(Html(html).into_response()),
+    }
+}
+
+fn saml_form_value(body: &[u8], name: &str) -> Result<String, ApiError> {
+    let mut values = url::form_urlencoded::parse(body)
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned());
+    let value = values.next().ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_saml_response",
+            format!("missing {name} form field"),
+        )
+    })?;
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_saml_response",
+            format!("duplicate {name} form field"),
+        ));
+    }
+    Ok(value)
+}
+
+/// `POST /auth/saml/acs` — Assertion Consumer Service.
+pub async fn saml_acs(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    if body.len() > 2 * 1024 * 1024 {
+        return Err(ApiError::bad_request(
+            "saml_response_too_large",
+            "SAML response exceeds 2 MiB",
+        ));
+    }
+    let encoded_response = saml_form_value(&body, "SAMLResponse")?;
+    let relay_state = saml_form_value(&body, "RelayState")?;
+    let runtime = state.auth.saml_runtime()?;
+    let pending = state
+        .backend
+        .consume_saml_auth_request(&relay_state)
+        .await?
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_saml_relay_state",
+                "SAML RelayState is unknown, expired, or already used",
+            )
+        })?;
+    let assertion = runtime.complete_response(&encoded_response, &pending.request_id)?;
+    let redirect_uri = pending.redirect_uri;
+    let client_state = pending.client_state;
+    let tenant_id = state
+        .auth
+        .config()
+        .saml
+        .as_ref()
+        .ok_or(AuthError::Misconfigured)?
+        .default_tenant_id;
+    let code = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let code_hash = hash_share_token(&code);
+    let completed = state
+        .backend
+        .complete_saml_login(SamlLoginCompletion {
+            tenant_id,
+            issuer: assertion.issuer,
+            subject: assertion.subject,
+            email: assertion.email,
+            display_name: assertion.display_name,
+            assertion_id: assertion.assertion_id,
+            replay_until: assertion.replay_until,
+            code_hash,
+            redirect_uri: redirect_uri.clone(),
+            client_state: client_state.clone(),
+            code_expires_at: Utc::now() + Duration::seconds(60),
+        })
+        .await?;
+    if completed.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "saml_assertion_replayed",
+            "SAML assertion has already been used",
+        ));
+    }
+    let mut target = url::Url::parse(&redirect_uri)
+        .map_err(|_| ApiError::internal("invalid validated SAML redirect URI"))?;
+    target
+        .query_pairs_mut()
+        .append_pair("saml_code", &code)
+        .append_pair("state", &client_state);
+    Ok((
+        StatusCode::FOUND,
+        [(
+            LOCATION,
+            HeaderValue::from_str(target.as_str())
+                .map_err(|_| ApiError::internal("SAML callback URL is not a valid header"))?,
+        )],
+    )
+        .into_response())
+}
+
+/// Request body of `POST /auth/saml/exchange`.
+#[derive(Debug, Deserialize)]
+pub struct SamlExchangeRequest {
+    /// One-time code returned to the client callback.
+    pub code: String,
+}
+
+/// `POST /auth/saml/exchange` — exchanges a one-time code for a session token.
+pub async fn saml_exchange(
+    State(state): State<AppState>,
+    Json(body): Json<SamlExchangeRequest>,
+) -> Result<Json<lanting_auth::SamlTokenResponse>, ApiError> {
+    if !valid_share_token(&body.code) {
+        return Err(ApiError::bad_request(
+            "invalid_saml_code",
+            "SAML authorization code is invalid",
+        ));
+    }
+    let code_hash = hash_share_token(&body.code);
+    let row = state
+        .backend
+        .consume_saml_auth_code(&code_hash)
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_saml_code",
+                "SAML authorization code is invalid, expired, or already used",
+            )
+        })?;
+    let token = state
+        .auth
+        .saml_runtime()?
+        .issue_session_token(&SamlSessionIdentity {
+            tenant_id: row.tenant_id,
+            user_id: row.user_id,
+            issuer: row.issuer,
+            subject: row.subject,
+            email: row.email,
+            display_name: row.display_name,
+        })?;
+    Ok(Json(token))
 }
 
 pub(crate) fn experimental_features_enabled() -> bool {

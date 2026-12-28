@@ -257,6 +257,15 @@ async fn main() -> ExitCode {
                     tracing::warn!(error = %err, "artifact export ticket cleanup failed");
                 }
             }
+            match store.purge_expired_saml_state().await {
+                Ok(deleted) if deleted > 0 => {
+                    tracing::info!(deleted, "purged expired SAML state");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "SAML state cleanup failed");
+                }
+            }
             last_temporary_cleanup = Some(Instant::now());
         }
         if last_task_scan.is_none_or(|last| last.elapsed() >= TASK_SCAN_INTERVAL) {

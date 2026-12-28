@@ -1342,6 +1342,73 @@ pub struct ArtifactShareRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A one-time SAML authorization code bound to a provisioned identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SamlAuthCodeRow {
+    /// Tenant selected for the login.
+    pub tenant_id: TenantId,
+    /// Local user bound to the SAML identity.
+    pub user_id: UserId,
+    /// Stable identity issuer (`saml:<idp entity id>`).
+    pub issuer: String,
+    /// SAML NameID subject.
+    pub subject: String,
+    /// Verified email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Client callback URL.
+    pub redirect_uri: String,
+    /// Opaque client-side state value.
+    pub client_state: String,
+    /// Code expiration.
+    pub expires_at: DateTime<Utc>,
+    /// Consumption timestamp, once exchanged.
+    pub consumed_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A pending SP-initiated SAML login request resolved by RelayState.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SamlAuthRequestRow {
+    /// Opaque RelayState value.
+    pub relay_state: String,
+    /// SAML AuthnRequest id expected in the response.
+    pub request_id: String,
+    /// Client callback URL.
+    pub redirect_uri: String,
+    /// Opaque client-side state.
+    pub client_state: String,
+    /// Request expiration.
+    pub expires_at: DateTime<Utc>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(SamlAuthRequestRow, |row| {
+    relay_state: row.try_get("relay_state")?,
+    request_id: row.try_get("request_id")?,
+    redirect_uri: row.try_get("redirect_uri")?,
+    client_state: row.try_get("client_state")?,
+    expires_at: row.try_get("expires_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
+pg_row!(SamlAuthCodeRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    issuer: row.try_get("issuer")?,
+    subject: row.try_get("subject")?,
+    email: row.try_get("email")?,
+    display_name: row.try_get("display_name")?,
+    redirect_uri: row.try_get("redirect_uri")?,
+    client_state: row.try_get("client_state")?,
+    expires_at: row.try_get("expires_at")?,
+    consumed_at: row.try_get("consumed_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
 pg_row!(ArtifactVersionRow, |row| {
     artifact_id: row.try_get("artifact_id")?,
     version: row.try_get("version")?,

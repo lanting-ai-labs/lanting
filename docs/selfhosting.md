@@ -38,6 +38,25 @@ Configure these redirect URIs on the OIDC client:
 - Desktop loopback: `http://127.0.0.1/callback`
 - Mobile/custom scheme: `lanting://auth/callback`
 
+For SAML 2.0 SSO, configure the SP metadata URL
+`https://lanting.example.com/auth/saml/metadata` at the IdP and set:
+
+```dotenv
+LANTING_SAML_IDP_METADATA_FILE=/run/secrets/idp-metadata.xml
+LANTING_SAML_ENTITY_ID=https://lanting.example.com/auth/saml/metadata
+LANTING_SAML_ACS_URL=https://lanting.example.com/auth/saml/acs
+LANTING_SAML_DEFAULT_TENANT_ID=00000000-0000-0000-0000-000000000000
+LANTING_SAML_SESSION_SECRET=<at-least-32-random-bytes>
+LANTING_SAML_EMAIL_ATTRIBUTE=email
+LANTING_SAML_DISPLAY_NAME_ATTRIBUTE=displayName
+```
+
+`LANTING_SAML_IDP_METADATA` may provide the XML inline instead of a file. The
+IdP must sign assertions with an RSA/ECDSA key of at least 2048 bits and
+include the configured email attribute (or an email-shaped NameID). Assertion
+IDs are retained until their replay window ends; RelayState and exchanged
+codes are one-time and short-lived.
+
 ## 2. Start the stack
 
 ```bash

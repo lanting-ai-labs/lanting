@@ -7,7 +7,13 @@ import {
   listCredentials,
 } from "../api";
 import type { Credential } from "../api";
-import { beginOidcLogin, getOidcConfig, saveOidcConfig } from "../auth";
+import {
+  beginOidcLogin,
+  beginSamlLogin,
+  getOidcConfig,
+  samlLoginAvailable,
+  saveOidcConfig,
+} from "../auth";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
 import { AgentsPanel } from "./AgentsPanel";
@@ -72,15 +78,34 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const oidcClientId = signal("");
   const oidcRedirectUri = signal("");
   const oidcBusy = signal(false);
+  const samlAvailable = signal(false);
+  const samlBusy = signal(false);
 
   const loadOidc = async (): Promise<void> => {
     try {
-      const config = await getOidcConfig();
+      const [config, saml] = await Promise.all([
+        getOidcConfig(),
+        samlLoginAvailable(),
+      ]);
       oidcIssuer.set(config.issuer);
       oidcClientId.set(config.clientId);
       oidcRedirectUri.set(config.redirectUri);
+      samlAvailable.set(saml);
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const loginSaml = async (): Promise<void> => {
+    message.set(null);
+    samlBusy.set(true);
+    try {
+      await beginSamlLogin();
+      message.set("已在系统浏览器打开企业登录页");
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      samlBusy.set(false);
     }
   };
 
@@ -409,6 +434,24 @@ export function SettingsPanel(props: SettingsPanelProps) {
               模型目录来自 GET /models，创建 run 时随请求发送。
             </Text>
           </View>
+
+          <If when={samlAvailable()}>
+            <View class="gap-2 rounded-(--radius) border border-border p-3">
+              <Text class="text-sm font-medium text-foreground">企业单点登录</Text>
+              <Button
+                testID="saml-login"
+                onPress={() => {
+                  void loginSaml();
+                }}
+                disabled={samlBusy()}
+                class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">
+                  {samlBusy() ? "正在打开…" : "使用 SAML SSO 登录"}
+                </Text>
+              </Button>
+            </View>
+          </If>
 
           <View class="gap-2 rounded-(--radius) border border-border p-3">
             <Text class="text-sm font-medium text-foreground">OIDC 登录</Text>
