@@ -43,10 +43,10 @@ use lanting_store::{
     },
     agent_shares,
     agent_store::{self, AgentListingFilter, AgentListingSort},
-    agents, approvals, artifacts, audit, builder_profiles, collections, compliance, credentials,
-    documents, events, feedback, identities, integrations, invitations, media, memberships,
-    memories, messages, notifications, pats, project_shares, projects, prompts, pulse, runs,
-    schedule, scim_users, sessions, shares, spaces, tasks, usage, user_files, users,
+    agents, approvals, artifact_shares, artifacts, audit, builder_profiles, collections,
+    compliance, credentials, documents, events, feedback, identities, integrations, invitations,
+    media, memberships, memories, messages, notifications, pats, project_shares, projects, prompts,
+    pulse, runs, schedule, scim_users, sessions, shares, spaces, tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -582,6 +582,62 @@ pub struct ArtifactVersionView {
     pub created_by_user_id: Option<UserId>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+/// Metadata of a revocable Canvas artifact share link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Shared artifact.
+    pub artifact_id: Uuid,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// An artifact share plus its one-time plaintext token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedArtifactShareView {
+    /// Share metadata.
+    pub share: ArtifactShareView,
+    /// Plaintext bearer token; returned only once.
+    pub token: String,
+    /// Relative public path.
+    pub path: String,
+}
+
+/// Public, read-only representation of a shared Canvas artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicArtifactShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Artifact title.
+    pub title: String,
+    /// `document` or `code`.
+    pub kind: String,
+    /// Language or syntax hint.
+    pub language: String,
+    /// Artifact content.
+    pub content: String,
+    /// Published artifact version.
+    pub version: i32,
+    /// Optional link expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Publication timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Result of importing a shared Canvas artifact into a new local session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportedArtifactShareView {
+    /// New session created for the imported artifact.
+    pub session: SessionView,
+    /// Editable copy of the shared artifact.
+    pub artifact: ArtifactView,
 }
 
 /// One collaborative edit sent over the artifact WebSocket.
@@ -2101,6 +2157,48 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         artifact_id: Uuid,
     ) -> Result<Vec<ArtifactVersionView>, StoreError>;
+
+    /// Creates a revocable public share link for an artifact.
+    async fn create_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        artifact_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ArtifactShareView, StoreError>;
+
+    /// Lists share links for one artifact.
+    async fn list_artifact_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactShareView>, StoreError>;
+
+    /// Revokes one artifact share link.
+    async fn revoke_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ArtifactShareView, StoreError>;
+
+    /// Resolves a public artifact snapshot.
+    async fn public_artifact_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicArtifactShareView>, StoreError>;
+
+    /// Imports a shared artifact into a new session in the caller's space.
+    async fn import_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError>;
 
     /// Applies a collaborative edit, merging stale edits against history.
     async fn apply_artifact_edit(
@@ -3685,6 +3783,16 @@ fn artifact_version_view(row: lanting_store::ArtifactVersionRow) -> ArtifactVers
         language: row.language,
         content: row.content,
         created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
+    }
+}
+
+fn artifact_share_view(row: lanting_store::ArtifactShareRow) -> ArtifactShareView {
+    ArtifactShareView {
+        id: row.id,
+        artifact_id: row.artifact_id,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
         created_at: row.created_at,
     }
 }
@@ -5556,6 +5664,142 @@ impl Backend for PgBackend {
         let rows = artifacts::list_versions(&mut tx, space_id, artifact_id).await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(artifact_version_view).collect())
+    }
+
+    async fn create_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        artifact_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ArtifactShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = artifact_shares::create(
+            &mut tx,
+            artifact_shares::NewArtifactShare {
+                space_id,
+                artifact_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(artifact_share_view(row))
+    }
+
+    async fn list_artifact_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactShareView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let artifact = artifacts::get(&mut tx, artifact_id).await?;
+        if artifact.space_id != space_id {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let rows = artifact_shares::list_for_artifact(&mut tx, space_id, artifact_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(artifact_share_view).collect())
+    }
+
+    async fn revoke_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ArtifactShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = artifact_shares::revoke(&mut tx, space_id, share_id).await?;
+        tx.commit().await?;
+        Ok(artifact_share_view(row))
+    }
+
+    async fn public_artifact_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicArtifactShareView>, StoreError> {
+        let Some(share) = self.store.lookup_artifact_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(share.tenant_id).await?;
+        let artifact = match artifacts::get(&mut tx, share.artifact_id).await {
+            Ok(artifact) => artifact,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        tx.commit().await?;
+        if artifact.space_id != share.space_id {
+            return Ok(None);
+        }
+        Ok(Some(PublicArtifactShareView {
+            id: share.id,
+            title: artifact.title,
+            kind: artifact.kind,
+            language: artifact.language,
+            content: artifact.content,
+            version: artifact.version,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn import_artifact_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError> {
+        let share = self
+            .store
+            .lookup_artifact_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("artifact_share", "token"))?;
+        let mut source = self.store.begin_tenant(share.tenant_id).await?;
+        let artifact = artifacts::get(&mut source, share.artifact_id).await?;
+        source.commit().await?;
+        if artifact.space_id != share.space_id {
+            return Err(StoreError::not_found("artifact_share", share.id));
+        }
+
+        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let session = sessions::create(
+            &mut target,
+            sessions::NewSession {
+                space_id,
+                project_id: None,
+                title: &artifact.title,
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user_id),
+            },
+        )
+        .await?;
+        let imported = artifacts::create(
+            &mut target,
+            artifacts::NewArtifact {
+                space_id,
+                session_id: session.id,
+                run_id: None,
+                message_id: None,
+                user_id: Some(user_id),
+                title: &artifact.title,
+                kind: &artifact.kind,
+                language: &artifact.language,
+                content: &artifact.content,
+            },
+        )
+        .await?;
+        target.commit().await?;
+        Ok(ImportedArtifactShareView {
+            session: session_view(session),
+            artifact: artifact_view(imported),
+        })
     }
 
     async fn apply_artifact_edit(

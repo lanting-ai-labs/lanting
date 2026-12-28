@@ -46,23 +46,24 @@ pub use state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentActionView, AgentPatch, AgentShareView,
     AgentStoreAnalyticsDayView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
     AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit,
-    ArtifactCollabResult, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
-    Backend, BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
-    ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
-    ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedInvitationView,
-    CreatedProjectShareView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectShareView,
-    ProjectView, PromptView, PublicAgentShareView, PublicProjectShareView, PublicSessionShareView,
-    PublicShareMessage, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
-    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
-    UserFileView,
+    ArtifactCollabResult, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
+    AuditEventView, Backend, BuilderProfileView, CitationView, CollectionView,
+    ComplianceConversationView, ComplianceExportView, ComplianceFilterView, ComplianceMessageView,
+    ComplianceSearchFilter, ComputerView, CreateSessionInput, CreatedAgentShareView,
+    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
+    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
+    ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
+    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PulseDigestView,
+    PulseItemView, RunOptions, RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth,
+    ScimUserUpdate, ScimUserView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -330,6 +331,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/artifacts/{id}/versions",
             get(routes::list_artifact_versions),
+        )
+        .route(
+            "/artifacts/{id}/shares",
+            get(routes::list_artifact_shares).post(routes::create_artifact_share),
+        )
+        .route(
+            "/artifact-shares/{id}",
+            get(routes::public_artifact_share).delete(routes::revoke_artifact_share),
+        )
+        .route(
+            "/artifact-shares/{token}/json",
+            get(routes::public_artifact_share_json),
+        )
+        .route(
+            "/artifact-shares/{token}/import",
+            post(routes::import_artifact_share),
         )
         .route("/artifacts/{id}/collab", get(routes::artifact_collab))
         .route("/messages/{id}/feedback", put(routes::set_message_feedback))

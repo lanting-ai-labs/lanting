@@ -130,6 +130,7 @@ flowchart LR
 | `0043_builder_profiles.sql` | 全局 `builder_profiles` 保存发布者公开名称、网站、DNS 验证 token/时间；`agent_listings` 增加网站、域名和已验证标记快照 |
 | `0044_space_run_quota.sql` | `space_settings.run_quota_per_day`：空间级每日 run 配额，NULL 继承部署默认，非空限制在 1–1,000,000 |
 | `0045_project_shares.sql` | 全局 `project_shares`：只存 256-bit 项目分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开项目快照和跨空间模板导入 |
+| `0046_artifact_shares.sql` | 全局 `artifact_shares`：只存 256-bit 画布分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开画布快照和跨空间导入 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -468,6 +469,10 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/artifacts` | `{title, kind?, language?, content, message_id?}` | 画布列表 / 新画布 | `ReadSession` / `WriteSession` |
 | `GET` / `PATCH` / `DELETE` | `/artifacts/{id}` | `{title?, language?, content?}` | 画布详情 / 新版本 / 204 | `ReadSession` / `WriteSession` |
 | `GET` | `/artifacts/{id}/versions` | — | `ArtifactVersionView[]`（版本倒序） | `ReadSession` |
+| `GET` / `POST` | `/artifacts/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadSession` / `WriteSession` |
+| `GET` | `/artifact-shares/{token}`、`/json` | — | 公开画布 HTML / JSON | 无（token） |
+| `POST` | `/artifact-shares/{token}/import` | — | 新会话与可编辑画布副本（201） | `WriteSession` |
+| `DELETE` | `/artifact-shares/{id}` | — | 已撤销分享记录 | `WriteSession` |
 | `GET` | `/artifacts/{id}/collab` | WebSocket，`?token=` 或 Bearer | 协作房间帧：`sync` / `participants` / `presence` / `update` / `error` | `ReadSession` 连接，`WriteSession` 编辑 |
 | `POST` | `/runs/{id}/cancel` | — | `Run`（幂等） | `CancelRun` |
 | `GET` | `/runs/{id}/events` | `?from_seq=N` | `text/event-stream` | `ReadSession` |

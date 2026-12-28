@@ -6,8 +6,8 @@ use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
-    CreateSessionInput, NewMcpServerInput, NewProjectInput, NewUserFileInput, PgBackend,
-    PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
+    CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewUserFileInput,
+    PgBackend, PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, crypto::Cipher, identities, memberships, messages, schedule,
@@ -570,6 +570,60 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             .public_project_share(&project_share_hash)
             .await
             .expect("resolve revoked project share")
+            .is_none()
+    );
+
+    let artifact = backend
+        .create_artifact(
+            tenant,
+            space.id,
+            session.id,
+            owner.id,
+            NewArtifactInput {
+                title: "Release plan".to_owned(),
+                kind: "document".to_owned(),
+                language: "markdown".to_owned(),
+                content: "# Draft".to_owned(),
+                message_id: None,
+            },
+        )
+        .await
+        .expect("create artifact");
+    let artifact_share_hash = format!("artifact-share-{}", Uuid::new_v4().simple());
+    let artifact_share = backend
+        .create_artifact_share(
+            tenant,
+            space.id,
+            owner.id,
+            artifact.id,
+            &artifact_share_hash,
+            None,
+        )
+        .await
+        .expect("create artifact share");
+    let public_artifact = backend
+        .public_artifact_share(&artifact_share_hash)
+        .await
+        .expect("resolve artifact share")
+        .expect("active artifact share");
+    assert_eq!(public_artifact.title, "Release plan");
+    assert_eq!(public_artifact.content, "# Draft");
+    let imported_artifact = backend
+        .import_artifact_share(tenant, other_space.id, owner.id, &artifact_share_hash)
+        .await
+        .expect("import artifact share");
+    assert_eq!(imported_artifact.artifact.title, "Release plan");
+    assert_eq!(imported_artifact.artifact.version, 1);
+    assert_ne!(imported_artifact.session.id, session.id);
+    backend
+        .revoke_artifact_share(tenant, space.id, artifact_share.id)
+        .await
+        .expect("revoke artifact share");
+    assert!(
+        backend
+            .public_artifact_share(&artifact_share_hash)
+            .await
+            .expect("resolve revoked artifact share")
             .is_none()
     );
 

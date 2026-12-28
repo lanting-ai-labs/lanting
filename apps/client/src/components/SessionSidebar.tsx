@@ -600,7 +600,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID="import-share-input"
             value={importInput()}
             onChange={({ value }) => importInput.set(value)}
-            placeholder="粘贴会话或项目分享链接"
+            placeholder="粘贴会话、项目或画布分享链接"
             autoCapitalize="none"
             autoCorrect={false}
             style={fieldStyle}

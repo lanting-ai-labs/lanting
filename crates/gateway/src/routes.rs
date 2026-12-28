@@ -98,19 +98,21 @@ use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
     AGENT_STORE_CATEGORIES, AgentActionInput, AgentPatch, AgentShareView, AgentStoreAnalyticsView,
     AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
-    BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
-    ComputerView, CreatedAgentShareView, CreatedInvitationView, CreatedProjectShareView,
-    CreatedSessionShareView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
+    ApprovalView, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
+    AuditEventView, BuilderProfileView, CitationView, CollectionView, ComplianceExportView,
+    ComplianceSearchFilter, ComputerView, CreatedAgentShareView, CreatedArtifactShareView,
+    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CredentialView,
+    DocumentView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
     McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
     MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
     NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
     NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicProjectShareView,
-    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
+    PublicProjectShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
+    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
+    UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -2861,6 +2863,190 @@ pub async fn delete_artifact(
         .delete_artifact(principal.tenant_id, principal.space_id, artifact_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body of `POST /artifacts/{id}/shares`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateArtifactShareRequest {
+    /// Optional lifetime in hours.
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// `POST /artifacts/{id}/shares` — creates a revocable public Canvas link.
+pub async fn create_artifact_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+    Json(body): Json<CreateArtifactShareRequest>,
+) -> Result<(StatusCode, Json<CreatedArtifactShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let expires_at = share_expiry(body.expires_in_hours)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let share = state
+        .backend
+        .create_artifact_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            artifact_id,
+            &hash_share_token(&token),
+            expires_at,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "artifact.share.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedArtifactShareView {
+            share,
+            path: format!("/artifact-shares/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `GET /artifacts/{id}/shares` — share metadata for one artifact.
+pub async fn list_artifact_shares(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(artifact_id): Path<Uuid>,
+) -> Result<Json<Vec<ArtifactShareView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_artifact_shares(principal.tenant_id, principal.space_id, artifact_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /artifact-shares/{id}` — revokes an artifact share link.
+pub async fn revoke_artifact_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(share_id): Path<Uuid>,
+) -> Result<Json<ArtifactShareView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let share = state
+        .backend
+        .revoke_artifact_share(principal.tenant_id, principal.space_id, share_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "artifact.share.revoke",
+        )
+        .await;
+    Ok(Json(share))
+}
+
+async fn resolve_public_artifact_share(
+    state: &AppState,
+    token: &str,
+) -> Result<PublicArtifactShareView, ApiError> {
+    if !valid_share_token(token) {
+        return Err(ApiError::not_found("Artifact share not found"));
+    }
+    state
+        .backend
+        .public_artifact_share(&hash_share_token(token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Artifact share not found"))
+}
+
+/// `GET /artifact-shares/{token}` — public HTML view of a shared artifact.
+pub async fn public_artifact_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_artifact_share(&state, &token).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_artifact_share(&profile, &token)),
+    )
+        .into_response())
+}
+
+/// `GET /artifact-shares/{token}/json` — public artifact snapshot.
+pub async fn public_artifact_share_json(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_artifact_share(&state, &token).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(profile)).into_response())
+}
+
+/// `POST /artifact-shares/{token}/import` — imports a shared Canvas into a new
+/// editable session and artifact in the caller's active space.
+pub async fn import_artifact_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(token): Path<String>,
+) -> Result<(StatusCode, Json<ImportedArtifactShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Artifact share not found"));
+    }
+    let imported = state
+        .backend
+        .import_artifact_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &hash_share_token(&token),
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "artifact.share.import",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(imported)))
+}
+
+fn render_public_artifact_share(profile: &PublicArtifactShareView, token: &str) -> String {
+    let language = if profile.language.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", escape_html(&profile.language))
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex,nofollow\"><title>{title} · Lanting Canvas</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:960px;margin:0 auto;padding:40px 20px 72px}}.eyebrow{{color:#6b7280;font-size:13px;text-transform:uppercase;letter-spacing:.04em}}\
+         h1{{font-size:32px;margin:8px 0 12px}}article{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         pre{{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;background:#111827;color:#f9fafb;padding:16px;border-radius:8px;font:14px/1.55 ui-monospace,monospace}}\
+         code{{font:inherit}}section{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         h2{{font-size:14px;margin:0 0 10px}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
+         <p class=\"eyebrow\">Lanting Canvas · {kind}{language} · v{version}</p><h1>{title}</h1>\
+         <article><pre><code>{content}</code></pre></article>\
+         <section><h2>Import canvas</h2><p>Open Lanting, choose Import, and paste this page URL.</p><pre>{token}</pre></section>\
+         <footer>Shared from Lanting. Only this artifact is included; chats, account details and collaboration presence remain private.</footer>\
+         </main></body></html>",
+        title = escape_html(&profile.title),
+        kind = escape_html(&profile.kind),
+        language = language,
+        version = profile.version,
+        content = escape_html(&profile.content),
+        token = escape_html(token),
+    )
 }
 
 /// Query parameters of `GET /sessions/search`.

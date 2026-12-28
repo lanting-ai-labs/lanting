@@ -17,6 +17,14 @@ const ARTIFACT_ID = "00000000-0000-0000-0000-0000000009a1";
 
 test("助手消息可以保存到画布并继续编辑版本", async () => {
   let current: Artifact | null = null;
+  const shareId = "00000000-0000-0000-0000-0000000009c1";
+  const shareToken = "e".repeat(64);
+  let shares: Array<{
+    id: string;
+    artifact_id: string;
+    created_at: string;
+    revoked_at?: string | null;
+  }> = [];
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -80,6 +88,30 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
         };
         return { body: current };
       },
+      [`GET ${BASE}/artifacts/${ARTIFACT_ID}/shares`]: () => ({ body: shares }),
+      [`POST ${BASE}/artifacts/${ARTIFACT_ID}/shares`]: () => {
+        const share = {
+          id: shareId,
+          artifact_id: ARTIFACT_ID,
+          created_at: "2023-11-14T22:13:20Z",
+        };
+        shares = [share];
+        return {
+          status: 201,
+          body: {
+            share,
+            token: shareToken,
+            path: `/artifact-shares/${shareToken}`,
+          },
+        };
+      },
+      [`DELETE ${BASE}/artifact-shares/${shareId}`]: () => {
+        shares = shares.map((share) => ({
+          ...share,
+          revoked_at: "2023-11-14T22:14:20Z",
+        }));
+        return { body: shares[0] };
+      },
     },
   });
 
@@ -102,4 +134,101 @@ test("助手消息可以保存到画布并继续编辑版本", async () => {
   await app.press("id:artifact-copy");
   await app.waitFor("text:画布内容已复制");
   expect(app.clipboardItem()?.text).toContain("First draft");
+
+  await app.press("id:artifact-share");
+  await app.waitFor("id:artifact-share-dialog");
+  await app.press("id:artifact-share-create");
+  await app.waitFor("id:artifact-share-link");
+  expect(app.texts()).toContain(`${BASE}/artifact-shares/${shareToken}`);
+  await app.press("id:artifact-share-copy");
+  expect(app.clipboardItem()?.text).toBe(
+    `${BASE}/artifact-shares/${shareToken}`,
+  );
+  app.onDialog(() => "撤销");
+  await app.press(`id:artifact-share-revoke-${shareId}`);
+  await app.waitFor("text:链接已撤销");
+});
+
+test("可以通过画布分享链接导入并打开副本", async () => {
+  const token = "f".repeat(64);
+  const importedSessionId = "00000000-0000-0000-0000-0000000009d1";
+  const importedArtifact: Artifact = {
+    id: "00000000-0000-0000-0000-0000000009d2",
+    session_id: importedSessionId,
+    title: "Imported canvas",
+    kind: "document",
+    language: "markdown",
+    content: "# Shared draft",
+    version: 1,
+  };
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: {
+      [`GET ${BASE}/auth/config`]: {
+        body: { mode: "dev", features: { experimental: true } },
+      },
+      [`GET ${BASE}/me`]: {
+        body: {
+          user_id: USER_ID,
+          email: "member@example.invalid",
+          display_name: "Member",
+          tenant_id: "00000000-0000-0000-0000-0000000009f0",
+          memberships: [{ space_id: SPACE_ID, space_name: "General", role: "owner" }],
+          preferences: {},
+        },
+      },
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/artifacts`]: { body: [] },
+      [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
+      [`GET ${BASE}/models`]: { body: MODELS },
+      [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+      [`POST ${BASE}/artifact-shares/${token}/import`]: {
+        status: 201,
+        body: {
+          session: {
+            ...SESSION_ALPHA,
+            id: importedSessionId,
+            title: "Imported canvas",
+          },
+          artifact: importedArtifact,
+        },
+      },
+      [`GET ${BASE}/sessions/${importedSessionId}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${importedSessionId}/feedback`]: { body: [] },
+      [`GET ${BASE}/sessions/${importedSessionId}/family`]: {
+        body: [{ ...SESSION_ALPHA, id: importedSessionId, title: "Imported canvas" }],
+      },
+      [`GET ${BASE}/sessions/${importedSessionId}/artifacts`]: {
+        body: [importedArtifact],
+      },
+    },
+  });
+
+  await app.press("id:import-share");
+  await app.waitFor("id:import-share-dialog");
+  await app.type(
+    "id:import-share-input",
+    `${BASE}/artifact-shares/${token}`,
+  );
+  await app.press("id:import-share-confirm");
+  await app.waitFor("id:canvas-dialog");
+  expect(app.value("id:artifact-title-input")).toBe("Imported canvas");
+  expect(app.value("id:artifact-editor")).toContain("# Shared draft");
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/artifact-shares/${token}/import`,
+      ),
+  ).toBe(true);
 });

@@ -192,6 +192,7 @@ pub(crate) struct MockBackend {
     notifications: Mutex<Vec<NotificationView>>,
     artifacts: Mutex<Vec<ArtifactView>>,
     artifact_versions: Mutex<Vec<ArtifactVersionView>>,
+    artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
     memories: Mutex<Vec<MemoryView>>,
     user_files: Mutex<Vec<UserFileView>>,
     agents: Mutex<Vec<AgentView>>,
@@ -270,6 +271,7 @@ impl Default for MockBackend {
             notifications: Mutex::new(Vec::new()),
             artifacts: Mutex::new(Vec::new()),
             artifact_versions: Mutex::new(Vec::new()),
+            artifact_shares: Mutex::new(Vec::new()),
             memories: Mutex::new(Vec::new()),
             user_files: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
@@ -1753,6 +1755,159 @@ impl Backend for MockBackend {
         Ok(rows)
     }
 
+    async fn create_artifact_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        artifact_id: Uuid,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ArtifactShareView, StoreError> {
+        if !self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|artifact| artifact.id == artifact_id)
+        {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        let view = ArtifactShareView {
+            id: Uuid::new_v4(),
+            artifact_id,
+            expires_at,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.artifact_shares
+            .lock()
+            .unwrap()
+            .push((view.clone(), token_hash.to_owned()));
+        Ok(view)
+    }
+
+    async fn list_artifact_shares(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        artifact_id: Uuid,
+    ) -> Result<Vec<ArtifactShareView>, StoreError> {
+        if !self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|artifact| artifact.id == artifact_id)
+        {
+            return Err(StoreError::not_found("artifact", artifact_id));
+        }
+        Ok(self
+            .artifact_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(share, _)| share.artifact_id == artifact_id)
+            .map(|(share, _)| share.clone())
+            .collect())
+    }
+
+    async fn revoke_artifact_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ArtifactShareView, StoreError> {
+        let mut shares = self.artifact_shares.lock().unwrap();
+        let (share, _) = shares
+            .iter_mut()
+            .find(|(share, _)| share.id == share_id)
+            .ok_or_else(|| StoreError::not_found("artifact_share", share_id))?;
+        share.revoked_at = Some(timestamp());
+        Ok(share.clone())
+    }
+
+    async fn public_artifact_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicArtifactShareView>, StoreError> {
+        let Some((share, _)) = self
+            .artifact_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(share, hash)| {
+                hash == token_hash
+                    && share.revoked_at.is_none()
+                    && share.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(artifact) = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact.id == share.artifact_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PublicArtifactShareView {
+            id: share.id,
+            title: artifact.title,
+            kind: artifact.kind,
+            language: artifact.language,
+            content: artifact.content,
+            version: artifact.version,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn import_artifact_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+    ) -> Result<ImportedArtifactShareView, StoreError> {
+        let profile = self
+            .public_artifact_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("artifact_share", "token"))?;
+        let session = SessionView {
+            id: SessionId::new(Uuid::new_v4()),
+            title: profile.title.clone(),
+            pinned: false,
+            archived: false,
+            temporary: false,
+            group_chat: false,
+            project_id: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.sessions.lock().unwrap().push(session.clone());
+        let artifact = ArtifactView {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            run_id: None,
+            message_id: None,
+            title: profile.title,
+            kind: profile.kind,
+            language: profile.language,
+            content: profile.content,
+            version: 1,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        self.artifacts.lock().unwrap().push(artifact.clone());
+        self.record_artifact_version(&artifact, Some(user_id));
+        Ok(ImportedArtifactShareView { session, artifact })
+    }
+
     async fn apply_artifact_edit(
         &self,
         _tenant_id: TenantId,
@@ -1849,6 +2004,11 @@ impl Backend for MockBackend {
         if artifacts.len() == before {
             return Err(StoreError::not_found("artifact", artifact_id));
         }
+        drop(artifacts);
+        self.artifact_shares
+            .lock()
+            .unwrap()
+            .retain(|(share, _)| share.artifact_id != artifact_id);
         Ok(())
     }
 
@@ -11367,4 +11527,159 @@ async fn artifacts_can_be_saved_versioned_and_deleted() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn shared_artifacts_expose_safe_pages_and_import_as_copies() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Release plan",
+                "kind": "code",
+                "language": "html",
+                "content": "<script>alert(1)</script>\n<h1>Draft</h1>"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let artifact = body_json(response).await;
+    let artifact_id = artifact["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/shares"),
+            Some(TOKEN),
+            Some(json!({ "expires_in_hours": 24 })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let token = created["token"].as_str().unwrap().to_owned();
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["path"], format!("/artifact-shares/{token}"));
+    assert!(created["share"]["expires_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifacts/{artifact_id}/shares"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifact-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("Release plan"));
+    assert!(html.contains("Lanting Canvas"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains(&token));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifact-shares/{token}/json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body_json(response).await;
+    assert_eq!(profile["title"], "Release plan");
+    assert_eq!(profile["kind"], "code");
+    assert_eq!(profile["language"], "html");
+    assert_eq!(
+        profile["content"],
+        "<script>alert(1)</script>\n<h1>Draft</h1>"
+    );
+    assert!(profile.get("session_id").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifact-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported = body_json(response).await;
+    assert_eq!(imported["session"]["title"], "Release plan");
+    assert_eq!(imported["artifact"]["title"], "Release plan");
+    assert_eq!(imported["artifact"]["version"], 1);
+    assert_ne!(imported["artifact"]["id"], json!(artifact_id));
+    assert_eq!(
+        imported["artifact"]["content"],
+        "<script>alert(1)</script>\n<h1>Draft</h1>"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/artifact-shares/{share_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["revoked_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/artifact-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/artifact-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

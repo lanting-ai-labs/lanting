@@ -1256,6 +1256,29 @@ pub struct ArtifactVersionRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A row of `artifact_shares`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtifactShareRow {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the shared artifact.
+    pub space_id: SpaceId,
+    /// Shared artifact.
+    pub artifact_id: Uuid,
+    /// User who created the share, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// SHA-256 hash of the public token.
+    pub token_hash: String,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
 pg_row!(ArtifactVersionRow, |row| {
     artifact_id: row.try_get("artifact_id")?,
     version: row.try_get("version")?,
@@ -1267,6 +1290,20 @@ pg_row!(ArtifactVersionRow, |row| {
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+});
+
+pg_row!(ArtifactShareRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    artifact_id: row.try_get("artifact_id")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    token_hash: row.try_get("token_hash")?,
+    expires_at: row.try_get("expires_at")?,
+    revoked_at: row.try_get("revoked_at")?,
     created_at: row.try_get("created_at")?,
 });
 

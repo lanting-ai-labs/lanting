@@ -368,7 +368,7 @@ PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；个人文件库支持把�
 设置页支持创建定时任务，用户明确要求时也可由助手通过需审批的 `schedule_task` 工具从对话创建，
 通过 `list_tasks` 查询并用 `manage_task` 修改、暂停、恢复、立即运行或删除；worker 到期自动创建 run；
 助手消息可保存为带版本的持久化画布，客户端可编辑、复制、删除，
-Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后，Agent 可用
+画布可生成可撤销分享链接，其他用户可导入为新会话中的可编辑副本；Agent 可通过 `artifact` 工具创建或更新画布；配置 OpenAI 凭据后，Agent 可用
 `generate_image` 生成图片、用 `generate_video` 生成短视频，客户端“生图”“视频”入口会引导
 模型调用，图片保存为助手图片、视频以令牌媒体地址持久化并在消息气泡内播放；生成记录会保存
 上游任务标识，可用 `remix_video` 重混会话内最新视频，或用 `video_storyboard` 一次生成

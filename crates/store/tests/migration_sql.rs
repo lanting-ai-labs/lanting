@@ -73,6 +73,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0044_space_run_quota.sql"),
     "\n",
     include_str!("../migrations/0045_project_shares.sql"),
+    "\n",
+    include_str!("../migrations/0046_artifact_shares.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -124,6 +126,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "session_shares",
     "agent_shares",
     "project_shares",
+    "artifact_shares",
     "agent_action_oauth_states",
     "agent_listings",
     "agent_listing_metrics",
@@ -302,7 +305,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 44, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 45, "unexpected extra table in the migration");
 }
 
 #[test]

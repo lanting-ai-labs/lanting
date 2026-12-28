@@ -74,6 +74,7 @@ pub mod agent_shares;
 pub mod agent_store;
 pub mod agents;
 pub mod approvals;
+pub mod artifact_shares;
 pub mod artifacts;
 pub mod audit;
 pub mod builder_profiles;
@@ -120,11 +121,11 @@ pub mod users;
 pub use error::{Result, StoreError};
 pub use models::{
     AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow, AgentShareRow,
-    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow, ArtifactVersionRow,
-    AuditEventRow, BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow,
-    ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus,
-    DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow,
-    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
+    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactRow, ArtifactShareRow,
+    ArtifactVersionRow, AuditEventRow, BuilderProfileRow, ChunkId, CitationRow, CollectionId,
+    CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId, DocumentRow,
+    DocumentStatus, DocumentWithContent, EventRow, GeneratedMediaRow, InvitationRow, McpServerId,
+    McpServerRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
     NotificationRow, OidcIdentityRow, ProjectRow, ProjectShareRow, PromptTemplateRow,
     PulseDigestRow, RunRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionRow,
     SessionShareRow, SessionSummaryRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow,

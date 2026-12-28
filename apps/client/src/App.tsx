@@ -17,6 +17,7 @@ import { AlertDialog, Button, Dialog, Editor, Input, TextView } from "nsh/base";
 import {
   cancelRun,
   createArtifact,
+  createArtifactShare,
   createBranch,
   createProject,
   createProjectShare,
@@ -36,9 +37,11 @@ import {
   getRunTree,
   getSessionFamily,
   getUsage,
+  importArtifactShare,
   importProjectShare,
   listAgents,
   listArtifacts,
+  listArtifactShares,
   listMessageAuthors,
   listMessageFeedback,
   listNotifications,
@@ -58,6 +61,7 @@ import {
   SESSION_PAGE_SIZE,
   searchSessions,
   revokeProjectShare,
+  revokeArtifactShare,
   revokeSessionShare,
   setMessageFeedback,
   updateArtifact,
@@ -69,6 +73,7 @@ import type {
   Agent,
   Approval,
   Artifact,
+  ArtifactShare,
   FeedbackRating,
   Membership,
   MessageAuthor,
@@ -145,6 +150,12 @@ function shareTokenFromInput(raw: string): string | null {
 function projectShareTokenFromInput(raw: string): string | null {
   const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
   if (!/(?:^|\/)project-shares\//i.test(path)) return null;
+  return shareTokenFromInput(raw);
+}
+
+function artifactShareTokenFromInput(raw: string): string | null {
+  const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
+  if (!/(?:^|\/)artifact-shares\//i.test(path)) return null;
   return shareTokenFromInput(raw);
 }
 
@@ -270,6 +281,12 @@ export function App() {
   const artifactContent = signal("");
   const artifactMessage = signal<string | null>(null);
   const artifactBusy = signal(false);
+  const artifactShareOpen = signal(false);
+  const artifactShareTargetId = signal<string | null>(null);
+  const artifactShares = signal<ArtifactShare[]>([]);
+  const artifactShareUrl = signal<string | null>(null);
+  const artifactShareMessage = signal<string | null>(null);
+  const artifactShareBusy = signal(false);
   const collabParticipants = signal<CollabParticipant[]>([]);
   const collabConnected = signal(false);
   const collabCanWrite = signal(false);
@@ -340,6 +357,7 @@ export function App() {
   let sharesSeq = 0;
   let projectSharesSeq = 0;
   let artifactsSeq = 0;
+  let artifactSharesSeq = 0;
   let branchSeq = 0;
   let sessionOffset = 0;
   let messagesSeq = 0;
@@ -1784,6 +1802,89 @@ export function App() {
     }
   };
 
+  const refreshArtifactShares = async (artifactId: string): Promise<void> => {
+    const seq = ++artifactSharesSeq;
+    try {
+      const rows = await listArtifactShares(artifactId);
+      if (seq === artifactSharesSeq && artifactShareTargetId() === artifactId) {
+        artifactShares.set(rows);
+      }
+    } catch (error) {
+      if (seq === artifactSharesSeq && artifactShareTargetId() === artifactId) {
+        artifactShareMessage.set(describeError(error));
+      }
+    }
+  };
+
+  const openArtifactShareDialog = (artifact: Artifact): void => {
+    artifactShareTargetId.set(artifact.id);
+    artifactShareOpen.set(true);
+    artifactSharesSeq += 1;
+    artifactShareMessage.set(null);
+    artifactShareUrl.set(null);
+    artifactShares.set([]);
+    void refreshArtifactShares(artifact.id);
+  };
+
+  const closeArtifactShareDialog = (): void => {
+    artifactShareOpen.set(false);
+    artifactShareTargetId.set(null);
+    artifactSharesSeq += 1;
+    artifactShares.set([]);
+    artifactShareUrl.set(null);
+    artifactShareMessage.set(null);
+    artifactShareBusy.set(false);
+  };
+
+  const createArtifactShareLink = async (): Promise<void> => {
+    const artifactId = artifactShareTargetId();
+    if (!artifactId) return;
+    artifactShareBusy.set(true);
+    artifactShareMessage.set(null);
+    try {
+      const created = await createArtifactShare(artifactId);
+      artifactShareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      await refreshArtifactShares(artifactId);
+    } catch (error) {
+      artifactShareMessage.set(describeError(error));
+    } finally {
+      artifactShareBusy.set(false);
+    }
+  };
+
+  const copyArtifactShareLink = async (): Promise<void> => {
+    const url = artifactShareUrl();
+    if (!url) return;
+    try {
+      const result = await Clipboard.writeText(url);
+      artifactShareMessage.set(result === "failed" ? "复制失败" : "分享链接已复制");
+    } catch (error) {
+      artifactShareMessage.set(describeError(error));
+    }
+  };
+
+  const revokeArtifactShareLink = async (share: ArtifactShare): Promise<void> => {
+    const artifactId = artifactShareTargetId();
+    if (!artifactId) return;
+    const result = await AlertDialog.show({
+      title: "撤销画布分享链接？",
+      description: "撤销后，其他用户将无法查看或导入这个画布。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "revoke", label: "撤销", role: "destructive" },
+      ],
+    });
+    if (result.action !== "revoke") return;
+    try {
+      await revokeArtifactShare(share.id);
+      artifactShareUrl.set(null);
+      artifactShareMessage.set("链接已撤销");
+      await refreshArtifactShares(artifactId);
+    } catch (error) {
+      artifactShareMessage.set(describeError(error));
+    }
+  };
+
   const openCanvas = (): void => {
     const sessionId = activeSessionId();
     if (!sessionId) return;
@@ -1799,6 +1900,7 @@ export function App() {
   };
 
   const closeCanvas = (): void => {
+    closeArtifactShareDialog();
     resetCollab();
     canvasOpen.set(false);
   };
@@ -1878,6 +1980,7 @@ export function App() {
     });
     if (result.action !== "delete") return;
     try {
+      if (artifactShareTargetId() === id) closeArtifactShareDialog();
       resetCollab();
       await deleteArtifact(id);
       const remaining = artifacts().filter((artifact) => artifact.id !== id);
@@ -2280,6 +2383,7 @@ export function App() {
     editMessage.set(null);
     editDraft.set("");
     resetCollab();
+    closeArtifactShareDialog();
     canvasOpen.set(false);
     artifacts.set([]);
     activeArtifactId.set(null);
@@ -2533,6 +2637,21 @@ export function App() {
     }
     errorText.set(null);
     try {
+      if (artifactShareTokenFromInput(input)) {
+        const imported = await importArtifactShare(token);
+        sessions.update((list) => [
+          imported.session,
+          ...list.filter((session) => session.id !== imported.session.id),
+        ]);
+        searchQuery.set("");
+        activeProjectId.set(null);
+        showArchived.set(false);
+        selectSession(imported.session.id);
+        artifacts.set([imported.artifact]);
+        canvasOpen.set(true);
+        selectArtifact(imported.artifact);
+        return true;
+      }
       if (projectShareTokenFromInput(input)) {
         const imported = await importProjectShare(token);
         projects.update((list) => [...list, imported]);
@@ -3425,6 +3544,18 @@ export function App() {
               </Button>
               <If when={Boolean(activeArtifactId())}>
                 <Button
+                  testID="artifact-share"
+                  onPress={() => {
+                    const artifact = artifacts().find(
+                      (item) => item.id === activeArtifactId(),
+                    );
+                    if (artifact) openArtifactShareDialog(artifact);
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                >
+                  <Text class="text-sm text-foreground">分享</Text>
+                </Button>
+                <Button
                   testID="artifact-delete"
                   onPress={() => {
                     void removeArtifact();
@@ -3442,6 +3573,111 @@ export function App() {
                   : "新画布")}
             </Text>
           </View>
+        </Dialog>
+      </If>
+
+      <If when={artifactShareOpen()}>
+        <Dialog
+          testID="artifact-share-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeArtifactShareDialog();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="分享画布"
+          class="m-auto w-[560px] gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">
+              分享画布 ·{" "}
+              {artifacts().find((item) => item.id === artifactShareTargetId())?.title ?? ""}
+            </Text>
+            <Button
+              testID="artifact-share-close"
+              onPress={closeArtifactShareDialog}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            公开页面只包含当前已保存的画布标题、语言与内容，不包含会话、账号或协作者信息。
+          </Text>
+          <Button
+            testID="artifact-share-create"
+            disabled={artifactShareBusy() || !artifactShareTargetId()}
+            onPress={() => {
+              void createArtifactShareLink();
+            }}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">
+              {artifactShareBusy() ? "正在生成…" : "生成新链接"}
+            </Text>
+          </Button>
+          <If when={artifactShareUrl()}>
+            {(url) => (
+              <View class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-2">
+                <TextView
+                  testID="artifact-share-link"
+                  markdown={url() ?? ""}
+                  selectable
+                  class="text-xs text-foreground"
+                />
+                <Button
+                  testID="artifact-share-copy"
+                  onPress={() => {
+                    void copyArtifactShareLink();
+                  }}
+                  class="self-start rounded-(--radius) border border-border bg-background px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">复制链接</Text>
+                </Button>
+              </View>
+            )}
+          </If>
+          <If when={artifactShares().length > 0}>
+            <Scroll style={{ maxHeight: 180 }} contentStyle={{ gap: 6 }}>
+              <Each of={artifactShares()} key={(share) => share.id}>
+                {(share) => (
+                  <View
+                    testID={`artifact-share-row-${share().id}`}
+                    class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-border px-2 py-1.5"
+                  >
+                    <View class="flex-1">
+                      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                        {share().revoked_at
+                          ? "已撤销"
+                          : share().expires_at
+                            ? `有效期至 ${share().expires_at}`
+                            : "长期有效"}{" "}
+                        · {share().id}
+                      </Text>
+                    </View>
+                    <If when={!share().revoked_at}>
+                      <Button
+                        testID={`artifact-share-revoke-${share().id}`}
+                        onPress={() => {
+                          void revokeArtifactShareLink(share());
+                        }}
+                        class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                      >
+                        <Text class="text-xs text-destructive">撤销</Text>
+                      </Button>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </Scroll>
+          </If>
+          <If when={artifactShareMessage()}>
+            {(message) => (
+              <Text testID="artifact-share-message" class="text-xs text-muted-foreground">
+                {message()}
+              </Text>
+            )}
+          </If>
         </Dialog>
       </If>
 

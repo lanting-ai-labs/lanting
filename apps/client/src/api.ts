@@ -805,6 +805,36 @@ export interface UpdateArtifactInput {
   content?: string;
 }
 
+export interface ArtifactShare {
+  id: string;
+  artifact_id: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedArtifactShare {
+  share: ArtifactShare;
+  token: string;
+  path: string;
+}
+
+export interface PublicArtifactShare {
+  id: string;
+  title: string;
+  kind: "document" | "code";
+  language: string;
+  content: string;
+  version: number;
+  expires_at?: string | null;
+  created_at?: string;
+}
+
+export interface ImportedArtifactShare {
+  session: Session;
+  artifact: Artifact;
+}
+
 export type ComputerState = "provisioning" | "ready" | "idle" | "suspended" | "destroyed";
 
 export interface Computer {
@@ -2106,6 +2136,72 @@ export function deleteArtifact(artifactId: string, options: ApiOptions = {}): Pr
     "DELETE",
     `/artifacts/${encodeURIComponent(artifactId)}`,
     undefined,
+    options,
+  );
+}
+
+/** Create a revocable public share link for a Canvas artifact. */
+export function createArtifactShare(
+  artifactId: string,
+  expiresInHours?: number,
+  options: ApiOptions = {},
+): Promise<CreatedArtifactShare> {
+  return request<CreatedArtifactShare>(
+    "POST",
+    `/artifacts/${encodeURIComponent(artifactId)}/shares`,
+    definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** List share links for one Canvas artifact. */
+export function listArtifactShares(
+  artifactId: string,
+  options: ApiOptions = {},
+): Promise<ArtifactShare[]> {
+  return request<ArtifactShare[]>(
+    "GET",
+    `/artifacts/${encodeURIComponent(artifactId)}/shares`,
+    undefined,
+    options,
+  );
+}
+
+/** Revoke an artifact share link. */
+export function revokeArtifactShare(
+  shareId: string,
+  options: ApiOptions = {},
+): Promise<ArtifactShare> {
+  return request<ArtifactShare>(
+    "DELETE",
+    `/artifact-shares/${encodeURIComponent(shareId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Resolve a public Canvas artifact without authentication. */
+export function getPublicArtifactShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<PublicArtifactShare> {
+  return request<PublicArtifactShare>(
+    "GET",
+    `/artifact-shares/${encodeURIComponent(token)}/json`,
+    undefined,
+    options,
+  );
+}
+
+/** Import a shared Canvas artifact into a new local session. */
+export function importArtifactShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<ImportedArtifactShare> {
+  return request<ImportedArtifactShare>(
+    "POST",
+    `/artifact-shares/${encodeURIComponent(token)}/import`,
+    {},
     options,
   );
 }
