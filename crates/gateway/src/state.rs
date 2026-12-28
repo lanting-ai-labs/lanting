@@ -1477,6 +1477,16 @@ pub struct NewSkillInput {
     pub source_url: Option<String>,
 }
 
+/// Partial update of an imported skill.
+#[derive(Clone, Debug, Default)]
+pub struct SkillPatchInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub version: Option<String>,
+    pub body: Option<String>,
+    pub enabled: Option<bool>,
+}
+
 /// Space-level policy visible to every member.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceSettingsView {
@@ -3157,6 +3167,15 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         inputs: Vec<NewSkillInput>,
     ) -> Result<Vec<SkillView>, StoreError>;
+
+    /// Updates one skill in the caller's space.
+    async fn update_skill(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: SkillId,
+        patch: SkillPatchInput,
+    ) -> Result<SkillView, StoreError>;
 
     /// Deletes a skill.
     async fn delete_skill(&self, tenant_id: TenantId, id: SkillId) -> Result<(), StoreError>;
@@ -8633,6 +8652,31 @@ impl Backend for PgBackend {
         }
         tx.commit().await?;
         Ok(rows)
+    }
+
+    async fn update_skill(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: SkillId,
+        patch: SkillPatchInput,
+    ) -> Result<SkillView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = integrations::update_skill(
+            &mut tx,
+            space_id,
+            id,
+            integrations::SkillPatch {
+                name: patch.name,
+                description: patch.description,
+                version: patch.version,
+                body: patch.body,
+                enabled: patch.enabled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(skill_view(row))
     }
 
     async fn delete_skill(&self, tenant_id: TenantId, id: SkillId) -> Result<(), StoreError> {

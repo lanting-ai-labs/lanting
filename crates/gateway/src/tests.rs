@@ -4575,6 +4575,44 @@ impl Backend for MockBackend {
         Ok(imported)
     }
 
+    async fn update_skill(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        id: SkillId,
+        patch: SkillPatchInput,
+    ) -> Result<SkillView, StoreError> {
+        let mut skills = self.skills.lock().unwrap();
+        if let Some(name) = patch.name.as_deref()
+            && skills
+                .iter()
+                .any(|skill| skill.id != id && skill.name == name)
+        {
+            return Err(StoreError::Conflict(format!("duplicate skill {name}")));
+        }
+        let skill = skills
+            .iter_mut()
+            .find(|skill| skill.id == id)
+            .ok_or_else(|| StoreError::not_found("skill", id))?;
+        if let Some(name) = patch.name {
+            skill.name = name;
+        }
+        if let Some(description) = patch.description {
+            skill.description = description;
+        }
+        if let Some(version) = patch.version {
+            skill.version = version;
+        }
+        if let Some(body) = patch.body {
+            skill.body = body;
+        }
+        if let Some(enabled) = patch.enabled {
+            skill.enabled = enabled;
+        }
+        skill.updated_at = timestamp();
+        Ok(skill.clone())
+    }
+
     async fn delete_skill(&self, _tenant_id: TenantId, id: SkillId) -> Result<(), StoreError> {
         let mut skills = self.skills.lock().unwrap();
         let before = skills.len();
@@ -10697,6 +10735,87 @@ async fn skill_markdown_import_and_team_template_install_work() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let agents = body_json(response).await;
     assert_eq!(agents.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn skill_metadata_and_instructions_can_be_edited() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/skills/import",
+            Some(TOKEN),
+            Some(json!({
+                "markdown": "---\nname: demo\ndescription: Demo skill\nversion: 1.0.0\n---\nUse it carefully."
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported = body_json(response).await;
+    let skill_id = imported[0]["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/skills/{skill_id}"),
+            Some(TOKEN),
+            Some(json!({
+                "name": "demo-v2",
+                "description": "Updated skill",
+                "version": "2.0.0",
+                "body": "New instructions",
+                "enabled": false
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = body_json(response).await;
+    assert_eq!(updated["name"], json!("demo-v2"));
+    assert_eq!(updated["description"], json!("Updated skill"));
+    assert_eq!(updated["version"], json!("2.0.0"));
+    assert_eq!(updated["body"], json!("New instructions"));
+    assert_eq!(updated["enabled"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/skills", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(response).await;
+    assert_eq!(listed[0]["name"], json!("demo-v2"));
+    assert_eq!(listed[0]["enabled"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/skills/{skill_id}"),
+            Some(TOKEN),
+            Some(json!({"name": "  "})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_skill_name")
+    );
+
+    let missing = Uuid::from_u128(0xdead_beef);
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            &format!("/skills/{missing}"),
+            Some(TOKEN),
+            Some(json!({"enabled": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

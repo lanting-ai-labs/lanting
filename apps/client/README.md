@@ -188,6 +188,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。
 - 输入框“视频文件”按钮支持 mp4/mov/m4v/webm/mkv/avi/mpeg/ogv（单个 ≤25 MB），以 base64 随 run 发送；网关抽帧并转写音轨，文件库也支持上传并复用 `kind=video` 文件。
+- 设置 → 工具页支持导入、编辑和删除 Skill：点击“编辑”可直接修改名称、描述、版本、指令正文与启用状态并保存，无需重新导入 `SKILL.md`。
 - 输入框“搜索”按钮以 `mode: "search"` 创建 run，保留原始问题并让 Agent 先调用 `web_search`、必要时 `web_fetch`，再综合多个来源以 `[n]` 引用；来源以可点击卡片展示。
 - 输入框“学习”按钮以 `mode: "study"` 创建 run，启用苏格拉底式辅导、分步提问、主动回忆与小测验；Study Coach 模板可保存学习计划或复习卡片画布。
 - 输入框“代码”按钮以 `mode: "code"` 创建 run，启用工作区检查、最小修改、测试与验证提示；Coding Agent 模板配备云电脑、浏览器、画布、知识库与子 Agent 工具。

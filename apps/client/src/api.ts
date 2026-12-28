@@ -3248,6 +3248,26 @@ export function importSkills(
   return request<Skill[]>("POST", "/skills/import", definedFields(input), options);
 }
 
+/** Edit an imported skill's metadata, instructions or enabled state. */
+export function updateSkill(
+  id: string,
+  patch: {
+    name?: string;
+    description?: string;
+    version?: string;
+    body?: string;
+    enabled?: boolean;
+  },
+  options: ApiOptions = {},
+): Promise<Skill> {
+  return request<Skill>(
+    "PATCH",
+    `/skills/${encodeURIComponent(id)}`,
+    definedFields(patch),
+    options,
+  );
+}
+
 /** Delete an imported skill. */
 export function deleteSkill(id: string, options: ApiOptions = {}): Promise<void> {
   return request<void>(

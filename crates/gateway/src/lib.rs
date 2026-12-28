@@ -66,9 +66,9 @@ pub use state::{
     RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
     SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
     SearchHitView, SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
-    UsageModelView, UsageView, UserFileView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView,
+    SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -516,7 +516,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/skills", get(routes::list_skills))
         .route("/skills/import", post(routes::import_skills))
-        .route("/skills/{id}", delete(routes::delete_skill))
+        .route(
+            "/skills/{id}",
+            delete(routes::delete_skill).patch(routes::update_skill),
+        )
         .route(
             "/space/settings",
             get(routes::get_space_settings).patch(routes::update_space_settings),

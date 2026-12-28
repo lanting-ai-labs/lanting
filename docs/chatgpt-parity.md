@@ -47,6 +47,7 @@
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
 | 模型目录 | GPT-5 系列 / o 系列 / Claude / Gemini | 目录新增 `gpt-5`、`gpt-5-mini`、`gpt-5.1`、`o3-pro`，能力矩阵自动识别为 reasoning/vision/tools | 本轮补齐 |
 | MCP / 工具 / 技能 | Connectors / Apps / Skills | space 级 MCP（HTTP/stdio）、工具白名单与审批策略、内置工具、SKILL.md 渐进披露、签名扩展包；MCP OAuth 2.1 自动发现、动态客户端注册、PKCE S256，access/refresh token 按用户加密隔离并绑定 run 发起者，到期前自动刷新；设置页只显示并管理当前账号的连接状态 | 本轮补齐 |
+| Plugins / Skills 可视化编辑 | 直接编辑插件/技能 | `PATCH /skills/{id}` 支持更新 Skill 名称、描述、版本、指令正文与启用状态，校验名称 1–120、描述 2,000、版本 100、正文 100,000 字符并拒绝重名冲突；设置 → 工具页提供可视化编辑器，无需重新导入 SKILL.md 即可修改并停用 Skill，同时保留导入、删除与 `skill_load` 渐进披露 | 本轮补齐 |
 | MCP Resources / Prompts | Connector resources / prompt templates | MCP 客户端在工具之外自动发现 `resources/list`、`resources/templates/list` 与 `prompts/list`，支持游标分页、`resources/read` 与 `prompts/get`；通过 `mcp:<server>:resources` 和 `mcp:<server>:prompts` 暴露给 Agent，支持 allowlist/审批策略；不支持可选能力或返回 `-32601` 的服务器仍可正常使用工具，三类 `list_changed` 通知分别失效对应缓存 | 本轮补齐 |
 | MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；工具 `_meta.ui.resourceUri` 指向的 `text/html;profile=mcp-app` 资源会在执行后读取并连同工具输入/结果写入 `ui` 信封（HTML ≤256 KB）；客户端在无同源、无网络导航、CSP 禁止外部资源的沙箱 WebView 中完成 `ui/initialize` 握手并渲染 Widget，支持 `ui/open-link`、宿主消息转发和 Widget `tools/call`：`auto` 直接经 `POST /mcp-apps/call` 执行，`ask` 先在宿主弹出确认对话框并在同意后显式传 `approved:true`，`deny` 始终拒绝；网关校验角色、Server allowlist、审批策略及当前用户 OAuth/静态 Bearer 后执行并回传结果；同时保留结构化字段与资源链接卡片 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
@@ -244,6 +245,9 @@
 - `POST /audio/speech`：`{input, voice?, model?, format?, session_id?}`，调用 OpenAI
   `/audio/speech`（默认 `gpt-4o-mini-tts` / `alloy`），音频字节写入 `generated_media` 并返回
   `/media/{token}`，客户端用 NSH `AudioPlayer` 播放。
+- `PATCH /skills/{id}`：更新已导入 Skill 的 `name`、`description`、`version`、`body` 与
+  `enabled`，支持部分字段；名称冲突返回 `409`，空名称/空正文与超长字段返回 `400`，
+  设置 → 工具页可直接打开编辑器保存。
 - 客户端连续语音模式：`SpeechStream` 将流式回复按句切分并交给 `SpeechPlayer` 排队合成，
   朗读期间识别器持续监听；检测到用户开口时立即清空播放队列、打断当前 run 并发送新一轮语音。
 - MCP OAuth：`POST /mcp-servers/{id}/oauth/start` 返回授权地址（自动发现 protected-resource

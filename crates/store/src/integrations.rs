@@ -519,6 +519,21 @@ pub struct NewSkill<'a> {
     pub source_url: Option<&'a str>,
 }
 
+/// Mutable fields of an imported skill.
+#[derive(Clone, Debug, Default)]
+pub struct SkillPatch {
+    /// Replacement stable name.
+    pub name: Option<String>,
+    /// Replacement catalog description.
+    pub description: Option<String>,
+    /// Replacement version string.
+    pub version: Option<String>,
+    /// Replacement full instruction body.
+    pub body: Option<String>,
+    /// Replacement enabled flag.
+    pub enabled: Option<bool>,
+}
+
 /// Imports one skill; duplicate names are a conflict.
 pub async fn create_skill(tx: &mut TenantTx<'_>, new: NewSkill<'_>) -> Result<SkillRow> {
     let id = SkillId::new(Uuid::new_v4());
@@ -569,6 +584,38 @@ pub async fn get_skill(tx: &mut TenantTx<'_>, id: SkillId) -> Result<SkillRow> {
             .bind(id.into_inner())
             .fetch_optional(tx.conn())
             .await?;
+    row.ok_or_else(|| StoreError::not_found("skill", id))
+}
+
+/// Updates one skill in a space and returns the new row.
+pub async fn update_skill(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    id: SkillId,
+    patch: SkillPatch,
+) -> Result<SkillRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SkillRow>(
+        "UPDATE skills
+            SET name = COALESCE($3, name),
+                description = COALESCE($4, description),
+                version = COALESCE($5, version),
+                body = COALESCE($6, body),
+                enabled = COALESCE($7, enabled),
+                updated_at = now()
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $8
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(patch.name.as_deref())
+    .bind(patch.description.as_deref())
+    .bind(patch.version.as_deref())
+    .bind(patch.body.as_deref())
+    .bind(patch.enabled)
+    .bind(id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
     row.ok_or_else(|| StoreError::not_found("skill", id))
 }
 

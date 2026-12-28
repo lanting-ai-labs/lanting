@@ -6,9 +6,9 @@ use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
-    CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewUserFileInput,
-    PgBackend, PgPrincipalResolver, RunOptions, SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate,
-    SessionFilter,
+    CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewSkillInput,
+    NewUserFileInput, PgBackend, PgPrincipalResolver, RunOptions, SamlLoginCompletion,
+    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
     Store, agents, collections, crypto::Cipher, identities, memberships, memories, messages,
@@ -262,6 +262,66 @@ async fn composer_prediction_reads_pg_messages_and_uses_the_mock_model() {
         prediction.suggestion.as_deref(),
         Some("Turn that into an action list")
     );
+}
+
+#[tokio::test]
+async fn skill_edits_roundtrip_in_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("skills-{tenant}"), "Skills Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store);
+    let imported = backend
+        .import_skills(
+            tenant,
+            space.id,
+            vec![NewSkillInput {
+                name: "demo".to_owned(),
+                description: "Demo skill".to_owned(),
+                version: "1.0.0".to_owned(),
+                body: "Use it carefully.".to_owned(),
+                scripts: Vec::new(),
+                assets: Vec::new(),
+                ui_package: None,
+                source_url: None,
+            }],
+        )
+        .await
+        .expect("import skill");
+    let updated = backend
+        .update_skill(
+            tenant,
+            space.id,
+            imported[0].id,
+            SkillPatchInput {
+                name: Some("demo-v2".to_owned()),
+                description: Some("Updated skill".to_owned()),
+                version: Some("2.0.0".to_owned()),
+                body: Some("New instructions".to_owned()),
+                enabled: Some(false),
+            },
+        )
+        .await
+        .expect("update skill");
+    assert_eq!(updated.name, "demo-v2");
+    assert_eq!(updated.description, "Updated skill");
+    assert_eq!(updated.version, "2.0.0");
+    assert_eq!(updated.body, "New instructions");
+    assert!(!updated.enabled);
 }
 
 #[tokio::test]

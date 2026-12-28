@@ -150,3 +150,53 @@ test("导入 SKILL.md 后出现在列表", async () => {
   await app.waitFor("id:skill-row-skill-1");
   expect(app.texts()).toContain("Demo skill");
 });
+
+test("可以直接编辑 Skill 名称、描述、指令并停用", async () => {
+  const skill = {
+    id: "skill-1",
+    name: "demo",
+    description: "Demo skill",
+    version: "1.0.0",
+    body: "Use it carefully.",
+    scripts: [],
+    assets: [],
+    enabled: true,
+  };
+  const app = await openIntegrations({
+    [`GET ${BASE}/skills`]: { body: [skill] },
+    [`PATCH ${BASE}/skills/skill-1`]: (request) => {
+      const patch = JSON.parse(request.body ?? "{}");
+      return { body: { ...skill, ...patch } };
+    },
+  });
+  await app.waitFor("id:skill-row-skill-1");
+  await app.press("id:skill-edit-skill-1");
+  await app.waitFor("id:skill-editor");
+  await app.clear("id:skill-edit-name");
+  await app.type("id:skill-edit-name", "demo-v2");
+  await app.clear("id:skill-edit-description");
+  await app.type("id:skill-edit-description", "Updated skill");
+  await app.clear("id:skill-edit-version");
+  await app.type("id:skill-edit-version", "2.0.0");
+  await app.clear("id:skill-edit-body");
+  await app.type("id:skill-edit-body", "New instructions");
+  await app.press("id:skill-edit-enabled");
+  await app.press("id:skill-edit-save");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("demo-v2")),
+  );
+  const request = app
+    .requests()
+    .find(
+      (item) =>
+        item.method === "PATCH" && item.url === `${BASE}/skills/skill-1`,
+    );
+  expect(JSON.parse(request?.body ?? "{}")).toEqual({
+    name: "demo-v2",
+    description: "Updated skill",
+    version: "2.0.0",
+    body: "New instructions",
+    enabled: false,
+  });
+  expect(app.texts().some((text) => text.includes("已停用"))).toBe(true);
+});

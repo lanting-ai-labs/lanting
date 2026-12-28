@@ -119,8 +119,8 @@ use crate::state::{
     PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
     SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
     SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
-    TaskPatch, UsageBreakdownView, UsageView, UserFileView,
+    SessionPatch, SessionShareView, SessionView, SkillPatchInput, SkillView, SpaceSettingsView,
+    SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -8791,6 +8791,89 @@ pub async fn delete_skill(
     authorize(&state, principal, Action::WriteTooling)?;
     state.backend.delete_skill(principal.tenant_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+const MAX_SKILL_NAME_CHARS: usize = 120;
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 2_000;
+const MAX_SKILL_VERSION_CHARS: usize = 100;
+const MAX_SKILL_BODY_CHARS: usize = 100_000;
+
+/// Request body of `PATCH /skills/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateSkillRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /skills/{id}` — edits a skill's metadata, instructions or enabled state.
+pub async fn update_skill(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<SkillId>,
+    Json(body): Json<UpdateSkillRequest>,
+) -> Result<Json<SkillView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let name = body.name.map(|value| value.trim().to_owned());
+    if let Some(name) = name.as_deref()
+        && (name.is_empty() || name.chars().count() > MAX_SKILL_NAME_CHARS)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_skill_name",
+            format!("skill name must be 1..={MAX_SKILL_NAME_CHARS} characters"),
+        ));
+    }
+    let description = body.description.map(|value| value.trim().to_owned());
+    if let Some(description) = description.as_deref()
+        && description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS
+    {
+        return Err(ApiError::bad_request(
+            "invalid_skill_description",
+            format!("skill description must be at most {MAX_SKILL_DESCRIPTION_CHARS} characters"),
+        ));
+    }
+    let version = body.version.map(|value| value.trim().to_owned());
+    if let Some(version) = version.as_deref()
+        && version.chars().count() > MAX_SKILL_VERSION_CHARS
+    {
+        return Err(ApiError::bad_request(
+            "invalid_skill_version",
+            format!("skill version must be at most {MAX_SKILL_VERSION_CHARS} characters"),
+        ));
+    }
+    let body_text = body.body.map(|value| value.trim().to_owned());
+    if let Some(text) = body_text.as_deref()
+        && (text.is_empty() || text.chars().count() > MAX_SKILL_BODY_CHARS)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_skill_body",
+            format!("skill instructions must be 1..={MAX_SKILL_BODY_CHARS} characters"),
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .update_skill(
+                principal.tenant_id,
+                principal.space_id,
+                id,
+                SkillPatchInput {
+                    name,
+                    description,
+                    version,
+                    body: body_text,
+                    enabled: body.enabled,
+                },
+            )
+            .await?,
+    ))
 }
 
 /// `GET /space/settings` — model allowlist and other space policy.

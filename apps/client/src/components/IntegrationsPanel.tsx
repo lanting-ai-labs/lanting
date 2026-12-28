@@ -11,6 +11,7 @@ import {
   listSkills,
   startMcpOAuth,
   updateMcpServer,
+  updateSkill,
 } from "../api";
 import type { McpServer, Skill } from "../api";
 import { describeError } from "../format";
@@ -45,6 +46,12 @@ function splitArgs(value: string): string[] {
 export function IntegrationsPanel() {
   const servers = signal<McpServer[]>([]);
   const skills = signal<Skill[]>([]);
+  const editingSkillId = signal<string | null>(null);
+  const skillName = signal("");
+  const skillDescription = signal("");
+  const skillVersion = signal("");
+  const skillBody = signal("");
+  const skillEnabled = signal(true);
   const name = signal("");
   const transport = signal<"http" | "stdio">("http");
   const endpoint = signal("");
@@ -207,6 +214,59 @@ export function IntegrationsPanel() {
       skills.update((items) => items.filter((item) => item.id !== skill.id));
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const startEditSkill = (skill: Skill): void => {
+    editingSkillId.set(skill.id);
+    skillName.set(skill.name);
+    skillDescription.set(skill.description);
+    skillVersion.set(skill.version);
+    skillBody.set(skill.body);
+    skillEnabled.set(skill.enabled);
+    message.set(null);
+  };
+
+  const cancelEditSkill = (): void => {
+    editingSkillId.set(null);
+    skillName.set("");
+    skillDescription.set("");
+    skillVersion.set("");
+    skillBody.set("");
+    skillEnabled.set(true);
+  };
+
+  const saveSkill = async (): Promise<void> => {
+    const id = editingSkillId();
+    if (!id) return;
+    const name = skillName().trim();
+    const body = skillBody().trim();
+    if (!name) {
+      message.set("请填写 Skill 名称");
+      return;
+    }
+    if (!body) {
+      message.set("请填写 Skill 指令");
+      return;
+    }
+    message.set(null);
+    busy.set(true);
+    try {
+      const updated = await updateSkill(id, {
+        name,
+        description: skillDescription().trim(),
+        version: skillVersion().trim(),
+        body,
+        enabled: skillEnabled(),
+      });
+      skills.update((items) =>
+        items.map((item) => (item.id === id ? updated : item)),
+      );
+      cancelEditSkill();
+    } catch (error) {
+      message.set(describeError(error));
+    } finally {
+      busy.set(false);
     }
   };
 
@@ -536,6 +596,74 @@ export function IntegrationsPanel() {
         </Button>
       </View>
 
+      <If when={editingSkillId() !== null}>
+        <View
+          testID="skill-editor"
+          class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-3"
+        >
+          <Text class="text-sm font-medium text-foreground">编辑 Skill</Text>
+          <Input
+            testID="skill-edit-name"
+            value={skillName()}
+            onChange={({ value }) => skillName.set(value)}
+            placeholder="Skill 名称"
+            style={fieldStyle}
+          />
+          <Input
+            testID="skill-edit-description"
+            value={skillDescription()}
+            onChange={({ value }) => skillDescription.set(value)}
+            placeholder="描述"
+            style={fieldStyle}
+          />
+          <Input
+            testID="skill-edit-version"
+            value={skillVersion()}
+            onChange={({ value }) => skillVersion.set(value)}
+            placeholder="版本"
+            style={fieldStyle}
+          />
+          <Input
+            testID="skill-edit-body"
+            value={skillBody()}
+            onChange={({ value }) => skillBody.set(value)}
+            placeholder="Skill 指令正文"
+            multiline
+            style={{ ...fieldStyle, minHeight: 120 }}
+          />
+          <Checkbox
+            testID="skill-edit-enabled"
+            checked={skillEnabled()}
+            onChange={({ checked }) => skillEnabled.set(checked)}
+            class="flex-row items-center gap-2 py-1"
+            indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+            indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+          >
+            <Text class="text-sm text-foreground">启用此 Skill</Text>
+          </Checkbox>
+          <View class="flex-row items-center gap-2">
+            <Button
+              testID="skill-edit-save"
+              disabled={busy()}
+              onPress={() => {
+                void saveSkill();
+              }}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">保存</Text>
+            </Button>
+            <Button
+              testID="skill-edit-cancel"
+              disabled={busy()}
+              onPress={cancelEditSkill}
+              class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+          </View>
+        </View>
+      </If>
+
       <Each of={skills()} key={(skill) => skill.id}>
         {(skill) => (
           <View
@@ -546,6 +674,7 @@ export function IntegrationsPanel() {
               <Text class="text-sm text-foreground">
                 {skill().name}
                 {skill().version ? ` · ${skill().version}` : ""}
+                {skill().enabled ? "" : "（已停用）"}
               </Text>
               <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 2 }}>
                 {skill().description}
@@ -554,6 +683,13 @@ export function IntegrationsPanel() {
                 {(ui) => <Text class="text-xs text-primary">UI: {ui()}</Text>}
               </If>
             </View>
+            <Button
+              testID={`skill-edit-${skill().id}`}
+              onPress={() => startEditSkill(skill())}
+              class="rounded-(--radius) px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-primary">编辑</Text>
+            </Button>
             <Button
               testID={`skill-delete-${skill().id}`}
               onPress={() => {
