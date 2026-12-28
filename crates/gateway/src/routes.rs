@@ -6965,6 +6965,9 @@ pub struct McpAppCallRequest {
     /// JSON object passed as MCP tool arguments.
     #[serde(default)]
     pub arguments: serde_json::Value,
+    /// Whether the user explicitly approved an `ask` policy call.
+    #[serde(default)]
+    pub approved: bool,
 }
 
 /// `POST /mcp-apps/call` — executes an MCP tool requested by a Widget host.
@@ -6989,6 +6992,7 @@ pub async fn call_mcp_app_tool(
                 principal.user_id,
                 body.name.trim(),
                 body.arguments,
+                body.approved,
             )
             .await?,
     ))

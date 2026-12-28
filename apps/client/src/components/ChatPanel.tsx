@@ -11,7 +11,7 @@ import {
   WebView,
 } from "nsh";
 import type { Accessor, WebViewRef } from "nsh";
-import { Button, Input, TextView } from "nsh/base";
+import { AlertDialog, Button, Input, TextView } from "nsh/base";
 
 import { callMcpAppTool, getCitation, searchKnowledge } from "../api";
 import type {
@@ -863,6 +863,68 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
   const appMessage = signal<string | null>(null);
   let webView: WebViewRef | null = null;
 
+  const respondApp = (
+    id: string,
+    response: { result?: unknown; error?: { code: number; message: string } },
+  ): void => {
+    webView?.postMessage(
+      JSON.stringify({
+        type: "mcp-app/response",
+        id,
+        ...response,
+      }),
+    );
+  };
+
+  const callWidgetTool = async (
+    requestId: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<void> => {
+    const policy = props.message().app?.ui?.approvalPolicy ?? "ask";
+    if (policy === "deny") {
+      respondApp(requestId, {
+        error: {
+          code: -32003,
+          message: "MCP App tool calls are disabled by policy",
+        },
+      });
+      appMessage.set("该 Widget 工具调用已被策略禁止");
+      return;
+    }
+    let approved = false;
+    if (policy === "ask") {
+      const result = await AlertDialog.show({
+        title: "允许 Widget 调用工具？",
+        description: name,
+        actions: [
+          { id: "cancel", label: "拒绝", role: "cancel" },
+          { id: "approve", label: "允许", role: "default" },
+        ],
+      });
+      if (result.action !== "approve") {
+        respondApp(requestId, {
+          error: { code: -32001, message: "User denied the MCP App tool call" },
+        });
+        appMessage.set("已拒绝 Widget 工具调用");
+        return;
+      }
+      approved = true;
+    }
+    appMessage.set(`正在调用 ${name}…`);
+    try {
+      const result = await callMcpAppTool({ name, arguments: args, approved });
+      respondApp(requestId, { result });
+      appMessage.set("Widget 工具调用完成");
+    } catch (error) {
+      const message = describeError(error);
+      respondApp(requestId, {
+        error: { code: -32000, message },
+      });
+      appMessage.set(message);
+    }
+  };
+
   const handleAppMessage = (data: string): void => {
     try {
       const event = JSON.parse(data) as {
@@ -904,55 +966,25 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
               ? (params.arguments as Record<string, unknown>)
               : {};
           if (!name) {
-            webView?.postMessage(
-              JSON.stringify({
-                type: "mcp-app/response",
-                id: event.id,
-                error: {
-                  code: -32602,
-                  message: "MCP App tool name is missing",
-                },
-              }),
-            );
+            respondApp(event.id, {
+              error: {
+                code: -32602,
+                message: "MCP App tool name is missing",
+              },
+            });
             appMessage.set("Widget 工具名无效");
             return;
           }
-          appMessage.set(`正在调用 ${name}…`);
-          void callMcpAppTool({ name, arguments: args })
-            .then((result) => {
-              webView?.postMessage(
-                JSON.stringify({
-                  type: "mcp-app/response",
-                  id: event.id,
-                  result,
-                }),
-              );
-              appMessage.set("Widget 工具调用完成");
-            })
-            .catch((error) => {
-              const message = describeError(error);
-              webView?.postMessage(
-                JSON.stringify({
-                  type: "mcp-app/response",
-                  id: event.id,
-                  error: { code: -32000, message },
-                }),
-              );
-              appMessage.set(message);
-            });
+          void callWidgetTool(event.id, name, args);
           return;
         }
         if (typeof event.id === "string") {
-          webView?.postMessage(
-            JSON.stringify({
-              type: "mcp-app/response",
-              id: event.id,
-              error: {
-                code: -32601,
-                message: `Unsupported MCP App request: ${method}`,
-              },
-            }),
-          );
+          respondApp(event.id, {
+            error: {
+              code: -32601,
+              message: `Unsupported MCP App request: ${method}`,
+            },
+          });
         }
         appMessage.set(`Widget 请求：${method}`);
         return;

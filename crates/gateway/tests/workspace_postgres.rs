@@ -107,6 +107,7 @@ async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {
             user.id,
             "mcp:weather:forecast",
             json!({"city": "Shanghai"}),
+            false,
         )
         .await
         .expect("call MCP App tool");

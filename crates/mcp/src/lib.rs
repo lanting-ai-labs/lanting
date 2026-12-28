@@ -671,6 +671,11 @@ impl McpToolset {
             "resourceUri": uri,
             "mimeType": mime_type,
             "html": html,
+            "approvalPolicy": match self.approval_policy {
+                ApprovalPolicy::Auto => "auto",
+                ApprovalPolicy::Ask => "ask",
+                ApprovalPolicy::Deny => "deny",
+            },
             "toolInput": args,
             "toolResult": {
                 "content": parsed.texts,
@@ -1352,6 +1357,7 @@ mod tests {
             payload["ui"]["mimeType"],
             json!("text/html;profile=mcp-app")
         );
+        assert_eq!(payload["ui"]["approvalPolicy"], json!("ask"));
         assert!(
             payload["ui"]["html"]
                 .as_str()

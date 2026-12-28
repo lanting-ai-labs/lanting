@@ -2791,7 +2791,11 @@ export function listMcpServers(options: ApiOptions = {}): Promise<McpServer[]> {
 
 /** Execute one MCP tool requested by an interactive MCP App Widget. */
 export function callMcpAppTool(
-  input: { name: string; arguments: Record<string, unknown> },
+  input: {
+    name: string;
+    arguments: Record<string, unknown>;
+    approved?: boolean;
+  },
   options: ApiOptions = {},
 ): Promise<unknown> {
   return request<unknown>("POST", "/mcp-apps/call", input, options);

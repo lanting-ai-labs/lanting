@@ -170,6 +170,7 @@ test("MCP 结构化结果解析为工具卡片数据与资源链接", () => {
               resourceUri: "ui://weather/app",
               mimeType: "text/html;profile=mcp-app",
               html: "<html><body>Interactive weather</body></html>",
+              approvalPolicy: "ask",
               toolInput: { city: "Shanghai" },
               toolResult: { structuredContent: { temperature: 21 } },
             },
@@ -186,5 +187,6 @@ test("MCP 结构化结果解析为工具卡片数据与资源链接", () => {
   expect(result?.app?.resources?.[0].name).toBe("Weather card");
   expect(result?.app?.ui?.resourceUri).toBe("ui://weather/app");
   expect(result?.app?.ui?.html).toContain("Interactive weather");
+  expect(result?.app?.ui?.approvalPolicy).toBe("ask");
   expect(result?.app?.ui?.toolInput).toEqual({ city: "Shanghai" });
 });

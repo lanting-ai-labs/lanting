@@ -3609,6 +3609,7 @@ impl Backend for MockBackend {
         _user_id: UserId,
         name: &str,
         arguments: Value,
+        approved: bool,
     ) -> Result<Value, McpAppCallError> {
         let rest = name
             .strip_prefix("mcp:")
@@ -3627,7 +3628,10 @@ impl Backend for MockBackend {
         {
             return Err(McpAppCallError::NotAllowed(tool_name.to_owned()));
         }
-        if server.approval_policy != "auto" {
+        if server.approval_policy == "deny" {
+            return Err(McpAppCallError::NotAllowed(tool_name.to_owned()));
+        }
+        if server.approval_policy == "ask" && !approved {
             return Err(McpAppCallError::ApprovalRequired(tool_name.to_owned()));
         }
         Ok(json!({
@@ -8793,6 +8797,25 @@ async fn mcp_app_widget_calls_execute_allowed_auto_tools_and_surface_policy_erro
     assert_eq!(
         body_json(response).await["code"],
         json!("mcp_app_approval_required")
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-apps/call",
+            Some(TOKEN),
+            Some(json!({
+                "name": "mcp:weather:forecast",
+                "arguments": {"city": "Shanghai"},
+                "approved": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["content"][0]["text"],
+        json!("called forecast")
     );
 
     let response = app

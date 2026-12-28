@@ -488,7 +488,7 @@ sequenceDiagram
 | `GET` | `/knowledge/search` | `?q=&collection_id=&project_id=&top_k=` | `SearchHit[]` = `{chunk_id, document_id, document_name, content, page, char_offset, score}`／`400 query_too_long` | `ReadKnowledge` |
 | `GET` | `/chunks/{id}` | — | `Citation` = `{chunk_id, document_id, document_name, content, page, char_offset}` | `ReadKnowledge` |
 | `POST` | `/mcp` | JSON-RPC (`initialize` / `tools/list` / `tools/call`) | JSON-RPC response | 视调用工具而定 |
-| `POST` | `/mcp-apps/call` | `{name, arguments}` | 原始 MCP `CallToolResult` | `CreateRun` |
+| `POST` | `/mcp-apps/call` | `{name, arguments, approved?}` | 原始 MCP `CallToolResult`（`ask` 需显式确认） | `CreateRun` |
 | `GET` | `/memories` | — | `Memory[]` | `ReadMemory` |
 | `POST` | `/memories` | `{scope, content, pinned?, project_id?}` | `Memory`（201） | `WriteMemory` |
 | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` | `WriteMemory` |

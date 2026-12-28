@@ -2683,6 +2683,7 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
         name: &str,
         arguments: serde_json::Value,
+        approved: bool,
     ) -> Result<serde_json::Value, McpAppCallError>;
 
     /// Starts an OAuth authorization-code flow for one MCP server.
@@ -7240,6 +7241,7 @@ impl Backend for PgBackend {
         user_id: UserId,
         name: &str,
         arguments: serde_json::Value,
+        approved: bool,
     ) -> Result<serde_json::Value, McpAppCallError> {
         let (server_name, tool_name) = parse_mcp_app_tool_name(name)?;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
@@ -7260,6 +7262,7 @@ impl Backend for PgBackend {
         match server.row.approval_policy.as_str() {
             "auto" => {}
             "deny" => return Err(McpAppCallError::NotAllowed(tool_name.to_owned())),
+            _ if approved => {}
             _ => return Err(McpAppCallError::ApprovalRequired(tool_name.to_owned())),
         }
         let metadata = StoredOAuth::from_value(&server.oauth);

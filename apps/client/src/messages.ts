@@ -29,6 +29,11 @@ function parseToolApp(content: string): { detail: string; app?: ChatAppData } {
         value.ui && typeof value.ui === "object"
           ? (value.ui as Record<string, unknown>)
           : null;
+      const approvalPolicy: "auto" | "ask" | "deny" =
+        rawUi?.approvalPolicy === "auto" ||
+        rawUi?.approvalPolicy === "deny"
+          ? rawUi.approvalPolicy
+          : "ask";
       const ui =
         rawUi &&
         typeof rawUi.resourceUri === "string" &&
@@ -38,6 +43,7 @@ function parseToolApp(content: string): { detail: string; app?: ChatAppData } {
               resourceUri: rawUi.resourceUri,
               mimeType: rawUi.mimeType,
               html: rawUi.html,
+              approvalPolicy,
               toolInput: rawUi.toolInput,
               toolResult: rawUi.toolResult,
             }

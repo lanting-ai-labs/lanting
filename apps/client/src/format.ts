@@ -42,6 +42,7 @@ export interface ChatAppData {
     resourceUri: string;
     mimeType: string;
     html: string;
+    approvalPolicy?: "auto" | "ask" | "deny";
     toolInput?: unknown;
     toolResult?: unknown;
   };

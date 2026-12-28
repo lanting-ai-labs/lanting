@@ -300,7 +300,8 @@ PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动�
 断开并刷新授权状态。MCP 工具结果中的 `structuredContent`、资源链接与图片块会被保留；
 声明 `_meta.ui.resourceUri` 的工具会读取 `text/html;profile=mcp-app` 资源并在沙箱 WebView 中
 完成 MCP Apps 握手、注入工具输入/结果和渲染 Widget；Widget 发起的 `tools/call` 经
-`POST /mcp-apps/call` 由网关按 Server allowlist、审批策略与当前用户 OAuth/Bearer 执行。
+`POST /mcp-apps/call` 由网关按 Server allowlist、审批策略与当前用户 OAuth/Bearer 执行；
+`ask` 策略会先在宿主弹出确认对话框，`deny` 始终拒绝。
 客户端工具卡片仍可展开查看结构化字段并打开资源。Skill 支持 Git 仓库/单个 `SKILL.md` 导入、渐进披露
 `skill_load` 和签名 UI 扩展包；网关 `POST /mcp` 提供外部 JSON-RPC MCP 入口。
 MCP 连接器同时发现 resources、resource templates 与 prompts，模型可通过
