@@ -1,5 +1,6 @@
 import {
   Image,
+  keymap,
   List,
   openUrl,
   platform,
@@ -58,6 +59,7 @@ export interface ChatPanelProps {
   pendingAttachments: Accessor<ChatAttachment[]>;
   queuedMessages: Accessor<QueuedChatMessage[]>;
   feedback: Accessor<Record<string, FeedbackRating>>;
+  prediction?: Accessor<string | null>;
   narrow: Accessor<boolean>;
   groupChat?: Accessor<boolean>;
   participants?: Accessor<SessionParticipant[]>;
@@ -69,6 +71,7 @@ export interface ChatPanelProps {
   onBranchNext?: () => void;
   onLoadMoreMessages?: () => void;
   onDraftChange: (value: string) => void;
+  onAcceptPrediction?: () => void;
   onSend: () => void;
   onSendSearch?: () => void;
   onSendStudy?: () => void;
@@ -109,6 +112,17 @@ const keyboardDismissMode =
 
 const returnKeyType =
   platform.select<"send" | "done">({ ios: "send", android: "done", default: "send" }) ?? "send";
+
+const showPredictionKey =
+  platform.select<boolean>({ ios: false, android: false, default: true }) ?? true;
+
+function PredictionShortcut(props: { onAccept: () => void }) {
+  keymap.bind("tab", () => props.onAccept(), { when: "always", overFocused: true });
+  if (!showPredictionKey) {
+    keymap.bind("space", () => props.onAccept(), { when: "always", overFocused: true });
+  }
+  return <View style={{ width: 0, height: 0 }} />;
+}
 
 export function ChatPanel(props: ChatPanelProps) {
   const hits = signal<SearchHit[]>([]);
@@ -509,6 +523,36 @@ export function ChatPanel(props: ChatPanelProps) {
               </View>
             )}
           </Each>
+        </View>
+      </If>
+
+      <If
+        when={
+          Boolean(props.prediction?.()) &&
+          Boolean(props.onAcceptPrediction) &&
+          props.draft().trim().length === 0 &&
+          props.pendingAttachments().length === 0 &&
+          !props.running()
+        }
+      >
+        <View class="border-t border-border bg-muted/20 px-3 py-2">
+          <Button
+            testID="accept-prediction"
+            onPress={() => props.onAcceptPrediction?.()}
+            class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-border bg-background px-3 py-2 active:bg-muted"
+          >
+            <Text
+              testID="composer-prediction"
+              class="flex-1 text-xs text-foreground"
+              style={{ numberOfLines: 2 }}
+            >
+              {props.prediction?.()}
+            </Text>
+            <Text class="text-[11px] text-muted-foreground">
+              {showPredictionKey ? "Tab" : "填入"}
+            </Text>
+          </Button>
+          <PredictionShortcut onAccept={() => props.onAcceptPrediction?.()} />
         </View>
       </If>
 

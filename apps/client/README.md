@@ -26,7 +26,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
-- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）。
+- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机可点击填入。
 - `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
@@ -68,6 +68,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `DELETE /sessions/{id}` → 204
   - `GET /sessions/search?q=&project_id=&archived=` → `Session[]`（与 `GET /sessions` 同语义：默认只搜未归档会话，`project_id` 限定当前项目，`archived=true` 只搜归档箱）
   - `GET /sessions/{id}/messages?limit=&before=<message_id>` → 最近一页或更早一页 `Message[]`（时间正序）
+  - `POST /sessions/{id}/prediction` `{model?}` → `{suggestion, model}`；最新消息不是助手消息时 `suggestion` 为 `null`
   - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,visibility,created_by_user_id,role,created_at}`
   - `POST /projects` `{name, instructions?, default_model?, visibility?}` → 201 `Project`
   - `PATCH /projects/{id}`（任意子集）→ 200 `Project`
@@ -172,6 +173,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `nsh.json` 声明 `notifications` 能力：客户端每 20 秒轮询新通知，使用 NSH `Notifications.show` 显示系统通知、`setBadge` 更新角标，点击通知（`on("press")`）打开对应会话；通知面板显示系统权限状态并可请求授权，登出时关闭全部系统通知。
 - 设置 → 定时任务支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
 - 长会话默认加载最近 200 条消息，顶部“加载更早消息”按最旧消息 id 继续翻页，并保留已经加载的历史页。
+- 助手回复完成后异步请求 `POST /sessions/{id}/prediction`，在输入框为空时显示下一条用户消息预测；桌面/Web 按 `Tab` 或点击、手机按空格或点击填入输入框，继续编辑后发送；切换会话、发送消息或已有输入时自动隐藏。
 - 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、下载、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；下载会为已保存画布申请短期票据并通过系统浏览器打开附件，文件名按语言推导扩展名；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。

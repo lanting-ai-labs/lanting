@@ -17,6 +17,7 @@ use crate::agent_builder::AgentDraftError;
 use crate::agent_oauth::AgentActionOAuthError;
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
+use crate::predictions::PredictionError;
 use crate::speech::SpeechError;
 
 /// An error that maps onto an HTTP status and a stable code.
@@ -248,6 +249,37 @@ impl From<AgentDraftError> for ApiError {
             AgentDraftError::InvalidOutput(message) => Self::new(
                 StatusCode::BAD_GATEWAY,
                 "agent_builder_invalid_output",
+                message,
+            ),
+        }
+    }
+}
+
+impl From<PredictionError> for ApiError {
+    fn from(err: PredictionError) -> Self {
+        match err {
+            PredictionError::Store(store_err) => Self::from(store_err),
+            PredictionError::InvalidInput(message) => {
+                Self::bad_request("invalid_prediction_input", message)
+            }
+            PredictionError::NotConfigured(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prediction_not_configured",
+                message,
+            ),
+            PredictionError::Credential(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prediction_credential_error",
+                message,
+            ),
+            PredictionError::Provider(message) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "prediction_provider_error",
+                message,
+            ),
+            PredictionError::InvalidOutput(message) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "prediction_invalid_output",
                 message,
             ),
         }

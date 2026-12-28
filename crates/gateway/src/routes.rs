@@ -99,6 +99,7 @@ use uuid::Uuid;
 use crate::agent_builder::AgentDraftView;
 use crate::builder_profile::normalize_builder_website;
 use crate::error::ApiError;
+use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
@@ -1790,6 +1791,35 @@ pub async fn list_messages(
         }
     };
     Ok(Json(rows))
+}
+
+/// Request body of `POST /sessions/{id}/prediction`.
+#[derive(Debug, Default, Deserialize)]
+pub struct PredictionRequest {
+    /// Optional model selector used to generate the prediction.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// `POST /sessions/{id}/prediction` — suggests the user's likely next message.
+pub async fn predict_session_message(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<PredictionRequest>,
+) -> Result<Json<PredictionView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    Ok(Json(
+        state
+            .backend
+            .predict_session_message(principal.tenant_id, principal.space_id, session_id, model)
+            .await?,
+    ))
 }
 
 /// `GET /sessions/{id}/participants` — participants of a group conversation.

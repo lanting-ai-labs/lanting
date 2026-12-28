@@ -18,6 +18,7 @@ pub mod computer_ops;
 pub mod error;
 pub mod mcp_app;
 pub mod mcp_oauth;
+pub mod predictions;
 pub mod rate_limit;
 pub mod routes;
 pub mod scim;
@@ -40,6 +41,7 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use mcp_app::McpAppCallError;
 pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
+pub use predictions::{PredictionError, PredictionView};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
@@ -148,6 +150,7 @@ async fn scope_request_actor(
 /// GET    /sessions/{id}/draft
 /// PUT    /sessions/{id}/draft
 /// GET    /sessions/{id}/messages?limit=
+/// POST   /sessions/{id}/prediction
 /// GET    /sessions/{id}/export?format=
 /// POST   /sessions/{id}/runs
 /// POST   /sessions/{id}/branches
@@ -329,6 +332,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_session_draft).put(routes::save_session_draft),
         )
         .route("/sessions/{id}/messages", get(routes::list_messages))
+        .route(
+            "/sessions/{id}/prediction",
+            post(routes::predict_session_message),
+        )
         .route(
             "/sessions/{id}/participants",
             get(routes::list_session_participants).post(routes::add_session_participants),

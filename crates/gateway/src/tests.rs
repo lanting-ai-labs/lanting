@@ -32,6 +32,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::*;
+use crate::predictions::{mock_prediction, prediction_transcript};
 use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS, MAX_SESSION_DRAFT_CHARS};
 
 const TOKEN: &str = "dev-token";
@@ -995,6 +996,41 @@ impl Backend for MockBackend {
         let limit = limit.clamp(1, 500) as usize;
         let start = position.saturating_sub(limit);
         Ok(filtered[start..position].to_vec())
+    }
+
+    async fn predict_session_message(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        model: Option<&str>,
+    ) -> Result<PredictionView, PredictionError> {
+        let messages: Vec<Message> = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .cloned()
+            .collect();
+        let selector = model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_MODEL)
+            .to_owned();
+        let suggestion = if messages
+            .last()
+            .is_some_and(|message| message.role == lanting_types::Role::Assistant)
+            && !prediction_transcript(&messages).trim().is_empty()
+        {
+            mock_prediction(&messages)
+        } else {
+            None
+        };
+        Ok(PredictionView {
+            suggestion,
+            model: selector,
+        })
     }
 
     async fn export_session(
@@ -7215,6 +7251,84 @@ async fn session_messages_are_restored_in_chronological_order() {
     let limited = body_json(response).await;
     assert_eq!(limited.as_array().unwrap().len(), 1);
     assert_eq!(limited[0]["role"], json!("assistant"));
+}
+
+#[tokio::test]
+async fn composer_prediction_returns_a_suggestion_for_the_latest_assistant_turn() {
+    let messages = vec![
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x601)),
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "Help me choose a format".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        },
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x602)),
+            session_id: session_id(),
+            role: lanting_types::Role::Assistant,
+            parts: vec![Part::Text {
+                text: "Do you want a table or a list?".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        },
+    ];
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/prediction", session_id()),
+            Some(TOKEN),
+            Some(json!({"model": "mock-model"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let prediction = body_json(response).await;
+    assert_eq!(prediction["model"], json!("mock-model"));
+    assert_eq!(prediction["suggestion"], json!("I can answer that"));
+}
+
+#[tokio::test]
+async fn composer_prediction_is_empty_when_the_latest_turn_is_the_user() {
+    let messages = vec![Message {
+        id: MessageId::new(Uuid::from_u128(0x603)),
+        session_id: session_id(),
+        role: lanting_types::Role::User,
+        parts: vec![Part::Text {
+            text: "Still waiting".to_owned(),
+        }],
+        run_id: None,
+        created_at: timestamp(),
+    }];
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/prediction", session_id()),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let prediction = body_json(response).await;
+    assert_eq!(prediction["suggestion"], Value::Null);
+    assert_eq!(prediction["model"], json!(DEFAULT_MODEL));
 }
 
 #[tokio::test]

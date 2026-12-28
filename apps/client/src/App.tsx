@@ -64,6 +64,7 @@ import {
   listProjectShares,
   listProjectMembers,
   listSessions,
+  predictSessionMessage,
   readActiveSpace,
   readToken,
   SESSION_PAGE_SIZE,
@@ -365,6 +366,7 @@ export function App() {
   const approvals = signal<Approval[]>([]);
   const runTree = signal<RunTreeNode[]>([]);
   const sessionParticipants = signal<SessionParticipant[]>([]);
+  const prediction = signal<string | null>(null);
 
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
@@ -415,6 +417,9 @@ export function App() {
   const sessionDraftDirty = new Set<string>();
   const sessionDraftTimers = new Map<string, number>();
   const sessionMessageQueues = new Map<string, QueuedMessage[]>();
+  const predictionCache = new Map<string, string | null>();
+  const predictionPending = new Map<string, number>();
+  let predictionSeq = 0;
   let activeDraftSessionId: string | null = null;
   let draftLoadSeq = 0;
 
@@ -482,6 +487,14 @@ export function App() {
   ): void => {
     draft.set(value);
     const sessionId = activeSessionId();
+    if (value.trim().length > 0) {
+      if (sessionId) {
+        predictionCache.delete(sessionId);
+        predictionPending.delete(sessionId);
+      }
+      predictionSeq += 1;
+      prediction.set(null);
+    }
     if (!persist || !sessionId) return;
     sessionDrafts.set(sessionId, value);
     sessionDraftDirty.add(sessionId);
@@ -508,6 +521,10 @@ export function App() {
     sessionDraftDirty.clear();
     sessionMessageQueues.clear();
     queuedMessages.set([]);
+    predictionCache.clear();
+    predictionPending.clear();
+    predictionSeq += 1;
+    prediction.set(null);
     activeDraftSessionId = null;
     draftLoadSeq += 1;
     draft.set("");
@@ -568,6 +585,8 @@ export function App() {
     }
     activeDraftSessionId = next;
     const seq = ++draftLoadSeq;
+    predictionSeq += 1;
+    prediction.set(next ? (predictionCache.get(next) ?? null) : null);
     queueMicrotask(() => {
       if (seq !== draftLoadSeq) return;
       syncQueuedMessages();
@@ -640,6 +659,8 @@ export function App() {
 
   const clearMessages = (): void => {
     messagesSeq += 1;
+    predictionPending.clear();
+    predictionSeq += 1;
     loadedSessionId = null;
     olderMessageRows = [];
     latestMessageRows = [];
@@ -653,6 +674,7 @@ export function App() {
     runTree.set([]);
     feedback.set({});
     sessionParticipants.set([]);
+    prediction.set(null);
     if (groupPollTimer !== null) {
       clearTimeout(groupPollTimer);
       groupPollTimer = null;
@@ -679,6 +701,45 @@ export function App() {
         if (activeSessionId() === sessionId) scheduleGroupPoll(sessionId);
       });
     }, 4000);
+  };
+
+  const refreshPrediction = async (sessionId: string): Promise<void> => {
+    if (running()) return;
+    if (predictionCache.has(sessionId)) {
+      if (activeSessionId() === sessionId) {
+        prediction.set(predictionCache.get(sessionId) ?? null);
+      }
+      return;
+    }
+    if (predictionPending.has(sessionId)) return;
+    const currentMessages = messages();
+    const last = currentMessages[currentMessages.length - 1];
+    if (!last || last.role !== "assistant") {
+      predictionCache.set(sessionId, null);
+      if (activeSessionId() === sessionId) prediction.set(null);
+      return;
+    }
+    const seq = ++predictionSeq;
+    predictionPending.set(sessionId, seq);
+    try {
+      const result = await predictSessionMessage(sessionId, {
+        model: selectedModel(),
+      });
+      if (seq !== predictionSeq) return;
+      const suggestion = result.suggestion?.trim() || null;
+      predictionCache.set(sessionId, suggestion);
+      if (activeSessionId() === sessionId && !running()) {
+        prediction.set(suggestion);
+      }
+    } catch {
+      if (seq !== predictionSeq) return;
+      predictionCache.set(sessionId, null);
+      if (activeSessionId() === sessionId) prediction.set(null);
+    } finally {
+      if (predictionPending.get(sessionId) === seq) {
+        predictionPending.delete(sessionId);
+      }
+    }
   };
 
   const storedRowsToChat = (rows: StoredMessage[]): ChatMessage[] =>
@@ -735,6 +796,7 @@ export function App() {
       messages.set(storedRowsToChat(mergeStoredRows()));
       sessionParticipants.set(participants);
       loadedSessionId = sessionId;
+      void refreshPrediction(sessionId);
       void loadMessageFeedback(sessionId);
       if (sessions().find((session) => session.id === sessionId)?.group_chat) {
         scheduleGroupPoll(sessionId);
@@ -1139,6 +1201,13 @@ export function App() {
     promptMessage.set(null);
   };
 
+  const acceptPrediction = (): void => {
+    const suggestion = prediction();
+    if (!suggestion || running() || draft().trim().length > 0) return;
+    updateDraft(suggestion);
+    prediction.set(null);
+  };
+
   const removePrompt = async (id: string): Promise<void> => {
     try {
       await deletePrompt(id);
@@ -1176,6 +1245,12 @@ export function App() {
         if (event.runId) void refreshRunTree(event.runId);
         void loadSessions();
         const completedSessionId = activeSessionId();
+        if (completedSessionId) {
+          predictionCache.delete(completedSessionId);
+          predictionPending.delete(completedSessionId);
+        }
+        predictionSeq += 1;
+        prediction.set(null);
         void loadSessionMessages(completedSessionId, true).finally(() => {
           if (activeSessionId() === completedSessionId && !running()) {
             void dispatchQueuedMessage();
@@ -1215,6 +1290,8 @@ export function App() {
           if (voiceContinuous() && !voiceListening()) startVoiceListening();
         }
         const failedSessionId = activeSessionId();
+        predictionSeq += 1;
+        prediction.set(null);
         void loadSessionMessages(failedSessionId, true).finally(() => {
           if (activeSessionId() === failedSessionId && !running()) {
             void dispatchQueuedMessage();
@@ -1393,6 +1470,10 @@ export function App() {
       } else if (loadedSessionId !== sessionId) {
         await loadSessionMessages(sessionId, true);
       }
+      predictionCache.delete(sessionId);
+      predictionPending.delete(sessionId);
+      predictionSeq += 1;
+      prediction.set(null);
       appendMessage({
         id: localId("user"),
         role: "user",
@@ -3419,6 +3500,7 @@ export function App() {
               pendingAttachments={pendingAttachments}
               queuedMessages={queuedMessages}
               feedback={feedback}
+              prediction={prediction}
               narrow={narrow}
               groupChat={() =>
                 Boolean(sessions().find((session) => session.id === activeSessionId())?.group_chat)
@@ -3436,6 +3518,7 @@ export function App() {
                 void loadOlderMessages();
               }}
               onDraftChange={(value) => updateDraft(value)}
+              onAcceptPrediction={acceptPrediction}
               onRemoveQueued={removeQueuedMessage}
               onResumeQueue={() => {
                 void dispatchQueuedMessage();

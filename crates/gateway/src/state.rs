@@ -73,6 +73,9 @@ use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
+use crate::predictions::{
+    PredictionError, PredictionView, mock_prediction, predict_with_provider, prediction_transcript,
+};
 use crate::rate_limit::RateLimiter;
 use crate::speech::{
     AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
@@ -2069,6 +2072,15 @@ pub trait Backend: Send + Sync {
         before_message_id: MessageId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError>;
+
+    /// Predicts one natural next user message for the latest assistant turn.
+    async fn predict_session_message(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        model: Option<&str>,
+    ) -> Result<PredictionView, PredictionError>;
 
     /// Loads one session and its complete transcript for export.
     async fn export_session(
@@ -5151,6 +5163,60 @@ impl Backend for PgBackend {
                 .await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(message_view).collect())
+    }
+
+    async fn predict_session_message(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        model: Option<&str>,
+    ) -> Result<PredictionView, PredictionError> {
+        let selector = normalize_agent_draft_model(model, &self.model)?;
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id).into());
+        }
+        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
+        if !model_is_allowed(&settings.allowed_models, &selector) {
+            return Err(PredictionError::InvalidInput(format!(
+                "model {selector} is not allowed in this space"
+            )));
+        }
+        let rows = messages::list_recent_by_session(&mut tx, session_id, 12).await?;
+        tx.commit().await?;
+        let messages: Vec<Message> = rows.into_iter().map(message_view).collect();
+        if messages
+            .last()
+            .is_none_or(|message| message.role != Role::Assistant)
+        {
+            return Ok(PredictionView {
+                suggestion: None,
+                model: selector,
+            });
+        }
+        let transcript = prediction_transcript(&messages);
+        if transcript.trim().is_empty() {
+            return Ok(PredictionView {
+                suggestion: None,
+                model: selector,
+            });
+        }
+        if selector == DEFAULT_MODEL {
+            return Ok(PredictionView {
+                suggestion: mock_prediction(&messages),
+                model: selector,
+            });
+        }
+        let provider = self
+            .resolve_agent_draft_provider(tenant_id, space_id, &selector)
+            .await?;
+        let suggestion = predict_with_provider(provider, &selector, &transcript).await?;
+        Ok(PredictionView {
+            suggestion: Some(suggestion),
+            model: selector,
+        })
     }
 
     async fn export_session(

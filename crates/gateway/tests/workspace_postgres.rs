@@ -191,6 +191,80 @@ async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {
 }
 
 #[tokio::test]
+async fn composer_prediction_reads_pg_messages_and_uses_the_mock_model() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("prediction-{tenant}"), "Prediction Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Prediction",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: None,
+        },
+    )
+    .await
+    .expect("create session");
+    tx.commit().await.expect("commit tenant");
+
+    for (role, text) in [
+        (lanting_types::Role::User, "Summarize the release notes"),
+        (
+            lanting_types::Role::Assistant,
+            "The release adds a new composer feature.",
+        ),
+    ] {
+        let parts = vec![Part::Text {
+            text: text.to_owned(),
+        }];
+        let mut message_tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin message transaction");
+        messages::insert(
+            &mut message_tx,
+            messages::NewMessage {
+                session_id: session.id,
+                role,
+                parts: &parts,
+                run_id: None,
+            },
+        )
+        .await
+        .expect("insert message");
+        message_tx.commit().await.expect("commit message");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let backend = PgBackend::new(store);
+    let prediction = backend
+        .predict_session_message(tenant, space.id, session.id, Some("mock-model"))
+        .await
+        .expect("predict next message");
+    assert_eq!(prediction.model, "mock-model");
+    assert_eq!(
+        prediction.suggestion.as_deref(),
+        Some("Turn that into an action list")
+    );
+}
+
+#[tokio::test]
 async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
         .ok()

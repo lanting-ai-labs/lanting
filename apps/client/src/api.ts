@@ -44,6 +44,11 @@ export interface SessionDraft {
   updated_at?: string | null;
 }
 
+export interface ComposerPrediction {
+  suggestion: string | null;
+  model: string;
+}
+
 export interface SessionFamilyMember {
   id: string;
   title?: string | null;
@@ -1772,6 +1777,20 @@ export function listMessages(
       ["before", options.before],
     ]),
     undefined,
+    options,
+  );
+}
+
+/** Predict the user's likely next message for the latest assistant turn. */
+export function predictSessionMessage(
+  sessionId: string,
+  input: { model?: string | null } = {},
+  options: ApiOptions = {},
+): Promise<ComposerPrediction> {
+  return request<ComposerPrediction>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/prediction`,
+    definedFields({ model: input.model ?? undefined }),
     options,
   );
 }
