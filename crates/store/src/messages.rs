@@ -155,6 +155,47 @@ pub async fn list_recent_by_session(
     Ok(rows)
 }
 
+/// Lists the newest messages strictly before `before_message_id`, returning
+/// the selected page in chronological order.
+pub async fn list_recent_before_message(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    before_message_id: MessageId,
+    limit: i64,
+) -> Result<Vec<MessageRow>> {
+    let tenant_id = tx.tenant_id();
+    let anchor = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM messages
+          WHERE tenant_id = $1 AND session_id = $2 AND id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(before_message_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("message", before_message_id))?;
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let rows = sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM (
+             SELECT * FROM messages
+              WHERE tenant_id = $1
+                AND session_id = $2
+                AND (created_at, id) < ($3, $4)
+              ORDER BY created_at DESC, id DESC
+              LIMIT $5
+         ) older
+         ORDER BY created_at, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .bind(anchor.created_at)
+    .bind(anchor.id.into_inner())
+    .bind(limit)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
 /// Lists every message of a session in chronological order, for exports.
 pub async fn list_all_by_session(
     tx: &mut TenantTx<'_>,

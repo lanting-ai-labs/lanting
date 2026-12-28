@@ -2015,6 +2015,16 @@ pub trait Backend: Send + Sync {
         limit: i64,
     ) -> Result<Vec<Message>, StoreError>;
 
+    /// Lists messages immediately before `before_message_id` in chronological order.
+    async fn list_messages_before(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: MessageId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError>;
+
     /// Loads one session and its complete transcript for export.
     async fn export_session(
         &self,
@@ -5049,6 +5059,26 @@ impl Backend for PgBackend {
             return Err(StoreError::not_found("session", session_id));
         }
         let rows = messages::list_recent_by_session(&mut tx, session_id, limit).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(message_view).collect())
+    }
+
+    async fn list_messages_before(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: MessageId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows =
+            messages::list_recent_before_message(&mut tx, session_id, before_message_id, limit)
+                .await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(message_view).collect())
     }

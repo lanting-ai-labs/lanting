@@ -66,6 +66,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PATCH /sessions/{id}` `{title?, pinned?, archived?, project_id?}`（`project_id: null` 清空项目）→ 200 `Session`
   - `DELETE /sessions/{id}` → 204
   - `GET /sessions/search?q=&project_id=&archived=` → `Session[]`（与 `GET /sessions` 同语义：默认只搜未归档会话，`project_id` 限定当前项目，`archived=true` 只搜归档箱）
+  - `GET /sessions/{id}/messages?limit=&before=<message_id>` → 最近一页或更早一页 `Message[]`（时间正序）
   - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,visibility,created_by_user_id,role,created_at}`
   - `POST /projects` `{name, instructions?, default_model?, visibility?}` → 201 `Project`
   - `PATCH /projects/{id}`（任意子集）→ 200 `Project`
@@ -168,6 +169,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - TopBar “通知”显示未读数量并打开通知面板：群聊新消息与定时任务运行提醒支持单条已读、全部已读和跳转对应会话。
 - `nsh.json` 声明 `notifications` 能力：客户端每 20 秒轮询新通知，使用 NSH `Notifications.show` 显示系统通知、`setBadge` 更新角标，点击通知（`on("press")`）打开对应会话；通知面板显示系统权限状态并可请求授权，登出时关闭全部系统通知。
 - 设置 → 定时任务支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
+- 长会话默认加载最近 200 条消息，顶部“加载更早消息”按最旧消息 id 继续翻页，并保留已经加载的历史页。
 - 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、下载、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；下载会为已保存画布申请短期票据并通过系统浏览器打开附件，文件名按语言推导扩展名；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。

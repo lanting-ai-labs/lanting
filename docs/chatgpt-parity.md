@@ -7,6 +7,7 @@
 |---|---|---|---|
 | 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
 | 会话历史、自动标题、置顶、归档、项目、分页 | 支持 | 新会话首轮由模型调用 `set_chat_title` 生成简洁主题标题，未调用时自动截取规范化用户输入兜底；已有标题永不覆盖，run 完成后侧栏自动刷新；`sessions` 全量字段、项目、归档箱、游标分页 | 本轮补齐 |
+| 长会话消息分页 | 向上加载更早消息 | `GET /sessions/{id}/messages?limit=&before=<message_id>` 使用 `(created_at, id)` 稳定排序只返回锚点之前的消息页，越权、跨会话或不存在锚点返回 404；客户端首次加载最近 200 条，列表满页时显示“加载更早消息”，按最旧已加载消息 id 继续向前翻页并保留群聊轮询/run 完成刷新前的历史页，滚动位置由列表维持 | 本轮补齐 |
 | 草稿持久化与生成中队列 | 输入草稿自动保存；生成中可继续排队消息 | `session_drafts` 按会话与用户隔离并受项目 ACL 约束，输入后 650ms 防抖保存、切换会话立即落盘，重新打开自动恢复；生成中可按普通、搜索、学习、代码、购物、生图、改图或视频模式排队最多 20 条消息，队列可逐条移除，当前回复自然完成后自动发送下一条，手动停止后保留队列并可“继续发送”；草稿不包含附件二进制，会随个人数据导出和会话/账号删除清理 | 本轮补齐 |
 | 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；侧栏“群聊”对话框选择成员创建，会话头部显示人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
@@ -81,6 +82,8 @@
 - `POST /shares/{token}/fork`：把仍有效的公开分享复制到调用者当前空间的新会话；只复制公开
   用户/助手文本，排除推理、工具、附件二进制与账号信息，并写入 `session.share.fork` 审计。
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
+- `GET /sessions/{id}/messages` 新增可选 `before=<message_id>`：按 `(created_at, id)` 倒序取锚点前
+  的 `limit` 条并在响应中恢复时间正序，供客户端“加载更早消息”；锚点必须属于当前会话。
 - `GET/PUT /sessions/{id}/draft`：读取、保存或清空当前用户在该会话的私有草稿；空字符串删除草稿行，
   最大 65,536 字符并拒绝 NUL；响应为 `{session_id, text, updated_at}`。草稿按
   `(session_id, user_id)` 隔离，`session_drafts` 同时受租户 RLS 与会话所属项目的限制性 ACL 约束；

@@ -1501,6 +1501,9 @@ pub struct MessageQuery {
     /// Maximum number of newest messages to return.
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Return messages strictly older than this message id.
+    #[serde(default)]
+    pub before: Option<MessageId>,
 }
 
 /// `GET /sessions/{id}/messages` — restores the recent transcript of a
@@ -1512,17 +1515,28 @@ pub async fn list_messages(
     Query(query): Query<MessageQuery>,
 ) -> Result<Json<Vec<Message>>, ApiError> {
     authorize(&state, principal, Action::ReadSession)?;
-    Ok(Json(
-        state
-            .backend
-            .list_messages(
-                principal.tenant_id,
-                principal.space_id,
-                session_id,
-                query.limit.unwrap_or(200),
-            )
-            .await?,
-    ))
+    let limit = query.limit.unwrap_or(200);
+    let rows = match query.before {
+        Some(before) => {
+            state
+                .backend
+                .list_messages_before(
+                    principal.tenant_id,
+                    principal.space_id,
+                    session_id,
+                    before,
+                    limit,
+                )
+                .await?
+        }
+        None => {
+            state
+                .backend
+                .list_messages(principal.tenant_id, principal.space_id, session_id, limit)
+                .await?
+        }
+    };
+    Ok(Json(rows))
 }
 
 /// `GET /sessions/{id}/participants` — participants of a group conversation.

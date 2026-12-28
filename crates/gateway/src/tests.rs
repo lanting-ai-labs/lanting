@@ -965,6 +965,29 @@ impl Backend for MockBackend {
         Ok(filtered.into_iter().skip(skip).collect())
     }
 
+    async fn list_messages_before(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: MessageId,
+        limit: i64,
+    ) -> Result<Vec<Message>, StoreError> {
+        let messages = self.messages.lock().unwrap();
+        let filtered: Vec<Message> = messages
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .cloned()
+            .collect();
+        let position = filtered
+            .iter()
+            .position(|message| message.id == before_message_id)
+            .ok_or_else(|| StoreError::not_found("message", before_message_id))?;
+        let limit = limit.clamp(1, 500) as usize;
+        let start = position.saturating_sub(limit);
+        Ok(filtered[start..position].to_vec())
+    }
+
     async fn export_session(
         &self,
         _tenant_id: TenantId,
@@ -7086,6 +7109,123 @@ async fn session_messages_are_restored_in_chronological_order() {
     let limited = body_json(response).await;
     assert_eq!(limited.as_array().unwrap().len(), 1);
     assert_eq!(limited[0]["role"], json!("assistant"));
+}
+
+#[tokio::test]
+async fn session_messages_support_loading_older_pages() {
+    let messages = (1u128..=5)
+        .map(|index| Message {
+            id: MessageId::new(Uuid::from_u128(0x500 + index)),
+            session_id: session_id(),
+            role: if index % 2 == 0 {
+                lanting_types::Role::Assistant
+            } else {
+                lanting_types::Role::User
+            },
+            parts: vec![Part::Text {
+                text: format!("message {index}"),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        })
+        .collect();
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/messages?limit=2", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let latest = body_json(response).await;
+    let latest_ids: Vec<String> = latest
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        latest_ids,
+        vec![
+            MessageId::new(Uuid::from_u128(0x504)).to_string(),
+            MessageId::new(Uuid::from_u128(0x505)).to_string(),
+        ]
+    );
+
+    let anchor = MessageId::new(Uuid::from_u128(0x504));
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/sessions/{}/messages?limit=2&before={anchor}",
+                session_id()
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let older = body_json(response).await;
+    let older_ids: Vec<String> = older
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        older_ids,
+        vec![
+            MessageId::new(Uuid::from_u128(0x502)).to_string(),
+            MessageId::new(Uuid::from_u128(0x503)).to_string(),
+        ]
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/sessions/{}/messages?limit=2&before={}",
+                session_id(),
+                MessageId::new(Uuid::from_u128(0x502))
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let first = body_json(response).await;
+    assert_eq!(
+        first[0]["id"],
+        json!(MessageId::new(Uuid::from_u128(0x501)).to_string())
+    );
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/sessions/{}/messages?before={}",
+                session_id(),
+                MessageId::new(Uuid::from_u128(0x999))
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

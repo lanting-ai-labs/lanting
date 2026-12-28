@@ -49,6 +49,8 @@ export interface QueuedChatMessage {
 export interface ChatPanelProps {
   title: Accessor<string | null>;
   messages: Accessor<ChatMessage[]>;
+  hasMoreMessages?: Accessor<boolean>;
+  loadingMoreMessages?: Accessor<boolean>;
   draft: Accessor<string>;
   running: Accessor<boolean>;
   approvals: Accessor<Approval[]>;
@@ -65,6 +67,7 @@ export interface ChatPanelProps {
   branchIndex?: number;
   onBranchPrev?: () => void;
   onBranchNext?: () => void;
+  onLoadMoreMessages?: () => void;
   onDraftChange: (value: string) => void;
   onSend: () => void;
   onSendSearch?: () => void;
@@ -222,6 +225,21 @@ export function ChatPanel(props: ChatPanelProps) {
             class="rounded-(--radius) px-2 py-0.5 active:bg-muted"
           >
             <Text class="text-xs text-foreground">›</Text>
+          </Button>
+        </View>
+      </If>
+
+      <If when={props.hasMoreMessages?.() ?? false}>
+        <View class="items-center border-b border-border bg-muted/20 px-3 py-1.5">
+          <Button
+            testID="load-older-messages"
+            disabled={props.loadingMoreMessages?.() ?? false}
+            onPress={() => props.onLoadMoreMessages?.()}
+            class="rounded-(--radius) border border-border bg-background px-3 py-1 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-xs text-foreground">
+              {(props.loadingMoreMessages?.() ?? false) ? "加载中…" : "加载更早消息"}
+            </Text>
           </Button>
         </View>
       </If>

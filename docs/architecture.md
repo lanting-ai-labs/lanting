@@ -453,7 +453,7 @@ sequenceDiagram
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/draft` | — | 当前用户私有草稿 `{session_id, text, updated_at}` | `ReadSession` |
 | `PUT` | `/sessions/{id}/draft` | `{text}`（空字符串清空，≤65,536 字符） | 更新后的私有草稿 | `WriteSession` |
-| `GET` | `/sessions/{id}/messages` | `?limit=` | 最近消息 `Message[]`（按时间正序） | `ReadSession` |
+| `GET` | `/sessions/{id}/messages` | `?limit=&before=<message_id>` | 最近一页或锚点之前的消息 `Message[]`（按时间正序） | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
 | `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}`；attachments 支持 `text` / `image` / `document` / `audio` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?}` | `{session, run}`（201） | `CreateRun` |

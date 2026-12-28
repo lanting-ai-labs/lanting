@@ -345,6 +345,92 @@ async fn tenant_context_hides_the_rows_of_another_tenant() {
 }
 
 #[tokio::test]
+async fn recent_message_pages_walk_backwards_with_a_stable_cursor() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let seeded = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let seed_message = messages::list_by_session(&mut tx, seeded.session, 10)
+        .await
+        .expect("list seed message")[0]
+        .id;
+    tx.commit().await.expect("commit seed read");
+
+    let mut inserted = Vec::new();
+    for index in 1..=4 {
+        let mut tx = db
+            .store
+            .begin_tenant(seeded.tenant)
+            .await
+            .expect("begin message insert");
+        let row = messages::insert(
+            &mut tx,
+            messages::NewMessage {
+                session_id: seeded.session,
+                role: if index % 2 == 0 {
+                    Role::Assistant
+                } else {
+                    Role::User
+                },
+                parts: &[Part::Text {
+                    text: format!("page message {index}"),
+                }],
+                run_id: None,
+            },
+        )
+        .await
+        .expect("insert page message");
+        tx.commit().await.expect("commit page message");
+        inserted.push(row.id);
+    }
+
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin latest page");
+    let latest = messages::list_recent_by_session(&mut tx, seeded.session, 2)
+        .await
+        .expect("list latest page");
+    assert_eq!(
+        latest.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![inserted[2], inserted[3]]
+    );
+    let older = messages::list_recent_before_message(&mut tx, seeded.session, inserted[2], 3)
+        .await
+        .expect("list older page");
+    assert_eq!(
+        older.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![seed_message, inserted[0], inserted[1]]
+    );
+    let first = messages::list_recent_before_message(&mut tx, seeded.session, inserted[0], 2)
+        .await
+        .expect("list first page");
+    assert_eq!(
+        first.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![seed_message]
+    );
+    assert!(
+        messages::list_recent_before_message(
+            &mut tx,
+            seeded.session,
+            lanting_types::MessageId::new(Uuid::from_u128(0xffff)),
+            2,
+        )
+        .await
+        .expect_err("missing cursor")
+        .is_not_found()
+    );
+    tx.commit().await.expect("commit page reads");
+}
+
+#[tokio::test]
 async fn queries_without_tenant_context_see_nothing() {
     let Some(db) = TestDb::connect().await else {
         return;

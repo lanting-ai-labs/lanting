@@ -90,6 +90,7 @@ import type {
   FeedbackRating,
   Membership,
   Member,
+  Message as StoredMessage,
   MessageAuthor,
   NotificationItem,
   ModelInfo,
@@ -351,6 +352,8 @@ export function App() {
   const systemNotificationPermission = signal("default");
 
   const messages = signal<ChatMessage[]>([]);
+  const messageHasMore = signal(false);
+  const messageLoadingMore = signal(false);
   const draft = signal("");
   const pendingAttachments = signal<ChatAttachment[]>([]);
   const queuedMessages = signal<QueuedMessage[]>([]);
@@ -402,6 +405,12 @@ export function App() {
   let sessionOffset = 0;
   let messagesSeq = 0;
   let loadedSessionId: string | null = null;
+  let olderMessageRows: StoredMessage[] = [];
+  let latestMessageRows: StoredMessage[] = [];
+  let messageCursor: string | null = null;
+  let olderMessagesExhausted = false;
+  let participantNamesById = new Map<string, string>();
+  let messageAuthorById = new Map<string, string>();
   const sessionDrafts = new Map<string, string>();
   const sessionDraftDirty = new Set<string>();
   const sessionDraftTimers = new Map<string, number>();
@@ -632,7 +641,15 @@ export function App() {
   const clearMessages = (): void => {
     messagesSeq += 1;
     loadedSessionId = null;
+    olderMessageRows = [];
+    latestMessageRows = [];
+    messageCursor = null;
+    olderMessagesExhausted = false;
+    participantNamesById = new Map();
+    messageAuthorById = new Map();
     messages.set([]);
+    messageHasMore.set(false);
+    messageLoadingMore.set(false);
     runTree.set([]);
     feedback.set({});
     sessionParticipants.set([]);
@@ -664,6 +681,25 @@ export function App() {
     }, 4000);
   };
 
+  const storedRowsToChat = (rows: StoredMessage[]): ChatMessage[] =>
+    storedMessagesToChat(rows).map((message) => {
+      if (!message.messageId) return message;
+      const userId = messageAuthorById.get(message.messageId);
+      const authorName = userId ? participantNamesById.get(userId) : undefined;
+      return authorName ? { ...message, authorName } : message;
+    });
+
+  const mergeStoredRows = (): StoredMessage[] => {
+    const seen = new Set<string>();
+    const merged: StoredMessage[] = [];
+    for (const row of [...olderMessageRows, ...latestMessageRows]) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+    }
+    return merged;
+  };
+
   const loadSessionMessages = async (
     sessionId: string | null,
     force = false,
@@ -682,20 +718,21 @@ export function App() {
       ]);
       if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
       if (running() && !force) return;
-      const names = new Map(
-        participants.map((participant) => [participant.user_id, participant.display_name]),
+      participantNamesById = new Map(
+        participants.map((participant) => [
+          participant.user_id,
+          participant.display_name,
+        ]),
       );
-      const authorByMessage = new Map(
+      messageAuthorById = new Map(
         authors.map((author) => [author.message_id, author.user_id]),
       );
-      messages.set(
-        storedMessagesToChat(rows).map((message) => {
-          if (!message.messageId) return message;
-          const userId = authorByMessage.get(message.messageId);
-          const authorName = userId ? names.get(userId) : undefined;
-          return authorName ? { ...message, authorName } : message;
-        }),
-      );
+      latestMessageRows = rows;
+      if (olderMessageRows.length === 0 && !olderMessagesExhausted) {
+        messageCursor = rows[0]?.id ?? null;
+        messageHasMore.set(rows.length >= 200);
+      }
+      messages.set(storedRowsToChat(mergeStoredRows()));
       sessionParticipants.set(participants);
       loadedSessionId = sessionId;
       void loadMessageFeedback(sessionId);
@@ -709,6 +746,33 @@ export function App() {
     } catch (error) {
       if (seq === messagesSeq) loadedSessionId = null;
       console.warn("load messages failed:", describeError(error));
+    }
+  };
+
+  const loadOlderMessages = async (): Promise<void> => {
+    const sessionId = activeSessionId();
+    const before = messageCursor;
+    if (!sessionId || !before || messageLoadingMore()) return;
+    const seq = messagesSeq;
+    messageLoadingMore.set(true);
+    try {
+      const rows = await listMessages(sessionId, 200, { before });
+      if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
+      const known = new Set(olderMessageRows.map((row) => row.id));
+      const additions = rows.filter((row) => !known.has(row.id));
+      olderMessageRows = [...additions, ...olderMessageRows];
+      if (additions.length > 0) {
+        messageCursor = additions[0]?.id ?? null;
+        messages.update((list) => [...storedRowsToChat(additions), ...list]);
+      } else {
+        messageCursor = null;
+      }
+      olderMessagesExhausted = rows.length < 200 || additions.length === 0;
+      messageHasMore.set(!olderMessagesExhausted);
+    } catch (error) {
+      if (seq === messagesSeq) errorText.set(describeError(error));
+    } finally {
+      if (seq === messagesSeq) messageLoadingMore.set(false);
     }
   };
 
@@ -3346,6 +3410,8 @@ export function App() {
             <ChatPanel
               title={currentSessionTitle}
               messages={messages}
+              hasMoreMessages={messageHasMore}
+              loadingMoreMessages={messageLoadingMore}
               draft={draft}
               running={running}
               approvals={approvals}
@@ -3366,6 +3432,9 @@ export function App() {
               branchIndex={branchPosition()}
               onBranchPrev={() => switchBranch(-1)}
               onBranchNext={() => switchBranch(1)}
+              onLoadMoreMessages={() => {
+                void loadOlderMessages();
+              }}
               onDraftChange={(value) => updateDraft(value)}
               onRemoveQueued={removeQueuedMessage}
               onResumeQueue={() => {

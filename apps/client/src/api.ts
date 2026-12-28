@@ -955,6 +955,11 @@ export interface SearchSessionsOptions extends ApiOptions {
   offset?: number;
 }
 
+export interface ListMessagesOptions extends ApiOptions {
+  /** Return messages strictly older than this message id. */
+  before?: string;
+}
+
 export interface UpdateSessionInput {
   title?: string;
   pinned?: boolean;
@@ -1751,11 +1756,14 @@ export function deleteSession(sessionId: string, options: ApiOptions = {}): Prom
 export function listMessages(
   sessionId: string,
   limit = 200,
-  options: ApiOptions = {},
+  options: ListMessagesOptions = {},
 ): Promise<Message[]> {
   return request<Message[]>(
     "GET",
-    withQuery(`/sessions/${encodeURIComponent(sessionId)}/messages`, [["limit", limit]]),
+    withQuery(`/sessions/${encodeURIComponent(sessionId)}/messages`, [
+      ["limit", limit],
+      ["before", options.before],
+    ]),
     undefined,
     options,
   );
