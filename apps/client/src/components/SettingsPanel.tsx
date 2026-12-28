@@ -30,7 +30,7 @@ import { TasksPanel } from "./TasksPanel";
 import { UsagePanel } from "./UsagePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 
-type SettingsTab =
+export type SettingsTab =
   | "profile"
   | "credentials"
   | "knowledge"
@@ -48,6 +48,7 @@ type SettingsTab =
   | "audit";
 
 export interface SettingsPanelProps {
+  initialTab?: SettingsTab;
   experimental?: boolean;
   canReadAudit?: boolean;
   canManageCredentials?: boolean;
@@ -73,7 +74,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const apiKey = signal("");
   const message = signal<string | null>(null);
   const busy = signal(false);
-  const tab = signal<SettingsTab>("credentials");
+  const tab = signal<SettingsTab>(props.initialTab ?? "credentials");
   const oidcIssuer = signal("");
   const oidcClientId = signal("");
   const oidcRedirectUri = signal("");

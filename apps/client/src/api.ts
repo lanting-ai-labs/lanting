@@ -414,6 +414,16 @@ export interface SearchHit {
   score: number;
 }
 
+export interface WorkspaceSearch {
+  query: string;
+  sessions: Session[];
+  projects: Project[];
+  artifacts: Artifact[];
+  files: UserFile[];
+  documents: Document[];
+  knowledge: SearchHit[];
+}
+
 export interface Citation {
   chunk_id: string;
   document_id: string;
@@ -1892,6 +1902,23 @@ export async function searchSessions(
   );
   if (Array.isArray(data)) return data;
   return data?.sessions ?? [];
+}
+
+/** Search sessions, projects, pages, files, and knowledge in the active space. */
+export function searchWorkspace(
+  query: string,
+  limit = 8,
+  options: ApiOptions = {},
+): Promise<WorkspaceSearch> {
+  return request<WorkspaceSearch>(
+    "GET",
+    withQuery("/search", [
+      ["q", query],
+      ["limit", limit],
+    ]),
+    undefined,
+    options,
+  );
 }
 
 /** List the user's projects (`GET /projects`). */

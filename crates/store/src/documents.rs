@@ -25,6 +25,9 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 /// `content` is deliberately absent: see the module docs.
 const DOCUMENT_COLUMNS: &str = "id, tenant_id, space_id, collection_id, name, mime, byte_size, \
                                 object_key, status, error, created_at, updated_at";
+const DOCUMENT_LIST_COLUMNS: &str = "documents.id, documents.tenant_id, documents.space_id, documents.collection_id, \
+     documents.name, documents.mime, documents.byte_size, documents.object_key, \
+     documents.status, documents.error, documents.created_at, documents.updated_at";
 
 /// Fields required to store an uploaded document.
 #[derive(Clone, Debug)]
@@ -113,7 +116,7 @@ pub async fn list(
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
 
     let rows = sqlx::query_as::<_, DocumentRow>(&format!(
-        "SELECT {DOCUMENT_COLUMNS}
+        "SELECT {DOCUMENT_LIST_COLUMNS}
            FROM documents
            LEFT JOIN collections AS col
              ON col.id = documents.collection_id

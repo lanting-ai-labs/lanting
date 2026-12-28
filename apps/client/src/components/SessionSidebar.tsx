@@ -39,6 +39,7 @@ export interface SessionSidebarProps {
   onToggleArchive: (session: Session) => Promise<void>;
   onDeleteSession: (session: Session) => Promise<void>;
   onSearchChange: (query: string) => void;
+  onOpenSearch?: () => void;
   onToggleArchived: () => void;
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (
@@ -335,6 +336,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
           returnKeyType="search"
           style={{ flex: 1, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 6 }}
         />
+        <If when={Boolean(props.onOpenSearch)}>
+          <Button
+            testID="global-search-button"
+            onPress={() => props.onOpenSearch?.()}
+            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">全局</Text>
+          </Button>
+        </If>
         <Button
           testID="archived-toggle"
           onPress={props.onToggleArchived}

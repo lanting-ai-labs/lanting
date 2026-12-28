@@ -8,9 +8,10 @@ import { describeError } from "../format";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 import { MediaPanel } from "./MediaPanel";
 
-type SpaceTab = "pages" | "media" | "files";
+export type SpaceTab = "pages" | "media" | "files";
 
 export interface SpacePanelProps {
+  initialTab?: SpaceTab;
   canCreatePage: Accessor<boolean>;
   onCreatePage: () => void;
   onOpenArtifact: (artifact: Artifact) => void;
@@ -30,7 +31,7 @@ function formatDate(raw?: string): string {
 }
 
 export function SpacePanel(props: SpacePanelProps) {
-  const tab = signal<SpaceTab>("pages");
+  const tab = signal<SpaceTab>(props.initialTab ?? "pages");
   const artifacts = signal<Artifact[]>([]);
   const loading = signal(false);
   const message = signal<string | null>(null);

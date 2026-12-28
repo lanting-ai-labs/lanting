@@ -70,7 +70,7 @@ pub use state::{
     SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
     SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
     TaskWebhookView, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
-    UserFileView,
+    UserFileView, WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -152,6 +152,7 @@ async fn scope_request_actor(
 /// GET    /sessions?project_id=&archived=
 /// POST   /sessions
 /// GET    /sessions/search?q=&project_id=&archived=
+/// GET    /search?q=&limit=
 /// PATCH  /sessions/{id}
 /// DELETE /sessions/{id}
 /// GET    /sessions/{id}/draft
@@ -335,6 +336,7 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_sessions).post(routes::create_session),
         )
         .route("/sessions/search", get(routes::search_sessions))
+        .route("/search", get(routes::search_workspace))
         .route(
             "/sessions/{id}",
             patch(routes::update_session).delete(routes::delete_session),

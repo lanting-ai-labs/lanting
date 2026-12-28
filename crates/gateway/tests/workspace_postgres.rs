@@ -11,9 +11,9 @@ use lanting_gateway::{
     SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
-    Store, agents, artifacts, audit, collections, crypto::Cipher, identities, memberships,
-    memories, messages, notifications, runs, schedule, sessions, spaces, task_webhooks, tasks,
-    tenants, users,
+    DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
+    documents, identities, memberships, memories, messages, notifications, projects, runs,
+    schedule, sessions, spaces, task_webhooks, tasks, tenants, user_files, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -1969,4 +1969,163 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
             .await
             .expect("trigger revoked webhook")
     );
+}
+
+#[tokio::test]
+async fn workspace_search_aggregates_chats_projects_pages_files_and_knowledge() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("search-{tenant}"), "Search Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("search-{}@example.invalid", Uuid::new_v4()),
+        "Search User",
+    )
+    .await
+    .expect("create user");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Release notes",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create session");
+    let parts = vec![Part::Text {
+        text: "the needle appears in this message".to_owned(),
+    }];
+    messages::insert(
+        &mut tx,
+        messages::NewMessage {
+            session_id: session.id,
+            role: lanting_types::Role::User,
+            parts: &parts,
+            run_id: None,
+        },
+    )
+    .await
+    .expect("insert message");
+    let project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Needle project",
+            instructions: "Track release work",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create project");
+    let artifact = artifacts::create(
+        &mut tx,
+        artifacts::NewArtifact {
+            space_id: space.id,
+            session_id: session.id,
+            run_id: None,
+            message_id: None,
+            user_id: Some(user.id),
+            title: "Release plan",
+            kind: "document",
+            language: "markdown",
+            content: "needle in page",
+        },
+    )
+    .await
+    .expect("create artifact");
+    let object_key = format!("search/{}/needle.txt", Uuid::new_v4());
+    let file = user_files::create(
+        &mut tx,
+        user_files::NewUserFile {
+            space_id: space.id,
+            user_id: user.id,
+            name: "needle.txt",
+            mime: "text/plain",
+            kind: "text",
+            byte_size: 12,
+            object_key: &object_key,
+        },
+    )
+    .await
+    .expect("create user file");
+    let collection = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: space.id,
+            project_id: Some(project.id),
+            name: "Search collection",
+        },
+    )
+    .await
+    .expect("create collection");
+    let document = documents::create(
+        &mut tx,
+        documents::NewDocument {
+            space_id: space.id,
+            collection_id: Some(collection.id),
+            name: "Needle guide",
+            mime: "text/plain",
+            content: "needle source",
+            object_key: None,
+            byte_size: 0,
+        },
+    )
+    .await
+    .expect("create document");
+    documents::set_status(&mut tx, document.id, DocumentStatus::Ready, None)
+        .await
+        .expect("mark document ready");
+    chunks::insert_many(
+        &mut tx,
+        document.id,
+        &[chunks::NewChunk {
+            chunk_index: 0,
+            content: "the needle chunk",
+            page: Some(1),
+            char_offset: 0,
+            embedding: None,
+        }],
+    )
+    .await
+    .expect("insert chunk");
+    tx.commit().await.expect("commit search fixture");
+
+    let backend = PgBackend::new(store);
+    let results = backend
+        .search_workspace(tenant, space.id, user.id, "needle", 5)
+        .await
+        .expect("search workspace");
+    assert_eq!(results.query, "needle");
+    assert_eq!(results.sessions.len(), 1);
+    assert_eq!(results.sessions[0].id, session.id);
+    assert_eq!(results.projects.len(), 1);
+    assert_eq!(results.projects[0].id, project.id);
+    assert_eq!(results.artifacts.len(), 1);
+    assert_eq!(results.artifacts[0].id, artifact.id);
+    assert_eq!(results.files.len(), 1);
+    assert_eq!(results.files[0].id, file.id);
+    assert_eq!(results.documents.len(), 1);
+    assert_eq!(results.documents[0].id, document.id);
+    assert_eq!(results.knowledge.len(), 1);
+    assert_eq!(results.knowledge[0].document_name, "Needle guide");
+    assert_eq!(results.knowledge[0].content, "the needle chunk");
 }

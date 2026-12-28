@@ -11,6 +11,7 @@
 | 草稿持久化与生成中队列 | 输入草稿自动保存；生成中可继续排队消息 | `session_drafts` 按会话与用户隔离并受项目 ACL 约束，输入后 650ms 防抖保存、切换会话立即落盘，重新打开自动恢复；生成中可按普通、搜索、学习、代码、购物、生图、改图或视频模式排队最多 20 条消息，队列可逐条移除，当前回复自然完成后自动发送下一条，手动停止后保留队列并可“继续发送”；草稿不包含附件二进制，会随个人数据导出和会话/账号删除清理 | 本轮补齐 |
 | 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；侧栏“群聊”对话框选择成员创建，会话头部显示人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
+| 全局搜索 | Search across chats, projects, and files | `GET /search?q=&limit=` 聚合当前空间可见的非临时会话（含归档，匹配标题与消息）、项目（名称/指令）、Canvas 页面（标题/正文/语言）、个人文件库、知识库文件与知识库片段；查询限制 200 字符，每区最多 20 条；侧栏“全局”入口打开搜索面板，按分组展示并可跳转到会话、项目、Canvas、文件库或知识库 | 本轮补齐 |
 | 编辑用户消息、重新生成 | 在原会话中切换分支 | 分支会话以 `parent_session_id` 挂在根会话下且不出现在侧栏/搜索中；客户端在同一会话内通过 `‹ 分支 1/N ›` 切换器切换根与各分支，编辑/重新生成后自动进入新分支并立即启动 run；`GET /sessions/{id}/family` 返回根与全部隐藏分支 | 本轮补齐 |
 | 复制消息 | 支持 | 每条用户/助手消息可复制到系统剪贴板 | 本轮补齐 |
 | 回答反馈 | 赞/踩与原因 | `message_feedback` 按用户持久化，支持赞、踩、取消 | 本轮补齐 |
@@ -118,6 +119,8 @@
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：
   应用内通知列表、单条已读与全部已读；群聊新消息与定时任务触发会产生通知。
+- `GET /search?q=&limit=`：统一工作区搜索，返回 `{query, sessions, projects, artifacts, files,
+  documents, knowledge}`；`limit` 为每区上限（1–20，默认 8），`q` 最长 200 字符。
 - `GET /activity?limit=`：聚合当前用户在当前空间的最近运行、已启用定时任务与最近通知，
   按 `working`、`done`、`watching`、`reminders` 四区返回；`limit` 限制每区条数（1–50）。
 - `GET /scim/v2/ServiceProviderConfig`、`GET /scim/v2/ResourceTypes`、`GET /scim/v2/Schemas`：

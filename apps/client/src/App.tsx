@@ -156,10 +156,13 @@ import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
 import { ActivityPanel } from "./components/ActivityPanel";
+import { GlobalSearchPanel } from "./components/GlobalSearchPanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
+import type { SettingsTab } from "./components/SettingsPanel";
 import { SpacePanel } from "./components/SpacePanel";
+import type { SpaceTab } from "./components/SpacePanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
@@ -349,6 +352,7 @@ export function App() {
   const usage = signal<UsageSummary | null>(null);
   const section = signal<MobileSection>("chat");
   const settingsOpen = signal(false);
+  const settingsInitialTab = signal<SettingsTab>("credentials");
   const hasMoreSessions = signal(false);
   const loadingMoreSessions = signal(false);
   const exportOpen = signal(false);
@@ -413,9 +417,11 @@ export function App() {
   const promptBusy = signal(false);
   const pulseOpen = signal(false);
   const activityOpen = signal(false);
+  const searchOpen = signal(false);
   const notifications = signal<NotificationItem[]>([]);
   const notificationsOpen = signal(false);
   const spaceOpen = signal(false);
+  const spaceInitialTab = signal<SpaceTab>("pages");
   const systemNotificationPermission = signal("default");
 
   const messages = signal<ChatMessage[]>([]);
@@ -3135,6 +3141,7 @@ export function App() {
       closeProjectShareDialog();
       spaceOpen.set(false);
       activityOpen.set(false);
+      searchOpen.set(false);
       pendingAttachments.set([]);
       editMessage.set(null);
       clearMessages();
@@ -3152,6 +3159,7 @@ export function App() {
     notificationsOpen.set(false);
     spaceOpen.set(false);
     activityOpen.set(false);
+    searchOpen.set(false);
     void Notifications.closeAll().catch(() => {});
     void Notifications.setBadge(0).catch(() => {});
     await clearOidcSession();
@@ -3446,6 +3454,33 @@ export function App() {
     void refreshArtifacts(artifact.session_id, true);
   };
 
+  const openSearchSession = (session: Session): void => {
+    searchOpen.set(false);
+    selectSession(session.id);
+  };
+
+  const openSearchProject = (project: Project): void => {
+    searchOpen.set(false);
+    selectProject(project.id);
+  };
+
+  const openSearchArtifact = (artifact: Artifact): void => {
+    searchOpen.set(false);
+    openArtifactFromSpace(artifact);
+  };
+
+  const openSearchFiles = (): void => {
+    searchOpen.set(false);
+    spaceInitialTab.set("files");
+    spaceOpen.set(true);
+  };
+
+  const openSearchKnowledge = (): void => {
+    searchOpen.set(false);
+    settingsInitialTab.set("knowledge");
+    settingsOpen.set(true);
+  };
+
   const newPageFromSpace = (): void => {
     if (!activeSessionId()) return;
     spaceOpen.set(false);
@@ -3692,7 +3727,10 @@ export function App() {
             onNewTemporarySession={() => {
               void newTemporarySession();
             }}
-            onOpenSpace={() => spaceOpen.set(true)}
+            onOpenSpace={() => {
+              spaceInitialTab.set("pages");
+              spaceOpen.set(true);
+            }}
             onCreateGroupChat={createGroupChat}
             onImportShare={importSharedConversation}
             onRenameSession={renameSession}
@@ -3700,6 +3738,7 @@ export function App() {
             onToggleArchive={toggleArchive}
             onDeleteSession={confirmDeleteSession}
             onSearchChange={handleSearchChange}
+            onOpenSearch={() => searchOpen.set(true)}
             onToggleArchived={toggleArchived}
             onSelectProject={selectProject}
             onCreateProject={createProjectAction}
@@ -3740,7 +3779,10 @@ export function App() {
                 notificationsOpen.set(true);
                 void loadNotifications();
               }}
-              onOpenSettings={() => settingsOpen.set(true)}
+              onOpenSettings={() => {
+                settingsInitialTab.set("credentials");
+                settingsOpen.set(true);
+              }}
             />
             <ChatPanel
               title={currentSessionTitle}
@@ -3848,6 +3890,7 @@ export function App() {
         <If when={showMobileSettings()}>
           <View class="flex-1">
             <SettingsPanel
+              initialTab={settingsInitialTab()}
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
@@ -3881,6 +3924,7 @@ export function App() {
         >
           <View style={{ height: 420 }}>
             <SettingsPanel
+              initialTab={settingsInitialTab()}
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
@@ -5297,8 +5341,19 @@ export function App() {
           onClose={() => activityOpen.set(false)}
         />
       </If>
+      <If when={searchOpen()}>
+        <GlobalSearchPanel
+          onOpenSession={openSearchSession}
+          onOpenProject={openSearchProject}
+          onOpenArtifact={openSearchArtifact}
+          onOpenFiles={openSearchFiles}
+          onOpenKnowledge={openSearchKnowledge}
+          onClose={() => searchOpen.set(false)}
+        />
+      </If>
       <If when={spaceOpen()}>
         <SpacePanel
+          initialTab={spaceInitialTab()}
           canCreatePage={() => activeSessionId() !== null}
           onCreatePage={newPageFromSpace}
           onOpenArtifact={openArtifactFromSpace}

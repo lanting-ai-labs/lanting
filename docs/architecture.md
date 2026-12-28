@@ -465,6 +465,7 @@ sequenceDiagram
 | `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
 | `POST` | `/sessions` | `{title?, project_id?, temporary?}` | `Session`（201） | `CreateSession` |
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |
+| `GET` | `/search` | `?q=&limit=` | `{query, sessions, projects, artifacts, files, documents, knowledge}` | `ReadSession` |
 | `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/draft` | — | 当前用户私有草稿 `{session_id, text, updated_at}` | `ReadSession` |

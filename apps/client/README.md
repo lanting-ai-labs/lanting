@@ -25,6 +25,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
+- `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
@@ -68,6 +69,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `PATCH /sessions/{id}` `{title?, pinned?, archived?, project_id?}`（`project_id: null` 清空项目）→ 200 `Session`
   - `DELETE /sessions/{id}` → 204
   - `GET /sessions/search?q=&project_id=&archived=` → `Session[]`（与 `GET /sessions` 同语义：默认只搜未归档会话，`project_id` 限定当前项目，`archived=true` 只搜归档箱）
+  - `GET /search?q=&limit=` → `{query, sessions, projects, artifacts, files, documents, knowledge}`（跨会话、项目、页面、文件与知识库）
   - `GET /sessions/{id}/messages?limit=&before=<message_id>` → 最近一页或更早一页 `Message[]`（时间正序）
   - `GET /artifacts?limit=` → 当前空间最近画布页面（默认 100，最大 200）
   - `POST /sessions/{id}/prediction` `{model?}` → `{suggestion, model}`；最新消息不是助手消息时 `suggestion` 为 `null`
@@ -156,6 +158,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 ## 会话管理、项目与模型选择
 
 - 会话列表默认请求 `GET /sessions`（不带 query，服务端默认一页 50 条）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。列表满一页时底部显示“加载更多会话”，用 `limit=50&offset=` 追加下一页。搜索框输入即调用 `GET /sessions/search?q=&project_id=`，结果替换列表并同样支持分页。
+- 侧栏搜索框右侧“全局”按钮打开统一搜索面板：输入关键词后按会话、项目、页面、文件与知识库分组展示结果，可一键打开会话/项目/Canvas，或跳到文件库与知识库。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
 - 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。

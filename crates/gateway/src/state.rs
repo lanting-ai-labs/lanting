@@ -1854,6 +1854,25 @@ pub struct SearchHitView {
     pub score: f64,
 }
 
+/// Grouped workspace search results shown in the global search dialog.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSearchView {
+    /// Original query after trimming.
+    pub query: String,
+    /// Matching non-temporary sessions, active and archived.
+    pub sessions: Vec<SessionView>,
+    /// Matching projects visible to the caller.
+    pub projects: Vec<ProjectView>,
+    /// Matching Canvas pages/artifacts.
+    pub artifacts: Vec<ArtifactView>,
+    /// Matching personal file library entries.
+    pub files: Vec<UserFileView>,
+    /// Matching knowledge documents.
+    pub documents: Vec<DocumentView>,
+    /// Matching knowledge chunks.
+    pub knowledge: Vec<SearchHitView>,
+}
+
 /// A source citation returned when opening a knowledge hit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CitationView {
@@ -2158,6 +2177,16 @@ pub trait Backend: Send + Sync {
         filter: SessionFilter,
         query: &str,
     ) -> Result<Vec<SessionView>, StoreError>;
+
+    /// Searches sessions, projects, pages, files, and knowledge in one space.
+    async fn search_workspace(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        query: &str,
+        limit: i64,
+    ) -> Result<WorkspaceSearchView, StoreError>;
 
     /// Lists the newest messages of a session in chronological order.
     async fn list_messages(
@@ -4487,6 +4516,10 @@ fn search_hit_view(hit: lanting_knowledge::SearchHit) -> SearchHitView {
     }
 }
 
+fn text_matches(haystack: &str, needle_lower: &str) -> bool {
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 fn citation_view(row: CitationRow) -> CitationView {
     CitationView {
         chunk_id: row.chunk_id,
@@ -5380,6 +5413,134 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(rows.into_iter().map(session_view).collect())
+    }
+
+    async fn search_workspace(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        query: &str,
+        limit: i64,
+    ) -> Result<WorkspaceSearchView, StoreError> {
+        let query = query.trim();
+        let limit = limit.clamp(1, 20) as usize;
+        if query.is_empty() {
+            return Ok(WorkspaceSearchView::default());
+        }
+        let needle = query.to_lowercase();
+        let mut tx = self.begin(tenant_id).await?;
+
+        let mut session_rows = sessions::search(
+            &mut tx,
+            Some(space_id),
+            None,
+            Some(false),
+            query,
+            limit as i64,
+            0,
+        )
+        .await?;
+        session_rows.extend(
+            sessions::search(
+                &mut tx,
+                Some(space_id),
+                None,
+                Some(true),
+                query,
+                limit as i64,
+                0,
+            )
+            .await?,
+        );
+        session_rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        session_rows.truncate(limit);
+        let sessions = session_rows.into_iter().map(session_view).collect();
+
+        let mut projects = Vec::new();
+        for row in projects::list(&mut tx, Some(space_id), projects::MAX_LIST_LIMIT).await? {
+            if !text_matches(&row.name, &needle) && !text_matches(&row.instructions, &needle) {
+                continue;
+            }
+            match project_view_for_actor(&mut tx, row).await {
+                Ok(view) => projects.push(view),
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            }
+            if projects.len() >= limit {
+                break;
+            }
+        }
+
+        let artifacts = artifacts::list_for_space(&mut tx, space_id)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                text_matches(&row.title, &needle)
+                    || text_matches(&row.content, &needle)
+                    || text_matches(&row.language, &needle)
+            })
+            .take(limit)
+            .map(artifact_view)
+            .collect();
+
+        let files = user_files::list(
+            &mut tx,
+            space_id,
+            user_id,
+            None,
+            user_files::MAX_LIST_LIMIT,
+            0,
+        )
+        .await?
+        .into_iter()
+        .filter(|row| {
+            text_matches(&row.name, &needle)
+                || text_matches(&row.mime, &needle)
+                || text_matches(&row.kind, &needle)
+        })
+        .take(limit)
+        .map(user_file_view)
+        .collect();
+
+        let documents = documents::list(
+            &mut tx,
+            Some(space_id),
+            None,
+            None,
+            documents::MAX_LIST_LIMIT,
+        )
+        .await?
+        .into_iter()
+        .filter(|row| text_matches(&row.name, &needle) || text_matches(&row.mime, &needle))
+        .take(limit)
+        .map(document_view)
+        .collect();
+
+        tx.commit().await?;
+
+        let knowledge = self
+            .search_knowledge(
+                tenant_id,
+                space_id,
+                KnowledgeSearchRequest {
+                    query: query.to_owned(),
+                    collection_id: None,
+                    project_id: None,
+                    top_k: limit as i64,
+                },
+            )
+            .await?;
+
+        Ok(WorkspaceSearchView {
+            query: query.to_owned(),
+            sessions,
+            projects,
+            artifacts,
+            files,
+            documents,
+            knowledge,
+        })
     }
 
     async fn list_messages(

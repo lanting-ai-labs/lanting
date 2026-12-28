@@ -1206,6 +1206,123 @@ impl Backend for MockBackend {
             .collect())
     }
 
+    async fn search_workspace(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        query: &str,
+        limit: i64,
+    ) -> Result<WorkspaceSearchView, StoreError> {
+        let query = query.trim();
+        let limit = limit.clamp(1, 20) as usize;
+        if query.is_empty() {
+            return Ok(WorkspaceSearchView::default());
+        }
+        let needle = query.to_lowercase();
+        let message_sessions: HashSet<SessionId> = self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| {
+                message.parts.iter().any(|part| match part {
+                    Part::Text { text } | Part::Attachment { text, .. } => {
+                        text.to_lowercase().contains(&needle)
+                    }
+                    _ => false,
+                })
+            })
+            .map(|message| message.session_id)
+            .collect();
+        let mut sessions: Vec<SessionView> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|session| !session.temporary)
+            .filter(|session| {
+                session.title.to_lowercase().contains(&needle)
+                    || message_sessions.contains(&session.id)
+            })
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions.truncate(limit);
+
+        let projects = self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|project| {
+                project.name.to_lowercase().contains(&needle)
+                    || project.instructions.to_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        let artifacts = self
+            .artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|artifact| {
+                artifact.title.to_lowercase().contains(&needle)
+                    || artifact.content.to_lowercase().contains(&needle)
+                    || artifact.language.to_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        let files = self
+            .user_files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|file| {
+                file.name.to_lowercase().contains(&needle)
+                    || file.mime.to_lowercase().contains(&needle)
+                    || file.kind.to_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        let documents = self
+            .documents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|document| {
+                document.name.to_lowercase().contains(&needle)
+                    || document.mime.to_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        let knowledge = self
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| {
+                hit.document_name.to_lowercase().contains(&needle)
+                    || hit.content.to_lowercase().contains(&needle)
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        Ok(WorkspaceSearchView {
+            query: query.to_owned(),
+            sessions,
+            projects,
+            artifacts,
+            files,
+            documents,
+            knowledge,
+        })
+    }
+
     async fn create_run(
         &self,
         _tenant_id: TenantId,
@@ -11980,6 +12097,103 @@ async fn session_search_matches_persisted_message_text() {
     let body = body_json(response).await;
     assert_eq!(body.as_array().unwrap().len(), 1);
     assert_eq!(body[0]["id"], json!(session_id().to_string()));
+}
+
+#[tokio::test]
+async fn workspace_search_groups_chats_projects_pages_files_and_knowledge() {
+    let artifact_id = Uuid::from_u128(0x421);
+    let file_id = UserFileId::new(Uuid::from_u128(0x422));
+    let backend = MockBackend::default()
+        .with_session(session_id())
+        .with_messages(vec![Message {
+            id: MessageId::new(Uuid::from_u128(0x420)),
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "the needle is in this chat".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        }])
+        .with_project(project_id(), "Needle project")
+        .with_document(document_id(), "Needle guide");
+    backend.artifacts.lock().unwrap().push(ArtifactView {
+        id: artifact_id,
+        session_id: session_id(),
+        run_id: None,
+        message_id: None,
+        title: "Needle notes".to_owned(),
+        kind: "document".to_owned(),
+        language: "markdown".to_owned(),
+        content: "notes".to_owned(),
+        version: 1,
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    });
+    backend.user_files.lock().unwrap().push(UserFileView {
+        id: file_id,
+        name: "needle.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        kind: "text".to_owned(),
+        byte_size: 12,
+        created_at: timestamp(),
+        object_key: "needle.txt".to_owned(),
+    });
+    let backend = backend.with_hit(SearchHitView {
+        chunk_id: chunk_id(),
+        document_id: document_id(),
+        document_name: "Needle guide".to_owned(),
+        content: "a needle chunk".to_owned(),
+        page: Some(2),
+        char_offset: 0,
+        score: 1.0,
+    });
+
+    let app = router(Role::Viewer, backend);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/search?q=needle&limit=5",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["query"], json!("needle"));
+    assert_eq!(body["sessions"][0]["id"], json!(session_id().to_string()));
+    assert_eq!(body["projects"][0]["name"], json!("Needle project"));
+    assert_eq!(body["artifacts"][0]["id"], json!(artifact_id.to_string()));
+    assert_eq!(body["files"][0]["id"], json!(file_id.to_string()));
+    assert_eq!(body["documents"][0]["id"], json!(document_id().to_string()));
+    assert_eq!(body["knowledge"][0]["document_name"], json!("Needle guide"));
+
+    let empty = app
+        .clone()
+        .oneshot(request("GET", "/search?q=", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let empty = body_json(empty).await;
+    assert_eq!(empty["sessions"], json!([]));
+    assert_eq!(empty["projects"], json!([]));
+    assert_eq!(empty["knowledge"], json!([]));
+
+    let too_long = app
+        .oneshot(request(
+            "GET",
+            &format!("/search?q={}", "a".repeat(201)),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(too_long).await["code"],
+        json!("invalid_search_query")
+    );
 }
 
 #[tokio::test]

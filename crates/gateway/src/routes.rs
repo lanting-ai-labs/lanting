@@ -121,7 +121,7 @@ use crate::state::{
     ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
     SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
     SessionView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
+    TaskWebhookView, UsageBreakdownView, UsageView, UserFileView, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -4060,6 +4060,45 @@ pub async fn search_sessions(
         .await?;
 
     Ok(Json(sessions))
+}
+
+/// Query of `GET /search`.
+#[derive(Debug, Default, Deserialize)]
+pub struct WorkspaceSearchQuery {
+    /// Search text matched across chats, projects, pages and files.
+    #[serde(default)]
+    pub q: String,
+    /// Maximum number of results per section, defaulting to 8.
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `GET /search?q=&limit=` — unified workspace search.
+pub async fn search_workspace(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<WorkspaceSearchQuery>,
+) -> Result<Json<WorkspaceSearchView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let q = query.q.trim();
+    if q.chars().count() > 200 {
+        return Err(ApiError::bad_request(
+            "invalid_search_query",
+            "search query must be at most 200 characters",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .search_workspace(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                q,
+                query.limit.unwrap_or(8),
+            )
+            .await?,
+    ))
 }
 
 /// The `input` of a run, as `apps/client/src/api.ts` sends it.
