@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import type { StubRequest, StubResponse } from "nsh/test";
 
 import {
   MODELS,
@@ -19,7 +20,12 @@ const BASE = "https://api.lanting.example";
 const SPACE_ID = "00000000-0000-0000-0000-0000000008f1";
 const USER_ID = "00000000-0000-0000-0000-0000000008f2";
 
-function workspace(draft: () => string, overrides: Record<string, unknown> = {}) {
+type Routes = Record<
+  string,
+  StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
+>;
+
+function workspace(draft: () => string, overrides: Routes = {}): Routes {
   const draftBody = () => ({
     session_id: SESSION_ALPHA_ID,
     text: draft(),
@@ -45,7 +51,7 @@ function workspace(draft: () => string, overrides: Record<string, unknown> = {})
     [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
     [`GET ${BASE}/sessions/${SESSION_BETA_ID}/feedback`]: { body: [] },
     [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/draft`]: () => ({ body: draftBody() }),
-    [`PUT ${BASE}/sessions/${SESSION_ALPHA_ID}/draft`]: (request: { body?: string }) => {
+    [`PUT ${BASE}/sessions/${SESSION_ALPHA_ID}/draft`]: (request: StubRequest) => {
       const text = String(JSON.parse(request.body ?? "{}").text ?? "");
       return {
         body: {
@@ -58,7 +64,7 @@ function workspace(draft: () => string, overrides: Record<string, unknown> = {})
     [`GET ${BASE}/sessions/${SESSION_BETA_ID}/draft`]: {
       body: { session_id: SESSION_BETA_ID, text: "", updated_at: null },
     },
-    [`PUT ${BASE}/sessions/${SESSION_BETA_ID}/draft`]: (request: { body?: string }) => ({
+    [`PUT ${BASE}/sessions/${SESSION_BETA_ID}/draft`]: (request: StubRequest) => ({
       body: {
         session_id: SESSION_BETA_ID,
         text: String(JSON.parse(request.body ?? "{}").text ?? ""),
@@ -77,7 +83,7 @@ test("每个会话的草稿会落盘并在重新打开后恢复", async () => {
   const network = workspace(
     () => savedDraft,
     {
-      [`PUT ${BASE}/sessions/${SESSION_ALPHA_ID}/draft`]: (request: { body?: string }) => {
+      [`PUT ${BASE}/sessions/${SESSION_ALPHA_ID}/draft`]: (request: StubRequest) => {
         savedDraft = String(JSON.parse(request.body ?? "{}").text ?? "");
         return {
           body: {
@@ -144,7 +150,7 @@ test("生成中的消息会排队并在当前回复完成后自动发送", async
       "workspace.active_space": SPACE_ID,
     },
     network: workspace(() => "", {
-      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: { body?: string }) => {
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: StubRequest) => {
         runBodies.push(JSON.parse(request.body ?? "{}"));
         return {
           status: 201,
@@ -197,7 +203,7 @@ test("停止当前回复后可以保留队列并手动继续发送", async () =>
       "workspace.active_space": SPACE_ID,
     },
     network: workspace(() => "", {
-      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: { body?: string }) => {
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: StubRequest) => {
         runBodies.push(JSON.parse(request.body ?? "{}"));
         return {
           status: 201,
