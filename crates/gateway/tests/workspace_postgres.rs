@@ -6,8 +6,8 @@ use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentPatch, AgentStoreFilter, AgentStoreSort, Backend, ComplianceSearchFilter,
-    CreateSessionInput, NewMcpServerInput, NewUserFileInput, PgBackend, PgPrincipalResolver,
-    RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
+    CreateSessionInput, NewMcpServerInput, NewProjectInput, NewUserFileInput, PgBackend,
+    PgPrincipalResolver, RunOptions, ScimTokenAuth, ScimUserUpdate, SessionFilter,
 };
 use lanting_store::{
     Store, agents, collections, crypto::Cipher, identities, memberships, messages, schedule,
@@ -520,6 +520,58 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .await
         .expect("rename collection");
     assert_eq!(renamed.name, "Renamed Collection");
+
+    let project = backend
+        .create_project(
+            tenant,
+            space.id,
+            NewProjectInput {
+                name: "Research".to_owned(),
+                instructions: "Cite every source".to_owned(),
+                default_model: Some("mock-model".to_owned()),
+            },
+        )
+        .await
+        .expect("create project");
+    let project_share_hash = format!("project-share-{}", Uuid::new_v4().simple());
+    let project_share = backend
+        .create_project_share(
+            tenant,
+            space.id,
+            owner.id,
+            project.id,
+            &project_share_hash,
+            None,
+        )
+        .await
+        .expect("create project share");
+    let public_project = backend
+        .public_project_share(&project_share_hash)
+        .await
+        .expect("resolve project share")
+        .expect("active project share");
+    assert_eq!(public_project.name, "Research");
+    assert_eq!(public_project.instructions, "Cite every source");
+    let imported_project = backend
+        .import_project_share(tenant, other_space.id, &project_share_hash)
+        .await
+        .expect("import project share");
+    assert_eq!(imported_project.name, "Research");
+    assert_eq!(
+        imported_project.default_model.as_deref(),
+        Some("mock-model")
+    );
+    backend
+        .revoke_project_share(tenant, space.id, project_share.id)
+        .await
+        .expect("revoke project share");
+    assert!(
+        backend
+            .public_project_share(&project_share_hash)
+            .await
+            .expect("resolve revoked project share")
+            .is_none()
+    );
 
     let invalid_attachment = backend
         .update_agent(

@@ -38,6 +38,7 @@ export interface SessionSidebarProps {
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (name: string, instructions: string) => Promise<boolean>;
   onUpdateProject: (id: string, name: string, instructions: string) => Promise<boolean>;
+  onShareProject: (project: Project) => void;
   onDeleteProject: (project: Project) => Promise<boolean>;
   hasMoreSessions: Accessor<boolean>;
   loadingMoreSessions: Accessor<boolean>;
@@ -126,6 +127,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const closeProjectDialog = (): void => {
     projectDialogOpen.set(false);
     editingProjectId.set(null);
+  };
+
+  const shareProject = (): void => {
+    const project = props.projects().find((item) => item.id === editingProjectId());
+    if (!project) return;
+    closeProjectDialog();
+    props.onShareProject(project);
   };
 
   const removeProject = async (): Promise<void> => {
@@ -484,6 +492,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
               }
             >
               <Button
+                testID="project-share"
+                onPress={shareProject}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">分享</Text>
+              </Button>
+              <Button
                 testID="project-delete"
                 onPress={() => {
                   void removeProject();
@@ -577,15 +592,15 @@ export function SessionSidebar(props: SessionSidebarProps) {
           }}
           animation="fade"
           backdropClass="bg-black/30"
-          accessibilityLabel="导入分享会话"
+          accessibilityLabel="导入分享"
           class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
         >
-          <Text class="text-base font-semibold text-foreground">导入分享会话</Text>
+          <Text class="text-base font-semibold text-foreground">导入分享</Text>
           <Input
             testID="import-share-input"
             value={importInput()}
             onChange={({ value }) => importInput.set(value)}
-            placeholder="粘贴分享链接或 token"
+            placeholder="粘贴会话或项目分享链接"
             autoCapitalize="none"
             autoCorrect={false}
             style={fieldStyle}

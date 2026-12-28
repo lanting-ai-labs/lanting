@@ -316,6 +316,88 @@ test("项目可以编辑并二次确认删除", async () => {
   await app.waitFor("text:全部项目");
 });
 
+test("可以生成、复制并撤销项目分享链接", async () => {
+  const shareId = "00000000-0000-0000-0000-0000000002a1";
+  const token = "c".repeat(64);
+  let shares: Array<{
+    id: string;
+    project_id: string;
+    created_at: string;
+    revoked_at?: string | null;
+  }> = [];
+  const app = await openDesktop({
+    [`GET ${BASE}/sessions?project_id=${PROJECT_ID}`]: { body: [SESSION_ALPHA] },
+    [`GET ${BASE}/projects/${PROJECT_ID}/shares`]: () => ({ body: shares }),
+    [`POST ${BASE}/projects/${PROJECT_ID}/shares`]: () => {
+      const share = {
+        id: shareId,
+        project_id: PROJECT_ID,
+        created_at: "2023-11-14T22:13:20Z",
+      };
+      shares = [share];
+      return {
+        status: 201,
+        body: { share, token, path: `/project-shares/${token}` },
+      };
+    },
+    [`DELETE ${BASE}/project-shares/${shareId}`]: () => {
+      shares = shares.map((share) => ({
+        ...share,
+        revoked_at: "2023-11-14T22:14:20Z",
+      }));
+      return { body: shares[0] };
+    },
+  });
+
+  await app.waitFor("id:project-trigger");
+  await app.press("id:project-trigger");
+  await app.press("text:研究项目");
+  await app.waitFor("id:edit-project");
+  await app.press("id:edit-project");
+  await app.waitFor("id:project-share");
+  await app.press("id:project-share");
+  await app.waitFor("id:project-share-dialog");
+  await app.press("id:project-share-create");
+  await app.waitFor("id:project-share-link");
+  expect(app.texts()).toContain(`${BASE}/project-shares/${token}`);
+  await app.press("id:project-share-copy");
+  expect(app.clipboardItem()?.text).toBe(`${BASE}/project-shares/${token}`);
+  app.onDialog(() => "撤销");
+  await app.press(`id:project-share-revoke-${shareId}`);
+  await app.waitFor("text:链接已撤销");
+});
+
+test("可以通过项目分享链接导入模板", async () => {
+  const token = "d".repeat(64);
+  const imported = {
+    ...PROJECT_ALPHA,
+    id: "00000000-0000-0000-0000-0000000002a2",
+    name: "导入的研究项目",
+  };
+  const app = await openDesktop({
+    [`POST ${BASE}/project-shares/${token}/import`]: {
+      status: 201,
+      body: imported,
+    },
+    [`GET ${BASE}/sessions?project_id=${imported.id}`]: { body: [] },
+  });
+
+  await app.press("id:import-share");
+  await app.waitFor("id:import-share-dialog");
+  await app.type("id:import-share-input", `${BASE}/project-shares/${token}`);
+  await app.press("id:import-share-confirm");
+  await app.waitFor("text:导入的研究项目");
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/project-shares/${token}/import`,
+      ),
+  ).toBe(true);
+});
+
 test("模型选择器按 provider 分组并记住选择", async () => {
   const app = await openDesktop();
   await app.waitFor("id:model-trigger");

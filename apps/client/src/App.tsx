@@ -19,6 +19,7 @@ import {
   createArtifact,
   createBranch,
   createProject,
+  createProjectShare,
   createPrompt,
   createRun,
   createSession,
@@ -35,6 +36,7 @@ import {
   getRunTree,
   getSessionFamily,
   getUsage,
+  importProjectShare,
   listAgents,
   listArtifacts,
   listMessageAuthors,
@@ -49,11 +51,13 @@ import {
   markNotificationRead,
   listPrompts,
   listProjects,
+  listProjectShares,
   listSessions,
   readActiveSpace,
   readToken,
   SESSION_PAGE_SIZE,
   searchSessions,
+  revokeProjectShare,
   revokeSessionShare,
   setMessageFeedback,
   updateArtifact,
@@ -71,6 +75,7 @@ import type {
   NotificationItem,
   ModelInfo,
   Project,
+  ProjectShare,
   PromptTemplate,
   ReasoningEffort,
   RunAttachment,
@@ -135,6 +140,12 @@ function shareTokenFromInput(raw: string): string | null {
   let candidate = parts[parts.length - 1] ?? "";
   if (candidate === "json") candidate = parts[parts.length - 2] ?? "";
   return /^[0-9a-f]{32,128}$/i.test(candidate) ? candidate : null;
+}
+
+function projectShareTokenFromInput(raw: string): string | null {
+  const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
+  if (!/(?:^|\/)project-shares\//i.test(path)) return null;
+  return shareTokenFromInput(raw);
 }
 
 async function fileToDataUrl(file: File, fallbackMime: string): Promise<string> {
@@ -217,6 +228,12 @@ export function App() {
   const branchFamily = signal<SessionFamilyMember[]>([]);
   const projects = signal<Project[]>([]);
   const activeProjectId = signal<string | null>(null);
+  const projectShareOpen = signal(false);
+  const projectShareTarget = signal<Project | null>(null);
+  const projectShares = signal<ProjectShare[]>([]);
+  const projectShareUrl = signal<string | null>(null);
+  const projectShareMessage = signal<string | null>(null);
+  const projectShareBusy = signal(false);
   const showArchived = signal(false);
   const searchQuery = signal("");
   const models = signal<ModelInfo[]>([]);
@@ -321,6 +338,7 @@ export function App() {
   let nextLocalId = 0;
   let listSeq = 0;
   let sharesSeq = 0;
+  let projectSharesSeq = 0;
   let artifactsSeq = 0;
   let branchSeq = 0;
   let sessionOffset = 0;
@@ -1411,6 +1429,89 @@ export function App() {
     }
   };
 
+  const refreshProjectShares = async (projectId: string): Promise<void> => {
+    const seq = ++projectSharesSeq;
+    try {
+      const rows = await listProjectShares(projectId);
+      if (seq === projectSharesSeq && projectShareTarget()?.id === projectId) {
+        projectShares.set(rows);
+      }
+    } catch (error) {
+      if (seq === projectSharesSeq && projectShareTarget()?.id === projectId) {
+        projectShareMessage.set(describeError(error));
+      }
+    }
+  };
+
+  const openProjectShareDialog = (project: Project): void => {
+    projectShareTarget.set(project);
+    projectShareOpen.set(true);
+    projectSharesSeq += 1;
+    projectShareMessage.set(null);
+    projectShareUrl.set(null);
+    projectShares.set([]);
+    void refreshProjectShares(project.id);
+  };
+
+  const closeProjectShareDialog = (): void => {
+    projectShareOpen.set(false);
+    projectShareTarget.set(null);
+    projectSharesSeq += 1;
+    projectShares.set([]);
+    projectShareUrl.set(null);
+    projectShareMessage.set(null);
+    projectShareBusy.set(false);
+  };
+
+  const createProjectShareLink = async (): Promise<void> => {
+    const project = projectShareTarget();
+    if (!project) return;
+    projectShareBusy.set(true);
+    projectShareMessage.set(null);
+    try {
+      const created = await createProjectShare(project.id);
+      projectShareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      await refreshProjectShares(project.id);
+    } catch (error) {
+      projectShareMessage.set(describeError(error));
+    } finally {
+      projectShareBusy.set(false);
+    }
+  };
+
+  const copyProjectShareLink = async (): Promise<void> => {
+    const url = projectShareUrl();
+    if (!url) return;
+    try {
+      const result = await Clipboard.writeText(url);
+      projectShareMessage.set(result === "failed" ? "复制失败" : "分享链接已复制");
+    } catch (error) {
+      projectShareMessage.set(describeError(error));
+    }
+  };
+
+  const revokeProjectShareLink = async (share: ProjectShare): Promise<void> => {
+    const project = projectShareTarget();
+    if (!project) return;
+    const result = await AlertDialog.show({
+      title: "撤销项目分享链接？",
+      description: "撤销后，其他用户将无法查看或导入这个项目模板。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "revoke", label: "撤销", role: "destructive" },
+      ],
+    });
+    if (result.action !== "revoke") return;
+    try {
+      await revokeProjectShare(share.id);
+      projectShareUrl.set(null);
+      projectShareMessage.set("链接已撤销");
+      await refreshProjectShares(project.id);
+    } catch (error) {
+      projectShareMessage.set(describeError(error));
+    }
+  };
+
   const resetCollab = (): void => {
     collabSeq += 1;
     if (collabEditTimer !== null) {
@@ -2135,6 +2236,7 @@ export function App() {
       branchRootId.set(null);
       branchFamily.set([]);
       activeProjectId.set(null);
+      closeProjectShareDialog();
       pendingAttachments.set([]);
       editMessage.set(null);
       clearMessages();
@@ -2174,6 +2276,7 @@ export function App() {
     shareUrl.set(null);
     shareMessage.set(null);
     shares.set([]);
+    closeProjectShareDialog();
     editMessage.set(null);
     editDraft.set("");
     resetCollab();
@@ -2430,6 +2533,15 @@ export function App() {
     }
     errorText.set(null);
     try {
+      if (projectShareTokenFromInput(input)) {
+        const imported = await importProjectShare(token);
+        projects.update((list) => [...list, imported]);
+        activeProjectId.set(imported.id);
+        searchQuery.set("");
+        showArchived.set(false);
+        await loadSessions();
+        return true;
+      }
       const imported = await forkSessionShare(token);
       searchQuery.set("");
       activeProjectId.set(null);
@@ -2641,6 +2753,7 @@ export function App() {
             onSelectProject={selectProject}
             onCreateProject={createProjectAction}
             onUpdateProject={updateProjectAction}
+            onShareProject={openProjectShareDialog}
             onDeleteProject={deleteProjectAction}
             hasMoreSessions={hasMoreSessions}
             loadingMoreSessions={loadingMoreSessions}
@@ -3028,6 +3141,110 @@ export function App() {
           <If when={shareMessage()}>
             {(message) => (
               <Text testID="share-message" class="text-xs text-muted-foreground">
+                {message()}
+              </Text>
+            )}
+          </If>
+        </Dialog>
+      </If>
+
+      <If when={projectShareOpen()}>
+        <Dialog
+          testID="project-share-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeProjectShareDialog();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="分享项目"
+          class="m-auto w-[560px] gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <View class="flex-row items-center justify-between">
+            <Text class="text-base font-semibold text-foreground">
+              分享项目 · {projectShareTarget()?.name ?? ""}
+            </Text>
+            <Button
+              testID="project-share-close"
+              onPress={closeProjectShareDialog}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">关闭</Text>
+            </Button>
+          </View>
+          <Text class="text-xs text-muted-foreground">
+            公开页面包含项目指令、默认模型、会话标题和文件名，不包含消息正文、文件内容或成员信息。
+          </Text>
+          <Button
+            testID="project-share-create"
+            disabled={projectShareBusy() || !projectShareTarget()}
+            onPress={() => {
+              void createProjectShareLink();
+            }}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">
+              {projectShareBusy() ? "正在生成…" : "生成新链接"}
+            </Text>
+          </Button>
+          <If when={projectShareUrl()}>
+            {(url) => (
+              <View class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-2">
+                <TextView
+                  testID="project-share-link"
+                  markdown={url() ?? ""}
+                  selectable
+                  class="text-xs text-foreground"
+                />
+                <Button
+                  testID="project-share-copy"
+                  onPress={() => {
+                    void copyProjectShareLink();
+                  }}
+                  class="self-start rounded-(--radius) border border-border bg-background px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">复制链接</Text>
+                </Button>
+              </View>
+            )}
+          </If>
+          <If when={projectShares().length > 0}>
+            <Scroll style={{ maxHeight: 180 }} contentStyle={{ gap: 6 }}>
+              <Each of={projectShares()} key={(share) => share.id}>
+                {(share) => (
+                  <View
+                    testID={`project-share-row-${share().id}`}
+                    class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-border px-2 py-1.5"
+                  >
+                    <View class="flex-1">
+                      <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                        {share().revoked_at
+                          ? "已撤销"
+                          : share().expires_at
+                            ? `有效期至 ${share().expires_at}`
+                            : "长期有效"}{" "}
+                        · {share().id}
+                      </Text>
+                    </View>
+                    <If when={!share().revoked_at}>
+                      <Button
+                        testID={`project-share-revoke-${share().id}`}
+                        onPress={() => {
+                          void revokeProjectShareLink(share());
+                        }}
+                        class="rounded-(--radius) px-2 py-1 active:bg-destructive/10"
+                      >
+                        <Text class="text-xs text-destructive">撤销</Text>
+                      </Button>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </Scroll>
+          </If>
+          <If when={projectShareMessage()}>
+            {(message) => (
+              <Text testID="project-share-message" class="text-xs text-muted-foreground">
                 {message()}
               </Text>
             )}

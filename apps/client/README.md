@@ -70,6 +70,10 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /projects` `{name, instructions?, default_model?}` → 201 `Project`
   - `PATCH /projects/{id}`（任意子集）→ 200 `Project`
   - `DELETE /projects/{id}` → 204
+  - `GET/POST /projects/{id}/shares` → 项目分享记录 / `{share, token, path}`
+  - `GET /project-shares/{token}`、`/json` → 公开项目快照
+  - `POST /project-shares/{token}/import` → 201 导入后的 `Project`
+  - `DELETE /project-shares/{id}` → 200 已撤销的分享记录
   - `GET /models` → `ModelInfo[]` = `{id,provider,display_name,capabilities}`，`capabilities` = `{tools,vision,reasoning,prompt_cache,max_context_tokens,max_output_tokens}`
   - `GET /usage?from=&to=`（RFC3339）→ `{input_tokens, output_tokens, runs}`
   - `GET /usage/breakdown?from=&to=` → `{total, by_model, by_day, by_member}`，按模型/UTC 日期/成员拆分用量
@@ -143,7 +147,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
 - 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。
-- 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴分享链接或 token，将公开文本复制到当前空间的新会话并继续对话。
+- 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴会话分享链接或 token，将公开文本复制到当前空间的新会话并继续对话；粘贴 `/project-shares/` 项目链接时则把项目指令与默认模型导入为当前空间的新项目。
 - 消息操作支持复制、用户消息编辑后 fork 新分支、助手消息重新生成，以及赞/踩反馈；原会话历史保持不动。
 - 输入框支持“文件”和“图片”：文本文件读取 UTF-8，PDF/DOCX/PPTX/XLSX（≤8 MB）以 base64 上传并由服务端同步提取，图片经系统选择器压缩后作为视觉输入；每个 run 最多 8 个附件。
 - 设置 → 文件库与输入框“文件库”共享当前账号的个人文件：支持上传文本、图片、PDF/Office 和音频，删除后同步清理对象存储；选择文件后以 `file_id` 随消息发送，可跨会话复用。
@@ -182,6 +186,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 编辑/重新生成后进入同一会话的隐藏分支；消息区上方显示 `分支 i/N` 切换器（`branch-prev` / `branch-next`），侧栏只显示根会话，`GET /sessions/{id}/family` 提供分支列表。
 - 标题栏“提示词”打开提示词库对话框：列出当前空间已保存的提示词，支持“使用”填入输入框、删除，以及把当前输入保存为新提示词（`GET/POST /prompts`、`DELETE /prompts/{id}`）。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
+- 编辑项目时可打开“分享”对话框，生成、复制并撤销可过期的项目模板链接；公开页只展示项目指令、默认模型、会话标题与文件名，不泄露消息正文和文件内容。
 - 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
 
 ## 团队与空间

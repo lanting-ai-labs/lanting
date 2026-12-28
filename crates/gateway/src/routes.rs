@@ -100,17 +100,17 @@ use crate::state::{
     AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
     ApprovalView, ArtifactPatch, ArtifactVersionView, ArtifactView, AuditEventView,
     BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
-    ComputerView, CreatedAgentShareView, CreatedInvitationView, CreatedSessionShareView,
-    CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, ProjectPatch, ProjectView, PromptView,
-    PublicAgentShareView, PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView,
-    RunView, ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SkillView, SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView,
-    UserFileView,
+    ComputerView, CreatedAgentShareView, CreatedInvitationView, CreatedProjectShareView,
+    CreatedSessionShareView, CredentialView, DocumentView, InvitationView, KnowledgeSearchRequest,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
+    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectPatch,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicProjectShareView,
+    PublicSessionShareView, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView,
+    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageView, UserFileView,
 };
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
@@ -1712,6 +1712,21 @@ fn valid_share_token(token: &str) -> bool {
     (32..=128).contains(&token.len()) && token.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
+fn share_expiry(expires_in_hours: Option<u32>) -> Result<Option<DateTime<Utc>>, ApiError> {
+    match expires_in_hours {
+        Some(0) => Err(ApiError::bad_request(
+            "invalid_share_expiry",
+            "expires_in_hours must be positive",
+        )),
+        Some(hours) if hours > 24 * 365 => Err(ApiError::bad_request(
+            "invalid_share_expiry",
+            "share links may last at most one year",
+        )),
+        Some(hours) => Ok(Some(Utc::now() + Duration::hours(i64::from(hours)))),
+        None => Ok(None),
+    }
+}
+
 /// `POST /sessions/{id}/shares` — create a read-only public link.
 pub async fn create_session_share(
     State(state): State<AppState>,
@@ -1720,22 +1735,7 @@ pub async fn create_session_share(
     Json(body): Json<CreateSessionShareRequest>,
 ) -> Result<(StatusCode, Json<CreatedSessionShareView>), ApiError> {
     authorize(&state, principal, Action::WriteSession)?;
-    let expires_at = match body.expires_in_hours {
-        Some(0) => {
-            return Err(ApiError::bad_request(
-                "invalid_share_expiry",
-                "expires_in_hours must be positive",
-            ));
-        }
-        Some(hours) if hours > 24 * 365 => {
-            return Err(ApiError::bad_request(
-                "invalid_share_expiry",
-                "share links may last at most one year",
-            ));
-        }
-        Some(hours) => Some(Utc::now() + Duration::hours(i64::from(hours))),
-        None => None,
-    };
+    let expires_at = share_expiry(body.expires_in_hours)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let token_hash = hash_share_token(&token);
     let share = state
@@ -3868,6 +3868,228 @@ pub async fn delete_project(
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body of `POST /projects/{id}/shares`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateProjectShareRequest {
+    /// Optional lifetime in hours.
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// `POST /projects/{id}/shares` — creates a revocable Project template link.
+pub async fn create_project_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<CreateProjectShareRequest>,
+) -> Result<(StatusCode, Json<CreatedProjectShareView>), ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let expires_at = share_expiry(body.expires_in_hours)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let share = state
+        .backend
+        .create_project_share(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            project_id,
+            &hash_share_token(&token),
+            expires_at,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "project.share.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedProjectShareView {
+            share,
+            path: format!("/project-shares/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `GET /projects/{id}/shares` — share metadata for one Project.
+pub async fn list_project_shares(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(project_id): Path<ProjectId>,
+) -> Result<Json<Vec<ProjectShareView>>, ApiError> {
+    authorize(&state, principal, Action::ReadProject)?;
+    Ok(Json(
+        state
+            .backend
+            .list_project_shares(principal.tenant_id, principal.space_id, project_id)
+            .await?,
+    ))
+}
+
+/// `DELETE /project-shares/{id}` — revokes a Project share link.
+pub async fn revoke_project_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(share_id): Path<Uuid>,
+) -> Result<Json<ProjectShareView>, ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let share = state
+        .backend
+        .revoke_project_share(principal.tenant_id, principal.space_id, share_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "project.share.revoke",
+        )
+        .await;
+    Ok(Json(share))
+}
+
+async fn resolve_public_project_share(
+    state: &AppState,
+    token: &str,
+) -> Result<PublicProjectShareView, ApiError> {
+    if !valid_share_token(token) {
+        return Err(ApiError::not_found("Project share not found"));
+    }
+    state
+        .backend
+        .public_project_share(&hash_share_token(token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project share not found"))
+}
+
+/// `GET /project-shares/{token}` — public HTML profile for a Project share.
+pub async fn public_project_share(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_project_share(&state, &token).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_project_share(&profile, &token)),
+    )
+        .into_response())
+}
+
+/// `GET /project-shares/{token}/json` — public, privacy-filtered snapshot.
+pub async fn public_project_share_json(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_project_share(&state, &token).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(profile)).into_response())
+}
+
+/// `POST /project-shares/{token}/import` — copies a Project template into the
+/// authenticated caller's active space.
+pub async fn import_project_share(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(token): Path<String>,
+) -> Result<(StatusCode, Json<ProjectView>), ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("Project share not found"));
+    }
+    let project = state
+        .backend
+        .import_project_share(
+            principal.tenant_id,
+            principal.space_id,
+            &hash_share_token(&token),
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "project.share.import",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+fn render_public_project_share(profile: &PublicProjectShareView, token: &str) -> String {
+    let instructions = if profile.instructions.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Instructions</h2><pre>{}</pre></section>",
+            escape_html(&profile.instructions)
+        )
+    };
+    let sessions = if profile.session_titles.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Chats</h2><ul>{}</ul></section>",
+            profile
+                .session_titles
+                .iter()
+                .map(|title| format!("<li>{}</li>", escape_html(title)))
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+    let files = if profile.file_names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section><h2>Files</h2><ul>{}</ul></section>",
+            profile
+                .file_names
+                .iter()
+                .map(|name| format!("<li>{}</li>", escape_html(name)))
+                .collect::<Vec<_>>()
+                .join("")
+        )
+    };
+    let model = profile
+        .default_model
+        .as_deref()
+        .map(|model| {
+            format!(
+                "<p><strong>Default model:</strong> {}</p>",
+                escape_html(model)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"robots\" content=\"noindex,nofollow\"><title>{name} · Lanting Project</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:760px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:32px;margin:8px 0 12px}}\
+         .eyebrow{{color:#6b7280;font-size:13px;text-transform:uppercase;letter-spacing:.04em}}\
+         section{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px 20px;margin:18px 0}}\
+         h2{{font-size:14px;margin:0 0 10px}}p{{margin:8px 0}}ul{{margin:0;padding-left:20px}}\
+         pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;color:#f9fafb;padding:14px;border-radius:8px}}\
+         footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
+         <p class=\"eyebrow\">Lanting Project</p><h1>{name}</h1>{model}{instructions}{sessions}{files}\
+         <section><h2>Import template</h2><p>Open Lanting, choose Import, and paste this page URL.</p>\
+         <pre>{token}</pre></section><footer>Shared from Lanting. Project instructions, chat titles and file names are included; message bodies, file contents and member details remain private.</footer>\
+         </main></body></html>",
+        name = escape_html(&profile.name),
+        model = model,
+        instructions = instructions,
+        sessions = sessions,
+        files = files,
+        token = escape_html(token),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6067,22 +6289,7 @@ pub async fn create_agent_share(
     Json(body): Json<CreateAgentShareRequest>,
 ) -> Result<(StatusCode, Json<CreatedAgentShareView>), ApiError> {
     authorize(&state, principal, Action::WriteAgent)?;
-    let expires_at = match body.expires_in_hours {
-        Some(0) => {
-            return Err(ApiError::bad_request(
-                "invalid_share_expiry",
-                "expires_in_hours must be positive",
-            ));
-        }
-        Some(hours) if hours > 24 * 365 => {
-            return Err(ApiError::bad_request(
-                "invalid_share_expiry",
-                "share links may last at most one year",
-            ));
-        }
-        Some(hours) => Some(Utc::now() + Duration::hours(i64::from(hours))),
-        None => None,
-    };
+    let expires_at = share_expiry(body.expires_in_hours)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let share = state
         .backend

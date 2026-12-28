@@ -115,6 +115,31 @@ export interface Project {
   created_at?: string;
 }
 
+export interface ProjectShare {
+  id: string;
+  project_id: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_at?: string;
+}
+
+export interface CreatedProjectShare {
+  share: ProjectShare;
+  token: string;
+  path: string;
+}
+
+export interface PublicProjectShare {
+  id: string;
+  name: string;
+  instructions: string;
+  default_model?: string | null;
+  session_titles: string[];
+  file_names: string[];
+  expires_at?: string | null;
+  created_at?: string;
+}
+
 export interface PublicOidcConfig {
   issuer: string;
   client_id: string;
@@ -1723,6 +1748,72 @@ export function deleteProject(projectId: string, options: ApiOptions = {}): Prom
     "DELETE",
     `/projects/${encodeURIComponent(projectId)}`,
     undefined,
+    options,
+  );
+}
+
+/** Create a revocable public template link for a Project. */
+export function createProjectShare(
+  projectId: string,
+  expiresInHours?: number,
+  options: ApiOptions = {},
+): Promise<CreatedProjectShare> {
+  return request<CreatedProjectShare>(
+    "POST",
+    `/projects/${encodeURIComponent(projectId)}/shares`,
+    definedFields({ expires_in_hours: expiresInHours }),
+    options,
+  );
+}
+
+/** List share links for one Project. */
+export function listProjectShares(
+  projectId: string,
+  options: ApiOptions = {},
+): Promise<ProjectShare[]> {
+  return request<ProjectShare[]>(
+    "GET",
+    `/projects/${encodeURIComponent(projectId)}/shares`,
+    undefined,
+    options,
+  );
+}
+
+/** Revoke a Project share link. */
+export function revokeProjectShare(
+  shareId: string,
+  options: ApiOptions = {},
+): Promise<ProjectShare> {
+  return request<ProjectShare>(
+    "DELETE",
+    `/project-shares/${encodeURIComponent(shareId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Resolve a public Project snapshot without authentication. */
+export function getPublicProjectShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<PublicProjectShare> {
+  return request<PublicProjectShare>(
+    "GET",
+    `/project-shares/${encodeURIComponent(token)}/json`,
+    undefined,
+    options,
+  );
+}
+
+/** Import a shared Project template into the current space. */
+export function importProjectShare(
+  token: string,
+  options: ApiOptions = {},
+): Promise<Project> {
+  return request<Project>(
+    "POST",
+    `/project-shares/${encodeURIComponent(token)}/import`,
+    {},
     options,
   );
 }

@@ -50,18 +50,19 @@ pub use state::{
     Backend, BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
     ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
     ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedInvitationView,
-    CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, PgBackend,
-    PgPrincipalResolver, ProjectPatch, ProjectView, PromptView, PublicAgentShareView,
-    PublicSessionShareView, PublicShareMessage, PulseDigestView, PulseItemView, RunOptions,
-    RunTreeNodeView, RunView, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
-    SearchHitView, SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView,
-    UsageModelView, UsageView, UserFileView,
+    CreatedProjectShareView, CreatedSessionShareView, CredentialView, DEFAULT_MODEL, DocumentView,
+    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectPatch, ProjectShareView,
+    ProjectView, PromptView, PublicAgentShareView, PublicProjectShareView, PublicSessionShareView,
+    PublicShareMessage, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
+    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
+    SessionBranchView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SkillView, SpaceSettingsView, SpaceView,
+    TaskPatch, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
+    UserFileView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -94,6 +95,12 @@ pub const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
 /// POST   /projects
 /// PATCH  /projects/{id}
 /// DELETE /projects/{id}
+/// GET    /projects/{id}/shares
+/// POST   /projects/{id}/shares
+/// GET    /project-shares/{token}
+/// GET    /project-shares/{token}/json
+/// POST   /project-shares/{token}/import
+/// DELETE /project-shares/{id}
 /// GET    /sessions?project_id=&archived=
 /// POST   /sessions
 /// GET    /sessions/search?q=&project_id=&archived=
@@ -241,6 +248,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/projects/{id}",
             patch(routes::update_project).delete(routes::delete_project),
+        )
+        .route(
+            "/projects/{id}/shares",
+            get(routes::list_project_shares).post(routes::create_project_share),
+        )
+        .route(
+            "/project-shares/{id}",
+            get(routes::public_project_share).delete(routes::revoke_project_share),
+        )
+        .route(
+            "/project-shares/{token}/json",
+            get(routes::public_project_share_json),
+        )
+        .route(
+            "/project-shares/{token}/import",
+            post(routes::import_project_share),
         )
         .route(
             "/sessions",

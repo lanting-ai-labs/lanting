@@ -45,8 +45,8 @@ use lanting_store::{
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifacts, audit, builder_profiles, collections, compliance, credentials,
     documents, events, feedback, identities, integrations, invitations, media, memberships,
-    memories, messages, notifications, pats, projects, prompts, pulse, runs, schedule, scim_users,
-    sessions, shares, spaces, tasks, usage, user_files, users,
+    memories, messages, notifications, pats, project_shares, projects, prompts, pulse, runs,
+    schedule, scim_users, sessions, shares, spaces, tasks, usage, user_files, users,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role, RunId, RunStatus, SessionId, SpaceId, TenantId,
@@ -667,6 +667,53 @@ pub struct ProjectView {
     /// Default model for runs started in the project.
     pub default_model: Option<String>,
     /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// Metadata of a revocable Project share link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Shared Project.
+    pub project_id: ProjectId,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// A Project share plus its one-time plaintext token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedProjectShareView {
+    /// Share metadata.
+    pub share: ProjectShareView,
+    /// Plaintext bearer token; returned only once.
+    pub token: String,
+    /// Relative public path.
+    pub path: String,
+}
+
+/// Public, privacy-filtered snapshot of a shared Project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicProjectShareView {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Project name.
+    pub name: String,
+    /// Project instructions used when importing the template.
+    pub instructions: String,
+    /// Optional default model.
+    pub default_model: Option<String>,
+    /// Titles of non-temporary root sessions; message bodies are omitted.
+    pub session_titles: Vec<String>,
+    /// Project document names; file contents are omitted.
+    pub file_names: Vec<String>,
+    /// Optional link expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Publication timestamp.
     pub created_at: DateTime<Utc>,
 }
 
@@ -2179,6 +2226,47 @@ pub trait Backend: Send + Sync {
         project_id: ProjectId,
     ) -> Result<(), StoreError>;
 
+    /// Creates a revocable public share link for a Project.
+    async fn create_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        project_id: ProjectId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ProjectShareView, StoreError>;
+
+    /// Lists share links for one Project.
+    async fn list_project_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectShareView>, StoreError>;
+
+    /// Revokes one Project share link.
+    async fn revoke_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ProjectShareView, StoreError>;
+
+    /// Resolves a public Project snapshot without exposing private content.
+    async fn public_project_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicProjectShareView>, StoreError>;
+
+    /// Imports a shared Project's template into the caller's current space.
+    async fn import_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        token_hash: &str,
+    ) -> Result<ProjectView, StoreError>;
+
     /// Counts the distinct runs of one space with `from <= created_at < to`.
     ///
     /// This is the query behind the daily run quota.
@@ -3618,6 +3706,16 @@ fn project_view(row: lanting_store::ProjectRow) -> ProjectView {
         name: row.name,
         instructions: row.instructions,
         default_model: row.default_model,
+        created_at: row.created_at,
+    }
+}
+
+fn project_share_view(row: lanting_store::ProjectShareRow) -> ProjectShareView {
+    ProjectShareView {
+        id: row.id,
+        project_id: row.project_id,
+        expires_at: row.expires_at,
+        revoked_at: row.revoked_at,
         created_at: row.created_at,
     }
 }
@@ -5771,6 +5869,127 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn create_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        project_id: ProjectId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ProjectShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = project_shares::create(
+            &mut tx,
+            project_shares::NewProjectShare {
+                space_id,
+                project_id,
+                created_by_user_id: Some(user_id),
+                token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(project_share_view(row))
+    }
+
+    async fn list_project_shares(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectShareView>, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let project = projects::get(&mut tx, project_id).await?;
+        if project.space_id != space_id {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        let rows = project_shares::list_for_project(&mut tx, space_id, project_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(project_share_view).collect())
+    }
+
+    async fn revoke_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ProjectShareView, StoreError> {
+        let mut tx = self.store.begin_tenant(tenant_id).await?;
+        let row = project_shares::revoke(&mut tx, space_id, share_id).await?;
+        tx.commit().await?;
+        Ok(project_share_view(row))
+    }
+
+    async fn public_project_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicProjectShareView>, StoreError> {
+        let Some(share) = self.store.lookup_project_share(token_hash).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(share.tenant_id).await?;
+        let snapshot =
+            match project_shares::snapshot(&mut tx, share.space_id, share.project_id).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        tx.commit().await?;
+        Ok(Some(PublicProjectShareView {
+            id: share.id,
+            name: snapshot.name,
+            instructions: snapshot.instructions,
+            default_model: snapshot.default_model,
+            session_titles: snapshot.session_titles,
+            file_names: snapshot.file_names,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn import_project_share(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        token_hash: &str,
+    ) -> Result<ProjectView, StoreError> {
+        let share = self
+            .store
+            .lookup_project_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("project_share", "token"))?;
+        let mut source = self.store.begin_tenant(share.tenant_id).await?;
+        let snapshot = project_shares::snapshot(&mut source, share.space_id, share.project_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("project_share", share.id))?;
+        source.commit().await?;
+
+        let mut target = self.store.begin_tenant(tenant_id).await?;
+        let existing =
+            projects::list(&mut target, Some(space_id), projects::MAX_LIST_LIMIT).await?;
+        let base_name = snapshot.name.trim();
+        let mut name = base_name.to_owned();
+        let mut suffix = 1usize;
+        while existing.iter().any(|project| project.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let row = projects::create(
+            &mut target,
+            projects::NewProject {
+                space_id,
+                name: &name,
+                instructions: &snapshot.instructions,
+                default_model: snapshot.default_model.as_deref(),
+            },
+        )
+        .await?;
+        target.commit().await?;
+        Ok(project_view(row))
     }
 
     async fn count_runs_between(

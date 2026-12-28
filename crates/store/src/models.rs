@@ -720,6 +720,29 @@ pub struct AgentShareRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// A row of `project_shares`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectShareRow {
+    /// Share identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the shared Project.
+    pub space_id: SpaceId,
+    /// Shared Project.
+    pub project_id: ProjectId,
+    /// User who created the share, when known.
+    pub created_by_user_id: Option<UserId>,
+    /// SHA-256 hash of the public token.
+    pub token_hash: String,
+    /// Optional expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
 /// A row of `agent_listings`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentListingRow {
@@ -891,6 +914,20 @@ pg_row!(AgentShareRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     agent_id: AgentId::new(row.try_get("agent_id")?),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    token_hash: row.try_get("token_hash")?,
+    expires_at: row.try_get("expires_at")?,
+    revoked_at: row.try_get("revoked_at")?,
+    created_at: row.try_get("created_at")?,
+});
+
+pg_row!(ProjectShareRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    project_id: ProjectId::new(row.try_get("project_id")?),
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),

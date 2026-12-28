@@ -129,6 +129,7 @@ flowchart LR
 | `0042_agent_store_analytics.sql` | 全局 `agent_listing_metrics` 按 listing/UTC 日累计安装与运行量；`agent_store_favorites` 按 tenant/user/listing 保存个人收藏并强制 RLS |
 | `0043_builder_profiles.sql` | 全局 `builder_profiles` 保存发布者公开名称、网站、DNS 验证 token/时间；`agent_listings` 增加网站、域名和已验证标记快照 |
 | `0044_space_run_quota.sql` | `space_settings.run_quota_per_day`：空间级每日 run 配额，NULL 继承部署默认，非空限制在 1–1,000,000 |
+| `0045_project_shares.sql` | 全局 `project_shares`：只存 256-bit 项目分享 token 的 SHA-256 摘要、可选过期时间与撤销时间，供公开项目快照和跨空间模板导入 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -436,6 +437,10 @@ sequenceDiagram
 | `POST` | `/projects` | `{name, instructions?, default_model?}` | `Project`（201） | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
 | `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
+| `GET` / `POST` | `/projects/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadProject` / `WriteProject` |
+| `GET` | `/project-shares/{token}`、`/json` | — | 公开项目 HTML / 安全快照 | 无（token） |
+| `POST` | `/project-shares/{token}/import` | — | 导入后的 `Project`（201） | `WriteProject` |
+| `DELETE` | `/project-shares/{id}` | — | 已撤销分享记录 | `WriteProject` |
 | `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
 | `POST` | `/sessions` | `{title?, project_id?, temporary?}` | `Session`（201） | `CreateSession` |
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |

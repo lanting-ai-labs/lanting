@@ -26,6 +26,7 @@
 | 文件库 / Library | 跨会话复用上传文件 | 个人文件库按 tenant/space/user 隔离并强制 RLS，支持文本、图片、PDF/Office 和音频；文件经网关上传到 S3，列表/详情只返回元数据，内容通过鉴权网关代理读取；会话附件可发送 `{type:"file", file_id}`，服务端按类型提取文本、转写音频或转成图片输入；设置 → 文件库与输入框“文件库”支持上传、查看、复用和删除 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
+| 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
 | 长期记忆 | 自动记忆、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
@@ -110,6 +111,11 @@
   持久化画布与版本递增。
 - `GET /collections?project_id=`、`POST /collections {name, project_id?}`、
   `GET /documents?project_id=`、`GET /knowledge/search?project_id=`：项目级文件与检索过滤。
+- `POST /projects/{id}/shares`、`GET /projects/{id}/shares`、`DELETE /project-shares/{id}`：
+  创建、列出与撤销项目模板分享链接；token 只保存 SHA-256 摘要。
+- `GET /project-shares/{token}` 与 `/json`：免登录项目快照页，仅含名称、指令、默认模型、
+  非临时根会话标题与项目文件名；`POST /project-shares/{token}/import` 将项目模板复制到
+  调用者当前空间并写入 `project.share.import` 审计。
 - `GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`：当前用户在当前空间的提示词库 CRUD。
 - `PATCH /me` 的 `preferences` 支持 `save_memories`、`reference_saved_memories` 与
   `reference_chat_history`（默认均为 `true`），以及 `response_style` 与 `tts_voice`：

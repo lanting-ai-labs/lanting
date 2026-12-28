@@ -176,6 +176,7 @@ pub(crate) struct MockBackend {
     last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
     projects: Mutex<Vec<ProjectView>>,
+    project_shares: Mutex<Vec<(ProjectShareView, String)>>,
     credentials: Mutex<Vec<StoredCredential>>,
     collections: Mutex<Vec<CollectionView>>,
     documents: Mutex<Vec<DocumentView>>,
@@ -253,6 +254,7 @@ impl Default for MockBackend {
             last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             projects: Mutex::new(Vec::new()),
+            project_shares: Mutex::new(Vec::new()),
             credentials: Mutex::new(Vec::new()),
             collections: Mutex::new(Vec::new()),
             documents: Mutex::new(Vec::new()),
@@ -2089,7 +2091,179 @@ impl Backend for MockBackend {
         if projects.len() == before {
             return Err(StoreError::not_found("project", project_id));
         }
+        drop(projects);
+        self.project_shares
+            .lock()
+            .unwrap()
+            .retain(|(share, _)| share.project_id != project_id);
         Ok(())
+    }
+
+    async fn create_project_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        project_id: ProjectId,
+        token_hash: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ProjectShareView, StoreError> {
+        if !self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|project| project.id == project_id)
+        {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        let view = ProjectShareView {
+            id: Uuid::new_v4(),
+            project_id,
+            expires_at,
+            revoked_at: None,
+            created_at: timestamp(),
+        };
+        self.project_shares
+            .lock()
+            .unwrap()
+            .push((view.clone(), token_hash.to_owned()));
+        Ok(view)
+    }
+
+    async fn list_project_shares(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        project_id: ProjectId,
+    ) -> Result<Vec<ProjectShareView>, StoreError> {
+        if !self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|project| project.id == project_id)
+        {
+            return Err(StoreError::not_found("project", project_id));
+        }
+        Ok(self
+            .project_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(share, _)| share.project_id == project_id)
+            .map(|(share, _)| share.clone())
+            .collect())
+    }
+
+    async fn revoke_project_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        share_id: Uuid,
+    ) -> Result<ProjectShareView, StoreError> {
+        let mut shares = self.project_shares.lock().unwrap();
+        let (share, _) = shares
+            .iter_mut()
+            .find(|(share, _)| share.id == share_id)
+            .ok_or_else(|| StoreError::not_found("project_share", share_id))?;
+        share.revoked_at = Some(timestamp());
+        Ok(share.clone())
+    }
+
+    async fn public_project_share(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PublicProjectShareView>, StoreError> {
+        let Some((share, _)) = self
+            .project_shares
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(share, hash)| {
+                hash == token_hash
+                    && share.revoked_at.is_none()
+                    && share.expires_at.is_none_or(|expiry| expiry > Utc::now())
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(project) = self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|project| project.id == share.project_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let session_titles = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|session| session.project_id == Some(project.id) && !session.temporary)
+            .map(|session| session.title.clone())
+            .collect();
+        let collection_ids = self
+            .collections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|collection| collection.project_id == Some(project.id))
+            .map(|collection| collection.id)
+            .collect::<HashSet<_>>();
+        let mut file_names = Vec::new();
+        for document in self.documents.lock().unwrap().iter() {
+            if document
+                .collection_id
+                .is_some_and(|id| collection_ids.contains(&id))
+                && !file_names.contains(&document.name)
+            {
+                file_names.push(document.name.clone());
+            }
+        }
+        Ok(Some(PublicProjectShareView {
+            id: share.id,
+            name: project.name,
+            instructions: project.instructions,
+            default_model: project.default_model,
+            session_titles,
+            file_names,
+            expires_at: share.expires_at,
+            created_at: share.created_at,
+        }))
+    }
+
+    async fn import_project_share(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        token_hash: &str,
+    ) -> Result<ProjectView, StoreError> {
+        let snapshot = self
+            .public_project_share(token_hash)
+            .await?
+            .ok_or_else(|| StoreError::not_found("project_share", "token"))?;
+        let existing = self.projects.lock().unwrap().clone();
+        let base_name = snapshot.name.trim();
+        let mut name = base_name.to_owned();
+        let mut suffix = 1usize;
+        while existing.iter().any(|project| project.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let project = ProjectView {
+            id: ProjectId::new(Uuid::new_v4()),
+            name,
+            instructions: snapshot.instructions,
+            default_model: snapshot.default_model,
+            created_at: timestamp(),
+        };
+        self.projects.lock().unwrap().push(project.clone());
+        Ok(project)
     }
 
     async fn count_runs_between(
@@ -5581,6 +5755,171 @@ async fn projects_roundtrip_through_the_api() {
 }
 
 #[tokio::test]
+async fn shared_projects_expose_safe_templates_and_import_as_copies() {
+    let backend = MockBackend::default();
+    backend.projects.lock().unwrap().push(ProjectView {
+        id: project_id(),
+        name: "Research".to_owned(),
+        instructions: "Cite every source".to_owned(),
+        default_model: Some("mock-model".to_owned()),
+        created_at: timestamp(),
+    });
+    backend.sessions.lock().unwrap().push(SessionView {
+        id: session_id(),
+        title: "Market map".to_owned(),
+        pinned: false,
+        archived: false,
+        temporary: false,
+        group_chat: false,
+        project_id: Some(project_id()),
+        created_at: timestamp(),
+        updated_at: timestamp(),
+    });
+    backend.collections.lock().unwrap().push(CollectionView {
+        id: collection_id(),
+        project_id: Some(project_id()),
+        name: "Sources".to_owned(),
+        created_at: timestamp(),
+    });
+    backend.documents.lock().unwrap().push(DocumentView {
+        id: document_id(),
+        collection_id: Some(collection_id()),
+        name: "brief.pdf".to_owned(),
+        mime: "application/pdf".to_owned(),
+        byte_size: 1024,
+        object_key: None,
+        status: DocumentStatus::Ready,
+        error: None,
+        created_at: timestamp(),
+    });
+    let app = router(Role::Owner, backend);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/projects/{}/shares", project_id()),
+            Some(TOKEN),
+            Some(json!({ "expires_in_hours": 24 })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let token = created["token"].as_str().unwrap().to_owned();
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["path"], format!("/project-shares/{token}"));
+    assert!(created["share"]["expires_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/projects/{}/shares", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/project-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("Research"));
+    assert!(html.contains("Cite every source"));
+    assert!(html.contains("Market map"));
+    assert!(html.contains("brief.pdf"));
+    assert!(html.contains(&token));
+    assert!(html.contains("message bodies, file contents and member details remain private"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/project-shares/{token}/json"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body_json(response).await;
+    assert_eq!(profile["name"], "Research");
+    assert_eq!(profile["instructions"], "Cite every source");
+    assert_eq!(profile["default_model"], "mock-model");
+    assert_eq!(profile["session_titles"], json!(["Market map"]));
+    assert_eq!(profile["file_names"], json!(["brief.pdf"]));
+    assert!(profile.get("messages").is_none());
+    assert!(profile.get("documents").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/project-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported = body_json(response).await;
+    assert_eq!(imported["name"], "Research (1)");
+    assert_eq!(imported["instructions"], "Cite every source");
+    assert_eq!(imported["default_model"], "mock-model");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/project-shares/{share_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["revoked_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/project-shares/{token}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/project-shares/{token}/import"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_viewer_may_read_projects_but_not_write_them() {
     let app = router(
         Role::Viewer,
@@ -5594,6 +5933,30 @@ async fn a_viewer_may_read_projects_but_not_write_them() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_json(response).await[0]["name"], json!("seeded"));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/projects/{}/shares", project_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/projects/{}/shares", project_id()),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let response = app
         .clone()
