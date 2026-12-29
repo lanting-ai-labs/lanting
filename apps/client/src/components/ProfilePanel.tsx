@@ -26,6 +26,7 @@ import type {
   SpeechLanguage,
   TtsVoice,
 } from "../personalization";
+import { PublicProfilePanel } from "./PublicProfilePanel";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -351,6 +352,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
           style={fieldStyle}
         />
       </View>
+
+      <PublicProfilePanel onUpdated={props.onUpdated} />
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">偏好设置</Text>

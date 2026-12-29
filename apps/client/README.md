@@ -27,6 +27,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；Space 面板的“网站”页签列出已发布站点。
+- `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
@@ -131,6 +132,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
   - `GET /auth/saml/metadata`、`GET /auth/saml/login?redirect_uri=&state=`、`POST /auth/saml/acs`、`POST /auth/saml/exchange` → SAML 2.0 SP 登录与一次性 code 换票
   - `GET/PATCH /me` → `{user_id,email,display_name,tenant_id,memberships,preferences}`（显示名称与偏好）
+  - `GET/PUT /me/public-profile`、`PUT/DELETE /me/public-profile/sites/{site_id}`、`GET /profiles/{slug}` → 公开资料、精选 Sites 与公开资料页
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
@@ -189,6 +191,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 画布“评论”按钮打开评论区：可添加、解决/重开与删除评论；评论包含 `@ChatGPT` 时网关创建 run，Agent 通过 `artifact` 工具 `get` 读取当前画布并用 `update` 应用修改。
 - 画布新建时可选择“演示文稿”，通过幻灯片计数器、上一页/下一页、添加/删除与标题/正文输入编辑结构化幻灯片；保存后复用版本历史、协作、评论、分享与 `.json` 下载。
 - 画布工具栏“网站”打开 Sites 面板：可将当前已保存画布发布为稳定公开网址、更新或下线，复制/打开链接；侧栏“导入”粘贴 `/sites/` 链接会把站点 Remix 为当前空间的新会话与可编辑画布。
+- 设置 → 个人“公开资料”可保存唯一 slug、简介与公开开关，并勾选本人已发布的 Sites 展示到资料页；保存后显示 `/profiles/{slug}` 链接，支持复制或打开。资料页只展示显示名称、简介与 Site 摘要，不包含邮箱、用户 ID、会话或消息。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。
 - 生成视频的上游任务标识会随媒体入库；在同一会话中可让模型调用 `remix_video` 重混最新视频（或指定 `video_id`），也可用 `video_storyboard` 按顺序生成 2–4 个分镜片段。

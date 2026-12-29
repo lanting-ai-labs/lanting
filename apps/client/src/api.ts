@@ -233,6 +233,36 @@ export interface BuilderProfile {
   updated_at?: string | null;
 }
 
+export interface PublicProfileSite {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  kind: Artifact["kind"];
+  language: string;
+  path: string;
+  updated_at: string;
+}
+
+export interface PublicProfile {
+  display_name: string;
+  slug: string;
+  bio: string;
+  sites: PublicProfileSite[];
+  updated_at: string;
+}
+
+export interface MyPublicProfile {
+  display_name: string;
+  slug?: string | null;
+  bio: string;
+  is_public: boolean;
+  path?: string | null;
+  sites: PublicProfileSite[];
+  available_sites: PublicProfileSite[];
+  updated_at?: string | null;
+}
+
 export interface Space {
   id: string;
   name: string;
@@ -1495,6 +1525,52 @@ export function verifyBuilderProfile(
     "POST",
     "/me/builder-profile/verify",
     {},
+    options,
+  );
+}
+
+/** Load the current user's public profile and selectable published Sites. */
+export function getMyPublicProfile(
+  options: ApiOptions = {},
+): Promise<MyPublicProfile> {
+  return request<MyPublicProfile>("GET", "/me/public-profile", undefined, options);
+}
+
+/** Save the current user's public profile slug, biography and visibility. */
+export function updateMyPublicProfile(
+  input: { slug: string; bio: string; is_public: boolean },
+  options: ApiOptions = {},
+): Promise<MyPublicProfile> {
+  return request<MyPublicProfile>(
+    "PUT",
+    "/me/public-profile",
+    input,
+    options,
+  );
+}
+
+/** Add one owned published Site to the current user's public profile. */
+export function addMyPublicProfileSite(
+  siteId: string,
+  options: ApiOptions = {},
+): Promise<MyPublicProfile> {
+  return request<MyPublicProfile>(
+    "PUT",
+    `/me/public-profile/sites/${encodeURIComponent(siteId)}`,
+    {},
+    options,
+  );
+}
+
+/** Remove one Site from the current user's public profile. */
+export function removeMyPublicProfileSite(
+  siteId: string,
+  options: ApiOptions = {},
+): Promise<MyPublicProfile> {
+  return request<MyPublicProfile>(
+    "DELETE",
+    `/me/public-profile/sites/${encodeURIComponent(siteId)}`,
+    undefined,
     options,
   );
 }

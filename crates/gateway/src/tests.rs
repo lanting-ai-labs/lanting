@@ -190,6 +190,7 @@ pub(crate) struct MockBackend {
     display_name: Mutex<Option<String>>,
     preferences: Mutex<Value>,
     builder_profile: Mutex<BuilderProfileView>,
+    public_profile: Mutex<MockPublicProfile>,
     runs: Mutex<Vec<RunView>>,
     last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
@@ -277,6 +278,16 @@ struct MockTaskShare {
 struct MockSite {
     view: SiteView,
     content: String,
+    owner_id: Option<UserId>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MockPublicProfile {
+    slug: Option<String>,
+    bio: String,
+    is_public: bool,
+    site_ids: Vec<Uuid>,
+    updated_at: Option<DateTime<Utc>>,
 }
 
 impl Default for MockBackend {
@@ -300,6 +311,7 @@ impl Default for MockBackend {
                 verified_at: None,
                 updated_at: None,
             }),
+            public_profile: Mutex::new(MockPublicProfile::default()),
             runs: Mutex::new(Vec::new()),
             last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -384,6 +396,57 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
+    fn profile_site(view: &SiteView) -> PublicProfileSiteView {
+        PublicProfileSiteView {
+            id: view.id,
+            slug: view.slug.clone(),
+            title: view.title.clone(),
+            description: view.description.clone(),
+            kind: view.kind.clone(),
+            language: view.language.clone(),
+            path: view.path.clone(),
+            updated_at: view.updated_at,
+        }
+    }
+
+    fn my_public_profile(&self, user_id: UserId) -> MyPublicProfileView {
+        let profile = self.public_profile.lock().unwrap().clone();
+        let sites = self.sites.lock().unwrap();
+        let selected = profile
+            .site_ids
+            .iter()
+            .filter_map(|site_id| {
+                sites
+                    .iter()
+                    .find(|site| site.view.id == *site_id)
+                    .map(|site| Self::profile_site(&site.view))
+            })
+            .collect::<Vec<_>>();
+        let available = sites
+            .iter()
+            .filter(|site| site.owner_id == Some(user_id))
+            .map(|site| Self::profile_site(&site.view))
+            .collect::<Vec<_>>();
+        MyPublicProfileView {
+            display_name: self
+                .display_name
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "Member".to_owned()),
+            path: profile
+                .slug
+                .as_ref()
+                .map(|slug| format!("/profiles/{slug}")),
+            slug: profile.slug,
+            bio: profile.bio,
+            is_public: profile.is_public,
+            sites: selected,
+            available_sites: available,
+            updated_at: profile.updated_at,
+        }
+    }
+
     fn project_role_for(&self, project: &ProjectView, actor: Principal) -> Option<String> {
         if matches!(actor.role, Role::Owner | Role::Admin)
             || project.created_by_user_id == Some(actor.user_id)
@@ -2865,7 +2928,7 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
-        _user_id: UserId,
+        user_id: UserId,
         input: PublishSiteInput<'_>,
     ) -> Result<SiteView, StoreError> {
         let PublishSiteInput {
@@ -2920,6 +2983,7 @@ impl Backend for MockBackend {
         sites.push(MockSite {
             view: view.clone(),
             content: artifact.content,
+            owner_id: Some(user_id),
         });
         Ok(view)
     }
@@ -5903,6 +5967,88 @@ impl Backend for MockBackend {
         Ok(profile.clone())
     }
 
+    async fn get_my_public_profile(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        Ok(self.my_public_profile(user_id))
+    }
+
+    async fn update_my_public_profile(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        slug: &str,
+        bio: &str,
+        is_public: bool,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut profile = self.public_profile.lock().unwrap();
+        profile.slug = Some(slug.to_owned());
+        profile.bio = bio.to_owned();
+        profile.is_public = is_public;
+        profile.updated_at = Some(timestamp());
+        drop(profile);
+        Ok(self.my_public_profile(user_id))
+    }
+
+    async fn add_my_public_profile_site(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let owns_site = self
+            .sites
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|site| site.view.id == site_id && site.owner_id == Some(user_id));
+        if !owns_site {
+            return Err(StoreError::not_found("site", site_id));
+        }
+        let mut profile = self.public_profile.lock().unwrap();
+        if profile.slug.is_none() {
+            return Err(StoreError::Conflict(
+                "save the public profile before selecting Sites".to_owned(),
+            ));
+        }
+        if !profile.site_ids.contains(&site_id) {
+            profile.site_ids.push(site_id);
+        }
+        profile.updated_at = Some(timestamp());
+        drop(profile);
+        Ok(self.my_public_profile(user_id))
+    }
+
+    async fn remove_my_public_profile_site(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut profile = self.public_profile.lock().unwrap();
+        profile.site_ids.retain(|id| *id != site_id);
+        profile.updated_at = Some(timestamp());
+        drop(profile);
+        Ok(self.my_public_profile(user_id))
+    }
+
+    async fn public_profile(&self, slug: &str) -> Result<Option<PublicProfileView>, StoreError> {
+        let profile = self.public_profile.lock().unwrap().clone();
+        if !profile.is_public || profile.slug.as_deref() != Some(slug) {
+            return Ok(None);
+        }
+        let view = self.my_public_profile(UserId::new(Uuid::from_u128(0x01)));
+        Ok(Some(PublicProfileView {
+            display_name: view.display_name,
+            slug: slug.to_owned(),
+            bio: profile.bio,
+            sites: view.sites,
+            updated_at: profile.updated_at.unwrap_or_else(timestamp),
+        }))
+    }
+
     async fn export_my_data(
         &self,
         _tenant_id: TenantId,
@@ -5923,6 +6069,7 @@ impl Backend for MockBackend {
                 })
             })
             .collect::<Vec<_>>();
+        let public_profile = self.my_public_profile(user_id);
         Ok(json!({
             "exported_at": timestamp(),
             "user": {
@@ -5939,6 +6086,7 @@ impl Backend for MockBackend {
             "memories": self.memories.lock().unwrap().clone(),
             "files": self.user_files.lock().unwrap().clone(),
             "drafts": drafts,
+            "public_profile": public_profile,
         }))
     }
 
@@ -14432,6 +14580,179 @@ async fn sites_publish_update_remix_and_unpublish_an_artifact() {
         .await
         .unwrap();
     assert!(body_json(site).await.is_null());
+}
+
+#[tokio::test]
+async fn public_profiles_showcase_owned_sites_without_private_account_data() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let updated_me = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({"display_name": "Ada"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(updated_me).await["display_name"], json!("Ada"));
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/artifacts", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "title": "Portfolio",
+                "kind": "code",
+                "language": "html",
+                "content": "<h1>Portfolio</h1>"
+            })),
+        ))
+        .await
+        .unwrap();
+    let artifact_id = body_json(created).await["id"].as_str().unwrap().to_owned();
+    let published = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/artifacts/{artifact_id}/site"),
+            Some(TOKEN),
+            Some(json!({"title": "Ada portfolio", "description": "Selected work"})),
+        ))
+        .await
+        .unwrap();
+    let site = body_json(published).await;
+    let site_id = site["id"].as_str().unwrap().to_owned();
+    let site_slug = site["slug"].as_str().unwrap().to_owned();
+
+    let initial = app
+        .clone()
+        .oneshot(request("GET", "/me/public-profile", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let initial = body_json(initial).await;
+    assert!(initial["slug"].is_null());
+    assert_eq!(initial["available_sites"][0]["id"], json!(site_id));
+
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/public-profile",
+            Some(TOKEN),
+            Some(json!({"slug": "api", "bio": "", "is_public": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_public_profile_slug")
+    );
+
+    let saved = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/public-profile",
+            Some(TOKEN),
+            Some(json!({
+                "slug": "Ada-Labs",
+                "bio": "Builds useful tools <daily>.",
+                "is_public": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = body_json(saved).await;
+    assert_eq!(saved["slug"], json!("ada-labs"));
+    assert_eq!(saved["path"], json!("/profiles/ada-labs"));
+    assert_eq!(saved["display_name"], json!("Ada"));
+
+    let selected = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/me/public-profile/sites/{site_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(selected).await["sites"][0]["slug"],
+        json!(site_slug)
+    );
+    let exported = app
+        .clone()
+        .oneshot(request("GET", "/me/export", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(exported).await["public_profile"]["slug"],
+        json!("ada-labs")
+    );
+
+    let html = app
+        .clone()
+        .oneshot(request("GET", "/profiles/ada-labs", None, None))
+        .await
+        .unwrap();
+    assert_eq!(html.status(), StatusCode::OK);
+    let html = body_text(html).await;
+    assert!(html.contains("Ada portfolio"));
+    assert!(html.contains("Builds useful tools &lt;daily&gt;."));
+    assert!(!html.contains("mailto:"));
+
+    let public_json = app
+        .clone()
+        .oneshot(request("GET", "/profiles/ada-labs/json", None, None))
+        .await
+        .unwrap();
+    let public_json = body_json(public_json).await;
+    assert_eq!(public_json["display_name"], json!("Ada"));
+    assert_eq!(public_json["sites"][0]["title"], json!("Ada portfolio"));
+    assert!(public_json.get("email").is_none());
+    assert!(public_json.get("user_id").is_none());
+
+    let removed = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/me/public-profile/sites/{site_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(removed).await["sites"].as_array().unwrap().len(),
+        0
+    );
+
+    let hidden = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/public-profile",
+            Some(TOKEN),
+            Some(json!({"slug": "ada-labs", "bio": "Private", "is_public": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::OK);
+    let gone = app
+        .oneshot(request("GET", "/profiles/ada-labs", None, None))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

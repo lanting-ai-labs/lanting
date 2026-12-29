@@ -935,6 +935,61 @@ pg_row!(BuilderProfileRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// A global public account profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicProfileRow {
+    /// Owning user.
+    pub user_id: UserId,
+    /// Public profile URL slug.
+    pub slug: String,
+    /// Short public biography.
+    pub bio: String,
+    /// Whether the profile can be resolved publicly.
+    pub is_public: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(PublicProfileRow, |row| {
+    user_id: UserId::new(row.try_get("user_id")?),
+    slug: row.try_get("slug")?,
+    bio: row.try_get("bio")?,
+    is_public: row.try_get("is_public")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A published Site shown in a public profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicProfileSiteRow {
+    /// Published Site identifier.
+    pub site_id: Uuid,
+    /// Public Site slug.
+    pub slug: String,
+    /// Published Site title.
+    pub title: String,
+    /// Published Site description.
+    pub description: String,
+    /// Canvas artifact kind.
+    pub kind: String,
+    /// Canvas artifact language.
+    pub language: String,
+    /// Last Site update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(PublicProfileSiteRow, |row| {
+    site_id: row.try_get("site_id")?,
+    slug: row.try_get("slug")?,
+    title: row.try_get("title")?,
+    description: row.try_get("description")?,
+    kind: row.try_get("kind")?,
+    language: row.try_get("language")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 pg_row!(AgentShareRow, |row| {
     id: row.try_get("id")?,
     tenant_id: TenantId::new(row.try_get("tenant_id")?),

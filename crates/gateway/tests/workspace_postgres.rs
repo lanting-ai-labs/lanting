@@ -2425,6 +2425,28 @@ async fn site_publishes_updates_remixes_and_unpublishes_an_artifact() {
     assert_eq!(remixed.artifact.content, "<h1>Updated</h1>");
     assert_eq!(remixed.session.title, "My site");
 
+    let profile_slug = format!("profile-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let profile = backend
+        .update_my_public_profile(tenant, user.id, &profile_slug, "Public bio", true)
+        .await
+        .expect("save public profile");
+    assert_eq!(profile.slug.as_deref(), Some(profile_slug.as_str()));
+    assert_eq!(profile.available_sites.len(), 1);
+    let profile = backend
+        .add_my_public_profile_site(tenant, user.id, site.id)
+        .await
+        .expect("showcase site");
+    assert_eq!(profile.sites.len(), 1);
+    let public_profile = backend
+        .public_profile(&profile_slug)
+        .await
+        .expect("load public profile")
+        .expect("public profile");
+    assert_eq!(public_profile.display_name, "Site User");
+    assert_eq!(public_profile.bio, "Public bio");
+    assert_eq!(public_profile.sites.len(), 1);
+    assert_eq!(public_profile.sites[0].title, "My site");
+
     backend
         .unpublish_site(tenant, space.id, artifact.id)
         .await
@@ -2434,6 +2456,23 @@ async fn site_publishes_updates_remixes_and_unpublishes_an_artifact() {
             .public_site(&slug)
             .await
             .expect("load unpublished site")
+            .is_none()
+    );
+    let public_profile = backend
+        .public_profile(&profile_slug)
+        .await
+        .expect("load public profile after site removal")
+        .expect("public profile");
+    assert!(public_profile.sites.is_empty());
+    backend
+        .update_my_public_profile(tenant, user.id, &profile_slug, "Public bio", false)
+        .await
+        .expect("hide public profile");
+    assert!(
+        backend
+            .public_profile(&profile_slug)
+            .await
+            .expect("load hidden profile")
             .is_none()
     );
     assert!(

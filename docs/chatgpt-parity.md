@@ -68,6 +68,7 @@
 | Canvas / Artifacts | 独立可编辑文档/代码画布、版本历史、下载与分享 | `artifacts` 持久化、版本递增、从助手消息保存、编辑/复制/下载/删除，Agent 可通过 `artifact` 工具创建或更新；客户端可查看全部历史版本并恢复旧内容为新版本，不覆盖已有历史；画布可生成带可选过期时间的可撤销公开链接，公开 HTML 会转义内容，JSON 返回标题/类型/语言/版本/内容；下载使用 30–600 秒有效、仅存 SHA-256 摘要的随机票据，按语言推导 `.md`/`.rs`/`.tsx`/`.py` 等文件名并支持 JSON 备份，客户端通过系统浏览器/下载能力打开附件链接；登录用户粘贴 `/artifact-shares/` 链接后，在当前空间创建新会话和可继续编辑的画布副本，不复制原会话、协作者或账号信息 | 本轮补齐 |
 | 实时多人协作 | 多人同时编辑同一画布 | `GET /artifacts/{id}/collab` WebSocket 房间：在线成员/只读标记/实时光标、220ms 防抖编辑广播、基于 `artifact_versions` 的字符级三方合并（不重叠编辑都保留，重叠以新编辑为准）、断线可继续离线保存；`GET /artifacts/{id}/versions` 查看版本历史 | 本轮补齐 |
 | Sites / 发布网站 | Create, edit, share, and remix Sites | Canvas 可发布为稳定公开站点：`POST /artifacts/{id}/site` 创建或原地更新，`GET /artifacts/{id}/site` 查询、`DELETE /artifacts/{id}/site` 下线；`sites` 保存 slug、标题/描述、类型/语言、发布时画布版本与内容快照，`GET /sites/{slug}` 与 `/json` 免登录访问，`GET /sites` 列出当前空间网站；`POST /sites/{slug}/remix` 或侧栏粘贴 `/sites/` 链接将站点克隆为新会话与可编辑 Canvas；Space 内容中心新增“网站”页签；`html` 语言按原网页渲染，其他类型包装为安全文本页面 | 本轮补齐 |
+| 公开资料与 Sites 展示 | Shared profile / Sites showcase | 用户可设置全局唯一 slug、公开简介和公开开关，并从自己已发布的 Sites 中挑选展示项；`GET/PUT /me/public-profile` 管理资料，`PUT/DELETE /me/public-profile/sites/{site_id}` 添加或移除展示；`GET /profiles/{slug}` 与 `/json` 提供带 SEO/Open Graph 的公开 HTML/JSON，只返回显示名称、简介与 Site 摘要，不包含邮箱、用户 ID、会话、消息或知识库；关闭公开开关立即 404，Site 下线会级联移除展示，设置 → 个人可复制或打开资料链接 | 本轮补齐 |
 | 定时任务 | Tasks | `scheduled_tasks` 支持一次性、固定间隔、每天、工作日、每周指定星期与每月指定日期；使用 IANA 时区与 DST 感知的下次运行计算，月末日期自动钳制到最后一天；worker 原子领取到期任务，一次性任务执行后自动停用；设置页可创建/编辑/暂停/删除；用户明确要求时，模型可通过 `schedule_task` 创建、`list_tasks` 查询、`manage_task` 修改/暂停/恢复/立即运行/删除本人任务（写操作经审批、创建继承当前项目、触发时新建会话） | 本轮补齐 |
 | Webhook 触发任务 | Webhook-triggered tasks | `scheduled_tasks.schedule_kind` 新增 `webhook`（无日程、`next_run_at=NULL`）；`POST /tasks/{id}/webhook` 生成或轮换 256-bit Webhook URL（仅存 SHA-256、明文仅返回一次），`DELETE /tasks/{id}/webhook` 撤销；`POST /task-webhooks/{token}` 免登录接收可选 JSON payload（≤16 KiB）并注入任务提示词，创建 run、会话、用户消息、通知与 `task.webhook.trigger` 审计；暂停任务不可触发，Webhook 任务支持“立即运行”且不会被 worker 停用；设置 → 定时任务提供 Webhook 触发类型、一次性 URL 展示/复制、轮换与撤销 | 本轮补齐 |
 | 分享定时任务 | Share scheduled tasks | `task_shares` 保存可撤销/可过期的任务模板分享链接（仅存 SHA-256 token）；`POST/GET /tasks/{id}/shares` 创建/列出分享，`DELETE /task-shares/{id}` 撤销；`GET /task-shares/{token}` 与 `/json` 提供只含名称、提示词、调度配置与模型的公开页面，不含账号、运行历史或 Webhook 密钥；`POST /task-shares/{token}/import` 在当前空间克隆任务（重新计算下次运行、过滤不允许的模型、Webhook 模板不复制密钥）；设置 → 定时任务提供分享面板，侧栏导入支持 `/task-shares/` 链接 | 本轮补齐 |
@@ -125,6 +126,11 @@
 - `GET/POST/DELETE /artifacts/{id}/site`：查询、发布/更新或下线画布对应的 Site；
   `GET /sites` 列出当前空间已发布站点；`GET /sites/{slug}` 与 `/json` 提供公开页面/快照，
   `POST /sites/{slug}/remix` 将站点克隆为新会话与可编辑画布。
+- `GET/PUT /me/public-profile`、`PUT/DELETE /me/public-profile/sites/{site_id}`：读取或保存
+  账号公开资料、可见性和 Sites 展示；slug 规范化为 3–32 位小写字母、数字与单连字符，保留字
+  被拒绝，简介上限 1,000 字符，只能展示当前用户自己已发布的 Sites。
+  `GET /profiles/{slug}` 与 `/json` 仅在公开开关开启时返回显示名称、简介和 Site 摘要，关闭或
+  未知 slug 返回 404；账号导出同时包含公开资料配置，但公开响应绝不包含邮箱、用户 ID 或会话数据。
 - `GET /pulse?limit=`、`POST /pulse/generate`、`POST /pulse/{id}/read`：Pulse 每日摘要列表、
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：

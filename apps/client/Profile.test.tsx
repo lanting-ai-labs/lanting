@@ -49,6 +49,18 @@ function openProfile(current: { value: Me }, overrides: Routes = {}) {
           domain_verified: false,
         },
       },
+      [`GET ${BASE}/me/public-profile`]: {
+        body: {
+          display_name: current.value.display_name,
+          slug: null,
+          bio: "",
+          is_public: false,
+          path: null,
+          sites: [],
+          available_sites: [],
+          updated_at: null,
+        },
+      },
       [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
       [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
       [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
@@ -142,6 +154,104 @@ test("偏好 show_archived 会在启动时加载归档会话", async () => {
       .requests()
       .some((request) => request.url === `${BASE}/sessions?archived=true`),
   );
+});
+
+test("可以保存公开资料并选择展示已发布 Site", async () => {
+  const current = { value: baseMe() };
+  const site = {
+    id: "00000000-0000-0000-0000-0000000009a1",
+    slug: "ada-portfolio",
+    title: "Ada portfolio",
+    description: "Selected work",
+    kind: "code" as const,
+    language: "html",
+    path: "/sites/ada-portfolio",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  let publicProfile: {
+    display_name: string;
+    slug: string | null;
+    bio: string;
+    is_public: boolean;
+    path: string | null;
+    sites: typeof site[];
+    available_sites: typeof site[];
+    updated_at: string | null;
+  } = {
+    display_name: current.value.display_name,
+    slug: null,
+    bio: "",
+    is_public: false,
+    path: null,
+    sites: [],
+    available_sites: [site],
+    updated_at: null,
+  };
+  const app = await openProfile(current, {
+    [`GET ${BASE}/me/public-profile`]: () => ({ body: publicProfile }),
+    [`PUT ${BASE}/me/public-profile`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        slug: string;
+        bio: string;
+        is_public: boolean;
+      };
+      publicProfile = {
+        ...publicProfile,
+        slug: body.slug,
+        bio: body.bio,
+        is_public: body.is_public,
+        path: `/profiles/${body.slug}`,
+        updated_at: "2023-11-14T22:13:20Z",
+      };
+      return { body: publicProfile };
+    },
+    [`PUT ${BASE}/me/public-profile/sites/${site.id}`]: () => {
+      publicProfile = { ...publicProfile, sites: [site] };
+      return { body: publicProfile };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:public-profile-panel");
+  await app.waitFor(`id:public-profile-site-${site.id}`);
+  await app.clear("id:public-profile-slug");
+  await app.type("id:public-profile-slug", "ada-labs");
+  await app.type("id:public-profile-bio", "Builds useful tools");
+  await app.press("id:public-profile-public");
+  await app.press("id:public-profile-save");
+  await app.waitFor("id:public-profile-saved");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("/profiles/ada-labs")),
+  );
+
+  const update = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PUT" &&
+        request.url === `${BASE}/me/public-profile`,
+    );
+  expect(JSON.parse(update?.body ?? "{}")).toEqual({
+    slug: "ada-labs",
+    bio: "Builds useful tools",
+    is_public: true,
+  });
+
+  await app.press(`id:public-profile-site-${site.id}`);
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("已展示“Ada portfolio”")),
+  );
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PUT" &&
+          request.url === `${BASE}/me/public-profile/sites/${site.id}`,
+      ),
+  ).toBe(true);
 });
 
 test("可以保存发布者资料并验证域名", async () => {

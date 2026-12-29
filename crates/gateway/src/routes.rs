@@ -112,17 +112,18 @@ use crate::state::{
     CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView,
     CredentialView, DocumentView, ImportedArtifactShareView, InvitationView,
     KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, NewAgentInput,
-    NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput,
-    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView,
-    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
-    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
-    UsageView, UserFileView, WorkspaceSearchView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
+    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileView,
+    PublicProjectShareView, PublicSessionShareView, PublicSiteView, PublicTaskShareView,
+    PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
+    SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
+    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView,
+    UserFileView, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -646,6 +647,139 @@ pub async fn verify_builder_profile(
             .mark_builder_domain_verified(principal.tenant_id, principal.user_id, token)
             .await?,
     ))
+}
+
+const RESERVED_PUBLIC_PROFILE_SLUGS: &[&str] = &[
+    "admin", "api", "auth", "login", "logout", "me", "profiles", "settings", "sites",
+];
+
+fn is_valid_public_profile_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (3..=32).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && !slug.contains("--")
+        && !RESERVED_PUBLIC_PROFILE_SLUGS.contains(&slug)
+}
+
+fn normalize_public_profile_slug(raw: &str) -> Result<String, ApiError> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if !is_valid_public_profile_slug(&slug) {
+        return Err(ApiError::bad_request(
+            "invalid_public_profile_slug",
+            "public profile slug must be 3..=32 lowercase letters, digits or single hyphens",
+        ));
+    }
+    Ok(slug)
+}
+
+/// `GET /me/public-profile` — the caller's profile and selectable Sites.
+pub async fn get_my_public_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<MyPublicProfileView>, ApiError> {
+    Ok(Json(
+        state
+            .backend
+            .get_my_public_profile(principal.tenant_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /me/public-profile`.
+#[derive(Debug, Deserialize)]
+pub struct UpdatePublicProfileRequest {
+    /// Public profile slug.
+    pub slug: String,
+    /// Short public biography.
+    #[serde(default)]
+    pub bio: String,
+    /// Whether the profile can be resolved publicly.
+    #[serde(default)]
+    pub is_public: bool,
+}
+
+/// `PUT /me/public-profile` — saves the caller's public profile.
+pub async fn update_my_public_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<UpdatePublicProfileRequest>,
+) -> Result<Json<MyPublicProfileView>, ApiError> {
+    let slug = normalize_public_profile_slug(&body.slug)?;
+    let bio = body.bio.trim();
+    if bio.chars().count() > 1_000 {
+        return Err(ApiError::bad_request(
+            "invalid_public_profile_bio",
+            "public profile bio must be at most 1000 characters",
+        ));
+    }
+    let profile = state
+        .backend
+        .update_my_public_profile(
+            principal.tenant_id,
+            principal.user_id,
+            &slug,
+            bio,
+            body.is_public,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "public_profile.update",
+        )
+        .await;
+    Ok(Json(profile))
+}
+
+/// `PUT /me/public-profile/sites/{site_id}` — shows an owned Site on the profile.
+pub async fn add_my_public_profile_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+) -> Result<Json<MyPublicProfileView>, ApiError> {
+    let profile = state
+        .backend
+        .add_my_public_profile_site(principal.tenant_id, principal.user_id, site_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "public_profile.site.add",
+        )
+        .await;
+    Ok(Json(profile))
+}
+
+/// `DELETE /me/public-profile/sites/{site_id}` — removes a Site from the profile.
+pub async fn remove_my_public_profile_site(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(site_id): Path<Uuid>,
+) -> Result<Json<MyPublicProfileView>, ApiError> {
+    let profile = state
+        .backend
+        .remove_my_public_profile_site(principal.tenant_id, principal.user_id, site_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "public_profile.site.remove",
+        )
+        .await;
+    Ok(Json(profile))
 }
 
 /// `GET /me/export` — exports the caller's personal data without secrets.
@@ -4375,6 +4509,106 @@ pub async fn list_sites(
             .list_sites(principal.tenant_id, principal.space_id)
             .await?,
     ))
+}
+
+async fn resolve_public_profile(
+    state: &AppState,
+    slug: &str,
+) -> Result<PublicProfileView, ApiError> {
+    if !is_valid_public_profile_slug(slug) {
+        return Err(ApiError::not_found("Profile not found"));
+    }
+    state
+        .backend
+        .public_profile(slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Profile not found"))
+}
+
+/// `GET /profiles/{slug}` — public HTML profile page.
+pub async fn public_profile(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_profile(&state, &slug).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Html(render_public_profile(&profile)),
+    )
+        .into_response())
+}
+
+/// `GET /profiles/{slug}/json` — public profile metadata.
+pub async fn public_profile_json(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Response, ApiError> {
+    let profile = resolve_public_profile(&state, &slug).await?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(profile)).into_response())
+}
+
+fn render_public_profile(profile: &PublicProfileView) -> String {
+    let bio = if profile.bio.trim().is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"bio\">{}</p>", escape_html(&profile.bio))
+    };
+    let cards = if profile.sites.is_empty() {
+        "<p class=\"empty\">No published Sites yet.</p>".to_owned()
+    } else {
+        profile
+            .sites
+            .iter()
+            .map(|site| {
+                let description = if site.description.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<p class=\"description\">{}</p>",
+                        escape_html(&site.description)
+                    )
+                };
+                format!(
+                    "<article class=\"site\"><p class=\"eyebrow\">{kind}</p>\
+                     <h2><a href=\"/sites/{slug}\">{title}</a></h2>{description}\
+                     <a class=\"open\" href=\"/sites/{slug}\">Open Site</a></article>",
+                    kind = escape_html(&site.kind),
+                    slug = escape_html(&site.slug),
+                    title = escape_html(&site.title),
+                    description = description,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let summary = if profile.bio.trim().is_empty() {
+        format!("{} on Lanting", profile.display_name)
+    } else {
+        profile.bio.chars().take(180).collect::<String>()
+    };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"description\" content=\"{summary}\">\
+         <meta property=\"og:title\" content=\"{display_name} · Lanting\">\
+         <meta property=\"og:description\" content=\"{summary}\">\
+         <meta property=\"og:type\" content=\"profile\"><title>{display_name} · Lanting</title>\
+         <style>body{{margin:0;background:#f6f7f9;color:#111827;font:16px/1.55 system-ui,sans-serif}}\
+         main{{max-width:900px;margin:0 auto;padding:40px 20px 72px}}h1{{font-size:36px;margin:0 0 8px}}\
+         .bio{{color:#4b5563;max-width:680px;white-space:pre-wrap}}.grid{{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}}\
+         .site{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:18px}}.site h2{{font-size:20px;margin:4px 0 8px}}\
+         .eyebrow{{color:#6b7280;font-size:12px;text-transform:uppercase;margin:0}}\
+         .description,.empty{{color:#6b7280}}a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}\
+         .open{{display:inline-block;margin-top:8px;font-size:14px}}footer{{color:#6b7280;font-size:13px;margin-top:32px}}</style></head>\
+         <body><main><p class=\"eyebrow\">Lanting profile</p><h1>{display_name}</h1>{bio}\
+         <section><h2>Featured Sites</h2><div class=\"grid\">{cards}</div></section>\
+         <footer>Only this public profile and selected published Sites are shown. Conversations, email and account settings stay private.</footer>\
+         </main></body></html>",
+        display_name = escape_html(&profile.display_name),
+        summary = escape_html(&summary),
+        bio = bio,
+        cards = cards,
+    )
 }
 
 async fn resolve_public_site(state: &AppState, slug: &str) -> Result<PublicSiteView, ApiError> {

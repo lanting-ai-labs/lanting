@@ -59,19 +59,20 @@ pub use state::{
     CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportedArtifactShareView,
     InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
     MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PublicSiteView,
-    PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView, RunOptions,
-    RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
-    SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
-    SearchHitView, SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView,
-    SessionFilter, SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView,
-    SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView,
-    TaskWebhookView, UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView,
-    UserFileView, WorkspaceSearchView,
+    MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
+    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
+    PublicArtifactShareView, PublicProfileSiteView, PublicProfileView, PublicProjectShareView,
+    PublicSessionShareView, PublicShareMessage, PublicSiteView, PublicTaskShareView,
+    PublishSiteInput, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
+    SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion,
+    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
+    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
+    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
+    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
+    WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -137,6 +138,12 @@ async fn scope_request_actor(
 /// GET    /auth/saml/login?redirect_uri=&state=
 /// POST   /auth/saml/acs
 /// POST   /auth/saml/exchange
+/// GET    /me/public-profile
+/// PUT    /me/public-profile
+/// PUT    /me/public-profile/sites/{site_id}
+/// DELETE /me/public-profile/sites/{site_id}
+/// GET    /profiles/{slug}
+/// GET    /profiles/{slug}/json
 /// GET    /projects
 /// POST   /projects
 /// PATCH  /projects/{id}
@@ -257,6 +264,16 @@ pub fn build_router(state: AppState) -> Router {
             "/me/builder-profile/verify",
             post(routes::verify_builder_profile),
         )
+        .route(
+            "/me/public-profile",
+            get(routes::get_my_public_profile).put(routes::update_my_public_profile),
+        )
+        .route(
+            "/me/public-profile/sites/{site_id}",
+            put(routes::add_my_public_profile_site).delete(routes::remove_my_public_profile_site),
+        )
+        .route("/profiles/{slug}", get(routes::public_profile))
+        .route("/profiles/{slug}/json", get(routes::public_profile_json))
         .route("/me/export", get(routes::export_me))
         .route(
             "/spaces",

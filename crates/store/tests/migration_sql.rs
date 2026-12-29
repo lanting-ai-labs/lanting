@@ -97,6 +97,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0056_task_shares.sql"),
     "\n",
     include_str!("../migrations/0057_sites.sql"),
+    "\n",
+    include_str!("../migrations/0058_public_profiles.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -163,6 +165,8 @@ const GLOBAL_TABLES: &[&str] = &[
     "task_webhooks",
     "task_shares",
     "sites",
+    "public_profiles",
+    "public_profile_sites",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -370,7 +374,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 55, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 57, "unexpected extra table in the migration");
 }
 
 #[test]

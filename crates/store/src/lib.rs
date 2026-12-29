@@ -108,6 +108,7 @@ pub mod project_shares;
 pub mod projects;
 pub mod prompts;
 pub mod provisioning;
+pub mod public_profiles;
 pub mod pulse;
 pub mod run_steps;
 pub mod runs;
@@ -137,11 +138,11 @@ pub use models::{
     ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
     EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
     MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
-    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PulseDigestRow, RunRow,
-    SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
-    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
-    SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
-    UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PublicProfileRow,
+    PublicProfileSiteRow, PulseDigestRow, RunRow, SamlAuthCodeRow, SamlAuthRequestRow,
+    ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionDraftRow, SessionRow, SessionShareRow,
+    SessionSummaryRow, SiteRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus,
+    TaskShareRow, TaskWebhookRow, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
 };
 pub use tx::TenantTx;
 

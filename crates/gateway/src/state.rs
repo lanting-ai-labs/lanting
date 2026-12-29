@@ -46,9 +46,9 @@ use lanting_store::{
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
     identities, integrations, invitations, media, memberships, memories, messages, notifications,
-    pats, project_members, project_shares, projects, prompts, pulse, runs, saml, schedule,
-    scim_users, session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks,
-    usage, user_files, users,
+    pats, project_members, project_shares, projects, prompts, public_profiles, pulse, runs, saml,
+    schedule, scim_users, session_drafts, sessions, shares, sites, spaces, task_shares,
+    task_webhooks, tasks, usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -2143,6 +2143,63 @@ pub struct BuilderProfileView {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+/// One published Site shown in a public profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicProfileSiteView {
+    /// Published Site identifier.
+    pub id: Uuid,
+    /// Public Site slug.
+    pub slug: String,
+    /// Published Site title.
+    pub title: String,
+    /// Published Site description.
+    pub description: String,
+    /// Source Canvas artifact kind.
+    pub kind: String,
+    /// Source Canvas artifact language.
+    pub language: String,
+    /// Relative public Site path.
+    pub path: String,
+    /// Last Site update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Public account profile resolved by its shareable slug.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicProfileView {
+    /// Public account display name.
+    pub display_name: String,
+    /// Public profile slug.
+    pub slug: String,
+    /// Short public biography.
+    pub bio: String,
+    /// Selected published Sites.
+    pub sites: Vec<PublicProfileSiteView>,
+    /// Last profile update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Caller-owned public profile configuration and selectable Sites.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyPublicProfileView {
+    /// Account display name.
+    pub display_name: String,
+    /// Configured slug, when one has been saved.
+    pub slug: Option<String>,
+    /// Short public biography.
+    pub bio: String,
+    /// Whether the profile is publicly visible.
+    pub is_public: bool,
+    /// Relative public profile path when configured.
+    pub path: Option<String>,
+    /// Selected published Sites.
+    pub sites: Vec<PublicProfileSiteView>,
+    /// Every currently published Site owned by the caller.
+    pub available_sites: Vec<PublicProfileSiteView>,
+    /// Last configuration update timestamp.
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
 /// One member of the active space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberView {
@@ -3738,6 +3795,42 @@ pub trait Backend: Send + Sync {
         token: &str,
     ) -> Result<BuilderProfileView, StoreError>;
 
+    /// Loads the caller's public profile configuration and selectable Sites.
+    async fn get_my_public_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<MyPublicProfileView, StoreError>;
+
+    /// Saves the caller's public profile slug, biography and visibility.
+    async fn update_my_public_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        slug: &str,
+        bio: &str,
+        is_public: bool,
+    ) -> Result<MyPublicProfileView, StoreError>;
+
+    /// Adds one caller-owned published Site to the profile showcase.
+    async fn add_my_public_profile_site(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError>;
+
+    /// Removes one Site from the profile showcase.
+    async fn remove_my_public_profile_site(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError>;
+
+    /// Resolves an explicitly public profile by slug.
+    async fn public_profile(&self, slug: &str) -> Result<Option<PublicProfileView>, StoreError>;
+
     /// Exports the caller's personal data in one space without secrets.
     async fn export_my_data(
         &self,
@@ -5128,6 +5221,86 @@ fn builder_profile_view(
         verified_at: row.verified_at,
         updated_at: Some(row.updated_at),
     }
+}
+
+fn public_profile_site_view(row: lanting_store::PublicProfileSiteRow) -> PublicProfileSiteView {
+    PublicProfileSiteView {
+        path: format!("/sites/{}", row.slug),
+        id: row.site_id,
+        slug: row.slug,
+        title: row.title,
+        description: row.description,
+        kind: row.kind,
+        language: row.language,
+        updated_at: row.updated_at,
+    }
+}
+
+fn public_profile_view(
+    display_name: String,
+    row: lanting_store::PublicProfileRow,
+    sites: Vec<lanting_store::PublicProfileSiteRow>,
+) -> PublicProfileView {
+    PublicProfileView {
+        display_name,
+        slug: row.slug,
+        bio: row.bio,
+        sites: sites.into_iter().map(public_profile_site_view).collect(),
+        updated_at: row.updated_at,
+    }
+}
+
+fn my_public_profile_view(
+    display_name: &str,
+    row: Option<lanting_store::PublicProfileRow>,
+    selected_sites: Vec<lanting_store::PublicProfileSiteRow>,
+    available_sites: Vec<lanting_store::PublicProfileSiteRow>,
+) -> MyPublicProfileView {
+    let (slug, bio, is_public, path, updated_at) = match row {
+        Some(row) => {
+            let slug = row.slug;
+            (
+                Some(slug.clone()),
+                row.bio,
+                row.is_public,
+                Some(format!("/profiles/{slug}")),
+                Some(row.updated_at),
+            )
+        }
+        None => (None, String::new(), false, None, None),
+    };
+    MyPublicProfileView {
+        display_name: display_name.to_owned(),
+        slug,
+        bio,
+        is_public,
+        path,
+        sites: selected_sites
+            .into_iter()
+            .map(public_profile_site_view)
+            .collect(),
+        available_sites: available_sites
+            .into_iter()
+            .map(public_profile_site_view)
+            .collect(),
+        updated_at,
+    }
+}
+
+async fn load_my_public_profile(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+) -> Result<MyPublicProfileView, StoreError> {
+    let user = users::get(tx, user_id).await?;
+    let profile = public_profiles::get(tx, user_id).await?;
+    let selected = public_profiles::list_selected_sites(tx, user_id).await?;
+    let available = public_profiles::list_owned_sites(tx, user_id).await?;
+    Ok(my_public_profile_view(
+        &user.display_name,
+        profile,
+        selected,
+        available,
+    ))
 }
 
 fn mcp_server_view(row: McpServerRow, user_oauth: Option<&serde_json::Value>) -> McpServerView {
@@ -10445,6 +10618,68 @@ impl Backend for PgBackend {
         Ok(builder_profile_view(Some(row), ""))
     }
 
+    async fn get_my_public_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let profile = load_my_public_profile(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(profile)
+    }
+
+    async fn update_my_public_profile(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        slug: &str,
+        bio: &str,
+        is_public: bool,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        public_profiles::upsert(&mut tx, user_id, slug, bio, is_public).await?;
+        let profile = load_my_public_profile(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(profile)
+    }
+
+    async fn add_my_public_profile_site(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        public_profiles::add_site(&mut tx, user_id, site_id).await?;
+        let profile = load_my_public_profile(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(profile)
+    }
+
+    async fn remove_my_public_profile_site(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        site_id: Uuid,
+    ) -> Result<MyPublicProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        public_profiles::remove_site(&mut tx, user_id, site_id).await?;
+        let profile = load_my_public_profile(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(profile)
+    }
+
+    async fn public_profile(&self, slug: &str) -> Result<Option<PublicProfileView>, StoreError> {
+        Ok(self
+            .store
+            .lookup_public_profile(slug)
+            .await?
+            .map(|(profile, display_name, sites)| {
+                public_profile_view(display_name, profile, sites)
+            }))
+    }
+
     async fn export_my_data(
         &self,
         tenant_id: TenantId,
@@ -10526,6 +10761,7 @@ impl Backend for PgBackend {
         .into_iter()
         .map(user_file_view)
         .collect::<Vec<_>>();
+        let public_profile = load_my_public_profile(&mut tx, user_id).await?;
         tx.commit().await?;
         Ok(serde_json::json!({
             "exported_at": Utc::now(),
@@ -10547,6 +10783,7 @@ impl Backend for PgBackend {
             "pulse": pulse_digests,
             "notifications": notifications,
             "files": files,
+            "public_profile": public_profile,
         }))
     }
 
