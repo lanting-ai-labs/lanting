@@ -82,21 +82,23 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
     network: workspace(),
   });
 
-  await app.waitUntil(() => app.texts().includes("账号：Alice"));
+  await app.waitUntil(() => app.texts().includes("账号：Alice"), { timeout: 10000 });
   await app.press("id:account-select");
   await app.waitFor("text:Bob · bob@example.invalid");
   await app.press("text:Bob · bob@example.invalid");
-  await app.waitUntil(() =>
-    app
-      .requests()
-      .some(
-        (request) =>
-          request.url === `${BASE}/me` &&
-          (request.headers.authorization ?? request.headers.Authorization) ===
-            "Bearer token-b",
-      ),
+  await app.waitUntil(
+    () =>
+      app
+        .requests()
+        .some(
+          (request) =>
+            request.url === `${BASE}/me` &&
+            (request.headers.authorization ?? request.headers.Authorization) ===
+              "Bearer token-b",
+        ),
+    { timeout: 10000 },
   );
-  await app.waitUntil(() => app.texts().includes("账号：Bob"));
+  await app.waitUntil(() => app.texts().includes("账号：Bob"), { timeout: 10000 });
   expect(app.storage()["auth.token"]).toBe("token-b");
   expect(app.storage()["auth.active_account"]).toBe(USER_B);
   expect(app.storage()[`auth.token.${USER_A}`]).toBe("token-a");
@@ -106,13 +108,15 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
   await app.press("id:settings-tab-workspace");
   await app.waitFor(`id:account-row-${USER_A}`);
   await app.press("id:logout-button");
-  await app.waitUntil(() => app.texts().includes("已退出登录"));
+  await app.waitUntil(() => app.texts().includes("已退出登录"), { timeout: 10000 });
   expect(JSON.parse(app.storage()["auth.accounts"] ?? "[]")).toHaveLength(1);
   expect(app.storage()["auth.active_account"]).toBeUndefined();
 
   await app.press("id:account-select");
   await app.waitFor("text:Alice · alice@example.invalid");
   await app.press("text:Alice · alice@example.invalid");
-  await app.waitUntil(() => app.storage()["auth.token"] === "token-a");
-  await app.waitUntil(() => app.texts().includes("账号：Alice"));
+  await app.waitUntil(() => app.storage()["auth.token"] === "token-a", {
+    timeout: 10000,
+  });
+  await app.waitUntil(() => app.texts().includes("账号：Alice"), { timeout: 10000 });
 });

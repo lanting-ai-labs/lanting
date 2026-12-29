@@ -172,9 +172,14 @@ export async function getActiveAccountId(): Promise<string | null> {
 export async function rememberActiveAccount(account: StoredAccount): Promise<void> {
   const token = await loadAccessToken();
   if (!token) return;
-  await storeAccountAccessToken(account.user_id, token);
-  const refresh = await loadRefreshToken();
-  if (refresh) await storeAccountRefreshToken(account.user_id, refresh);
+  try {
+    await storeAccountAccessToken(account.user_id, token);
+    const refresh = await loadRefreshToken().catch(() => null);
+    if (refresh) await storeAccountRefreshToken(account.user_id, refresh);
+  } catch {
+    // A locked/unavailable keychain must not break workspace discovery.
+    return;
+  }
   const accounts = await loadAccounts();
   const next = [
     account,
@@ -188,10 +193,14 @@ export async function rememberActiveAccount(account: StoredAccount): Promise<voi
 export async function syncActiveAccountTokens(): Promise<void> {
   const userId = await getActiveAccountId();
   if (!userId) return;
-  const token = await loadAccessToken();
-  if (token) await storeAccountAccessToken(userId, token);
-  const refresh = await loadRefreshToken();
-  if (refresh) await storeAccountRefreshToken(userId, refresh);
+  try {
+    const token = await loadAccessToken();
+    if (token) await storeAccountAccessToken(userId, token);
+    const refresh = await loadRefreshToken().catch(() => null);
+    if (refresh) await storeAccountRefreshToken(userId, refresh);
+  } catch {
+    // Refreshing the active token must succeed even if backup storage fails.
+  }
 }
 
 /** Switches the active vault tokens to one saved account. */
