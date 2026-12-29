@@ -5,6 +5,7 @@ import type { SelectItem } from "nsh/base";
 
 import type { Agent, Membership, ModelInfo, ReasoningEffort, UsageSummary } from "../api";
 import { modelKey } from "../format";
+import type { StoredAccount } from "../vault";
 
 export interface TopBarProps {
   models: Accessor<ModelInfo[]>;
@@ -15,6 +16,8 @@ export interface TopBarProps {
   selectedAgent: Accessor<string | null>;
   reasoningEffort: Accessor<ReasoningEffort | null>;
   usage: Accessor<UsageSummary | null>;
+  accounts: Accessor<StoredAccount[]>;
+  activeAccountId: Accessor<string | null>;
   unreadNotifications: Accessor<number>;
   narrow: Accessor<boolean>;
   onSelectModel: (value: string | null) => void;
@@ -25,6 +28,8 @@ export interface TopBarProps {
   onOpenActivity: () => void;
   onOpenNotifications: () => void;
   onOpenSettings: () => void;
+  onSwitchAccount: (userId: string) => void;
+  onAddAccount: () => void;
 }
 
 function usageText(usage: UsageSummary | null): string {
@@ -61,6 +66,19 @@ export function TopBar(props: TopBarProps) {
       title: agent.enabled ? agent.name : `${agent.name}（已停用）`,
     })),
   ];
+  const accountItems = (): SelectItem[] => [
+    ...props.accounts().map((account) => ({
+      value: account.user_id,
+      title: `${account.display_name || account.email} · ${account.email}`,
+    })),
+    { value: "__add__", title: "添加账号…" },
+  ];
+  const activeAccountTitle = (): string => {
+    const id = props.activeAccountId();
+    const account = props.accounts().find((item) => item.user_id === id);
+    if (!account) return "添加账号";
+    return account.display_name || account.email;
+  };
   const selectedAgentTitle = (): string => {
     const id = props.selectedAgent();
     if (!id) return "通用助手";
@@ -175,6 +193,37 @@ export function TopBar(props: TopBarProps) {
       </If>
     </View>
       <View class="flex-row flex-wrap items-center gap-2 border-t border-border px-3 py-1.5">
+        <View class="w-44">
+          <Select
+            testID="account-select"
+            items={accountItems()}
+            value={props.activeAccountId() ?? ""}
+            onChange={({ value }) => {
+              if (value === "__add__") {
+                props.onAddAccount();
+                return;
+              }
+              if (typeof value === "string" && value) {
+                props.onSwitchAccount(value);
+              }
+            }}
+            accessibilityLabel="账号"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="account-trigger"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1 active:bg-accent"
+              >
+                <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                  账号：{activeAccountTitle()}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+        </View>
         <View class="w-44">
           <Select
             testID="agent-select"

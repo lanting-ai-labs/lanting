@@ -195,6 +195,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话标题栏“语音”打开语音模式：通过 `nsh-extra` 的 `Speech` 模块实时识别说话内容（macOS/iOS/Android/Windows/Web），结束时自动发送；回复按句流式切分后由 `POST /audio/speech` 合成并交给 `AudioPlayer` 排队朗读。开启“连续对话”后朗读期间保持监听，用户开口立即打断播放并发送新语音；可关闭自动朗读或逐条点击“朗读”。
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
+- 顶部账号选择器与设置 → 团队“已保存账号”列表支持在多个账号间切换；账号令牌按用户隔离保存在 vault（桌面端使用 Keychain 分账号条目），切换后自动刷新工作区数据，登出只移除当前账号。
 - 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
 - Agents 页可生成、复制、查看和撤销 Agent 分享链接，也可粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
 - Agents 页新增 Agent Store：可按名称、描述、作者或标签搜索，按分类筛选并切换热门/最新排序，收藏常用 Agent 或只看收藏，查看安装量与运行量后一键安装；每个 Agent 可配置分类和标签后发布、更新发布或下架，并在发布面板查看最近 7 日安装/运行趋势。

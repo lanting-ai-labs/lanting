@@ -15,6 +15,7 @@ import {
   removeRefreshToken,
   storeAccessToken,
   storeRefreshToken,
+  syncActiveAccountTokens,
 } from "./vault";
 
 export interface ApiOptions {
@@ -1281,6 +1282,7 @@ async function refreshAccessToken(): Promise<string | null> {
     if (!token.access_token) throw new Error("OIDC refresh omitted access_token");
     await storeAccessToken(token.access_token);
     if (token.refresh_token) await storeRefreshToken(token.refresh_token);
+    await syncActiveAccountTokens();
     if (token.expires_in) {
       await Storage.setItem(
         TOKEN_EXPIRES_AT_STORAGE_KEY,

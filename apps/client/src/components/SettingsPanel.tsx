@@ -1,4 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
+import type { Accessor } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
 
 import {
@@ -29,6 +30,7 @@ import { ProfilePanel } from "./ProfilePanel";
 import { TasksPanel } from "./TasksPanel";
 import { UsagePanel } from "./UsagePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
+import type { StoredAccount } from "../vault";
 
 export type SettingsTab =
   | "profile"
@@ -57,6 +59,10 @@ export interface SettingsPanelProps {
   onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
   onClose?: () => void;
+  accounts?: Accessor<StoredAccount[]>;
+  activeAccountId?: Accessor<string | null>;
+  onSwitchAccount?: (userId: string) => void;
+  onAddAccount?: () => void;
 }
 
 const fieldStyle = {
@@ -418,7 +424,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <PolicyPanel />
       </If>
       <If when={tab() === "workspace"}>
-        <WorkspacePanel onLogout={props.onLogout} />
+        <WorkspacePanel
+          onLogout={props.onLogout}
+          accounts={props.accounts}
+          activeAccountId={props.activeAccountId}
+          onSwitchAccount={props.onSwitchAccount}
+          onAddAccount={props.onAddAccount}
+        />
       </If>
       <If when={props.canManageCredentials && tab() === "apiKeys"}>
         <ApiKeysPanel />

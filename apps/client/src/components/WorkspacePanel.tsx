@@ -1,4 +1,5 @@
 import { List, Scroll, signal, Text, View } from "nsh";
+import type { Accessor } from "nsh";
 import { AlertDialog, Button, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -19,6 +20,7 @@ import {
 } from "../api";
 import type { Invitation, Me, Member, Membership } from "../api";
 import { describeError } from "../format";
+import type { StoredAccount } from "../vault";
 
 const roleItems: SelectItem[] = [
   { value: "owner", title: "Owner" },
@@ -37,6 +39,10 @@ const fieldStyle = {
 
 export interface WorkspacePanelProps {
   onLogout?: () => void;
+  accounts?: Accessor<StoredAccount[]>;
+  activeAccountId?: Accessor<string | null>;
+  onSwitchAccount?: (userId: string) => void;
+  onAddAccount?: () => void;
 }
 
 export function WorkspacePanel(props: WorkspacePanelProps = {}) {
@@ -242,6 +248,53 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
             {value()}
           </Text>
         )}
+      </If>
+
+      <If when={Boolean(props.accounts)}>
+        <View testID="account-list" class="gap-2 rounded-(--radius) border border-border p-3">
+          <Text class="text-sm font-semibold text-foreground">已保存账号</Text>
+          <If when={(props.accounts?.() ?? []).length === 0}>
+            <Text class="text-xs text-muted-foreground">暂无保存的账号</Text>
+          </If>
+          <Each of={props.accounts?.() ?? []} key={(account) => account.user_id}>
+            {(account) => (
+              <View
+                testID={`account-row-${account().user_id}`}
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/40 px-2 py-1.5"
+              >
+                <View class="flex-1 gap-0.5">
+                  <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                    {account().display_name || account().email}
+                  </Text>
+                  <Text class="text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
+                    {account().email}
+                  </Text>
+                </View>
+                <If
+                  when={props.activeAccountId?.() === account().user_id}
+                  else={
+                    <Button
+                      testID={`account-switch-${account().user_id}`}
+                      onPress={() => props.onSwitchAccount?.(account().user_id)}
+                      class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                    >
+                      <Text class="text-xs text-foreground">切换</Text>
+                    </Button>
+                  }
+                >
+                  <Text class="text-xs text-primary">当前</Text>
+                </If>
+              </View>
+            )}
+          </Each>
+          <Button
+            testID="account-add"
+            onPress={() => props.onAddAccount?.()}
+            class="self-start rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">添加账号</Text>
+          </Button>
+        </View>
       </If>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">

@@ -152,6 +152,14 @@ import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
 import { parseTtsVoice } from "./personalization";
 import type { TtsVoice } from "./personalization";
+import {
+  getActiveAccountId,
+  loadAccounts,
+  rememberActiveAccount,
+  removeStoredAccount,
+  switchStoredAccount,
+} from "./vault";
+import type { StoredAccount } from "./vault";
 import { ChatPanel } from "./components/ChatPanel";
 import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
 import { MobileTabs } from "./components/MobileTabs";
@@ -365,6 +373,8 @@ export function App() {
   const selectedAgentId = signal<string | null>(null);
   const reasoningEffort = signal<ReasoningEffort | null>(null);
   const usage = signal<UsageSummary | null>(null);
+  const accounts = signal<StoredAccount[]>([]);
+  const activeAccountId = signal<string | null>(null);
   const section = signal<MobileSection>("chat");
   const settingsOpen = signal(false);
   const settingsInitialTab = signal<SettingsTab>("credentials");
@@ -3099,11 +3109,23 @@ export function App() {
     ]);
   };
 
+  const refreshAccountState = async (): Promise<void> => {
+    accounts.set(await loadAccounts());
+    activeAccountId.set(await getActiveAccountId());
+  };
+
   const refreshWorkspace = async (): Promise<void> => {
+    await refreshAccountState();
     try {
       const authConfig = await getAuthConfig();
       experimental.set(authConfig.features?.experimental ?? true);
       const current = await getMe();
+      await rememberActiveAccount({
+        user_id: current.user_id,
+        email: current.email,
+        display_name: current.display_name ?? "",
+      });
+      await refreshAccountState();
       spaces.set(current.memberships);
       displayName.set(current.display_name ?? "");
       const preferences = current.preferences ?? {};
@@ -3172,6 +3194,12 @@ export function App() {
     stop();
     stopNotificationPolling();
     seenNotificationIds = null;
+    const currentAccount = activeAccountId();
+    if (currentAccount) {
+      const remaining = await removeStoredAccount(currentAccount);
+      accounts.set(remaining);
+      activeAccountId.set(null);
+    }
     notifications.set([]);
     notificationsOpen.set(false);
     spaceOpen.set(false);
@@ -3226,6 +3254,62 @@ export function App() {
     loadingMoreSessions.set(false);
     sessionOffset = 0;
     statusText.set("已退出登录");
+  };
+
+  const switchAccount = async (userId: string): Promise<void> => {
+    if (userId === activeAccountId()) return;
+    stop();
+    stopNotificationPolling();
+    seenNotificationIds = null;
+    errorText.set(null);
+    try {
+      await switchStoredAccount(userId);
+      activeAccountId.set(userId);
+      notifications.set([]);
+      notificationsOpen.set(false);
+      spaceOpen.set(false);
+      activityOpen.set(false);
+      searchOpen.set(false);
+      settingsOpen.set(false);
+      sessions.set([]);
+      projects.set([]);
+      models.set([]);
+      agents.set([]);
+      prompts.set([]);
+      usage.set(null);
+      clearMessages();
+      resetDraftState();
+      activeSessionId.set(null);
+      branchRootId.set(null);
+      branchFamily.set([]);
+      activeProjectId.set(null);
+      selectedModel.set(null);
+      selectedAgentId.set(null);
+      reasoningEffort.set(null);
+      activeSpace.set(null);
+      resetCollab();
+      closeArtifactShareDialog();
+      closeArtifactHistory();
+      siteTarget.set(null);
+      canvasOpen.set(false);
+      artifacts.set([]);
+      activeArtifactId.set(null);
+      await refreshWorkspace();
+      statusText.set("已切换账号");
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const addAccount = (): void => {
+    settingsInitialTab.set("credentials");
+    if (settingsOpen()) {
+      settingsOpen.set(false);
+      setTimeout(() => settingsOpen.set(true), 0);
+    } else {
+      settingsOpen.set(true);
+    }
+    statusText.set("请在设置中登录另一个账号");
   };
 
   const selectModel = (value: string | null): void => {
@@ -3806,6 +3890,8 @@ export function App() {
               selectedAgent={selectedAgentId}
               reasoningEffort={reasoningEffort}
               usage={usage}
+              accounts={accounts}
+              activeAccountId={activeAccountId}
               unreadNotifications={() =>
                 notifications().filter((item) => !item.read_at).length
               }
@@ -3824,6 +3910,10 @@ export function App() {
                 settingsInitialTab.set("credentials");
                 settingsOpen.set(true);
               }}
+              onSwitchAccount={(userId) => {
+                void switchAccount(userId);
+              }}
+              onAddAccount={addAccount}
             />
             <ChatPanel
               title={currentSessionTitle}
@@ -3932,6 +4022,12 @@ export function App() {
           <View class="flex-1">
             <SettingsPanel
               initialTab={settingsInitialTab()}
+              accounts={accounts}
+              activeAccountId={activeAccountId}
+              onSwitchAccount={(userId) => {
+                void switchAccount(userId);
+              }}
+              onAddAccount={addAccount}
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
@@ -3966,6 +4062,12 @@ export function App() {
           <View style={{ height: 420 }}>
             <SettingsPanel
               initialTab={settingsInitialTab()}
+              accounts={accounts}
+              activeAccountId={activeAccountId}
+              onSwitchAccount={(userId) => {
+                void switchAccount(userId);
+              }}
+              onAddAccount={addAccount}
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
