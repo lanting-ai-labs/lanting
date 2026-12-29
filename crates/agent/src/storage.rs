@@ -13,8 +13,8 @@ use lanting_store::{
     memories, messages, projects, runs, sessions, users,
 };
 use lanting_types::{
-    EventSeq, MessageId, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
-    UserId,
+    EventSeq, MessageId, Part, ProjectId, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId,
+    TenantId, UserId,
 };
 use serde_json::Value;
 
@@ -27,6 +27,8 @@ pub struct RunRecord {
     pub space_id: SpaceId,
     /// Session the run belongs to.
     pub session_id: SessionId,
+    /// Project attached to the session, when any.
+    pub project_id: Option<ProjectId>,
     /// Current session title; empty means the assistant may generate one.
     pub session_title: String,
     /// Parent run, when this is a spawned teammate.
@@ -339,6 +341,7 @@ impl RunStorage for PgRunStorage {
         Ok(RunRecord {
             space_id: row.space_id,
             session_id: row.session_id,
+            project_id: session.project_id,
             session_title: session.title,
             parent_run_id: row.parent_run_id,
             user_id: run_user_id,

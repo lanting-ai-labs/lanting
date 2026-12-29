@@ -80,6 +80,7 @@ impl RunStorage for BenchStorage {
         Ok(RunRecord {
             space_id: SpaceId::new(Uuid::from_u128(2)),
             session_id: SessionId::new(Uuid::from_u128(3)),
+            project_id: None,
             session_title: "benchmark".to_owned(),
             parent_run_id: None,
             user_id: None,

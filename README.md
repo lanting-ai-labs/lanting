@@ -237,6 +237,13 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_SEARXNG_URL` | `crates/worker` / `crates/tools` | 配置后向模型暴露 `web_search`，通过 SearXNG JSON API 搜索公开网页 |
 | `LANTING_WEB_FETCH_HOSTS` | `crates/worker` / `crates/tools` | 逗号分隔的主机白名单；配置后暴露 `web_fetch`，支持精确主机与子域，响应限制 512 KB / 20k 字符 |
 
+### 仓库指令
+
+- `LANTING_PROJECT_DOC_FALLBACK_FILENAMES`：逗号分隔的备用文件名，在
+  `AGENTS.override.md` 与 `AGENTS.md` 之后检查；拒绝路径分隔符和 `..`，最多 16 项。
+- `LANTING_PROJECT_DOC_MAX_BYTES`：仓库指令最大字节数，默认 `32768`，允许 `1–262144`；
+  超长内容按 UTF-8 边界截断。
+
 ### BYOK 凭据与 `503 byok_disabled`
 
 `POST /credentials` 把 API key 用 ChaCha20-Poly1305 加密后只存密文（见
@@ -316,6 +323,12 @@ GitHub / Codex 工作流：设置 → 工具可连接 GitHub Personal Access Tok
 `github_read`（仓库搜索、分支、Issue、PR、变更文件与源码读取）和需审批的 `github_write`
 （创建分支、原子多文件提交、创建/更新单文件、创建 PR、评论），Coding Agent 模板默认启用这两个工具，
 支持从仓库理解、改代码到提交 PR 的完整工作流。
+
+仓库指令：每次 run 启动前，worker 从已连接云电脑的工作区根目录依次读取
+`AGENTS.override.md`、`AGENTS.md` 和 `LANTING_PROJECT_DOC_FALLBACK_FILENAMES` 配置的备用文件名，
+把首个非空文件连同来源路径注入 system prompt；默认上限 32 KiB，可通过
+`LANTING_PROJECT_DOC_MAX_BYTES` 调整到最多 256 KiB。没有云电脑或文件不存在时跳过，不影响 run；
+用户 custom instructions 与项目 instructions 继续独立生效。
 
 Managed Hooks：owner/admin 可在设置 → 工具配置 `SessionStart`、`UserPromptSubmit`、
 `PreToolUse`、`PostToolUse`、`Stop` Hook，并选择 `mcp_tool` 或 `command` handler。MCP handler

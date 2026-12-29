@@ -24,6 +24,7 @@ mod error;
 mod executor;
 pub mod hooks;
 pub mod map;
+pub mod project_docs;
 pub mod publisher;
 pub mod quota;
 pub mod resolver;
@@ -39,6 +40,7 @@ pub use executor::{
 };
 pub use hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
+pub use project_docs::{NoProjectDocs, ProjectDoc, ProjectDocContext, ProjectDocProvider};
 pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
 pub use quota::{ENV_QUOTA_MAX_RUNS_PER_DAY, Quota};
 pub use resolver::ModelProviderResolver;

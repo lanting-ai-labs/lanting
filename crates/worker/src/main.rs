@@ -22,7 +22,8 @@ use futures_util::StreamExt;
 use futures_util::future::join_all;
 use lanting_agent::{
     CancelRegistry, EventPublisher, HookContext, HookEvent, HookExecutor, HookResult,
-    MemoryPublisher, ModelProviderResolver, Quota, RedisPublisher, RunExecutor,
+    MemoryPublisher, ModelProviderResolver, ProjectDoc, ProjectDocContext, ProjectDocProvider,
+    Quota, RedisPublisher, RunExecutor,
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
@@ -65,6 +66,10 @@ const ENV_OPENAI_BASE_URL: &str = "LANTING_OPENAI_BASE_URL";
 const DEFAULT_OPENAI_BASE_URL: &str = OpenAiProvider::DEFAULT_BASE_URL;
 const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
 const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
+const ENV_PROJECT_DOC_FALLBACK_FILENAMES: &str = "LANTING_PROJECT_DOC_FALLBACK_FILENAMES";
+const ENV_PROJECT_DOC_MAX_BYTES: &str = "LANTING_PROJECT_DOC_MAX_BYTES";
+const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
+const MAX_PROJECT_DOC_MAX_BYTES: usize = 256 * 1024;
 const ENV_MAX_CONCURRENT_RUNS: &str = "LANTING_MAX_CONCURRENT_RUNS";
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 const ENV_WORKER_TENANT_IDS: &str = "LANTING_WORKER_TENANT_IDS";
@@ -180,11 +185,13 @@ async fn main() -> ExitCode {
         computerd_url.clone(),
         provider_resolver.clone(),
     ));
-    let hooks = Arc::new(WorkspaceHooks::new(store.clone(), computerd_url));
+    let hooks = Arc::new(WorkspaceHooks::new(store.clone(), computerd_url.clone()));
+    let project_docs = Arc::new(ComputerProjectDocs::new(store.clone(), computerd_url));
     let executor = Arc::new(
         RunExecutor::new(provider, publisher, cancel)
             .with_tools(tools)
             .with_hooks(hooks)
+            .with_project_docs(project_docs)
             .with_provider_resolver(provider_resolver.clone()),
     );
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
@@ -1521,6 +1528,161 @@ struct HookMcpServer {
     name: String,
     client: Arc<dyn McpClient>,
     allowed_tools: Vec<String>,
+}
+
+struct ComputerProjectDocs {
+    store: Store,
+    computerd_url: String,
+    http: reqwest::Client,
+    fallback_filenames: Vec<String>,
+    max_bytes: usize,
+}
+
+impl ComputerProjectDocs {
+    fn new(store: Store, computerd_url: String) -> Self {
+        let fallback_filenames = parse_project_doc_filenames(
+            std::env::var(ENV_PROJECT_DOC_FALLBACK_FILENAMES)
+                .ok()
+                .as_deref(),
+        );
+        let max_bytes = std::env::var(ENV_PROJECT_DOC_MAX_BYTES)
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| (1..=MAX_PROJECT_DOC_MAX_BYTES).contains(value))
+            .unwrap_or(DEFAULT_PROJECT_DOC_MAX_BYTES);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            store,
+            computerd_url,
+            http,
+            fallback_filenames,
+            max_bytes,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProjectDocProvider for ComputerProjectDocs {
+    async fn load(&self, context: &ProjectDocContext) -> Result<Vec<ProjectDoc>, String> {
+        let Some(computer_id) =
+            find_ready_computer(&self.store, context.tenant_id, context.space_id).await
+        else {
+            return Ok(Vec::new());
+        };
+        let base = self
+            .computerd_url
+            .replace("{computer_id}", &computer_id.to_string())
+            .trim_end_matches('/')
+            .to_owned();
+        let filenames = project_doc_filenames(&self.fallback_filenames);
+        Ok(
+            fetch_project_doc(&self.http, &base, &filenames, self.max_bytes)
+                .await
+                .into_iter()
+                .collect(),
+        )
+    }
+}
+
+fn project_doc_filenames(fallback: &[String]) -> Vec<String> {
+    let mut filenames = vec!["AGENTS.override.md".to_owned(), "AGENTS.md".to_owned()];
+    for filename in fallback {
+        if !filenames.iter().any(|existing| existing == filename) {
+            filenames.push(filename.clone());
+        }
+    }
+    filenames
+}
+
+fn parse_project_doc_filenames(raw: Option<&str>) -> Vec<String> {
+    let mut filenames = Vec::new();
+    for value in raw.unwrap_or_default().split(',') {
+        let filename = value.trim();
+        if filename.is_empty()
+            || filename.len() > 120
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.chars().any(char::is_control)
+            || matches!(filename, "." | "..")
+        {
+            continue;
+        }
+        if filenames.iter().any(|existing| existing == filename) {
+            continue;
+        }
+        filenames.push(filename.to_owned());
+        if filenames.len() == 16 {
+            break;
+        }
+    }
+    filenames
+}
+
+async fn fetch_project_doc(
+    http: &reqwest::Client,
+    base: &str,
+    filenames: &[String],
+    max_bytes: usize,
+) -> Option<ProjectDoc> {
+    for filename in filenames {
+        let response = match http
+            .get(format!("{base}/fs/read"))
+            .query(&[("path", filename.as_str())])
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load repository guidance from computerd");
+                return None;
+            }
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        if !response.status().is_success() {
+            tracing::warn!(
+                path = %filename,
+                status = %response.status(),
+                "could not read repository guidance"
+            );
+            continue;
+        }
+        let content = match response.json::<lanting_computerd::ops::FsContent>().await {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!(path = %filename, error = %err, "invalid repository guidance response");
+                continue;
+            }
+        };
+        let text = content.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        return Some(ProjectDoc {
+            path: if content.path.trim().is_empty() {
+                filename.clone()
+            } else {
+                content.path
+            },
+            content: truncate_utf8_bytes(text, max_bytes),
+        });
+    }
+    None
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
 
 struct WorkspaceHooks {
@@ -4329,5 +4491,88 @@ mod tests {
         assert!(blocked.blocked);
         assert_eq!(blocked.reason.as_deref(), Some("blocked by command policy"));
         assert!(blocked.failures.is_empty());
+    }
+
+    #[test]
+    fn project_doc_filenames_keep_safe_fallbacks_and_precedence() {
+        let parsed = parse_project_doc_filenames(Some(
+            "TEAM_GUIDE.md, ../secret, AGENTS.md, TEAM_GUIDE.md, nested/file.md, bad\0name, ",
+        ));
+        assert_eq!(parsed, vec!["TEAM_GUIDE.md", "AGENTS.md"]);
+        assert_eq!(
+            project_doc_filenames(&parsed),
+            vec!["AGENTS.override.md", "AGENTS.md", "TEAM_GUIDE.md"]
+        );
+    }
+
+    #[test]
+    fn project_doc_truncation_respects_utf8_boundaries() {
+        assert_eq!(truncate_utf8_bytes("aé", 2), "a");
+        assert_eq!(truncate_utf8_bytes("aé", 3), "aé");
+        assert_eq!(truncate_utf8_bytes("plain", 32), "plain");
+    }
+
+    #[tokio::test]
+    async fn repository_guidance_skips_empty_override_and_uses_fallback_name() {
+        use axum::response::IntoResponse;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind repository guidance server");
+        let address = listener.local_addr().expect("repository guidance address");
+        let app = axum::Router::new().route(
+            "/computers/{computer_id}/fs/read",
+            axum::routing::get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let path = query.get("path").cloned().unwrap_or_default();
+                    if path == "AGENTS.override.md" {
+                        return (
+                            axum::http::StatusCode::OK,
+                            axum::Json(lanting_computerd::ops::FsContent {
+                                path,
+                                content: " \n ".to_owned(),
+                                size: 3,
+                            }),
+                        )
+                            .into_response();
+                    }
+                    if path == "TEAM_GUIDE.md" {
+                        return (
+                            axum::http::StatusCode::OK,
+                            axum::Json(lanting_computerd::ops::FsContent {
+                                path,
+                                content: "Run the focused test suite before committing.".to_owned(),
+                                size: 46,
+                            }),
+                        )
+                            .into_response();
+                    }
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({
+                            "code": "not_found",
+                            "message": "missing"
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!(
+            "http://{address}/computers/{}",
+            uuid::Uuid::from_u128(0xabc)
+        );
+        let filenames = project_doc_filenames(&["TEAM_GUIDE.md".to_owned()]);
+        let doc = fetch_project_doc(&reqwest::Client::new(), &base, &filenames, 32_768)
+            .await
+            .expect("repository guidance");
+        assert_eq!(doc.path, "TEAM_GUIDE.md");
+        assert_eq!(doc.content, "Run the focused test suite before committing.");
     }
 }

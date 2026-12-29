@@ -31,6 +31,7 @@ use crate::cancel::CancelCheck;
 use crate::error::AgentError;
 use crate::hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
+use crate::project_docs::{NoProjectDocs, ProjectDoc, ProjectDocContext, ProjectDocProvider};
 use crate::publisher::EventPublisher;
 use crate::resolver::ModelProviderResolver;
 use crate::storage::{
@@ -81,6 +82,7 @@ pub struct RunExecutor {
     cancel: Arc<dyn CancelCheck>,
     tools: Arc<dyn ToolExecutor>,
     hooks: Arc<dyn HookExecutor>,
+    project_docs: Arc<dyn ProjectDocProvider>,
     computer_id: Option<ComputerId>,
     batch_delay: Duration,
     batch_bytes: usize,
@@ -100,6 +102,7 @@ impl RunExecutor {
             cancel,
             tools: Arc::new(NoTools),
             hooks: Arc::new(NoHooks),
+            project_docs: Arc::new(NoProjectDocs),
             computer_id: None,
             batch_delay: DEFAULT_BATCH_DELAY,
             batch_bytes: DEFAULT_BATCH_BYTES,
@@ -122,6 +125,12 @@ impl RunExecutor {
     /// Installs the managed lifecycle hook executor used by the run loop.
     pub fn with_hooks(mut self, hooks: Arc<dyn HookExecutor>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Installs the repository guidance provider used before model requests.
+    pub fn with_project_docs(mut self, project_docs: Arc<dyn ProjectDocProvider>) -> Self {
+        self.project_docs = project_docs;
         self
     }
 
@@ -202,8 +211,6 @@ impl RunExecutor {
                 .load_chat_history(tenant_id, run.space_id, run.session_id, &input_text)
                 .await?
         };
-        let mut system = build_system_prompt(&run, &recalled, &past_history);
-
         storage
             .set_status(tenant_id, run_id, RunStatus::Streaming, None)
             .await?;
@@ -219,6 +226,19 @@ impl RunExecutor {
             )
             .await?
             .len();
+
+        let project_docs = self
+            .project_docs
+            .load(&ProjectDocContext {
+                tenant_id,
+                space_id: run.space_id,
+                user_id: run.user_id,
+                session_id: run.session_id,
+                project_id: run.project_id,
+            })
+            .await
+            .unwrap_or_default();
+        let mut system = build_system_prompt(&run, &recalled, &past_history, &project_docs);
 
         let provider = match &self.provider_resolver {
             Some(resolver) => match resolver.resolve(tenant_id, run.space_id, &run.model).await {
@@ -1269,6 +1289,7 @@ fn build_system_prompt(
     run: &RunRecord,
     memories: &[String],
     past_history: &[HistoryMessage],
+    project_docs: &[ProjectDoc],
 ) -> Option<String> {
     let mut sections = Vec::new();
     if let Some(agent) = &run.agent
@@ -1285,6 +1306,15 @@ fn build_system_prompt(
             "Project instructions:\n{}",
             run.project_instructions.trim()
         ));
+    }
+    for doc in project_docs {
+        if !doc.content.trim().is_empty() {
+            sections.push(format!(
+                "Repository instructions from {} (follow while working in the attached computer workspace):\n{}",
+                doc.path,
+                doc.content.trim()
+            ));
+        }
     }
     let mut profile = Vec::new();
     if !run.preferred_name.trim().is_empty() {
@@ -1742,6 +1772,7 @@ mod tests {
                 run: Mutex::new(RunRecord {
                     space_id: SpaceId::new(Uuid::from_u128(0x03)),
                     session_id,
+                    project_id: None,
                     session_title: "mock session".to_owned(),
                     parent_run_id: None,
                     user_id: None,
@@ -2528,6 +2559,19 @@ mod tests {
         }
     }
 
+    struct TestProjectDocs {
+        calls: Mutex<Vec<ProjectDocContext>>,
+        docs: Vec<ProjectDoc>,
+    }
+
+    #[async_trait]
+    impl ProjectDocProvider for TestProjectDocs {
+        async fn load(&self, context: &ProjectDocContext) -> Result<Vec<ProjectDoc>, String> {
+            self.calls.lock().unwrap().push(context.clone());
+            Ok(self.docs.clone())
+        }
+    }
+
     struct MemoryToolExecutor;
 
     #[async_trait]
@@ -3028,7 +3072,7 @@ mod tests {
         run.session_title.clear();
         assert!(run_tool_allowed(&run, "set_chat_title"));
         assert!(
-            build_system_prompt(&run, &[], &[])
+            build_system_prompt(&run, &[], &[], &[])
                 .unwrap_or_default()
                 .contains("call set_chat_title")
         );
@@ -3036,7 +3080,7 @@ mod tests {
         run.session_title = "Existing title".to_owned();
         assert!(!run_tool_allowed(&run, "set_chat_title"));
         assert!(
-            !build_system_prompt(&run, &[], &[])
+            !build_system_prompt(&run, &[], &[], &[])
                 .unwrap_or_default()
                 .contains("call set_chat_title")
         );
@@ -3075,7 +3119,7 @@ mod tests {
         run.user_id = Some(UserId::new(Uuid::from_u128(0x77)));
         assert!(run_tool_allowed(&run, "save_memory"));
         assert!(
-            build_system_prompt(&run, &[], &[])
+            build_system_prompt(&run, &[], &[], &[])
                 .unwrap()
                 .contains("call save_memory")
         );
@@ -3093,7 +3137,7 @@ mod tests {
         run.save_memories = false;
         assert!(!run_tool_allowed(&run, "save_memory"));
         assert!(
-            !build_system_prompt(&run, &[], &[])
+            !build_system_prompt(&run, &[], &[], &[])
                 .unwrap_or_default()
                 .contains("call save_memory")
         );
@@ -3102,7 +3146,7 @@ mod tests {
         run.temporary = true;
         assert!(!run_tool_allowed(&run, "save_memory"));
         assert!(
-            build_system_prompt(&run, &[], &[])
+            build_system_prompt(&run, &[], &[], &[])
                 .unwrap_or_default()
                 .is_empty()
         );
@@ -3269,6 +3313,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn repository_guidance_is_loaded_and_injected_into_the_system_prompt() {
+        let run_id = run_id();
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hello");
+        let project_id = lanting_types::ProjectId::new(Uuid::from_u128(0x1234));
+        storage.run.lock().unwrap().project_id = Some(project_id);
+        let project_docs = Arc::new(TestProjectDocs {
+            calls: Mutex::new(Vec::new()),
+            docs: vec![ProjectDoc {
+                path: "AGENTS.md".to_owned(),
+                content: "Run cargo test before opening a pull request.".to_owned(),
+            }],
+        });
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_project_docs(project_docs.clone());
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Repository instructions from AGENTS.md"));
+        assert!(system.contains("Run cargo test before opening a pull request."));
+        let calls = project_docs.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].project_id, Some(project_id));
+        assert_eq!(calls[0].session_id, session_id());
+    }
+
     #[test]
     fn response_styles_map_to_distinct_system_instructions() {
         assert_eq!(response_style_instruction("default"), None);
@@ -3309,7 +3389,7 @@ mod tests {
         for tool in ["schedule_task", "list_tasks", "manage_task"] {
             assert!(run_tool_allowed(&run, tool));
         }
-        let prompt = build_system_prompt(&run, &[], &[]).unwrap_or_default();
+        let prompt = build_system_prompt(&run, &[], &[], &[]).unwrap_or_default();
         assert!(prompt.contains("schedule_task"));
         assert!(prompt.contains("list_tasks"));
         assert!(prompt.contains("manage_task"));
@@ -3318,7 +3398,7 @@ mod tests {
             assert!(!run_tool_allowed(&run, tool));
         }
         assert!(
-            !build_system_prompt(&run, &[], &[])
+            !build_system_prompt(&run, &[], &[], &[])
                 .unwrap_or_default()
                 .contains("schedule_task")
         );
