@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::Store;
 use crate::error::{Result, StoreError};
 use crate::models::{
-    McpServerId, McpServerRow, SessionSummaryRow, SkillId, SkillRow, SpaceSettingsRow,
+    McpServerId, McpServerRow, McpUserOAuthAccountRow, SessionSummaryRow, SkillId, SkillRow,
+    SpaceSettingsRow,
 };
 use crate::tx::TenantTx;
 
@@ -310,6 +311,327 @@ pub async fn set_mcp_oauth(
     get_mcp_server(tx, id).await
 }
 
+/// Fields required to create or refresh one MCP OAuth account.
+#[derive(Clone, Debug)]
+pub struct NewMcpUserOAuthAccount<'a> {
+    /// Stable connection identifier.
+    pub id: Uuid,
+    /// Connected MCP server.
+    pub mcp_server_id: McpServerId,
+    /// User who owns this connection.
+    pub user_id: UserId,
+    /// User-visible label.
+    pub label: &'a str,
+    /// Optional non-secret account hint.
+    pub account_hint: &'a str,
+    /// Sealed OAuth token JSON.
+    pub oauth: &'a Value,
+}
+
+/// Lists one user's OAuth accounts in a space, default account first.
+pub async fn list_mcp_user_oauth_accounts(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Result<Vec<McpUserOAuthAccountRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "SELECT id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                oauth, is_default, created_at, updated_at
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3
+          ORDER BY is_default DESC, created_at ASC, id ASC",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Lists one user's OAuth accounts for one MCP server.
+pub async fn list_mcp_user_oauth_accounts_for_server(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+) -> Result<Vec<McpUserOAuthAccountRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "SELECT id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                oauth, is_default, created_at, updated_at
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3
+          ORDER BY is_default DESC, created_at ASC, id ASC",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Loads one OAuth account owned by the user.
+pub async fn get_mcp_user_oauth_account(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+    connection_id: Uuid,
+) -> Result<Option<McpUserOAuthAccountRow>> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "SELECT id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                oauth, is_default, created_at, updated_at
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1
+            AND mcp_server_id = $2
+            AND user_id = $3
+            AND id = $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Loads the default OAuth account for one user and MCP server.
+pub async fn get_default_mcp_user_oauth_account(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+) -> Result<Option<McpUserOAuthAccountRow>> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "SELECT id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                oauth, is_default, created_at, updated_at
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1
+            AND mcp_server_id = $2
+            AND user_id = $3
+            AND is_default",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Counts OAuth accounts already connected by one user to an MCP server.
+pub async fn count_mcp_user_oauth_accounts(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+) -> Result<i64> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*)
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .fetch_one(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Returns whether a connection label is already used by the user.
+pub async fn mcp_user_oauth_label_exists(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+    label: &str,
+) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM mcp_user_oauth_accounts
+              WHERE tenant_id = $1
+                AND mcp_server_id = $2
+                AND user_id = $3
+                AND label = $4
+         )",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(label)
+    .fetch_one(tx.conn())
+    .await
+    .map_err(Into::into)
+}
+
+/// Inserts a new account or refreshes the tokens of an existing connection.
+pub async fn upsert_mcp_user_oauth_account(
+    tx: &mut TenantTx<'_>,
+    new: NewMcpUserOAuthAccount<'_>,
+) -> Result<McpUserOAuthAccountRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "INSERT INTO mcp_user_oauth_accounts
+             (id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+              oauth, is_default)
+         SELECT $1, $2, s.space_id, s.id, $4, $5, $6, $7,
+                NOT EXISTS (
+                    SELECT 1 FROM mcp_user_oauth_accounts AS existing
+                     WHERE existing.tenant_id = $2
+                       AND existing.mcp_server_id = s.id
+                       AND existing.user_id = $4
+                )
+           FROM mcp_servers AS s
+          WHERE s.tenant_id = $2 AND s.id = $3
+         ON CONFLICT (id) DO UPDATE
+            SET label = EXCLUDED.label,
+                account_hint = EXCLUDED.account_hint,
+                oauth = EXCLUDED.oauth,
+                updated_at = now()
+         RETURNING id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                   oauth, is_default, created_at, updated_at",
+    )
+    .bind(new.id)
+    .bind(tenant_id.into_inner())
+    .bind(new.mcp_server_id.into_inner())
+    .bind(new.user_id.into_inner())
+    .bind(new.label)
+    .bind(new.account_hint)
+    .bind(new.oauth)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("mcp_server", new.mcp_server_id))?;
+    Ok(row)
+}
+
+/// Marks one account as the default for the user and server.
+pub async fn set_default_mcp_user_oauth_account(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+    connection_id: Uuid,
+) -> Result<McpUserOAuthAccountRow> {
+    let tenant_id = tx.tenant_id();
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM mcp_user_oauth_accounts
+              WHERE tenant_id = $1 AND mcp_server_id = $2
+                AND user_id = $3 AND id = $4
+         )",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if !exists {
+        return Err(StoreError::not_found("mcp_oauth_connection", connection_id));
+    }
+    sqlx::query(
+        "UPDATE mcp_user_oauth_accounts
+            SET is_default = false, updated_at = now()
+          WHERE tenant_id = $1 AND mcp_server_id = $2
+            AND user_id = $3 AND id <> $4 AND is_default",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .execute(tx.conn())
+    .await?;
+    let row = sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "UPDATE mcp_user_oauth_accounts
+            SET is_default = true, updated_at = now()
+          WHERE tenant_id = $1 AND mcp_server_id = $2
+            AND user_id = $3 AND id = $4
+         RETURNING id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                   oauth, is_default, created_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Removes one account and promotes the oldest remaining account to default.
+pub async fn delete_mcp_user_oauth_account(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+    connection_id: Uuid,
+) -> Result<McpUserOAuthAccountRow> {
+    let tenant_id = tx.tenant_id();
+    let deleted = sqlx::query_as::<_, McpUserOAuthAccountRow>(
+        "DELETE FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND mcp_server_id = $2
+            AND user_id = $3 AND id = $4
+         RETURNING id, tenant_id, space_id, mcp_server_id, user_id, label, account_hint,
+                   oauth, is_default, created_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| StoreError::not_found("mcp_oauth_connection", connection_id))?;
+    if deleted.is_default {
+        sqlx::query(
+            "UPDATE mcp_user_oauth_accounts
+                SET is_default = true, updated_at = now()
+              WHERE id = (
+                  SELECT id FROM mcp_user_oauth_accounts
+                   WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1
+              )",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(mcp_server_id.into_inner())
+        .bind(user_id.into_inner())
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(deleted)
+}
+
+/// Refreshes tokens of one existing connection.
+pub async fn set_mcp_user_oauth_account_tokens(
+    tx: &mut TenantTx<'_>,
+    mcp_server_id: McpServerId,
+    user_id: UserId,
+    connection_id: Uuid,
+    oauth: &Value,
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let changed = sqlx::query(
+        "UPDATE mcp_user_oauth_accounts
+            SET oauth = $5, updated_at = now()
+          WHERE tenant_id = $1 AND mcp_server_id = $2
+            AND user_id = $3 AND id = $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(mcp_server_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(connection_id)
+    .bind(oauth)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(StoreError::not_found("mcp_oauth_connection", connection_id));
+    }
+    Ok(())
+}
+
 /// Lists the sealed OAuth credential JSON for one user in a space.
 pub async fn list_mcp_user_oauth(
     tx: &mut TenantTx<'_>,
@@ -319,8 +641,8 @@ pub async fn list_mcp_user_oauth(
     let tenant_id = tx.tenant_id();
     let rows = sqlx::query(
         "SELECT mcp_server_id, oauth
-           FROM mcp_user_oauth
-          WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3",
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3 AND is_default",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -346,8 +668,9 @@ pub async fn get_mcp_user_oauth(
     let tenant_id = tx.tenant_id();
     sqlx::query_scalar::<_, Value>(
         "SELECT oauth
-           FROM mcp_user_oauth
-          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
+           FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND mcp_server_id = $2
+            AND user_id = $3 AND is_default",
     )
     .bind(tenant_id.into_inner())
     .bind(id.into_inner())
@@ -397,6 +720,15 @@ pub async fn delete_mcp_user_oauth(
 ) -> Result<()> {
     let tenant_id = tx.tenant_id();
     sqlx::query(
+        "DELETE FROM mcp_user_oauth_accounts
+          WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id.into_inner())
+    .bind(user_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
         "DELETE FROM mcp_user_oauth
           WHERE tenant_id = $1 AND mcp_server_id = $2 AND user_id = $3",
     )
@@ -419,6 +751,12 @@ pub struct McpOAuthState {
     pub mcp_server_id: McpServerId,
     /// User who started the flow.
     pub user_id: UserId,
+    /// Connection identifier allocated when the flow started.
+    pub connection_id: Uuid,
+    /// Requested user-visible label.
+    pub connection_label: Option<String>,
+    /// Optional non-secret account hint.
+    pub account_hint: Option<String>,
     /// PKCE code verifier.
     pub code_verifier: String,
     /// Redirect URI registered with the authorization server.
@@ -438,6 +776,12 @@ pub struct NewMcpOAuthState<'a> {
     pub mcp_server_id: McpServerId,
     /// User who started the flow.
     pub user_id: UserId,
+    /// Connection identifier allocated when the flow started.
+    pub connection_id: Uuid,
+    /// Requested user-visible label.
+    pub connection_label: Option<&'a str>,
+    /// Optional non-secret account hint.
+    pub account_hint: Option<&'a str>,
     /// PKCE code verifier.
     pub code_verifier: &'a str,
     /// Redirect URI registered with the authorization server.
@@ -455,14 +799,18 @@ impl Store {
         sqlx::query(
             "INSERT INTO mcp_oauth_states
                  (state_hash, tenant_id, space_id, mcp_server_id, user_id,
+                  connection_id, connection_label, account_hint,
                   code_verifier, redirect_uri, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(new.state_hash)
         .bind(new.tenant_id.into_inner())
         .bind(new.space_id.into_inner())
         .bind(new.mcp_server_id.into_inner())
         .bind(new.user_id.into_inner())
+        .bind(new.connection_id)
+        .bind(new.connection_label)
+        .bind(new.account_hint)
         .bind(new.code_verifier)
         .bind(new.redirect_uri)
         .bind(new.expires_at)
@@ -477,6 +825,7 @@ impl Store {
             "DELETE FROM mcp_oauth_states
               WHERE state_hash = $1 AND expires_at > now()
              RETURNING tenant_id, space_id, mcp_server_id, user_id,
+                       connection_id, connection_label, account_hint,
                        code_verifier, redirect_uri",
         )
         .bind(state_hash)
@@ -490,6 +839,11 @@ impl Store {
             space_id: SpaceId::new(row.try_get("space_id")?),
             mcp_server_id: McpServerId::new(row.try_get("mcp_server_id")?),
             user_id: UserId::new(row.try_get("user_id")?),
+            connection_id: row
+                .try_get::<Option<Uuid>, _>("connection_id")?
+                .unwrap_or_else(Uuid::new_v4),
+            connection_label: row.try_get("connection_label")?,
+            account_hint: row.try_get("account_hint")?,
             code_verifier: row.try_get("code_verifier")?,
             redirect_uri: row.try_get("redirect_uri")?,
         }))

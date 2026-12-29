@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use lanting_store::{McpServerId, StoreError};
+use lanting_types::{SpaceId, TenantId, UserId};
 use thiserror::Error;
 
 /// MCP OAuth orchestration failure.
@@ -30,6 +31,25 @@ pub struct McpOAuthStart {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Inputs for starting one MCP OAuth authorization.
+#[derive(Clone, Copy, Debug)]
+pub struct McpOAuthStartInput<'a> {
+    /// Tenant owning the MCP server.
+    pub tenant_id: TenantId,
+    /// Space containing the MCP server.
+    pub space_id: SpaceId,
+    /// User who will own the connected account.
+    pub user_id: UserId,
+    /// MCP server being connected.
+    pub server_id: McpServerId,
+    /// Public OAuth callback URI.
+    pub redirect_uri: &'a str,
+    /// Optional user-visible account label.
+    pub label: Option<&'a str>,
+    /// Optional non-secret account hint.
+    pub account_hint: Option<&'a str>,
+}
+
 /// Result of completing an MCP OAuth authorization.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpOAuthCompletion {
@@ -37,6 +57,10 @@ pub struct McpOAuthCompletion {
     pub server_id: McpServerId,
     /// Server display name.
     pub name: String,
+    /// Connection identifier created or refreshed by this flow.
+    pub connection_id: uuid::Uuid,
+    /// User-visible account label.
+    pub connection_label: String,
     /// When the token was stored.
     pub connected_at: DateTime<Utc>,
 }

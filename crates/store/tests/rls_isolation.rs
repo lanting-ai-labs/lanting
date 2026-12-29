@@ -1006,54 +1006,135 @@ async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
     .await
     .expect("create MCP server");
 
-    let alice_oauth = json!({
+    let alice_personal_id = Uuid::new_v4();
+    let alice_work_id = Uuid::new_v4();
+    let bob_connection_id = Uuid::new_v4();
+    let alice_personal_oauth = json!({
         "access_token_ciphertext": "alice-cipher",
         "access_token_nonce": "alice-nonce"
+    });
+    let alice_work_oauth = json!({
+        "access_token_ciphertext": "alice-work-cipher",
+        "access_token_nonce": "alice-work-nonce"
     });
     let bob_oauth = json!({
         "access_token_ciphertext": "bob-cipher",
         "access_token_nonce": "bob-nonce"
     });
-    integrations::set_mcp_user_oauth(&mut tx, server.id, alice.id, &alice_oauth)
-        .await
-        .expect("store Alice OAuth");
-    integrations::set_mcp_user_oauth(&mut tx, server.id, bob.id, &bob_oauth)
-        .await
-        .expect("store Bob OAuth");
+
+    let alice_personal = integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: alice_personal_id,
+            mcp_server_id: server.id,
+            user_id: alice.id,
+            label: "Personal",
+            account_hint: "personal.example.invalid",
+            oauth: &alice_personal_oauth,
+        },
+    )
+    .await
+    .expect("store Alice personal OAuth");
+    assert!(alice_personal.is_default);
+
+    let alice_work = integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: alice_work_id,
+            mcp_server_id: server.id,
+            user_id: alice.id,
+            label: "Work",
+            account_hint: "work.example.invalid",
+            oauth: &alice_work_oauth,
+        },
+    )
+    .await
+    .expect("store Alice work OAuth");
+    assert!(!alice_work.is_default);
+
+    integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: bob_connection_id,
+            mcp_server_id: server.id,
+            user_id: bob.id,
+            label: "Bob",
+            account_hint: "bob.example.invalid",
+            oauth: &bob_oauth,
+        },
+    )
+    .await
+    .expect("store Bob OAuth");
+
     assert_eq!(
-        integrations::get_mcp_user_oauth(&mut tx, server.id, alice.id)
+        integrations::get_mcp_user_oauth_account(&mut tx, server.id, alice.id, alice_work_id)
             .await
-            .expect("load Alice OAuth"),
-        Some(alice_oauth.clone())
+            .expect("load Alice work OAuth")
+            .map(|account| (account.label, account.oauth)),
+        Some(("Work".to_owned(), alice_work_oauth.clone()))
     );
     assert_eq!(
-        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+        integrations::get_default_mcp_user_oauth_account(&mut tx, server.id, alice.id)
             .await
-            .expect("load Bob OAuth"),
-        Some(bob_oauth.clone())
+            .expect("load Alice default OAuth")
+            .map(|account| account.id),
+        Some(alice_personal_id)
     );
     assert_eq!(
-        integrations::list_mcp_user_oauth(&mut tx, a.space, alice.id)
+        integrations::list_mcp_user_oauth_accounts_for_server(&mut tx, server.id, alice.id)
             .await
-            .expect("list Alice OAuth")
-            .len(),
-        1
+            .expect("list Alice OAuth accounts")
+            .into_iter()
+            .map(|account| account.id)
+            .collect::<Vec<_>>(),
+        vec![alice_personal_id, alice_work_id]
     );
 
-    integrations::delete_mcp_user_oauth(&mut tx, server.id, alice.id)
+    integrations::set_default_mcp_user_oauth_account(&mut tx, server.id, alice.id, alice_work_id)
         .await
-        .expect("disconnect Alice");
+        .expect("make Alice work account default");
     assert_eq!(
-        integrations::get_mcp_user_oauth(&mut tx, server.id, alice.id)
+        integrations::get_default_mcp_user_oauth_account(&mut tx, server.id, alice.id)
             .await
-            .expect("reload Alice OAuth"),
+            .expect("reload Alice default OAuth")
+            .map(|account| account.id),
+        Some(alice_work_id)
+    );
+    assert_eq!(
+        integrations::list_mcp_user_oauth_accounts(&mut tx, a.space, alice.id)
+            .await
+            .expect("list Alice OAuth accounts in space")
+            .into_iter()
+            .map(|account| (account.id, account.is_default))
+            .collect::<Vec<_>>(),
+        vec![(alice_work_id, true), (alice_personal_id, false)]
+    );
+
+    let deleted =
+        integrations::delete_mcp_user_oauth_account(&mut tx, server.id, alice.id, alice_work_id)
+            .await
+            .expect("disconnect Alice work account");
+    assert!(deleted.is_default);
+    assert_eq!(
+        integrations::get_default_mcp_user_oauth_account(&mut tx, server.id, alice.id)
+            .await
+            .expect("load promoted Alice OAuth")
+            .map(|account| account.id),
+        Some(alice_personal_id),
+        "deleting the default account promotes the remaining account"
+    );
+    assert_eq!(
+        integrations::get_mcp_user_oauth_account(&mut tx, server.id, alice.id, alice_work_id)
+            .await
+            .expect("reload deleted Alice work OAuth"),
         None
     );
     assert_eq!(
-        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+        integrations::get_default_mcp_user_oauth_account(&mut tx, server.id, bob.id)
             .await
-            .expect("reload Bob OAuth"),
-        Some(bob_oauth)
+            .expect("reload Bob OAuth")
+            .map(|account| account.oauth),
+        Some(bob_oauth.clone())
     );
     tx.commit().await.expect("commit tenant a");
 
@@ -1063,17 +1144,58 @@ async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
         .await
         .expect("begin tenant b");
     assert_eq!(
-        integrations::get_mcp_user_oauth(&mut tx, server.id, bob.id)
+        integrations::get_mcp_user_oauth_account(&mut tx, server.id, bob.id, bob_connection_id)
             .await
-            .expect("foreign OAuth lookup"),
+            .expect("foreign OAuth account lookup"),
+        None
+    );
+    assert_eq!(
+        integrations::get_default_mcp_user_oauth_account(&mut tx, server.id, bob.id)
+            .await
+            .expect("foreign default OAuth lookup"),
         None
     );
     assert!(
-        integrations::set_mcp_user_oauth(&mut tx, server.id, bob.id, &json!({}))
+        integrations::list_mcp_user_oauth_accounts_for_server(&mut tx, server.id, bob.id)
             .await
-            .expect_err("foreign OAuth write")
-            .is_not_found(),
+            .expect("foreign OAuth account list")
+            .is_empty()
+    );
+    assert!(
+        integrations::upsert_mcp_user_oauth_account(
+            &mut tx,
+            integrations::NewMcpUserOAuthAccount {
+                id: Uuid::new_v4(),
+                mcp_server_id: server.id,
+                user_id: bob.id,
+                label: "Foreign",
+                account_hint: "",
+                oauth: &json!({}),
+            },
+        )
+        .await
+        .expect_err("foreign OAuth write")
+        .is_not_found(),
         "a tenant must not attach OAuth credentials to another tenant's MCP server"
+    );
+    assert!(
+        integrations::set_default_mcp_user_oauth_account(
+            &mut tx,
+            server.id,
+            bob.id,
+            bob_connection_id
+        )
+        .await
+        .expect_err("foreign default write")
+        .is_not_found(),
+        "a tenant must not change defaults on another tenant's MCP server"
+    );
+    assert!(
+        integrations::delete_mcp_user_oauth_account(&mut tx, server.id, bob.id, bob_connection_id)
+            .await
+            .expect_err("foreign OAuth delete")
+            .is_not_found(),
+        "a tenant must not delete another tenant's MCP account"
     );
     tx.commit().await.expect("commit tenant b");
 }

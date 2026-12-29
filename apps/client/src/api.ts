@@ -642,6 +642,8 @@ export interface McpServer {
   has_bearer: boolean;
   oauth_enabled: boolean;
   oauth_connected: boolean;
+  oauth_connections: McpOAuthConnection[];
+  oauth_default_connection_id?: string | null;
   oauth_expires_at?: string | null;
   oauth_scope?: string | null;
   allowed_tools: string[];
@@ -649,6 +651,16 @@ export interface McpServer {
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface McpOAuthConnection {
+  id: string;
+  label: string;
+  account_hint: string;
+  is_default: boolean;
+  expires_at?: string | null;
+  scope?: string | null;
+  connected_at?: string | null;
 }
 
 export interface CreateMcpServerInput {
@@ -799,6 +811,8 @@ export interface CreateRunOptions extends ApiOptions {
   reasoningEffort?: ReasoningEffort | null;
   /** `search` forces web search; `study` tutors; `code` codes; `shopping` compares products. */
   mode?: "chat" | "search" | "study" | "code" | "shopping" | null;
+  /** Per-run MCP OAuth account overrides. */
+  mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
 }
 
 export type RunAttachment =
@@ -2447,6 +2461,7 @@ export function createRun(
     agent_id: options.agentId ?? undefined,
     reasoning_effort: options.reasoningEffort ?? undefined,
     mode: options.mode ?? undefined,
+    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
   });
   return request<Run>(
     "POST",
@@ -2471,6 +2486,7 @@ export function createBranch(
     agent_id: options.agentId ?? undefined,
     reasoning_effort: options.reasoningEffort ?? undefined,
     mode: options.mode ?? undefined,
+    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
   });
   return request<SessionBranch>(
     "POST",
@@ -3772,12 +3788,16 @@ export function deleteMcpServer(id: string, options: ApiOptions = {}): Promise<v
   );
 }
 
-/** Start an OAuth authorization flow for an MCP server. */
-export function startMcpOAuth(id: string, options: ApiOptions = {}): Promise<McpOAuthStart> {
+/** Start an OAuth authorization flow for an MCP server account. */
+export function startMcpOAuth(
+  id: string,
+  input: { label?: string; account_hint?: string } = {},
+  options: ApiOptions = {},
+): Promise<McpOAuthStart> {
   return request<McpOAuthStart>(
     "POST",
     `/mcp-servers/${encodeURIComponent(id)}/oauth/start`,
-    undefined,
+    definedFields(input),
     options,
   );
 }
@@ -3790,6 +3810,34 @@ export function disconnectMcpOAuth(
   return request<McpServer>(
     "DELETE",
     `/mcp-servers/${encodeURIComponent(id)}/oauth`,
+    undefined,
+    options,
+  );
+}
+
+/** Select the default OAuth account for future runs. */
+export function setDefaultMcpOAuthAccount(
+  id: string,
+  connectionId: string,
+  options: ApiOptions = {},
+): Promise<McpServer> {
+  return request<McpServer>(
+    "PUT",
+    `/mcp-servers/${encodeURIComponent(id)}/oauth/${encodeURIComponent(connectionId)}/default`,
+    {},
+    options,
+  );
+}
+
+/** Disconnect one OAuth account from an MCP server. */
+export function disconnectMcpOAuthAccount(
+  id: string,
+  connectionId: string,
+  options: ApiOptions = {},
+): Promise<McpServer> {
+  return request<McpServer>(
+    "DELETE",
+    `/mcp-servers/${encodeURIComponent(id)}/oauth/${encodeURIComponent(connectionId)}`,
     undefined,
     options,
   );

@@ -238,8 +238,8 @@ pub(crate) struct MockBackend {
     agent_action_oauth_connections: Mutex<HashMap<(AgentId, String, UserId), bool>>,
     agent_action_oauth_pending: Mutex<HashMap<String, (AgentId, String, UserId)>>,
     mcp_servers: Mutex<Vec<McpServerView>>,
-    mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), bool>>,
-    mcp_oauth_pending: Mutex<HashMap<String, UserId>>,
+    mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), Vec<MockMcpOAuthAccount>>>,
+    mcp_oauth_pending: Mutex<HashMap<String, MockMcpOAuthPending>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
@@ -305,6 +305,24 @@ struct MockLockedChatPin {
 struct MockLockedChatUnlock {
     hash: String,
     expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+struct MockMcpOAuthAccount {
+    id: Uuid,
+    label: String,
+    account_hint: String,
+    is_default: bool,
+    connected_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+struct MockMcpOAuthPending {
+    user_id: UserId,
+    server_id: McpServerId,
+    connection_id: Uuid,
+    label: String,
+    account_hint: String,
 }
 
 impl Default for MockBackend {
@@ -416,6 +434,35 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
+    fn apply_mcp_accounts(&self, server: &mut McpServerView, user_id: UserId) {
+        let accounts = self
+            .mcp_oauth_connections
+            .lock()
+            .unwrap()
+            .get(&(server.id, user_id))
+            .cloned()
+            .unwrap_or_default();
+        server.oauth_connections = accounts
+            .iter()
+            .map(|account| McpOAuthConnectionView {
+                id: account.id,
+                label: account.label.clone(),
+                account_hint: account.account_hint.clone(),
+                is_default: account.is_default,
+                expires_at: Some(timestamp()),
+                scope: Some("read write".to_owned()),
+                connected_at: Some(account.connected_at),
+            })
+            .collect();
+        server.oauth_default_connection_id = accounts
+            .iter()
+            .find(|account| account.is_default)
+            .map(|account| account.id);
+        server.oauth_connected = !accounts.is_empty();
+        server.oauth_expires_at = (!accounts.is_empty()).then_some(timestamp());
+        server.oauth_scope = (!accounts.is_empty()).then(|| "read write".to_owned());
+    }
+
     fn locked_chat_unlocked(&self) -> bool {
         let Some(presented) = current_locked_chat_unlock_hash() else {
             return false;
@@ -1649,6 +1696,34 @@ impl Backend for MockBackend {
     ) -> Result<RunView, StoreError> {
         let actor = options.actor_user_id;
         let agent_id = options.agent_id;
+        if let Some(selections) = options
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.get("mcp_accounts"))
+            .and_then(Value::as_object)
+        {
+            let user_id = actor.ok_or_else(|| {
+                StoreError::Conflict("MCP account overrides require a user".to_owned())
+            })?;
+            let connections = self.mcp_oauth_connections.lock().unwrap();
+            for (server_id, connection_id) in selections {
+                let server_id: McpServerId = server_id
+                    .parse()
+                    .map_err(|_| StoreError::Conflict("invalid MCP server".to_owned()))?;
+                let connection_id = connection_id
+                    .as_str()
+                    .and_then(|value| value.parse::<Uuid>().ok())
+                    .ok_or_else(|| StoreError::Conflict("invalid MCP account".to_owned()))?;
+                if !connections
+                    .get(&(server_id, user_id))
+                    .is_some_and(|accounts| {
+                        accounts.iter().any(|account| account.id == connection_id)
+                    })
+                {
+                    return Err(StoreError::not_found("mcp_oauth_connection", connection_id));
+                }
+            }
+        }
         *self.last_run_options.lock().unwrap() = Some(options);
         self.record_agent_store_run(agent_id);
         let view = RunView {
@@ -5503,15 +5578,11 @@ impl Backend for MockBackend {
         user_id: UserId,
     ) -> Result<Vec<McpServerView>, StoreError> {
         let servers = self.mcp_servers.lock().unwrap();
-        let connections = self.mcp_oauth_connections.lock().unwrap();
         Ok(servers
             .iter()
             .cloned()
             .map(|mut server| {
-                server.oauth_connected = connections
-                    .get(&(server.id, user_id))
-                    .copied()
-                    .unwrap_or(false);
+                self.apply_mcp_accounts(&mut server, user_id);
                 server
             })
             .collect())
@@ -5534,6 +5605,8 @@ impl Backend for MockBackend {
             has_bearer: input.bearer.is_some(),
             oauth_enabled: input.oauth_enabled,
             oauth_connected: false,
+            oauth_connections: Vec::new(),
+            oauth_default_connection_id: None,
             oauth_expires_at: None,
             oauth_scope: None,
             allowed_tools: input.allowed_tools,
@@ -5579,13 +5652,7 @@ impl Backend for MockBackend {
         if let Some(oauth_enabled) = patch.oauth_enabled {
             server.oauth_enabled = oauth_enabled;
         }
-        server.oauth_connected = self
-            .mcp_oauth_connections
-            .lock()
-            .unwrap()
-            .get(&(server.id, user_id))
-            .copied()
-            .unwrap_or(false);
+        self.apply_mcp_accounts(server, user_id);
         server.updated_at = timestamp();
         Ok(server.clone())
     }
@@ -5645,12 +5712,15 @@ impl Backend for MockBackend {
 
     async fn start_mcp_oauth(
         &self,
-        _tenant_id: TenantId,
-        _space_id: SpaceId,
-        user_id: UserId,
-        id: McpServerId,
-        _redirect_uri: &str,
+        input: McpOAuthStartInput<'_>,
     ) -> Result<McpOAuthStart, McpOAuthError> {
+        let McpOAuthStartInput {
+            user_id,
+            server_id: id,
+            label,
+            account_hint,
+            ..
+        } = input;
         if !self
             .mcp_servers
             .lock()
@@ -5662,10 +5732,44 @@ impl Backend for MockBackend {
                 "OAuth is not enabled for this MCP server".to_owned(),
             ));
         }
-        self.mcp_oauth_pending
+        let accounts = self
+            .mcp_oauth_connections
             .lock()
             .unwrap()
-            .insert("test-state".to_owned(), user_id);
+            .get(&(id, user_id))
+            .cloned()
+            .unwrap_or_default();
+        let label = label
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if accounts.is_empty() {
+                    "默认账号".to_owned()
+                } else {
+                    format!("账号 {}", accounts.len() + 1)
+                }
+            });
+        if accounts.iter().any(|account| account.label == label) {
+            return Err(McpOAuthError::Config(
+                "an MCP account with this label already exists".to_owned(),
+            ));
+        }
+        let connection_id = Uuid::new_v4();
+        self.mcp_oauth_pending.lock().unwrap().insert(
+            "test-state".to_owned(),
+            MockMcpOAuthPending {
+                user_id,
+                server_id: id,
+                connection_id,
+                label,
+                account_hint: account_hint
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("")
+                    .to_owned(),
+            },
+        );
         Ok(McpOAuthStart {
             authorization_url:
                 "https://auth.example.invalid/authorize?state=test-state&code_challenge=abc"
@@ -5682,7 +5786,7 @@ impl Backend for MockBackend {
         if code != "test-code" || state != "test-state" {
             return Err(McpOAuthError::InvalidState);
         }
-        let user_id = self
+        let pending = self
             .mcp_oauth_pending
             .lock()
             .unwrap()
@@ -5690,16 +5794,42 @@ impl Backend for MockBackend {
             .ok_or(McpOAuthError::InvalidState)?;
         let mut servers = self.mcp_servers.lock().unwrap();
         let server = servers
-            .first_mut()
+            .iter_mut()
+            .find(|server| server.id == pending.server_id)
             .ok_or_else(|| McpOAuthError::InvalidState)?;
+        let mut connections = self.mcp_oauth_connections.lock().unwrap();
+        let accounts = connections.entry((server.id, pending.user_id)).or_default();
+        let is_default = accounts.is_empty();
+        accounts.push(MockMcpOAuthAccount {
+            id: pending.connection_id,
+            label: pending.label.clone(),
+            account_hint: pending.account_hint.clone(),
+            is_default,
+            connected_at: timestamp(),
+        });
+        let view = accounts
+            .iter()
+            .map(|account| McpOAuthConnectionView {
+                id: account.id,
+                label: account.label.clone(),
+                account_hint: account.account_hint.clone(),
+                is_default: account.is_default,
+                expires_at: Some(timestamp()),
+                scope: Some("read write".to_owned()),
+                connected_at: Some(account.connected_at),
+            })
+            .collect::<Vec<_>>();
+        server.oauth_connections = view;
+        server.oauth_default_connection_id = accounts
+            .iter()
+            .find(|account| account.is_default)
+            .map(|account| account.id);
         server.oauth_connected = true;
-        self.mcp_oauth_connections
-            .lock()
-            .unwrap()
-            .insert((server.id, user_id), true);
         Ok(McpOAuthCompletion {
             server_id: server.id,
             name: server.name.clone(),
+            connection_id: pending.connection_id,
+            connection_label: pending.label,
             connected_at: timestamp(),
         })
     }
@@ -5718,10 +5848,68 @@ impl Backend for MockBackend {
         self.mcp_oauth_connections
             .lock()
             .unwrap()
-            .insert((server.id, user_id), false);
+            .remove(&(server.id, user_id));
         server.oauth_connected = false;
+        server.oauth_connections.clear();
+        server.oauth_default_connection_id = None;
         server.oauth_expires_at = None;
         server.oauth_scope = None;
+        Ok(server.clone())
+    }
+
+    async fn set_default_mcp_oauth_account(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
+    ) -> Result<McpServerView, StoreError> {
+        let mut connections = self.mcp_oauth_connections.lock().unwrap();
+        let accounts = connections
+            .get_mut(&(id, user_id))
+            .ok_or_else(|| StoreError::not_found("mcp_oauth_connection", connection_id))?;
+        if !accounts.iter().any(|account| account.id == connection_id) {
+            return Err(StoreError::not_found("mcp_oauth_connection", connection_id));
+        }
+        for account in accounts.iter_mut() {
+            account.is_default = account.id == connection_id;
+        }
+        drop(connections);
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .iter_mut()
+            .find(|server| server.id == id)
+            .ok_or_else(|| StoreError::not_found("mcp_server", id))?;
+        self.apply_mcp_accounts(server, user_id);
+        Ok(server.clone())
+    }
+
+    async fn disconnect_mcp_oauth_account(
+        &self,
+        _tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
+    ) -> Result<McpServerView, StoreError> {
+        let mut connections = self.mcp_oauth_connections.lock().unwrap();
+        let accounts = connections
+            .get_mut(&(id, user_id))
+            .ok_or_else(|| StoreError::not_found("mcp_oauth_connection", connection_id))?;
+        let position = accounts
+            .iter()
+            .position(|account| account.id == connection_id)
+            .ok_or_else(|| StoreError::not_found("mcp_oauth_connection", connection_id))?;
+        let removed = accounts.remove(position);
+        if removed.is_default && !accounts.is_empty() {
+            accounts[0].is_default = true;
+        }
+        drop(connections);
+        let mut servers = self.mcp_servers.lock().unwrap();
+        let server = servers
+            .iter_mut()
+            .find(|server| server.id == id)
+            .ok_or_else(|| StoreError::not_found("mcp_server", id))?;
+        self.apply_mcp_accounts(server, user_id);
         Ok(server.clone())
     }
 
@@ -11997,6 +12185,121 @@ async fn mcp_oauth_start_callback_and_disconnect_work() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mcp_multiple_oauth_accounts_can_be_managed_and_selected_per_run() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/mcp-servers",
+            Some(TOKEN),
+            Some(json!({
+                "name": "multi",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/multi",
+                "oauth_enabled": true
+            })),
+        ))
+        .await
+        .unwrap();
+    let server_id = body_json(created).await["id"].as_str().unwrap().to_owned();
+
+    for (label, hint) in [
+        ("Personal", "personal.example.invalid"),
+        ("Work", "work.example.invalid"),
+    ] {
+        let mut start_request = request(
+            "POST",
+            &format!("/mcp-servers/{server_id}/oauth/start"),
+            Some(TOKEN),
+            Some(json!({"label": label, "account_hint": hint})),
+        );
+        start_request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("api.lanting.example"));
+        let start = app.clone().oneshot(start_request).await.unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let callback = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/mcp-servers/oauth/callback?code=test-code&state=test-state",
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::OK);
+    }
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/mcp-servers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed = body_json(listed).await;
+    let connections = listed[0]["oauth_connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 2);
+    assert_eq!(connections[0]["label"], json!("Personal"));
+    assert_eq!(connections[0]["is_default"], true);
+    assert_eq!(connections[1]["label"], json!("Work"));
+    let personal_id = connections[0]["id"].as_str().unwrap().to_owned();
+    let work_id = connections[1]["id"].as_str().unwrap().to_owned();
+
+    let selected = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/mcp-servers/{server_id}/oauth/{work_id}/default"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(selected.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(selected).await["oauth_default_connection_id"],
+        json!(work_id)
+    );
+
+    let run = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "use work"},
+                "mcp_accounts": [{
+                    "server_id": server_id,
+                    "connection_id": work_id
+                }]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::CREATED);
+
+    let removed = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/mcp-servers/{server_id}/oauth/{personal_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    let removed = body_json(removed).await;
+    assert_eq!(removed["oauth_connections"].as_array().unwrap().len(), 1);
+    assert_eq!(removed["oauth_connections"][0]["label"], json!("Work"));
 }
 
 #[tokio::test]

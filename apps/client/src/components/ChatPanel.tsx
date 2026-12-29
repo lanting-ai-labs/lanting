@@ -101,6 +101,7 @@ export interface ChatPanelProps {
   onSaveArtifact?: (message: ChatMessage) => void;
   onSpeakMessage?: (message: ChatMessage) => void;
   onToggleVoice?: () => void;
+  onOpenMcpAccounts?: () => void;
   dictationActive?: Accessor<boolean>;
   dictationStarting?: Accessor<boolean>;
   dictationStopping?: Accessor<boolean>;
@@ -187,6 +188,15 @@ export function ChatPanel(props: ChatPanelProps) {
               class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
             >
               <Text class="text-xs text-foreground">提示词</Text>
+            </Button>
+          </If>
+          <If when={Boolean(props.onOpenMcpAccounts)}>
+            <Button
+              testID="open-mcp-accounts"
+              onPress={() => props.onOpenMcpAccounts?.()}
+              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            >
+              <Text class="text-xs text-foreground">连接器</Text>
             </Button>
           </If>
           <If when={Boolean(props.onToggleVoice)}>

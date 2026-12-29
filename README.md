@@ -296,8 +296,10 @@ Agent 工具循环会向模型暴露 `computer_exec`、`computer_fs` 与 `browse
 M4 工具能力：`/mcp-servers` 与 `/skills` 提供 space 级持久化管理和 UI；
 HTTP/stdio MCP、工具白名单与审批策略由 worker 加载，工具名为
 `mcp:<server>:<tool>`。HTTP MCP 可启用 OAuth：自动发现授权服务器、动态注册客户端、
-PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动刷新；设置页可连接、
-断开并刷新授权状态。MCP 工具结果中的 `structuredContent`、资源链接与图片块会被保留；
+PKCE 授权回调、加密保存 access/refresh token，worker 到期前自动刷新。同一用户可为同一
+Server 连接多个命名账号、设置默认账号并单独断开；对话页“连接器”面板或 run 的
+`mcp_accounts` 可选择本次使用的账号，worker 按 run 隔离工具缓存。设置页可新增账号、
+切换默认、单独断开并刷新授权状态。MCP 工具结果中的 `structuredContent`、资源链接与图片块会被保留；
 声明 `_meta.ui.resourceUri` 的工具会读取 `text/html;profile=mcp-app` 资源并在沙箱 WebView 中
 完成 MCP Apps 握手、注入工具输入/结果和渲染 Widget；Widget 发起的 `tools/call` 经
 `POST /mcp-apps/call` 由网关按 Server allowlist、审批策略与当前用户 OAuth/Bearer 执行；

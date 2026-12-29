@@ -60,6 +60,7 @@ import {
   listSessionShares,
   listSessionParticipants,
   listMessages,
+  listMcpServers,
   listModels,
   markAllNotificationsRead,
   markNotificationRead,
@@ -104,6 +105,7 @@ import type {
   MessageAuthor,
   NotificationItem,
   ModelInfo,
+  McpServer,
   Project,
   ProjectMember,
   ProjectShare,
@@ -175,6 +177,7 @@ import { PulsePanel } from "./components/PulsePanel";
 import { ActivityPanel } from "./components/ActivityPanel";
 import { GlobalSearchPanel } from "./components/GlobalSearchPanel";
 import { LockedChatsPanel } from "./components/LockedChatsPanel";
+import { McpAccountPanel } from "./components/McpAccountPanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -191,6 +194,7 @@ interface QueuedMessage extends QueuedChatMessage {
   model: string | null;
   agentId: string | null;
   reasoningEffort: ReasoningEffort | null;
+  mcpAccounts: Array<{ server_id: string; connection_id: string }>;
 }
 
 type DispatchResult = "started" | "cancelled" | "failed";
@@ -375,6 +379,9 @@ export function App() {
   const showArchived = signal(false);
   const searchQuery = signal("");
   const models = signal<ModelInfo[]>([]);
+  const mcpServers = signal<McpServer[]>([]);
+  const selectedMcpAccounts = signal<Record<string, string>>({});
+  const mcpAccountsOpen = signal(false);
   const spaces = signal<Membership[]>([]);
   const activeSpace = signal<string | null>(null);
   const experimental = signal(true);
@@ -780,6 +787,7 @@ export function App() {
       model: selectedModel(),
       agentId: selectedAgentId(),
       reasoningEffort: selectedReasoningEffort(),
+      mcpAccounts: selectedMcpAccountOverrides(),
     };
     sessionMessageQueues.set(key, [...existing, item]);
     syncQueuedMessages();
@@ -1680,7 +1688,10 @@ export function App() {
     mode: ChatSendMode,
     rawText: string,
     attachments: ChatAttachment[],
-    snapshot?: Pick<QueuedMessage, "model" | "agentId" | "reasoningEffort">,
+    snapshot?: Pick<
+      QueuedMessage,
+      "model" | "agentId" | "reasoningEffort" | "mcpAccounts"
+    >,
   ): Promise<DispatchResult> => {
     const text = rawText.trim();
     if ((!text && attachments.length === 0) || running()) return "cancelled";
@@ -1690,6 +1701,9 @@ export function App() {
     const reasoning = snapshot
       ? snapshot.reasoningEffort
       : selectedReasoningEffort();
+    const mcpAccounts = snapshot
+      ? snapshot.mcpAccounts
+      : selectedMcpAccountOverrides();
     stopSpeaking(true);
     errorText.set(null);
     statusText.set(null);
@@ -1738,6 +1752,7 @@ export function App() {
         attachments: attachments.map(toRunAttachment),
         agentId,
         reasoningEffort: reasoning,
+        mcpAccounts,
         mode:
           mode === "search" ||
           mode === "study" ||
@@ -1827,6 +1842,7 @@ export function App() {
         attachments: attachments.map(toRunAttachment),
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
+        mcpAccounts: selectedMcpAccountOverrides(),
       });
       branchRootId.set(branchRootId() ?? sessionId);
       activeSessionId.set(branch.session.id);
@@ -3107,6 +3123,52 @@ export function App() {
     }
   };
 
+  const loadMcpServers = async (): Promise<void> => {
+    try {
+      const rows = await listMcpServers();
+      mcpServers.set(rows);
+      selectedMcpAccounts.update((current) => {
+        const next: Record<string, string> = {};
+        for (const [serverId, connectionId] of Object.entries(current)) {
+          const server = rows.find(
+            (item) => item.id === serverId && item.enabled && item.oauth_enabled,
+          );
+          if (
+            server?.oauth_connections?.some(
+              (connection) => connection.id === connectionId,
+            )
+          ) {
+            next[serverId] = connectionId;
+          }
+        }
+        return next;
+      });
+    } catch {
+      // The connector selector stays empty on older gateways.
+    }
+  };
+
+  const selectedMcpAccountOverrides = (): Array<{
+    server_id: string;
+    connection_id: string;
+  }> =>
+    Object.entries(selectedMcpAccounts()).map(([server_id, connection_id]) => ({
+      server_id,
+      connection_id,
+    }));
+
+  const selectMcpAccount = (
+    serverId: string,
+    connectionId: string | null,
+  ): void => {
+    selectedMcpAccounts.update((current) => {
+      const next = { ...current };
+      if (connectionId) next[serverId] = connectionId;
+      else delete next[serverId];
+      return next;
+    });
+  };
+
   const loadPrompts = async (): Promise<void> => {
     try {
       prompts.set(await listPrompts());
@@ -3256,6 +3318,7 @@ export function App() {
       loadProjects(),
       loadModels(),
       loadAgents(),
+      loadMcpServers(),
       loadPrompts(),
       refreshUsage(),
       loadNotifications(),
@@ -3327,6 +3390,9 @@ export function App() {
     setLockedChatUnlockToken(null);
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
+    mcpServers.set([]);
+    selectedMcpAccounts.set({});
+    mcpAccountsOpen.set(false);
     activeSpace.set(spaceId);
     void writeActiveSpace(spaceId).then(() => {
       resetDraftState();
@@ -3352,6 +3418,9 @@ export function App() {
     setLockedChatUnlockToken(null);
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
+    mcpServers.set([]);
+    selectedMcpAccounts.set({});
+    mcpAccountsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
     const currentAccount = activeAccountId();
@@ -3422,6 +3491,9 @@ export function App() {
     setLockedChatUnlockToken(null);
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
+    mcpServers.set([]);
+    selectedMcpAccounts.set({});
+    mcpAccountsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
     errorText.set(null);
@@ -4218,6 +4290,10 @@ export function App() {
               }}
               onSpeakMessage={speakMessage}
               onToggleVoice={toggleVoice}
+              onOpenMcpAccounts={() => {
+                mcpAccountsOpen.set(true);
+                void loadMcpServers();
+              }}
               dictationActive={composerDictationActive}
               dictationStarting={composerDictationStarting}
               dictationStopping={composerDictationStopping}
@@ -5744,6 +5820,14 @@ export function App() {
           onSessionUnlocked={() => {
             void loadSessions();
           }}
+        />
+      </If>
+      <If when={mcpAccountsOpen()}>
+        <McpAccountPanel
+          servers={mcpServers}
+          selected={selectedMcpAccounts}
+          onSelect={selectMcpAccount}
+          onClose={() => mcpAccountsOpen.set(false)}
         />
       </If>
       <If when={spaceOpen()}>

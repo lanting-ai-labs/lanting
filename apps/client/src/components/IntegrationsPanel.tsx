@@ -1,14 +1,16 @@
 import { openUrl, Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Checkbox, Input } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Dialog, Input } from "nsh/base";
 
 import {
   createMcpServer,
   deleteMcpServer,
   deleteSkill,
   disconnectMcpOAuth,
+  disconnectMcpOAuthAccount,
   importSkills,
   listMcpServers,
   listSkills,
+  setDefaultMcpOAuthAccount,
   startMcpOAuth,
   updateMcpServer,
   updateSkill,
@@ -66,6 +68,9 @@ export function IntegrationsPanel() {
   const markdown = signal("");
   const message = signal<string | null>(null);
   const oauthMessage = signal<string | null>(null);
+  const oauthDialogServer = signal<McpServer | null>(null);
+  const oauthAccountLabel = signal("");
+  const oauthAccountHint = signal("");
   const busy = signal(false);
   const extensions = signal<Array<ExtensionInfo & { installed: boolean }>>([]);
   const extensionFeed = signal("");
@@ -147,14 +152,21 @@ export function IntegrationsPanel() {
     }
   };
 
-  const connectOAuth = async (server: McpServer): Promise<void> => {
+  const connectOAuth = async (
+    server: McpServer,
+    label?: string,
+    accountHint?: string,
+  ): Promise<void> => {
     message.set(null);
     oauthMessage.set(null);
     busy.set(true);
     try {
-      const start = await startMcpOAuth(server.id);
+      const start = await startMcpOAuth(server.id, {
+        label: label?.trim() || undefined,
+        account_hint: accountHint?.trim() || undefined,
+      });
       await openUrl(start.authorization_url);
-      oauthMessage.set("请在浏览器完成当前账号授权，然后点击“刷新”");
+      oauthMessage.set("请在浏览器完成账号授权，然后点击“刷新”");
     } catch (error) {
       message.set(describeError(error));
     } finally {
@@ -162,15 +174,60 @@ export function IntegrationsPanel() {
     }
   };
 
-  const disconnectOAuth = async (server: McpServer): Promise<void> => {
+  const requestConnectOAuth = (server: McpServer): void => {
+    if ((server.oauth_connections?.length ?? 0) === 0) {
+      void connectOAuth(server);
+      return;
+    }
+    oauthDialogServer.set(server);
+    oauthAccountLabel.set("");
+    oauthAccountHint.set("");
+  };
+
+  const submitOAuthAccount = async (): Promise<void> => {
+    const server = oauthDialogServer();
+    if (!server) return;
+    const label = oauthAccountLabel().trim();
+    if (!label) {
+      oauthMessage.set("请填写账号标签");
+      return;
+    }
+    oauthDialogServer.set(null);
+    await connectOAuth(server, label, oauthAccountHint());
+  };
+
+  const disconnectOAuth = async (
+    server: McpServer,
+    connectionId?: string,
+  ): Promise<void> => {
     message.set(null);
     oauthMessage.set(null);
     try {
-      const updated = await disconnectMcpOAuth(server.id);
+      const updated =
+        connectionId && (server.oauth_connections?.length ?? 0) > 1
+          ? await disconnectMcpOAuthAccount(server.id, connectionId)
+          : await disconnectMcpOAuth(server.id);
       servers.update((items) =>
         items.map((item) => (item.id === server.id ? updated : item)),
       );
-      oauthMessage.set("已断开当前账号的 OAuth");
+      oauthMessage.set(connectionId ? "已断开该账号的 OAuth" : "已断开全部 OAuth 账号");
+    } catch (error) {
+      message.set(describeError(error));
+    }
+  };
+
+  const makeDefaultOAuth = async (
+    server: McpServer,
+    connectionId: string,
+  ): Promise<void> => {
+    message.set(null);
+    oauthMessage.set(null);
+    try {
+      const updated = await setDefaultMcpOAuthAccount(server.id, connectionId);
+      servers.update((items) =>
+        items.map((item) => (item.id === server.id ? updated : item)),
+      );
+      oauthMessage.set("已更新默认账号");
     } catch (error) {
       message.set(describeError(error));
     }
@@ -517,28 +574,89 @@ export function IntegrationsPanel() {
               {server().endpoint ?? server().command ?? ""}
               {server().has_bearer ? " · token 已加密" : ""}
               {server().oauth_enabled
-                ? ` · OAuth（当前账号）${server().oauth_connected ? "已连接" : "未连接"}`
+                ? ` · OAuth · ${server().oauth_connections?.length ?? 0} 个账号`
                 : ""}
             </Text>
+            <If when={(server().oauth_connections?.length ?? 0) > 0}>
+              <View class="gap-1">
+                <Each
+                  of={server().oauth_connections ?? []}
+                  key={(connection) => connection.id}
+                >
+                  {(connection) => (
+                    <View
+                      testID={`mcp-oauth-account-${server().id}-${connection().id}`}
+                      class="flex-row items-center gap-2 rounded-(--radius) bg-muted/40 px-2 py-1"
+                    >
+                      <View class="flex-1">
+                        <Text class="text-xs text-foreground">
+                          {connection().label}
+                          {connection().is_default ? " · 默认" : ""}
+                        </Text>
+                        <If when={Boolean(connection().account_hint)}>
+                          <Text
+                            class="text-[11px] text-muted-foreground"
+                            style={{ numberOfLines: 1 }}
+                          >
+                            {connection().account_hint}
+                          </Text>
+                        </If>
+                      </View>
+                      <If when={!connection().is_default}>
+                        <Button
+                          testID={`mcp-oauth-default-${server().id}-${connection().id}`}
+                          disabled={busy()}
+                          onPress={() => {
+                            void makeDefaultOAuth(server(), connection().id);
+                          }}
+                          class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted disabled:opacity-50"
+                        >
+                          <Text class="text-[11px] text-primary">设为默认</Text>
+                        </Button>
+                      </If>
+                      <Button
+                        testID={
+                          (server().oauth_connections?.length ?? 0) === 1
+                            ? `mcp-oauth-disconnect-${server().id}`
+                            : `mcp-oauth-disconnect-${server().id}-${connection().id}`
+                        }
+                        disabled={busy()}
+                        onPress={() => {
+                          void disconnectOAuth(server(), connection().id);
+                        }}
+                        class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted disabled:opacity-50"
+                      >
+                        <Text class="text-[11px] text-destructive">断开</Text>
+                      </Button>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
             <View class="flex-row items-center gap-1">
               <If when={server().oauth_enabled}>
-                <Button
-                  testID={
-                    server().oauth_connected
-                      ? `mcp-oauth-disconnect-${server().id}`
-                      : `mcp-oauth-connect-${server().id}`
+                <If
+                  when={(server().oauth_connections?.length ?? 0) === 0}
+                  else={
+                    <Button
+                      testID={`mcp-oauth-add-${server().id}`}
+                      disabled={busy()}
+                      onPress={() => requestConnectOAuth(server())}
+                      class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-primary">添加账号</Text>
+                    </Button>
                   }
-                  disabled={busy()}
-                  onPress={() => {
-                    if (server().oauth_connected) void disconnectOAuth(server());
-                    else void connectOAuth(server());
-                  }}
-                  class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
                 >
-                  <Text class="text-xs text-primary">
-                    {server().oauth_connected ? "断开当前账号" : "连接当前账号"}
-                  </Text>
-                </Button>
+                  <Button
+                    testID={`mcp-oauth-connect-${server().id}`}
+                    disabled={busy()}
+                    onPress={() => requestConnectOAuth(server())}
+                    class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-primary">连接账号</Text>
+                  </Button>
+                </If>
               </If>
               <Button
                 testID={`mcp-toggle-${server().id}`}
@@ -702,6 +820,59 @@ export function IntegrationsPanel() {
           </View>
         )}
       </Each>
+
+      <If when={oauthDialogServer()}>
+        {(server) => (
+          <Dialog
+            testID="mcp-oauth-account-dialog"
+            open={true}
+            onOpenChange={({ open }) => {
+              if (!open) oauthDialogServer.set(null);
+            }}
+            animation="fade"
+            backdropClass="bg-black/30"
+            accessibilityLabel="添加 MCP 账号"
+            class="m-auto w-[460px] gap-3 rounded-(--radius) bg-background p-4"
+          >
+            <Text class="text-base font-semibold text-foreground">
+              添加账号 · {server().name}
+            </Text>
+            <Input
+              testID="mcp-oauth-account-label"
+              value={oauthAccountLabel()}
+              onChange={({ value }) => oauthAccountLabel.set(value)}
+              placeholder="账号标签（如 工作、个人）"
+              style={fieldStyle}
+            />
+            <Input
+              testID="mcp-oauth-account-hint"
+              value={oauthAccountHint()}
+              onChange={({ value }) => oauthAccountHint.set(value)}
+              placeholder="账号提示（可选，如工作邮箱域名）"
+              style={fieldStyle}
+            />
+            <View class="flex-row items-center justify-end gap-2">
+              <Button
+                testID="mcp-oauth-account-cancel"
+                onPress={() => oauthDialogServer.set(null)}
+                class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">取消</Text>
+              </Button>
+              <Button
+                testID="mcp-oauth-account-save"
+                disabled={busy() || !oauthAccountLabel().trim()}
+                onPress={() => {
+                  void submitOAuthAccount();
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">继续授权</Text>
+              </Button>
+            </View>
+          </Dialog>
+        )}
+      </If>
     </Scroll>
   );
 }

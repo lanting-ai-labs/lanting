@@ -41,7 +41,7 @@ pub use computer_ops::{
 };
 pub use error::ApiError;
 pub use mcp_app::McpAppCallError;
-pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
+pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
 pub use predictions::{PredictionError, PredictionView};
 pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
@@ -58,21 +58,22 @@ pub use state::{
     CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
     CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportedArtifactShareView,
     InvitationView, KnowledgeSearchRequest, LockedChatError, LockedChatPinView,
-    LockedChatUnlockView, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
-    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProfileSiteView, PublicProfileView, PublicProjectShareView, PublicSessionShareView,
-    PublicShareMessage, PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView,
-    PulseItemView, RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
-    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
-    ScimUserView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    TaskShareView, TaskWebhookView, UsageBreakdownView, UsageDayView, UsageMemberView,
-    UsageModelView, UsageView, UserFileView, WorkspaceSearchView,
+    LockedChatUnlockView, McpOAuthConnectionView, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
+    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
+    PublicArtifactShareView, PublicProfileSiteView, PublicProfileView, PublicProjectShareView,
+    PublicSessionShareView, PublicShareMessage, PublicSiteView, PublicTaskShareView,
+    PublishSiteInput, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
+    SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion,
+    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
+    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
+    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
+    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
+    WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -624,6 +625,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/mcp-servers/{id}/oauth",
             delete(routes::disconnect_mcp_oauth),
+        )
+        .route(
+            "/mcp-servers/{id}/oauth/{connection_id}",
+            delete(routes::disconnect_mcp_oauth_account),
+        )
+        .route(
+            "/mcp-servers/{id}/oauth/{connection_id}/default",
+            put(routes::set_default_mcp_oauth_account),
         )
         .route("/skills", get(routes::list_skills))
         .route("/skills/import", post(routes::import_skills))

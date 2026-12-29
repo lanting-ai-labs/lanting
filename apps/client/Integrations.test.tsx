@@ -84,6 +84,13 @@ test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async (
     has_bearer: false,
     oauth_enabled: true,
     oauth_connected: false,
+    oauth_connections: [] as Array<{
+      id: string;
+      label: string;
+      account_hint: string;
+      is_default: boolean;
+    }>,
+    oauth_default_connection_id: null as string | null,
     allowed_tools: [],
     approval_policy: "ask",
     enabled: true,
@@ -97,7 +104,12 @@ test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async (
       },
     },
     [`DELETE ${BASE}/mcp-servers/mcp-oauth/oauth`]: () => {
-      server = { ...server, oauth_connected: false };
+      server = {
+        ...server,
+        oauth_connected: false,
+        oauth_connections: [],
+        oauth_default_connection_id: null,
+      };
       return { body: server };
     },
   });
@@ -109,7 +121,19 @@ test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async (
   );
   await app.waitFor("id:mcp-oauth-message");
 
-  server = { ...server, oauth_connected: true };
+  server = {
+    ...server,
+    oauth_connected: true,
+    oauth_default_connection_id: "connection-1",
+    oauth_connections: [
+      {
+        id: "connection-1",
+        label: "默认账号",
+        account_hint: "",
+        is_default: true,
+      },
+    ],
+  };
   await app.press("id:mcp-refresh");
   await app.waitFor("id:mcp-oauth-disconnect-mcp-oauth");
   await app.press("id:mcp-oauth-disconnect-mcp-oauth");
@@ -122,6 +146,105 @@ test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async (
           request.url === `${BASE}/mcp-servers/mcp-oauth/oauth`,
       ),
   );
+});
+
+test("MCP 可以连接多个账号、切换默认账号并单独断开", async () => {
+  let server = {
+    id: "mcp-multi",
+    name: "multi-account",
+    transport: "http",
+    endpoint: "https://mcp.example.invalid/mcp",
+    has_bearer: false,
+    oauth_enabled: true,
+    oauth_connected: true,
+    oauth_connections: [
+      {
+        id: "personal",
+        label: "个人",
+        account_hint: "personal.example.invalid",
+        is_default: true,
+      },
+      {
+        id: "work",
+        label: "工作",
+        account_hint: "work.example.invalid",
+        is_default: false,
+      },
+    ],
+    oauth_default_connection_id: "personal",
+    allowed_tools: [],
+    approval_policy: "ask",
+    enabled: true,
+  };
+  const app = await openIntegrations({
+    [`GET ${BASE}/mcp-servers`]: () => ({ body: [server] }),
+    [`PUT ${BASE}/mcp-servers/mcp-multi/oauth/work/default`]: () => {
+      server = {
+        ...server,
+        oauth_default_connection_id: "work",
+        oauth_connections: server.oauth_connections.map((connection) => ({
+          ...connection,
+          is_default: connection.id === "work",
+        })),
+      };
+      return { body: server };
+    },
+    [`DELETE ${BASE}/mcp-servers/mcp-multi/oauth/personal`]: () => {
+      server = {
+        ...server,
+        oauth_connections: server.oauth_connections
+          .filter((connection) => connection.id !== "personal")
+          .map((connection) => ({ ...connection, is_default: true })),
+      };
+      return { body: server };
+    },
+    [`POST ${BASE}/mcp-servers/mcp-multi/oauth/start`]: {
+      body: {
+        authorization_url: "https://auth.example.invalid/authorize?state=multi",
+        expires_at: "2026-01-01T00:00:00Z",
+      },
+    },
+  });
+
+  await app.waitFor("id:mcp-oauth-account-mcp-multi-work");
+  await app.press("id:mcp-oauth-default-mcp-multi-work");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("工作 · 默认")));
+  await app.press("id:mcp-oauth-disconnect-mcp-multi-personal");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/mcp-servers/mcp-multi/oauth/personal`,
+      ),
+  );
+
+  await app.press("id:mcp-oauth-add-mcp-multi");
+  await app.waitFor("id:mcp-oauth-account-dialog");
+  await app.type("id:mcp-oauth-account-label", "项目");
+  await app.type("id:mcp-oauth-account-hint", "project.example.invalid");
+  await app.press("id:mcp-oauth-account-save");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/mcp-servers/mcp-multi/oauth/start`,
+      ),
+  );
+  const start = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" &&
+        request.url === `${BASE}/mcp-servers/mcp-multi/oauth/start`,
+    );
+  expect(JSON.parse(start?.body ?? "{}")).toEqual({
+    label: "项目",
+    account_hint: "project.example.invalid",
+  });
 });
 
 test("导入 SKILL.md 后出现在列表", async () => {

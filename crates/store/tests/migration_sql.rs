@@ -101,6 +101,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0058_public_profiles.sql"),
     "\n",
     include_str!("../migrations/0059_locked_chats.sql"),
+    "\n",
+    include_str!("../migrations/0060_mcp_multi_account_oauth.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -143,6 +145,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "agent_store_favorites",
     "project_members",
     "session_drafts",
+    "mcp_user_oauth_accounts",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -381,7 +384,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 59, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 60, "unexpected extra table in the migration");
 }
 
 #[test]

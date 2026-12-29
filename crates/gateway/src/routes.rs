@@ -99,6 +99,7 @@ use uuid::Uuid;
 use crate::agent_builder::AgentDraftView;
 use crate::builder_profile::normalize_builder_website;
 use crate::error::ApiError;
+use crate::mcp_oauth::McpOAuthStartInput;
 use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
@@ -5088,6 +5089,18 @@ pub struct CreateRunRequest {
     /// Optional run mode (`chat` or `search`).
     #[serde(default)]
     pub mode: Option<String>,
+    /// Optional MCP account overrides for this run.
+    #[serde(default)]
+    pub mcp_accounts: Vec<McpAccountSelection>,
+}
+
+/// One run-level MCP OAuth account selection.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct McpAccountSelection {
+    /// MCP server whose connection should be used.
+    pub server_id: McpServerId,
+    /// Connected account identifier.
+    pub connection_id: Uuid,
 }
 
 /// Request body of `POST /sessions/{id}/branches`.
@@ -5113,6 +5126,9 @@ pub struct CreateBranchRequest {
     /// Optional run mode (`chat` or `search`).
     #[serde(default)]
     pub mode: Option<String>,
+    /// Optional MCP account overrides for this run.
+    #[serde(default)]
+    pub mcp_accounts: Vec<McpAccountSelection>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -5725,7 +5741,11 @@ pub async fn create_run(
 
     enforce_quota(&state, principal).await?;
 
-    let budget = parse_run_budget(body.reasoning_effort.as_deref(), body.mode.as_deref())?;
+    let budget = parse_run_budget(
+        body.reasoning_effort.as_deref(),
+        body.mode.as_deref(),
+        &body.mcp_accounts,
+    )?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
         .backend
@@ -5762,7 +5782,11 @@ pub async fn create_branch(
     }
     let parts = build_run_parts(&state, principal, &body.input.text, body.attachments).await?;
     enforce_quota(&state, principal).await?;
-    let budget = parse_run_budget(body.reasoning_effort.as_deref(), body.mode.as_deref())?;
+    let budget = parse_run_budget(
+        body.reasoning_effort.as_deref(),
+        body.mode.as_deref(),
+        &body.mcp_accounts,
+    )?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let branch = state
         .backend
@@ -5786,6 +5810,7 @@ pub async fn create_branch(
 fn parse_run_budget(
     reasoning_effort: Option<&str>,
     mode: Option<&str>,
+    mcp_accounts: &[McpAccountSelection],
 ) -> Result<Option<serde_json::Value>, ApiError> {
     let mut budget = serde_json::Map::new();
     if let Some(raw) = reasoning_effort
@@ -5817,6 +5842,29 @@ fn parse_run_budget(
         if mode != "chat" {
             budget.insert("mode".to_owned(), serde_json::json!(mode));
         }
+    }
+    if mcp_accounts.len() > 20 {
+        return Err(ApiError::bad_request(
+            "too_many_mcp_accounts",
+            "at most 20 MCP account overrides may be selected for one run",
+        ));
+    }
+    if !mcp_accounts.is_empty() {
+        let mut selected = serde_json::Map::new();
+        for selection in mcp_accounts {
+            let key = selection.server_id.to_string();
+            if selected.contains_key(&key) {
+                return Err(ApiError::bad_request(
+                    "duplicate_mcp_server",
+                    "each MCP server may select only one account per run",
+                ));
+            }
+            selected.insert(key, serde_json::json!(selection.connection_id));
+        }
+        budget.insert(
+            "mcp_accounts".to_owned(),
+            serde_json::Value::Object(selected),
+        );
     }
     Ok((!budget.is_empty()).then_some(serde_json::Value::Object(budget)))
 }
@@ -9618,24 +9666,39 @@ pub async fn call_mcp_app_tool(
     ))
 }
 
+/// Optional account metadata for an MCP OAuth authorization flow.
+#[derive(Debug, Default, Deserialize)]
+pub struct StartMcpOAuthRequest {
+    /// User-visible account label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional non-secret account hint.
+    #[serde(default)]
+    pub account_hint: Option<String>,
+}
+
 /// `POST /mcp-servers/{id}/oauth/start` — starts an OAuth authorization flow.
 pub async fn start_mcp_oauth(
     State(state): State<AppState>,
     Auth(principal): Auth,
     Path(id): Path<McpServerId>,
     headers: HeaderMap,
+    body: Option<Json<StartMcpOAuthRequest>>,
 ) -> Result<Json<crate::mcp_oauth::McpOAuthStart>, ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
+    let body = body.map(|Json(body)| body).unwrap_or_default();
     let redirect_uri = mcp_oauth_redirect_uri(&headers)?;
     let start = state
         .backend
-        .start_mcp_oauth(
-            principal.tenant_id,
-            principal.space_id,
-            principal.user_id,
-            id,
-            &redirect_uri,
-        )
+        .start_mcp_oauth(McpOAuthStartInput {
+            tenant_id: principal.tenant_id,
+            space_id: principal.space_id,
+            user_id: principal.user_id,
+            server_id: id,
+            redirect_uri: &redirect_uri,
+            label: body.label.as_deref(),
+            account_hint: body.account_hint.as_deref(),
+        })
         .await?;
     Ok(Json(start))
 }
@@ -9677,8 +9740,8 @@ pub async fn mcp_oauth_callback(
             StatusCode::OK,
             "MCP 授权成功",
             &format!(
-                "已连接 {}。返回 Lanting 后点击 MCP 列表的“刷新”即可使用。",
-                done.name
+                "已连接 {}（{}）。返回 Lanting 后点击 MCP 列表的“刷新”即可使用。",
+                done.name, done.connection_label
             ),
         ),
         Err(err) => oauth_html(StatusCode::BAD_REQUEST, "MCP 授权失败", &err.to_string()),
@@ -9696,6 +9759,43 @@ pub async fn disconnect_mcp_oauth(
         state
             .backend
             .disconnect_mcp_oauth(principal.tenant_id, principal.user_id, id)
+            .await?,
+    ))
+}
+
+/// `PUT /mcp-servers/{id}/oauth/{connection_id}/default` — selects the
+/// default account for future runs.
+pub async fn set_default_mcp_oauth_account(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((id, connection_id)): Path<(McpServerId, Uuid)>,
+) -> Result<Json<McpServerView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .set_default_mcp_oauth_account(
+                principal.tenant_id,
+                principal.user_id,
+                id,
+                connection_id,
+            )
+            .await?,
+    ))
+}
+
+/// `DELETE /mcp-servers/{id}/oauth/{connection_id}` — removes one connected
+/// account.
+pub async fn disconnect_mcp_oauth_account(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((id, connection_id)): Path<(McpServerId, Uuid)>,
+) -> Result<Json<McpServerView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .disconnect_mcp_oauth_account(principal.tenant_id, principal.user_id, id, connection_id)
             .await?,
     ))
 }

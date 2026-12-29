@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
@@ -12,8 +14,8 @@ use lanting_gateway::{
 };
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
-    documents, identities, memberships, memories, messages, notifications, projects, runs,
-    schedule, sessions, spaces, task_webhooks, tasks, tenants, user_files, users,
+    documents, identities, integrations, memberships, memories, messages, notifications, projects,
+    runs, schedule, sessions, spaces, task_webhooks, tasks, tenants, user_files, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -189,6 +191,370 @@ async fn mcp_app_widget_call_proxies_authenticated_tool_requests() {
         result["structuredContent"]["arguments"]["city"],
         json!("Shanghai")
     );
+}
+
+#[tokio::test]
+async fn mcp_app_widget_refreshes_and_persists_account_tokens() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let cipher = Cipher::from_bytes(&[0x44; 32]).expect("test cipher");
+    let (expired_ciphertext, expired_nonce) = cipher
+        .encrypt(b"expired-access-token")
+        .expect("encrypt expired access token");
+    let (refresh_ciphertext, refresh_nonce) = cipher
+        .encrypt(b"old-refresh-token")
+        .expect("encrypt refresh token");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind OAuth MCP test server");
+    let address = listener
+        .local_addr()
+        .expect("OAuth MCP test server address");
+    let app = axum::Router::new()
+        .route(
+            "/token",
+            axum::routing::post(|body: String| async move {
+                assert!(body.contains("grant_type=refresh_token"));
+                assert!(body.contains("refresh_token=old-refresh-token"));
+                axum::Json(json!({
+                    "access_token": "fresh-access-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "fresh-refresh-token",
+                    "scope": "read"
+                }))
+            }),
+        )
+        .route(
+            "/mcp",
+            axum::routing::post(
+                |headers: axum::http::HeaderMap,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        headers
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fresh-access-token")
+                    );
+                    assert_eq!(body["method"], json!("tools/call"));
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": "refreshed forecast"}],
+                            "isError": false
+                        }
+                    }))
+                },
+            ),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(
+        &mut tx,
+        &format!("mcp-refresh-{tenant}"),
+        "MCP Refresh Test",
+    )
+    .await
+    .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("mcp-refresh-{}@example.invalid", Uuid::new_v4()),
+        "MCP Refresh User",
+    )
+    .await
+    .expect("create user");
+    let metadata = json!({
+        "enabled": true,
+        "client_id": "client-id",
+        "authorization_endpoint": format!("http://{address}/authorize"),
+        "token_endpoint": format!("http://{address}/token"),
+        "token_endpoint_auth_method": "none",
+        "scopes": ["read"]
+    });
+    let server = integrations::create_mcp_server(
+        &mut tx,
+        integrations::NewMcpServer {
+            space_id: space.id,
+            name: "oauth-widget",
+            transport: "http",
+            endpoint: Some(&format!("http://{address}/mcp")),
+            command: None,
+            args: json!([]),
+            bearer_ciphertext: None,
+            bearer_nonce: None,
+            oauth: &metadata,
+            allowed_tools: &["forecast".to_owned()],
+            approval_policy: "auto",
+        },
+    )
+    .await
+    .expect("create OAuth MCP server");
+    let connection_id = Uuid::new_v4();
+    integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: connection_id,
+            mcp_server_id: server.id,
+            user_id: user.id,
+            label: "Work",
+            account_hint: "work.example.invalid",
+            oauth: &json!({
+                "access_token_ciphertext": URL_SAFE_NO_PAD.encode(&expired_ciphertext),
+                "access_token_nonce": URL_SAFE_NO_PAD.encode(&expired_nonce),
+                "refresh_token_ciphertext": URL_SAFE_NO_PAD.encode(&refresh_ciphertext),
+                "refresh_token_nonce": URL_SAFE_NO_PAD.encode(&refresh_nonce),
+                "token_type": "Bearer",
+                "scope": "read",
+                "expires_at": 1,
+                "connected_at": 1
+            }),
+        },
+    )
+    .await
+    .expect("store expired OAuth account");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store.clone()).with_cipher(Some(cipher.clone()));
+    let result = backend
+        .call_mcp_app_tool(
+            tenant,
+            space.id,
+            user.id,
+            "mcp:oauth-widget:forecast",
+            json!({"city": "Shanghai"}),
+            false,
+        )
+        .await
+        .expect("call MCP App tool with refreshed token");
+    assert_eq!(result["content"][0]["text"], json!("refreshed forecast"));
+
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin account read");
+    let account =
+        integrations::get_mcp_user_oauth_account(&mut tx, server.id, user.id, connection_id)
+            .await
+            .expect("reload refreshed account")
+            .expect("account remains stored");
+    let stored = lanting_mcp::oauth::StoredOAuth::from_value(&account.oauth);
+    let access_ciphertext = URL_SAFE_NO_PAD
+        .decode(stored.access_token_ciphertext.expect("access ciphertext"))
+        .expect("decode access ciphertext");
+    let access_nonce = URL_SAFE_NO_PAD
+        .decode(stored.access_token_nonce.expect("access nonce"))
+        .expect("decode access nonce");
+    let access_token = cipher
+        .decrypt(&access_ciphertext, &access_nonce)
+        .expect("decrypt refreshed access token");
+    assert_eq!(access_token, b"fresh-access-token");
+    let refresh_ciphertext = URL_SAFE_NO_PAD
+        .decode(stored.refresh_token_ciphertext.expect("refresh ciphertext"))
+        .expect("decode refresh ciphertext");
+    let refresh_nonce = URL_SAFE_NO_PAD
+        .decode(stored.refresh_token_nonce.expect("refresh nonce"))
+        .expect("decode refresh nonce");
+    let refresh_token = cipher
+        .decrypt(&refresh_ciphertext, &refresh_nonce)
+        .expect("decrypt refreshed refresh token");
+    assert_eq!(refresh_token, b"fresh-refresh-token");
+    tx.commit().await.expect("commit account read");
+}
+
+#[tokio::test]
+async fn mcp_multi_account_state_roundtrips_and_validates_run_selection() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(
+        &mut tx,
+        &format!("mcp-accounts-{tenant}"),
+        "MCP Accounts Test",
+    )
+    .await
+    .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("mcp-accounts-{}@example.invalid", Uuid::new_v4()),
+        "MCP Account User",
+    )
+    .await
+    .expect("create user");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "MCP accounts",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create session");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store.clone())
+        .with_cipher(Some(Cipher::from_bytes(&[0x33; 32]).expect("test cipher")));
+    let server = backend
+        .create_mcp_server(
+            tenant,
+            space.id,
+            NewMcpServerInput {
+                name: "accounts".to_owned(),
+                transport: "http".to_owned(),
+                endpoint: Some("https://mcp.example.invalid/accounts".to_owned()),
+                command: None,
+                args: json!([]),
+                bearer: None,
+                oauth_enabled: true,
+                oauth_client_id: Some("client-id".to_owned()),
+                allowed_tools: Vec::new(),
+                approval_policy: "ask".to_owned(),
+                enabled: true,
+            },
+        )
+        .await
+        .expect("register OAuth MCP server");
+
+    let personal_id = Uuid::new_v4();
+    let work_id = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin account tx");
+    integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: personal_id,
+            mcp_server_id: server.id,
+            user_id: user.id,
+            label: "Personal",
+            account_hint: "personal.example.invalid",
+            oauth: &json!({
+                "access_token_ciphertext": "personal-cipher",
+                "access_token_nonce": "personal-nonce"
+            }),
+        },
+    )
+    .await
+    .expect("store personal account");
+    integrations::upsert_mcp_user_oauth_account(
+        &mut tx,
+        integrations::NewMcpUserOAuthAccount {
+            id: work_id,
+            mcp_server_id: server.id,
+            user_id: user.id,
+            label: "Work",
+            account_hint: "work.example.invalid",
+            oauth: &json!({
+                "access_token_ciphertext": "work-cipher",
+                "access_token_nonce": "work-nonce"
+            }),
+        },
+    )
+    .await
+    .expect("store work account");
+    tx.commit().await.expect("commit accounts");
+
+    let listed = backend
+        .list_mcp_servers(tenant, space.id, user.id)
+        .await
+        .expect("list MCP servers");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].oauth_connections.len(), 2);
+    assert_eq!(listed[0].oauth_default_connection_id, Some(personal_id));
+
+    let selected = backend
+        .set_default_mcp_oauth_account(tenant, user.id, server.id, work_id)
+        .await
+        .expect("select default account");
+    assert_eq!(selected.oauth_default_connection_id, Some(work_id));
+    assert!(
+        selected
+            .oauth_connections
+            .iter()
+            .any(|connection| connection.id == work_id && connection.is_default)
+    );
+
+    let parts = [Part::Text {
+        text: "use work".to_owned(),
+    }];
+    let mut selected_accounts = serde_json::Map::new();
+    selected_accounts.insert(server.id.to_string(), json!(work_id));
+    let run = backend
+        .create_run(
+            tenant,
+            space.id,
+            session.id,
+            &parts,
+            RunOptions {
+                actor_user_id: Some(user.id),
+                budget: Some(json!({
+                    "mcp_accounts": selected_accounts
+                })),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("create run with selected account");
+    let mut tx = store.begin_tenant(tenant).await.expect("begin run tx");
+    let stored = runs::get(&mut tx, run.id).await.expect("load run");
+    assert_eq!(
+        stored.budget["mcp_accounts"][server.id.to_string()],
+        json!(work_id)
+    );
+    tx.commit().await.expect("commit run read");
+
+    let mut invalid_accounts = serde_json::Map::new();
+    invalid_accounts.insert(server.id.to_string(), json!(Uuid::new_v4()));
+    let error = backend
+        .create_run(
+            tenant,
+            space.id,
+            session.id,
+            &parts,
+            RunOptions {
+                actor_user_id: Some(user.id),
+                budget: Some(json!({
+                    "mcp_accounts": invalid_accounts
+                })),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect_err("unknown MCP account must be rejected");
+    assert!(error.is_not_found());
+
+    let remaining = backend
+        .disconnect_mcp_oauth_account(tenant, user.id, server.id, work_id)
+        .await
+        .expect("disconnect selected account");
+    assert_eq!(remaining.oauth_connections.len(), 1);
+    assert_eq!(remaining.oauth_default_connection_id, Some(personal_id));
 }
 
 #[tokio::test]

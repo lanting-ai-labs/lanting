@@ -706,6 +706,47 @@ pg_row!(LockedChatPinRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// One OAuth account connected to an MCP server by a user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpUserOAuthAccountRow {
+    /// Connection identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space containing the MCP server.
+    pub space_id: SpaceId,
+    /// Connected MCP server.
+    pub mcp_server_id: McpServerId,
+    /// User who owns this grant.
+    pub user_id: UserId,
+    /// User-visible connection label.
+    pub label: String,
+    /// Optional non-secret account hint such as an email domain.
+    pub account_hint: String,
+    /// Sealed OAuth token JSON.
+    pub oauth: serde_json::Value,
+    /// Whether this account is selected by default for runs.
+    pub is_default: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(McpUserOAuthAccountRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    mcp_server_id: McpServerId::new(row.try_get("mcp_server_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    label: row.try_get("label")?,
+    account_hint: row.try_get("account_hint")?,
+    oauth: row.try_get("oauth")?,
+    is_default: row.try_get("is_default")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// One user's private composer draft for a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDraftRow {

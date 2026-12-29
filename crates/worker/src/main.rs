@@ -36,7 +36,7 @@ use lanting_provider::{
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
-    AgentId, ComputerId, ComputerState, DocumentWithContent, RunRow, Store,
+    AgentId, ComputerId, ComputerState, DocumentWithContent, McpServerId, RunRow, Store,
     agent_actions::{self, StoredAgentAction},
     agents, computers, credentials, documents, integrations, media, messages, notifications,
     projects, provisioning, runs, sessions, tasks,
@@ -45,7 +45,7 @@ use lanting_tools::{
     ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
     ToolRegistry,
 };
-use lanting_types::{Role, SpaceId, TenantId, UserId};
+use lanting_types::{Role, RunId, SpaceId, TenantId, UserId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -1371,6 +1371,7 @@ struct ToolScopeKey {
     space_id: SpaceId,
     user_id: Option<UserId>,
     agent_id: Option<AgentId>,
+    run_id: RunId,
 }
 
 /// Resolves tools and the ready computer from each run's own space.
@@ -1410,12 +1411,14 @@ impl SpaceScopedTools {
         space_id: SpaceId,
         user_id: Option<UserId>,
         agent_id: Option<AgentId>,
+        run_id: RunId,
     ) -> Arc<dyn ToolExecutor> {
         let key = ToolScopeKey {
             tenant_id,
             space_id,
             user_id,
             agent_id,
+            run_id,
         };
         let cached = {
             let cache = self.cache.read().await;
@@ -1467,15 +1470,27 @@ impl ToolExecutor for SpaceScopedTools {
     }
 
     async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
-            .await
-            .specs()
+        self.tools_for(
+            ctx.tenant_id,
+            ctx.space_id,
+            ctx.user_id,
+            ctx.agent_id,
+            ctx.run_id,
+        )
+        .await
+        .specs()
     }
 
     async fn approval_for(&self, ctx: &ToolContext, name: &str) -> ApprovalPolicy {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
-            .await
-            .approval(name)
+        self.tools_for(
+            ctx.tenant_id,
+            ctx.space_id,
+            ctx.user_id,
+            ctx.agent_id,
+            ctx.run_id,
+        )
+        .await
+        .approval(name)
     }
 
     async fn execute(
@@ -1484,11 +1499,53 @@ impl ToolExecutor for SpaceScopedTools {
         name: &str,
         args: serde_json::Value,
     ) -> Result<ToolOutput, ToolError> {
-        self.tools_for(ctx.tenant_id, ctx.space_id, ctx.user_id, ctx.agent_id)
-            .await
-            .execute(ctx, name, args)
-            .await
+        self.tools_for(
+            ctx.tenant_id,
+            ctx.space_id,
+            ctx.user_id,
+            ctx.agent_id,
+            ctx.run_id,
+        )
+        .await
+        .execute(ctx, name, args)
+        .await
     }
+}
+
+async fn load_run_mcp_accounts(
+    store: &Store,
+    tenant_id: TenantId,
+    run_id: RunId,
+) -> HashMap<McpServerId, uuid::Uuid> {
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load MCP account overrides");
+            return HashMap::new();
+        }
+    };
+    let run = match runs::get(&mut tx, run_id).await {
+        Ok(run) => run,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load run budget for MCP accounts");
+            return HashMap::new();
+        }
+    };
+    let _ = tx.commit().await;
+    run.budget
+        .get("mcp_accounts")
+        .and_then(serde_json::Value::as_object)
+        .map(|selections| {
+            selections
+                .iter()
+                .filter_map(|(server_id, connection_id)| {
+                    let server_id = server_id.parse::<McpServerId>().ok()?;
+                    let connection_id = connection_id.as_str()?.parse::<uuid::Uuid>().ok()?;
+                    Some((server_id, connection_id))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn build_space_tool_executor(
@@ -1503,7 +1560,9 @@ async fn build_space_tool_executor(
         space_id,
         user_id,
         agent_id,
+        run_id,
     } = scope;
+    let mcp_accounts = load_run_mcp_accounts(store, tenant_id, run_id).await;
     let mut skills = load_persisted_skills(store, tenant_id, space_id).await;
     let mut local = ToolRegistry::new()
         .with_computer_tools(computerd_url)
@@ -1656,7 +1715,15 @@ async fn build_space_tool_executor(
     } else {
         local.with_skills(Arc::new(skills))
     };
-    build_tool_executor(Arc::new(local), store, tenant_id, space_id, user_id).await
+    build_tool_executor(
+        Arc::new(local),
+        store,
+        tenant_id,
+        space_id,
+        user_id,
+        &mcp_accounts,
+    )
+    .await
 }
 
 fn decrypt_agent_action_secret(
@@ -1703,15 +1770,17 @@ async fn build_tool_executor(
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    mcp_accounts: &HashMap<McpServerId, uuid::Uuid>,
 ) -> Arc<dyn ToolExecutor> {
     let mut executors: Vec<Arc<dyn ToolExecutor>> = vec![local];
-    let persisted = match load_persisted_mcp_servers(store, tenant_id, space_id, user_id).await {
-        Ok(servers) => servers,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not load persisted MCP servers");
-            Vec::new()
-        }
-    };
+    let persisted =
+        match load_persisted_mcp_servers(store, tenant_id, space_id, user_id, mcp_accounts).await {
+            Ok(servers) => servers,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load persisted MCP servers");
+                Vec::new()
+            }
+        };
     for (name, client, allowed_tools, approval) in persisted {
         let set = Arc::new(McpToolset::new(name, client).with_policy(allowed_tools, approval));
         match set.warm().await {
@@ -1756,6 +1825,7 @@ async fn load_persisted_mcp_servers(
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    mcp_accounts: &HashMap<McpServerId, uuid::Uuid>,
 ) -> Result<
     Vec<(
         String,
@@ -1780,15 +1850,16 @@ async fn load_persisted_mcp_servers(
                 );
                 continue;
             };
-            let Some(token) = load_mcp_oauth_token(
+            let Some(token) = load_mcp_oauth_token(McpOAuthTokenRequest {
                 store,
                 tenant_id,
-                server.row.id,
+                server_id: server.row.id,
                 user_id,
-                &server.row.name,
-                &server.oauth,
-                cipher.as_ref(),
-            )
+                server_name: &server.row.name,
+                oauth_value: &server.oauth,
+                cipher: cipher.as_ref(),
+                connection_id: mcp_accounts.get(&server.row.id).copied(),
+            })
             .await
             else {
                 tracing::debug!(
@@ -1860,15 +1931,28 @@ async fn load_persisted_mcp_servers(
     Ok(clients)
 }
 
-async fn load_mcp_oauth_token(
-    store: &Store,
+struct McpOAuthTokenRequest<'a> {
+    store: &'a Store,
     tenant_id: TenantId,
     server_id: lanting_store::McpServerId,
     user_id: UserId,
-    server_name: &str,
-    oauth_value: &serde_json::Value,
-    cipher: Option<&Cipher>,
-) -> Option<String> {
+    server_name: &'a str,
+    oauth_value: &'a serde_json::Value,
+    cipher: Option<&'a Cipher>,
+    connection_id: Option<uuid::Uuid>,
+}
+
+async fn load_mcp_oauth_token(request: McpOAuthTokenRequest<'_>) -> Option<String> {
+    let McpOAuthTokenRequest {
+        store,
+        tenant_id,
+        server_id,
+        user_id,
+        server_name,
+        oauth_value,
+        cipher,
+        connection_id,
+    } = request;
     let mut tx = match store.begin_tenant(tenant_id).await {
         Ok(tx) => tx,
         Err(err) => {
@@ -1876,8 +1960,15 @@ async fn load_mcp_oauth_token(
             return None;
         }
     };
-    let user_oauth = match integrations::get_mcp_user_oauth(&mut tx, server_id, user_id).await {
-        Ok(Some(value)) => value,
+    let account = match connection_id {
+        Some(connection_id) => {
+            integrations::get_mcp_user_oauth_account(&mut tx, server_id, user_id, connection_id)
+                .await
+        }
+        None => integrations::get_default_mcp_user_oauth_account(&mut tx, server_id, user_id).await,
+    };
+    let account = match account {
+        Ok(Some(account)) => account,
         Ok(None) => return None,
         Err(err) => {
             tracing::warn!(server = %server_name, error = %err, "could not load MCP OAuth token");
@@ -1891,11 +1982,18 @@ async fn load_mcp_oauth_token(
 
     let mut stored = StoredOAuth::from_value(oauth_value);
     stored.clear_tokens();
-    stored.copy_tokens_from(&StoredOAuth::from_value(&user_oauth));
+    stored.copy_tokens_from(&StoredOAuth::from_value(&account.oauth));
     let (token, refreshed) = resolve_worker_oauth_token(&mut stored, cipher, server_name).await?;
     if refreshed
-        && let Err(err) =
-            persist_mcp_oauth(store, tenant_id, server_id, user_id, &stored.tokens_only()).await
+        && let Err(err) = persist_mcp_oauth(
+            store,
+            tenant_id,
+            server_id,
+            user_id,
+            account.id,
+            &stored.tokens_only(),
+        )
+        .await
     {
         tracing::warn!(server = %server_name, error = %err, "could not persist refreshed MCP OAuth token");
     }
@@ -2093,10 +2191,18 @@ async fn persist_mcp_oauth(
     tenant_id: TenantId,
     server_id: lanting_store::McpServerId,
     user_id: UserId,
+    connection_id: uuid::Uuid,
     stored: &StoredOAuth,
 ) -> Result<(), lanting_store::StoreError> {
     let mut tx = store.begin_tenant(tenant_id).await?;
-    integrations::set_mcp_user_oauth(&mut tx, server_id, user_id, &stored.to_value()).await?;
+    integrations::set_mcp_user_oauth_account_tokens(
+        &mut tx,
+        server_id,
+        user_id,
+        connection_id,
+        &stored.to_value(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

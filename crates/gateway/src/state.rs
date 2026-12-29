@@ -73,7 +73,7 @@ use crate::builder_profile::{
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::mcp_app::McpAppCallError;
-use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart};
+use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
 use crate::predictions::{
     PredictionError, PredictionView, mock_prediction, predict_with_provider, prediction_transcript,
 };
@@ -1705,6 +1705,8 @@ pub struct McpServerView {
     pub has_bearer: bool,
     pub oauth_enabled: bool,
     pub oauth_connected: bool,
+    pub oauth_connections: Vec<McpOAuthConnectionView>,
+    pub oauth_default_connection_id: Option<Uuid>,
     pub oauth_expires_at: Option<DateTime<Utc>>,
     pub oauth_scope: Option<String>,
     pub allowed_tools: Vec<String>,
@@ -1712,6 +1714,25 @@ pub struct McpServerView {
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// One OAuth account connected to an MCP server by the current user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthConnectionView {
+    /// Connection identifier.
+    pub id: Uuid,
+    /// User-visible label.
+    pub label: String,
+    /// Optional non-secret account hint.
+    pub account_hint: String,
+    /// Whether this connection is used when a run does not override it.
+    pub is_default: bool,
+    /// Access-token expiry.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Granted OAuth scope.
+    pub scope: Option<String>,
+    /// When the account was connected.
+    pub connected_at: Option<DateTime<Utc>>,
 }
 
 /// Fields required to register an MCP server.
@@ -3740,11 +3761,7 @@ pub trait Backend: Send + Sync {
     /// Starts an OAuth authorization-code flow for one MCP server.
     async fn start_mcp_oauth(
         &self,
-        tenant_id: TenantId,
-        space_id: SpaceId,
-        user_id: UserId,
-        id: McpServerId,
-        redirect_uri: &str,
+        input: McpOAuthStartInput<'_>,
     ) -> Result<McpOAuthStart, McpOAuthError>;
 
     /// Completes the public OAuth callback by exchanging the code for tokens.
@@ -3760,6 +3777,24 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         user_id: UserId,
         id: McpServerId,
+    ) -> Result<McpServerView, StoreError>;
+
+    /// Marks one OAuth account as the default for an MCP server.
+    async fn set_default_mcp_oauth_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
+    ) -> Result<McpServerView, StoreError>;
+
+    /// Removes one OAuth account while keeping the remaining connections.
+    async fn disconnect_mcp_oauth_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
     ) -> Result<McpServerView, StoreError>;
 
     /// Lists imported skills.
@@ -4244,6 +4279,7 @@ impl PgBackend {
         project_id: Option<ProjectId>,
         options: RunOptions,
     ) -> Result<(Option<AgentId>, String, Option<serde_json::Value>), StoreError> {
+        let actor_user_id = options.actor_user_id;
         let agent = match options.agent_id {
             Some(agent_id) => {
                 let agent = agents::get(tx, agent_id).await?;
@@ -4279,6 +4315,42 @@ impl PgBackend {
             agent.as_ref().map(|agent| agent.budget.clone()),
             options.budget,
         );
+        if let Some(selections) = budget
+            .as_ref()
+            .and_then(|budget| budget.get("mcp_accounts"))
+            .and_then(serde_json::Value::as_object)
+        {
+            let user_id = actor_user_id.ok_or_else(|| {
+                StoreError::Conflict(
+                    "MCP account overrides require an authenticated run user".to_owned(),
+                )
+            })?;
+            for (server_id, connection_id) in selections {
+                let server_id: McpServerId = server_id.parse().map_err(|_| {
+                    StoreError::Conflict("invalid MCP server identifier".to_owned())
+                })?;
+                let connection_id = connection_id
+                    .as_str()
+                    .and_then(|value| value.parse::<Uuid>().ok())
+                    .ok_or_else(|| {
+                        StoreError::Conflict("invalid MCP account identifier".to_owned())
+                    })?;
+                let server = integrations::get_mcp_server(tx, server_id).await?;
+                if server.space_id != space_id
+                    || !StoredOAuth::from_value(&server.oauth).enabled
+                    || integrations::get_mcp_user_oauth_account(
+                        tx,
+                        server_id,
+                        user_id,
+                        connection_id,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(StoreError::not_found("mcp_oauth_connection", connection_id));
+                }
+            }
+        }
         Ok((agent.map(|agent| agent.id), selected_model, budget))
     }
 
@@ -4355,6 +4427,7 @@ impl PgBackend {
         tenant_id: TenantId,
         server_id: McpServerId,
         user_id: UserId,
+        connection_id: Uuid,
         metadata: &StoredOAuth,
         user_oauth: &serde_json::Value,
     ) -> Result<String, McpAppCallError> {
@@ -4432,10 +4505,11 @@ impl PgBackend {
         apply_oauth_token(cipher, &mut stored, token)
             .map_err(|err| McpAppCallError::Credential(err.to_string()))?;
         let mut tx = self.begin(tenant_id).await?;
-        integrations::set_mcp_user_oauth(
+        integrations::set_mcp_user_oauth_account_tokens(
             &mut tx,
             server_id,
             user_id,
+            connection_id,
             &stored.tokens_only().to_value(),
         )
         .await?;
@@ -5457,12 +5531,38 @@ async fn load_my_public_profile(
     ))
 }
 
-fn mcp_server_view(row: McpServerRow, user_oauth: Option<&serde_json::Value>) -> McpServerView {
+fn mcp_oauth_connection_view(
+    row: &lanting_store::McpUserOAuthAccountRow,
+) -> McpOAuthConnectionView {
+    let oauth = StoredOAuth::from_value(&row.oauth);
+    McpOAuthConnectionView {
+        id: row.id,
+        label: row.label.clone(),
+        account_hint: row.account_hint.clone(),
+        is_default: row.is_default,
+        expires_at: oauth
+            .expires_at
+            .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+        scope: oauth.scope,
+        connected_at: oauth
+            .connected_at
+            .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+    }
+}
+
+fn mcp_server_view(
+    row: McpServerRow,
+    user_accounts: &[lanting_store::McpUserOAuthAccountRow],
+) -> McpServerView {
     let mut oauth = StoredOAuth::from_value(&row.oauth);
     oauth.clear_tokens();
-    if let Some(user_oauth) = user_oauth {
-        oauth.copy_tokens_from(&StoredOAuth::from_value(user_oauth));
+    if let Some(default) = user_accounts.iter().find(|account| account.is_default) {
+        oauth.copy_tokens_from(&StoredOAuth::from_value(&default.oauth));
     }
+    let connections = user_accounts
+        .iter()
+        .map(mcp_oauth_connection_view)
+        .collect::<Vec<_>>();
     McpServerView {
         id: row.id,
         name: row.name,
@@ -5472,7 +5572,12 @@ fn mcp_server_view(row: McpServerRow, user_oauth: Option<&serde_json::Value>) ->
         args: row.args,
         has_bearer: row.has_bearer,
         oauth_enabled: oauth.enabled,
-        oauth_connected: oauth.connected(),
+        oauth_connected: !connections.is_empty(),
+        oauth_default_connection_id: connections
+            .iter()
+            .find(|connection| connection.is_default)
+            .map(|connection| connection.id),
+        oauth_connections: connections,
         oauth_expires_at: oauth
             .expires_at
             .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
@@ -10003,13 +10108,22 @@ impl Backend for PgBackend {
     ) -> Result<Vec<McpServerView>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         let rows = integrations::list_mcp_servers(&mut tx, space_id).await?;
-        let credentials = integrations::list_mcp_user_oauth(&mut tx, space_id, user_id).await?;
+        let accounts =
+            integrations::list_mcp_user_oauth_accounts(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
+        let mut by_server: HashMap<McpServerId, Vec<lanting_store::McpUserOAuthAccountRow>> =
+            HashMap::new();
+        for account in accounts {
+            by_server
+                .entry(account.mcp_server_id)
+                .or_default()
+                .push(account);
+        }
         Ok(rows
             .into_iter()
             .map(|row| {
-                let user_oauth = credentials.get(&row.id);
-                mcp_server_view(row, user_oauth)
+                let accounts = by_server.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+                mcp_server_view(row, accounts)
             })
             .collect())
     }
@@ -10064,7 +10178,7 @@ impl Backend for PgBackend {
         )
         .await?;
         tx.commit().await?;
-        Ok(mcp_server_view(row, None))
+        Ok(mcp_server_view(row, &[]))
     }
 
     async fn update_mcp_server(
@@ -10089,9 +10203,10 @@ impl Backend for PgBackend {
             },
         )
         .await?;
-        let user_oauth = integrations::get_mcp_user_oauth(&mut tx, id, user_id).await?;
+        let accounts =
+            integrations::list_mcp_user_oauth_accounts_for_server(&mut tx, id, user_id).await?;
         tx.commit().await?;
-        Ok(mcp_server_view(row, user_oauth.as_ref()))
+        Ok(mcp_server_view(row, &accounts))
     }
 
     async fn delete_mcp_server(
@@ -10137,23 +10252,25 @@ impl Backend for PgBackend {
             _ => return Err(McpAppCallError::ApprovalRequired(tool_name.to_owned())),
         }
         let metadata = StoredOAuth::from_value(&server.oauth);
-        let user_oauth = if metadata.enabled {
-            integrations::get_mcp_user_oauth(&mut tx, server.row.id, user_id).await?
+        let user_account = if metadata.enabled {
+            integrations::get_default_mcp_user_oauth_account(&mut tx, server.row.id, user_id)
+                .await?
         } else {
             None
         };
         tx.commit().await?;
         let bearer =
             if metadata.enabled {
-                let user_oauth = user_oauth
+                let account = user_account
                     .ok_or_else(|| McpAppCallError::OAuthRequired(server.row.name.clone()))?;
                 Some(
                     self.resolve_mcp_app_oauth_token(
                         tenant_id,
                         server.row.id,
                         user_id,
+                        account.id,
                         &metadata,
-                        &user_oauth,
+                        &account.oauth,
                     )
                     .await?,
                 )
@@ -10215,12 +10332,17 @@ impl Backend for PgBackend {
 
     async fn start_mcp_oauth(
         &self,
-        tenant_id: TenantId,
-        space_id: SpaceId,
-        user_id: UserId,
-        id: McpServerId,
-        redirect_uri: &str,
+        input: McpOAuthStartInput<'_>,
     ) -> Result<McpOAuthStart, McpOAuthError> {
+        let McpOAuthStartInput {
+            tenant_id,
+            space_id,
+            user_id,
+            server_id: id,
+            redirect_uri,
+            label,
+            account_hint,
+        } = input;
         let cipher = self.cipher.as_ref().ok_or_else(|| {
             McpOAuthError::Config(
                 "LANTING_MASTER_KEY is required to store MCP OAuth tokens".to_owned(),
@@ -10280,6 +10402,46 @@ impl Backend for PgBackend {
         let challenge = oauth::pkce_challenge(&verifier);
         let state_hash = hex::encode(Sha256::digest(state.as_bytes()));
         let expires_at = Utc::now() + Duration::minutes(10);
+        let requested_label = label.map(str::trim).filter(|value| !value.is_empty());
+        if requested_label.is_some_and(|value| value.chars().count() > 80) {
+            return Err(McpOAuthError::Config(
+                "MCP account label must be at most 80 characters".to_owned(),
+            ));
+        }
+        let hint = account_hint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("");
+        if hint.chars().count() > 200 {
+            return Err(McpOAuthError::Config(
+                "MCP account hint must be at most 200 characters".to_owned(),
+            ));
+        }
+        let connection_id = Uuid::new_v4();
+        let count = integrations::count_mcp_user_oauth_accounts(&mut tx, id, user_id).await?;
+        let connection_label = match requested_label {
+            Some(value) => value.to_owned(),
+            None if count == 0 => "默认账号".to_owned(),
+            None => {
+                let mut index = count + 1;
+                loop {
+                    let candidate = format!("账号 {index}");
+                    if !integrations::mcp_user_oauth_label_exists(&mut tx, id, user_id, &candidate)
+                        .await?
+                    {
+                        break candidate;
+                    }
+                    index += 1;
+                }
+            }
+        };
+        if integrations::mcp_user_oauth_label_exists(&mut tx, id, user_id, &connection_label)
+            .await?
+        {
+            return Err(McpOAuthError::Config(
+                "an MCP account with this label already exists".to_owned(),
+            ));
+        }
         self.store
             .create_mcp_oauth_state(integrations::NewMcpOAuthState {
                 state_hash: &state_hash,
@@ -10287,6 +10449,9 @@ impl Backend for PgBackend {
                 space_id,
                 mcp_server_id: id,
                 user_id,
+                connection_id,
+                connection_label: Some(&connection_label),
+                account_hint: (!hint.is_empty()).then_some(hint),
                 code_verifier: &verifier,
                 redirect_uri,
                 expires_at,
@@ -10354,25 +10519,58 @@ impl Backend for PgBackend {
             &pending.code_verifier,
         )
         .await?;
-        let existing = integrations::get_mcp_user_oauth(&mut tx, row.id, pending.user_id).await?;
+        let existing = integrations::get_mcp_user_oauth_account(
+            &mut tx,
+            row.id,
+            pending.user_id,
+            pending.connection_id,
+        )
+        .await?;
         let mut user_oauth = existing
             .as_ref()
-            .map(StoredOAuth::from_value)
+            .map(|account| StoredOAuth::from_value(&account.oauth))
             .unwrap_or_default();
         apply_oauth_token(cipher, &mut user_oauth, token)?;
         let connected_at = Utc::now();
         user_oauth.connected_at = Some(connected_at.timestamp());
-        integrations::set_mcp_user_oauth(
+        let connection_label = pending
+            .connection_label
+            .clone()
+            .or_else(|| existing.as_ref().map(|account| account.label.clone()))
+            .unwrap_or_else(|| {
+                if existing.is_some() {
+                    "默认账号".to_owned()
+                } else {
+                    "新账号".to_owned()
+                }
+            });
+        let account_hint = pending
+            .account_hint
+            .clone()
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|account| account.account_hint.clone())
+            })
+            .unwrap_or_default();
+        integrations::upsert_mcp_user_oauth_account(
             &mut tx,
-            row.id,
-            pending.user_id,
-            &user_oauth.tokens_only().to_value(),
+            integrations::NewMcpUserOAuthAccount {
+                id: pending.connection_id,
+                mcp_server_id: row.id,
+                user_id: pending.user_id,
+                label: &connection_label,
+                account_hint: &account_hint,
+                oauth: &user_oauth.tokens_only().to_value(),
+            },
         )
         .await?;
         tx.commit().await?;
         Ok(McpOAuthCompletion {
             server_id: row.id,
             name: row.name,
+            connection_id: pending.connection_id,
+            connection_label,
             connected_at,
         })
     }
@@ -10387,7 +10585,40 @@ impl Backend for PgBackend {
         let row = integrations::get_mcp_server(&mut tx, id).await?;
         integrations::delete_mcp_user_oauth(&mut tx, id, user_id).await?;
         tx.commit().await?;
-        Ok(mcp_server_view(row, None))
+        Ok(mcp_server_view(row, &[]))
+    }
+
+    async fn set_default_mcp_oauth_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
+    ) -> Result<McpServerView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = integrations::get_mcp_server(&mut tx, id).await?;
+        integrations::set_default_mcp_user_oauth_account(&mut tx, id, user_id, connection_id)
+            .await?;
+        let accounts =
+            integrations::list_mcp_user_oauth_accounts_for_server(&mut tx, id, user_id).await?;
+        tx.commit().await?;
+        Ok(mcp_server_view(row, &accounts))
+    }
+
+    async fn disconnect_mcp_oauth_account(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: McpServerId,
+        connection_id: Uuid,
+    ) -> Result<McpServerView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = integrations::get_mcp_server(&mut tx, id).await?;
+        integrations::delete_mcp_user_oauth_account(&mut tx, id, user_id, connection_id).await?;
+        let accounts =
+            integrations::list_mcp_user_oauth_accounts_for_server(&mut tx, id, user_id).await?;
+        tx.commit().await?;
+        Ok(mcp_server_view(row, &accounts))
     }
 
     async fn list_skills(
