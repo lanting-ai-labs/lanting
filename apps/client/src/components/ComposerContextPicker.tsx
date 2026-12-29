@@ -257,7 +257,7 @@ export function ComposerContextPicker(props: ComposerContextPickerProps) {
     <If when={Boolean(props.mention())}>
       <View
         testID="composer-context-menu"
-        class="gap-1.5 border-t border-border bg-popover px-3 py-2"
+        class="mb-2 gap-1.5 overflow-hidden rounded-2xl border border-border bg-popover p-2 shadow-lg"
         accessibilityLabel="上下文选择"
         role="region"
       >
@@ -458,13 +458,13 @@ export function ComposerContextChips(props: ComposerContextChipsProps) {
     <If when={hasChips()}>
       <View
         testID="composer-context-chip-rail"
-        class="flex-row flex-wrap items-center gap-2 border-t border-border px-3 py-2"
+        class="flex-row flex-wrap items-center gap-2 py-2"
       >
         <If when={selectedAgent()}>
           {(agent) => (
             <View
               testID={`composer-context-chip-agent-${agent()?.id}`}
-              class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
+              class="flex-row items-center gap-2 rounded-full bg-secondary px-3 py-1.5"
             >
               <View style={{ maxWidth: 180 }}>
                 <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
@@ -492,7 +492,7 @@ export function ComposerContextChips(props: ComposerContextChipsProps) {
           {(collection) => (
             <View
               testID={`composer-context-chip-knowledge-${collection().id}`}
-              class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
+              class="flex-row items-center gap-2 rounded-full bg-secondary px-3 py-1.5"
             >
               <Text
                 class="text-xs text-foreground"
@@ -517,7 +517,7 @@ export function ComposerContextChips(props: ComposerContextChipsProps) {
           {(item) => (
             <View
               testID={`composer-context-chip-mcp-${item().server.id}`}
-              class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
+              class="flex-row items-center gap-2 rounded-full bg-secondary px-3 py-1.5"
             >
               <Text
                 class="text-xs text-foreground"
@@ -548,7 +548,7 @@ export function ComposerContextChips(props: ComposerContextChipsProps) {
           {(attachment, index) => (
             <View
               testID={`pending-attachment-${index()}`}
-              class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
+              class="flex-row items-center gap-2 rounded-full bg-secondary px-3 py-1.5"
             >
               <If
                 when={

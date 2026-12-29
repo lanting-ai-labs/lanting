@@ -10,7 +10,7 @@ cargo run -p lanting-agent --example stream_benchmark --release --offline \
   >"$OUT_DIR/agent-stream.json"
 
 started="$(date +%s%N)"
-PATH="$HOME/.local/bin:$PATH" mise x nsh@0.10.1 -- nsh test apps/client \
+PATH="$HOME/.local/bin:$PATH" mise x nsh@0.11.1 -- nsh test apps/client \
   >"$OUT_DIR/client-tests.log"
 finished="$(date +%s%N)"
 elapsed_ms="$(( (finished - started) / 1000000 ))"

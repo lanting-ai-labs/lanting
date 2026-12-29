@@ -23,7 +23,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${LANTING_RELEASE_OUT_DIR:-$ROOT_DIR/dist/client}"
-NSH_VERSION="${LANTING_NSH_VERSION:-0.10.1}"
+NSH_VERSION="${LANTING_NSH_VERSION:-0.11.1}"
 APP_ID="com.lanting.client"
 DISPLAY_NAME="${LANTING_CLIENT_DISPLAY_NAME:-Lanting}"
 export CARGO_TARGET_DIR="${LANTING_RELEASE_CARGO_TARGET_DIR:-$ROOT_DIR/target/nsh-release}"
@@ -295,7 +295,12 @@ for target in "${targets[@]}"; do
       ;;
     web)
       if ! command -v wasm-bindgen >/dev/null 2>&1; then
-        echo "wasm-bindgen-cli 0.2.129 is required for the web target: cargo install wasm-bindgen-cli --version 0.2.129 --locked" >&2
+        echo "wasm-bindgen-cli 0.2.131 is required for the web target: cargo install wasm-bindgen-cli --version 0.2.131 --locked" >&2
+        exit 1
+      fi
+      bindgen_version="$(wasm-bindgen --version | awk '{print $2}')"
+      if [[ "$bindgen_version" != "0.2.131" ]]; then
+        echo "wasm-bindgen-cli 0.2.131 is required for the web target (found $bindgen_version)" >&2
         exit 1
       fi
       args=("${common[@]}" --target web --out "$target_out")

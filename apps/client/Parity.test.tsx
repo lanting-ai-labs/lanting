@@ -87,12 +87,13 @@ test("临时会话和文本附件会随请求发送", async () => {
   await app.press("id:new-temporary-session");
   await app.waitFor(`id:session-title-${TEMP_ID}`);
   expect(app.texts().some((text) => text.includes("临时 ·"))).toBe(true);
+  await app.press("id:composer-tools-toggle");
   await app.press("id:attach-file");
   await app.waitFor("id:pending-attachment-0");
   expect(app.texts()).toContain("notes.txt");
   await app.type("id:message-input", "summarize this");
   await app.press("id:send-message");
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 
   const createSession = app
     .requests()
@@ -507,6 +508,7 @@ test("PDF 附件以 base64 文档发送", async () => {
       data: new Uint8Array([1, 2, 3]),
     },
   ]);
+  await app.press("id:composer-tools-toggle");
   await app.press("id:attach-file");
   await app.waitFor("id:pending-attachment-0");
   expect(app.texts()).toContain("PDF / Office");
@@ -566,6 +568,7 @@ test("音频附件以 base64 发送并在网关转写", async () => {
       data: new Uint8Array([1, 2, 3]),
     },
   ]);
+  await app.press("id:composer-tools-toggle");
   await app.press("id:attach-audio");
   await app.waitFor("id:pending-attachment-0");
   expect(app.texts()).toContain("音频");
@@ -625,6 +628,7 @@ test("视频附件以 base64 发送给网关做抽帧与音频理解", async () 
       data: new Uint8Array([1, 2, 3, 4]),
     },
   ]);
+  await app.press("id:composer-tools-toggle");
   await app.press("id:attach-video");
   await app.waitFor("id:pending-attachment-0");
   expect(app.texts()).toContain("视频");
@@ -678,6 +682,7 @@ test("生图按钮会明确请求 generate_image 工具", async () => {
   });
 
   await app.type("id:message-input", "a red fox");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:generate-image");
   await app.waitUntil(() =>
     app
@@ -717,6 +722,7 @@ test("改图按钮会明确请求 edit_image 工具", async () => {
   });
 
   await app.type("id:message-input", "add a hat");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:edit-image");
   await app.waitUntil(() =>
     app
@@ -756,6 +762,7 @@ test("视频按钮会明确请求 generate_video 工具", async () => {
   });
 
   await app.type("id:message-input", "a fox running in snow");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:generate-video");
   await app.waitUntil(() =>
     app
@@ -795,6 +802,7 @@ test("搜索按钮以 search 模式发送并保留原始问题", async () => {
   });
 
   await app.type("id:message-input", "latest Rust release");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:search-mode");
   await app.waitUntil(() =>
     app
@@ -836,6 +844,7 @@ test("学习按钮以 study 模式发送并保留学习主题", async () => {
   });
 
   await app.type("id:message-input", "teach me recursion");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:study-mode");
   await app.waitUntil(() =>
     app
@@ -877,6 +886,7 @@ test("代码按钮以 code 模式发送并保留开发任务", async () => {
   });
 
   await app.type("id:message-input", "fix the failing test");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:code-mode");
   await app.waitUntil(() =>
     app
@@ -918,6 +928,7 @@ test("购物按钮以 shopping 模式发送并保留选购需求", async () => {
   });
 
   await app.type("id:message-input", "quiet laptop under $1200");
+  await app.press("id:composer-tools-toggle");
   await app.press("id:shopping-mode");
   await app.waitUntil(() =>
     app

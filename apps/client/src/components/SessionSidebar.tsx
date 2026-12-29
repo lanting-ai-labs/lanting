@@ -1,10 +1,11 @@
-import { List, signal, Text, View } from "nsh";
+import { List, signal, Text, token, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import { listMembers } from "../api";
 import type { Member, Project, Session } from "../api";
+import { UiIcon } from "./UiIcon";
 
 const ALL_PROJECTS = "__all__";
 const NO_PROJECT = "__none__";
@@ -13,13 +14,13 @@ const projectVisibilityItems: SelectItem[] = [
   { value: "private", title: "仅协作者可见" },
 ];
 
-const fieldStyle = {
+const fieldStyle = () => ({
   paddingHorizontal: 10,
-  paddingVertical: 8,
+  paddingVertical: 10,
   borderWidth: 1,
-  borderColor: "#d0d7de",
-  borderRadius: 8,
-};
+  borderColor: token("input"),
+  borderRadius: 12,
+});
 
 export interface SessionSidebarProps {
   sessions: Accessor<Session[]>;
@@ -63,6 +64,7 @@ export interface SessionSidebarProps {
   hasMoreSessions: Accessor<boolean>;
   loadingMoreSessions: Accessor<boolean>;
   onLoadMoreSessions: () => void;
+  onCloseSidebar?: () => void;
 }
 
 export function SessionSidebar(props: SessionSidebarProps) {
@@ -89,6 +91,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const importDialogOpen = signal(false);
   const importInput = signal("");
   const importBusy = signal(false);
+  const sessionMenuId = signal<string | null>(null);
 
   const projectItems = (): SelectItem[] => [
     { value: ALL_PROJECTS, title: "全部项目" },
@@ -353,160 +356,220 @@ export function SessionSidebar(props: SessionSidebarProps) {
   };
 
   return (
-    <View class={props.narrow() ? "flex-1 bg-muted/30" : "w-64 border-r border-border bg-muted/30"}>
-      <View class="flex-row items-center justify-between px-3 py-3">
-        <Text class="text-base font-semibold text-foreground">会话</Text>
-        <View class="flex-1 flex-row flex-wrap items-center justify-end gap-1">
+    <View
+      class={
+        props.narrow()
+          ? "flex-1 bg-sidebar"
+          : "w-[260px] border-r border-sidebar-border bg-sidebar"
+      }
+    >
+      <View class="h-14 flex-row items-center justify-between px-4">
+        <Text class="text-[20px] font-semibold text-sidebar-foreground">Lanting</Text>
+        <If when={props.narrow()}>
           <Button
-            testID="session-batch-toggle"
-            onPress={toggleBatchMode}
-            class={
-              batchActive()
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
-                : "rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-            }
+            testID="mobile-sidebar-close"
+            accessibilityLabel="关闭边栏"
+            onPress={() => props.onCloseSidebar?.()}
+            class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-sidebar-accent"
           >
-            <Text class="text-xs text-foreground">{batchActive() ? "完成" : "批量"}</Text>
+            <UiIcon name="x" size={19} color={token("sidebar-foreground")} />
           </Button>
-          <If when={Boolean(props.onOpenSpace)}>
+        </If>
+      </View>
+
+      <View class="gap-0.5 px-2">
+        <Button
+          testID="new-session"
+          accessibilityLabel="新会话"
+          onPress={props.onNewSession}
+          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+        >
+          <UiIcon name="square-pen" size={18} color={token("sidebar-foreground")} />
+          <Text class="text-sm font-medium text-sidebar-foreground">新会话</Text>
+        </Button>
+
+        <View class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent">
+          <UiIcon name="search" size={18} color={token("sidebar-foreground")} />
+          <Input
+            testID="session-search"
+            value={props.searchQuery()}
+            onChange={({ value }) => {
+              closeBatchMode();
+              props.onSearchChange(value);
+            }}
+            placeholder="搜索会话"
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            style={{
+              flex: 1,
+              paddingVertical: 0,
+              borderWidth: 0,
+              backgroundColor: "transparent",
+              color: token("sidebar-foreground"),
+            }}
+          />
+        </View>
+
+        <If when={Boolean(props.onOpenSpace)}>
+          <Button
+            testID="open-space"
+            accessibilityLabel="Space"
+            onPress={props.onOpenSpace}
+            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+          >
+            <UiIcon name="library" size={18} color={token("sidebar-foreground")} />
+            <Text class="text-sm text-sidebar-foreground">Space</Text>
+          </Button>
+        </If>
+        <Button
+          testID="new-temporary-session"
+          accessibilityLabel="临时会话"
+          onPress={props.onNewTemporarySession}
+          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+        >
+          <UiIcon name="clock" size={18} color={token("sidebar-foreground")} />
+          <Text class="text-sm text-sidebar-foreground">临时会话</Text>
+        </Button>
+        <Button
+          testID="new-group-chat"
+          accessibilityLabel="群聊"
+          onPress={() => {
+            void openGroupDialog();
+          }}
+          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+        >
+          <UiIcon name="users" size={18} color={token("sidebar-foreground")} />
+          <Text class="text-sm text-sidebar-foreground">群聊</Text>
+        </Button>
+        <Button
+          testID="import-share"
+          accessibilityLabel="导入分享"
+          onPress={openImportDialog}
+          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+        >
+          <UiIcon name="import" size={18} color={token("sidebar-foreground")} />
+          <Text class="text-sm text-sidebar-foreground">导入分享</Text>
+        </Button>
+      </View>
+
+      <View class="mt-4 gap-1 px-2">
+        <View class="h-8 flex-row items-center justify-between px-3">
+          <Text class="text-[11px] font-semibold text-muted-foreground">项目</Text>
+          <View class="flex-row items-center gap-0.5">
+            <If when={props.activeProjectId()}>
+              <Button
+                testID="edit-project"
+                accessibilityLabel="编辑项目"
+                onPress={openEditProject}
+                class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
+              >
+                <UiIcon name="pencil" size={15} color={token("muted-foreground")} />
+              </Button>
+            </If>
             <Button
-              testID="open-space"
-              onPress={props.onOpenSpace}
-              class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+              testID="new-project"
+              accessibilityLabel="新建项目"
+              onPress={openCreateProject}
+              class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
             >
-              <Text class="text-xs text-foreground">Space</Text>
+              <UiIcon name="folder-plus" size={16} color={token("muted-foreground")} />
+            </Button>
+          </View>
+        </View>
+        <Select
+          testID="project-select"
+          items={projectItems()}
+          value={props.activeProjectId() ?? ALL_PROJECTS}
+          onChange={({ value }) => {
+            closeBatchMode();
+            props.onSelectProject(
+              value === ALL_PROJECTS || value === null ? null : value,
+            );
+          }}
+          accessibilityLabel="项目"
+          popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+          backdropClass="bg-black/30"
+          itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+          trigger={
+            <View
+              testID="project-trigger"
+              class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+            >
+              <UiIcon name="folder" size={18} color={token("sidebar-foreground")} />
+              <Text
+                class="flex-1 text-sm text-sidebar-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                {activeProjectName()}
+              </Text>
+              <UiIcon name="chevron-down" size={14} color={token("muted-foreground")} />
+            </View>
+          }
+        />
+      </View>
+
+      <View class="mt-4 h-8 flex-row items-center justify-between px-5">
+        <Text class="text-[11px] font-semibold text-muted-foreground">
+          {props.showArchived() ? "归档" : "会话"}
+        </Text>
+        <View class="flex-row items-center gap-0.5">
+          <If when={Boolean(props.onOpenSearch)}>
+            <Button
+              testID="global-search-button"
+              accessibilityLabel="全局搜索"
+              onPress={() => props.onOpenSearch?.()}
+              class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
+            >
+              <UiIcon name="search" size={15} color={token("muted-foreground")} />
             </Button>
           </If>
           <Button
-            testID="new-temporary-session"
-            onPress={props.onNewTemporarySession}
-            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+            testID="locked-chats-button"
+            accessibilityLabel="锁定会话"
+            onPress={props.onOpenLockedChats}
+            class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
           >
-            <Text class="text-xs text-foreground">临时</Text>
+            <UiIcon name="lock" size={15} color={token("muted-foreground")} />
           </Button>
           <Button
-            testID="new-group-chat"
+            testID="archived-toggle"
+            accessibilityLabel={props.showArchived() ? "返回会话" : "归档箱"}
             onPress={() => {
-              void openGroupDialog();
-            }}
-            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">群聊</Text>
-          </Button>
-          <Button
-            testID="import-share"
-            onPress={openImportDialog}
-            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">导入</Text>
-          </Button>
-          <Button
-            testID="new-session"
-            onPress={props.onNewSession}
-            class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
-          >
-            <Text class="text-sm text-primary-foreground">新会话</Text>
-          </Button>
-        </View>
-      </View>
-
-      <View class="flex-row items-center gap-2 px-2 pb-1">
-        <View class="flex-1">
-          <Select
-            testID="project-select"
-            items={projectItems()}
-            value={props.activeProjectId() ?? ALL_PROJECTS}
-            onChange={({ value }) => {
               closeBatchMode();
-              props.onSelectProject(
-                value === ALL_PROJECTS || value === null ? null : value,
-              );
+              props.onToggleArchived();
             }}
-            accessibilityLabel="项目"
-            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
-            backdropClass="bg-black/30"
-            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-            trigger={
-              <View
-                testID="project-trigger"
-                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1.5 active:bg-accent"
-              >
-                <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                  {activeProjectName()}
-                </Text>
-                <Text class="text-xs text-muted-foreground">▾</Text>
-              </View>
+            class={
+              props.showArchived()
+                ? "h-8 w-8 items-center justify-center rounded-[8px] bg-sidebar-accent"
+                : "h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
             }
-          />
+          >
+            <UiIcon name="archive" size={15} color={token("muted-foreground")} />
+          </Button>
+          <Button
+            testID="session-batch-toggle"
+            accessibilityLabel={batchActive() ? "完成批量选择" : "批量选择"}
+            onPress={toggleBatchMode}
+            class={
+              batchActive()
+                ? "h-8 w-8 items-center justify-center rounded-[8px] bg-sidebar-accent"
+                : "h-8 w-8 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
+            }
+          >
+            <UiIcon
+              name={batchActive() ? "x" : "more"}
+              size={16}
+              color={token("muted-foreground")}
+            />
+          </Button>
         </View>
-        <Button
-          testID="new-project"
-          onPress={openCreateProject}
-          class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-sm text-foreground">新建</Text>
-        </Button>
-        <If when={props.activeProjectId()}>
-          <Button
-            testID="edit-project"
-            onPress={openEditProject}
-            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-          >
-            <Text class="text-sm text-foreground">编辑</Text>
-          </Button>
-        </If>
-      </View>
-
-      <View class="flex-row items-center gap-2 px-2 pb-2">
-        <Input
-          testID="session-search"
-          value={props.searchQuery()}
-          onChange={({ value }) => {
-            closeBatchMode();
-            props.onSearchChange(value);
-          }}
-          placeholder="搜索会话"
-          autoCapitalize="none"
-          autoCorrect={false}
-          returnKeyType="search"
-          style={{ flex: 1, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 6 }}
-        />
-        <If when={Boolean(props.onOpenSearch)}>
-          <Button
-            testID="global-search-button"
-            onPress={() => props.onOpenSearch?.()}
-            class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">全局</Text>
-          </Button>
-        </If>
-        <Button
-          testID="locked-chats-button"
-          onPress={props.onOpenLockedChats}
-          class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-xs text-foreground">锁定</Text>
-        </Button>
-        <Button
-          testID="archived-toggle"
-          onPress={() => {
-            closeBatchMode();
-            props.onToggleArchived();
-          }}
-          class={
-            props.showArchived()
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
-              : "rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
-          }
-        >
-          <Text class="text-xs text-foreground">{props.showArchived() ? "返回" : "归档箱"}</Text>
-        </Button>
       </View>
 
       <If when={batchActive()}>
         <View
           testID="session-batch-toolbar"
-          class="flex-row flex-wrap items-center gap-2 border-y border-border bg-background px-2 py-1.5"
+          class="mx-2 mb-1 flex-row items-center gap-2 rounded-xl bg-sidebar-accent px-2.5 py-2"
         >
           <Text testID="session-batch-count" class="flex-1 text-xs text-muted-foreground">
             已选 {selectedMovableIds().length}
@@ -514,17 +577,17 @@ export function SessionSidebar(props: SessionSidebarProps) {
           <Button
             testID="session-batch-cancel"
             onPress={closeBatchMode}
-            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+            class="rounded-lg px-2 py-1 active:bg-background/70"
           >
-            <Text class="text-xs text-foreground">取消</Text>
+            <Text class="text-xs text-sidebar-foreground">取消</Text>
           </Button>
           <Button
             testID="session-batch-move"
             disabled={selectedMovableIds().length === 0}
             onPress={openBatchMove}
-            class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90 disabled:opacity-50"
+            class="rounded-lg bg-primary px-2.5 py-1 active:bg-primary/90 disabled:opacity-40"
           >
-            <Text class="text-xs text-primary-foreground">移动所选</Text>
+            <Text class="text-xs text-primary-foreground">移动</Text>
           </Button>
         </View>
       </If>
@@ -533,10 +596,11 @@ export function SessionSidebar(props: SessionSidebarProps) {
         testID="session-list"
         each={props.sessions()}
         keyExtractor={(session) => session.id}
-        estimatedItemSize={76}
+        estimatedItemSize={52}
         style={{ flex: 1 }}
+        contentStyle={{ paddingHorizontal: 8, paddingVertical: 4, gap: 2 }}
         empty={
-          <View class="p-3">
+          <View class="px-3 py-2">
             <Text class="text-sm text-muted-foreground">
               {props.searchQuery().trim().length > 0 ? "没有匹配的会话" : "暂无会话"}
             </Text>
@@ -548,11 +612,11 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID={`session-row-${session().id}`}
             class={
               session().id === props.activeSessionId()
-                ? "gap-1 bg-primary/10 px-2 py-1.5"
-                : "gap-1 px-2 py-1.5"
+                ? "rounded-[10px] bg-sidebar-accent"
+                : "rounded-[10px] active:bg-sidebar-accent/70"
             }
           >
-            <View class="flex-row items-center gap-2">
+            <View class="min-h-10 flex-row items-center gap-2 px-2">
               <If when={batchActive()}>
                 <Checkbox
                   testID={`session-batch-checkbox-${session().id}`}
@@ -564,27 +628,33 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
                 />
               </If>
-              <View class="flex-1">
+              <View class="min-w-0 flex-1">
                 <If
                   when={renamingId() === session().id}
                   else={
                     <View
                       testID={`session-title-${session().id}`}
-                      onPress={() =>
-                        batchActive()
-                          ? toggleBatchSelection(session())
-                          : props.onSelectSession(session().id)
-                      }
-                      class="px-1 py-1 active:bg-muted"
+                      onPress={() => {
+                        sessionMenuId.set(null);
+                        if (batchActive()) {
+                          toggleBatchSelection(session());
+                        } else {
+                          props.onSelectSession(session().id);
+                        }
+                      }}
+                      class="py-2.5 active:opacity-70"
                     >
-                      <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                      <Text
+                        class="text-sm text-sidebar-foreground"
+                        style={{ numberOfLines: 1 }}
+                      >
                         {session().temporary ? "临时 · " : ""}
                         {session().title || session().id}
                       </Text>
                     </View>
                   }
                 >
-                  <View class="flex-row items-center gap-1">
+                  <View class="flex-row items-center gap-1 py-1">
                     <Input
                       testID="rename-input"
                       value={renameDraft()}
@@ -599,8 +669,8 @@ export function SessionSidebar(props: SessionSidebarProps) {
                         paddingHorizontal: 8,
                         paddingVertical: 5,
                         borderWidth: 1,
-                        borderColor: "#d0d7de",
-                        borderRadius: 6,
+                        borderColor: token("input"),
+                        borderRadius: 8,
                       }}
                     />
                     <Button
@@ -608,80 +678,110 @@ export function SessionSidebar(props: SessionSidebarProps) {
                       onPress={() => {
                         void commitRename();
                       }}
-                      class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+                      class="rounded-lg bg-primary px-2 py-1 active:bg-primary/90"
                     >
                       <Text class="text-xs text-primary-foreground">保存</Text>
                     </Button>
                     <Button
                       testID="rename-cancel"
                       onPress={cancelRename}
-                      class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                      class="rounded-lg px-2 py-1 active:bg-background/70"
                     >
-                      <Text class="text-xs text-foreground">取消</Text>
+                      <Text class="text-xs text-sidebar-foreground">取消</Text>
                     </Button>
                   </View>
                 </If>
               </View>
+              <If when={!batchActive() && renamingId() !== session().id}>
+                <Button
+                  testID={`session-menu-${session().id}`}
+                  accessibilityLabel="会话操作"
+                  onPress={() =>
+                    sessionMenuId.set(
+                      sessionMenuId() === session().id ? null : session().id,
+                    )
+                  }
+                  class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-background/70"
+                >
+                  <UiIcon name="more" size={17} color={token("muted-foreground")} />
+                </Button>
+              </If>
             </View>
 
-            <If when={!batchActive()}>
-              <View class="flex-row flex-wrap items-center gap-1 px-1">
+            <If when={!batchActive() && sessionMenuId() === session().id}>
+              <View class="mx-2 mb-2 gap-0.5 rounded-xl border border-sidebar-border bg-popover p-1.5 shadow-lg">
                 <Button
                   testID={`session-rename-${session().id}`}
-                  onPress={() => startRename(session())}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  onPress={() => {
+                    sessionMenuId.set(null);
+                    startRename(session());
+                  }}
+                  class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
                 >
-                  <Text class="text-xs text-muted-foreground">重命名</Text>
+                  <UiIcon name="pencil" size={14} color={token("popover-foreground")} />
+                  <Text class="text-xs text-popover-foreground">重命名</Text>
                 </Button>
                 <Button
                   testID={`session-pin-${session().id}`}
                   onPress={() => {
+                    sessionMenuId.set(null);
                     void props.onTogglePin(session());
                   }}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
                 >
-                  <Text class="text-xs text-muted-foreground">
+                  <UiIcon name="pin" size={14} color={token("popover-foreground")} />
+                  <Text class="text-xs text-popover-foreground">
                     {session().pinned ? "取消置顶" : "置顶"}
                   </Text>
                 </Button>
                 <Button
                   testID={`session-archive-${session().id}`}
                   onPress={() => {
+                    sessionMenuId.set(null);
                     void props.onToggleArchive(session());
                   }}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
                 >
-                  <Text class="text-xs text-muted-foreground">
+                  <UiIcon name="archive" size={14} color={token("popover-foreground")} />
+                  <Text class="text-xs text-popover-foreground">
                     {session().archived ? "取消归档" : "归档"}
                   </Text>
                 </Button>
                 <If when={!session().temporary}>
                   <Button
                     testID={`session-move-${session().id}`}
-                    onPress={() => openSingleMove(session())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    onPress={() => {
+                      sessionMenuId.set(null);
+                      openSingleMove(session());
+                    }}
+                    class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
                   >
-                    <Text class="text-xs text-muted-foreground">项目</Text>
+                    <UiIcon name="folder-input" size={14} color={token("popover-foreground")} />
+                    <Text class="text-xs text-popover-foreground">移动到项目</Text>
                   </Button>
                 </If>
                 <If when={!session().group_chat && !session().temporary}>
                   <Button
                     testID={`session-lock-${session().id}`}
                     onPress={() => {
+                      sessionMenuId.set(null);
                       void props.onLockSession(session());
                     }}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
                   >
-                    <Text class="text-xs text-muted-foreground">锁定</Text>
+                    <UiIcon name="lock" size={14} color={token("popover-foreground")} />
+                    <Text class="text-xs text-popover-foreground">锁定会话</Text>
                   </Button>
                 </If>
                 <Button
                   testID={`session-delete-${session().id}`}
                   onPress={() => {
+                    sessionMenuId.set(null);
                     void props.onDeleteSession(session());
                   }}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-destructive/10"
                 >
+                  <UiIcon name="trash" size={14} color={token("destructive")} />
                   <Text class="text-xs text-destructive">删除</Text>
                 </Button>
               </View>
@@ -691,14 +791,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
       </List>
 
       <If when={props.hasMoreSessions()}>
-        <View class="border-t border-border p-2">
+        <View class="p-2">
           <Button
             testID="load-more-sessions"
             disabled={props.loadingMoreSessions()}
             onPress={props.onLoadMoreSessions}
-            class="items-center rounded-(--radius) border border-border bg-background px-3 py-1.5 active:bg-muted disabled:opacity-50"
+            class="h-9 items-center rounded-[10px] px-3 active:bg-sidebar-accent disabled:opacity-40"
           >
-            <Text class="text-xs text-foreground">
+            <Text class="text-xs text-muted-foreground">
               {props.loadingMoreSessions() ? "加载中…" : "加载更多会话"}
             </Text>
           </Button>
@@ -725,14 +825,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
             value={projectName()}
             onChange={({ value }) => projectName.set(value)}
             placeholder="项目名称"
-            style={fieldStyle}
+            style={fieldStyle()}
           />
           <Input
             testID="project-instructions-input"
             value={projectInstructions()}
             onChange={({ value }) => projectInstructions.set(value)}
             placeholder="Instructions（可选）"
-            style={fieldStyle}
+            style={fieldStyle()}
           />
           <View class="flex-row items-center gap-2">
             <View class="flex-1">
@@ -841,7 +941,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             value={groupTitle()}
             onChange={({ value }) => groupTitle.set(value)}
             placeholder="群聊名称"
-            style={fieldStyle}
+            style={fieldStyle()}
           />
           <View class="gap-1">
             <Text class="text-xs text-muted-foreground">选择成员</Text>
@@ -904,7 +1004,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             placeholder="粘贴会话、项目或画布分享链接"
             autoCapitalize="none"
             autoCorrect={false}
-            style={fieldStyle}
+            style={fieldStyle()}
           />
           <View class="flex-row justify-end gap-2">
             <Button

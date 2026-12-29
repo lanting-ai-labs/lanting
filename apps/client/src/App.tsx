@@ -183,7 +183,6 @@ import type { StoredAccount } from "./vault";
 import { ChatPanel } from "./components/ChatPanel";
 import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
 import type { ComposerContextController } from "./components/ComposerContextPicker";
-import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
 import { ActivityPanel } from "./components/ActivityPanel";
@@ -414,6 +413,7 @@ export function App() {
   const accounts = signal<StoredAccount[]>([]);
   const activeAccountId = signal<string | null>(null);
   const section = signal<MobileSection>("chat");
+  const sidebarCollapsed = signal(false);
   const settingsOpen = signal(false);
   const settingsInitialTab = signal<SettingsTab>("credentials");
   const hasMoreSessions = signal(false);
@@ -4353,7 +4353,8 @@ export function App() {
     updateMessage(id, (message) => ({ ...message, collapsed: !message.collapsed }));
   };
 
-  const showSidebar = (): boolean => !narrow() || section() === "sessions";
+  const showSidebar = (): boolean =>
+    !narrow() ? !sidebarCollapsed() : section() === "sessions";
   const showMain = (): boolean => !narrow() || section() === "chat";
   const showMobileSettings = (): boolean => narrow() && section() === "settings";
 
@@ -4517,6 +4518,7 @@ export function App() {
             onLoadMoreSessions={() => {
               void loadMoreSessions();
             }}
+            onCloseSidebar={() => section.set("chat")}
           />
         </If>
 
@@ -4538,6 +4540,14 @@ export function App() {
                 notifications().filter((item) => !item.read_at).length
               }
               narrow={narrow}
+              sidebarVisible={showSidebar}
+              onToggleSidebar={() => {
+                if (narrow()) {
+                  section.set("sessions");
+                } else {
+                  sidebarCollapsed.update((value) => !value);
+                }
+              }}
               onSelectModel={selectModel}
               onSelectAgent={selectAgent}
               onSelectReasoning={selectReasoning}
@@ -4708,10 +4718,6 @@ export function App() {
         </If>
       </View>
 
-      <If when={narrow() && keyboardFrame().height === 0}>
-        <MobileTabs section={section} onChange={(next) => section.set(next)} />
-      </If>
-
       <If when={settingsOpen()}>
         <Dialog
           testID="settings-dialog"
@@ -4722,7 +4728,8 @@ export function App() {
           animation="fade"
           backdropClass="bg-black/30"
           accessibilityLabel="设置"
-          class="m-auto w-[560px] gap-2 rounded-(--radius) bg-background p-4"
+          class="m-auto max-w-[560px] gap-2 rounded-2xl bg-background p-4"
+          style={{ width: narrow() ? windowSize().width - 24 : 560 }}
         >
           <View style={{ height: 420 }}>
             <SettingsPanel

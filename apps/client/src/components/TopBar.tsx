@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { Text, token, View, windowSize } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
@@ -6,6 +6,7 @@ import type { SelectItem } from "nsh/base";
 import type { Agent, Membership, ModelInfo, ReasoningEffort, UsageSummary } from "../api";
 import { modelKey } from "../format";
 import type { StoredAccount } from "../vault";
+import { UiIcon } from "./UiIcon";
 
 export interface TopBarProps {
   models: Accessor<ModelInfo[]>;
@@ -21,6 +22,8 @@ export interface TopBarProps {
   activeAccountId: Accessor<string | null>;
   unreadNotifications: Accessor<number>;
   narrow: Accessor<boolean>;
+  sidebarVisible: Accessor<boolean>;
+  onToggleSidebar: () => void;
   onSelectModel: (value: string | null) => void;
   onSelectAgent: (value: string | null) => void;
   onSelectReasoning: (value: ReasoningEffort | null) => void;
@@ -31,11 +34,6 @@ export interface TopBarProps {
   onOpenSettings: () => void;
   onSwitchAccount: (userId: string) => void;
   onAddAccount: () => void;
-}
-
-function usageText(usage: UsageSummary | null): string {
-  if (!usage) return "用量：—";
-  return `用量：${usage.input_tokens} in / ${usage.output_tokens} out · ${usage.runs} runs`;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -82,6 +80,10 @@ export function TopBar(props: TopBarProps) {
     if (!account) return "添加账号";
     return account.display_name || account.email;
   };
+  const accountInitial = (): string => {
+    const title = activeAccountTitle().trim();
+    return title ? title.charAt(0).toUpperCase() : "L";
+  };
   const selectedAgentTitle = (): string => {
     const id = props.selectedAgent();
     if (!id) return "通用助手";
@@ -106,188 +108,231 @@ export function TopBar(props: TopBarProps) {
     return reasoningItems().find((item) => item.value === effort)?.title ?? effort;
   };
 
+  const popupClass =
+    "rounded-xl border border-border bg-popover p-1.5 shadow-lg";
+  const itemClass =
+    "rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium";
+
   return (
-    <View class="border-b border-border bg-background">
-    <View class="flex-row items-center gap-2 px-3 py-2">
-      <View class="w-40">
-        <Select
-          testID="space-select"
-          items={spaceItems()}
-          value={props.activeSpace()}
-          onChange={({ value }) => {
-            if (typeof value === "string" && value) props.onSelectSpace(value);
-          }}
-          accessibilityLabel="空间"
-          trigger={
-            <View class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1.5 active:bg-accent">
-              <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                {activeSpaceTitle()}
-              </Text>
-              <Text class="text-xs text-muted-foreground">▾</Text>
-            </View>
-          }
-        />
-      </View>
-      <View class="flex-1">
-        <Select
-          testID="model-select"
-          items={modelItems()}
-          value={props.selectedModel()}
-          onChange={({ value }) => props.onSelectModel(value)}
-          accessibilityLabel="模型"
-          popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
-          backdropClass="bg-black/30"
-          groupClass="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground"
-          itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-          trigger={
-            <View
-              testID="model-trigger"
-              class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1.5 active:bg-accent"
-            >
-              <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                {selectedTitle()}
-              </Text>
-              <Text class="text-xs text-muted-foreground">▾</Text>
-            </View>
-          }
-        />
-      </View>
+    <View class="border-b border-border/60 bg-background">
+      <View class="h-14 flex-row items-center gap-1 px-2.5">
+        <Button
+          testID="sidebar-toggle"
+          accessibilityLabel={props.sidebarVisible() ? "收起边栏" : "展开边栏"}
+          onPress={props.onToggleSidebar}
+          class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+        >
+          <UiIcon name="panel-left" size={20} color={token("foreground")} />
+        </Button>
 
-      <View
-        testID="usage-badge"
-        class="rounded-(--radius) border border-border bg-muted/40 px-2 py-1"
-      >
-        <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {usageText(props.usage())}
-        </Text>
-      </View>
-
-      <If when={!props.narrow()}>
-        <Button
-          testID="activity-button"
-          onPress={props.onOpenActivity}
-          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-sm text-foreground">活动</Text>
-        </Button>
-        <Button
-          testID="notifications-button"
-          onPress={props.onOpenNotifications}
-          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-sm text-foreground">
-            通知{props.unreadNotifications() > 0 ? ` (${props.unreadNotifications()})` : ""}
-          </Text>
-        </Button>
-        <Button
-          testID="pulse-button"
-          onPress={props.onOpenPulse}
-          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-sm text-foreground">Pulse</Text>
-        </Button>
-        <Button
-          testID="settings-button"
-          onPress={props.onOpenSettings}
-          class="rounded-(--radius) border border-border px-2 py-1.5 active:bg-muted"
-        >
-          <Text class="text-sm text-foreground">设置</Text>
-        </Button>
-      </If>
-    </View>
-      <View class="flex-row flex-wrap items-center gap-2 border-t border-border px-3 py-1.5">
-        <View class="w-44">
-          <Select
-            testID="account-select"
-            items={accountItems()}
-            value={props.activeAccountId() ?? ""}
-            onChange={({ value }) => {
-              if (value === "__add__") {
-                props.onAddAccount();
-                return;
-              }
-              if (typeof value === "string" && value) {
-                props.onSwitchAccount(value);
-              }
-            }}
-            accessibilityLabel="账号"
-            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
-            backdropClass="bg-black/30"
-            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-            trigger={
-              <View
-                testID="account-trigger"
-                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1 active:bg-accent"
-              >
-                <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                  账号：{activeAccountTitle()}
-                </Text>
-                <Text class="text-xs text-muted-foreground">▾</Text>
-              </View>
-            }
-          />
-        </View>
-        <View class="w-44">
-          <Select
-            testID="agent-select"
-            items={agentItems()}
-            value={props.selectedAgent() ?? ""}
-            onChange={({ value }) => {
-              props.onSelectAgent(typeof value === "string" && value ? value : null);
-            }}
-            accessibilityLabel="助手"
-            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
-            backdropClass="bg-black/30"
-            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-            trigger={
-              <View
-                testID="agent-trigger"
-                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1 active:bg-accent"
-              >
-                <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                  助手：{selectedAgentTitle()}
-                </Text>
-                <Text class="text-xs text-muted-foreground">▾</Text>
-              </View>
-            }
-          />
-        </View>
-        <If when={reasoningSupported()}>
-          <View class="w-36">
+        <If when={!props.narrow()}>
+          <View class="max-w-32">
             <Select
-              testID="reasoning-select"
-              items={reasoningItems()}
-              value={props.reasoningEffort() ?? ""}
+              testID="space-select"
+              items={spaceItems()}
+              value={props.activeSpace()}
               onChange={({ value }) => {
-                const effort =
-                  value === "minimal" || value === "low" || value === "medium" || value === "high"
-                    ? (value as ReasoningEffort)
-                    : null;
-                props.onSelectReasoning(effort);
+                if (typeof value === "string" && value) props.onSelectSpace(value);
               }}
-              accessibilityLabel="推理强度"
-              popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+              accessibilityLabel="空间"
+              popupClass={popupClass}
               backdropClass="bg-black/30"
-              itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+              itemClass={itemClass}
               trigger={
-                <View
-                  testID="reasoning-trigger"
-                  class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-1 active:bg-accent"
-                >
-                  <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                    推理：{reasoningTitle()}
+                <View class="h-9 flex-row items-center gap-1 rounded-[10px] px-2.5 active:bg-accent">
+                  <Text
+                    class="text-[13px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {activeSpaceTitle()}
                   </Text>
-                  <Text class="text-xs text-muted-foreground">▾</Text>
+                  <UiIcon name="chevron-down" size={13} color={token("muted-foreground")} />
                 </View>
               }
             />
           </View>
         </If>
-        <Text class="text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {props.selectedAgent()
-            ? "自定义助手会使用自己的指令、工具与预算"
-            : "通用助手"}
-        </Text>
+
+        <View class="min-w-0 flex-1">
+          <Select
+            testID="model-select"
+            items={modelItems()}
+            value={props.selectedModel()}
+            onChange={({ value }) => props.onSelectModel(value)}
+            accessibilityLabel="模型"
+            popupClass={popupClass}
+            backdropClass="bg-black/30"
+            groupClass="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
+            itemClass={itemClass}
+            trigger={
+              <View
+                testID="model-trigger"
+                class="h-9 max-w-44 flex-row items-center gap-1.5 rounded-[10px] px-2 active:bg-accent"
+              >
+                <Text
+                  class="text-[15px] font-semibold text-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {selectedTitle()}
+                </Text>
+                <UiIcon name="chevron-down" size={13} color={token("muted-foreground")} />
+              </View>
+            }
+          />
+        </View>
+
+        <If when={!props.narrow()}>
+          <View class="max-w-28">
+            <Select
+              testID="agent-select"
+              items={agentItems()}
+              value={props.selectedAgent() ?? ""}
+              onChange={({ value }) => {
+                props.onSelectAgent(typeof value === "string" && value ? value : null);
+              }}
+              accessibilityLabel="助手"
+              popupClass={popupClass}
+              backdropClass="bg-black/30"
+              itemClass={itemClass}
+              trigger={
+                <View
+                  testID="agent-trigger"
+                  class="h-9 flex-row items-center gap-1.5 rounded-[10px] px-2.5 active:bg-accent"
+                >
+                  <Text
+                    class="text-[13px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {selectedAgentTitle()}
+                  </Text>
+                  <UiIcon name="chevron-down" size={13} color={token("muted-foreground")} />
+                </View>
+              }
+            />
+          </View>
+          <If when={reasoningSupported()}>
+            <View class="max-w-24">
+              <Select
+                testID="reasoning-select"
+                items={reasoningItems()}
+                value={props.reasoningEffort() ?? ""}
+                onChange={({ value }) => {
+                  const effort =
+                    value === "minimal" ||
+                    value === "low" ||
+                    value === "medium" ||
+                    value === "high"
+                      ? (value as ReasoningEffort)
+                      : null;
+                  props.onSelectReasoning(effort);
+                }}
+                accessibilityLabel="推理强度"
+                popupClass={popupClass}
+                backdropClass="bg-black/30"
+                itemClass={itemClass}
+                trigger={
+                  <View
+                    testID="reasoning-trigger"
+                    class="h-9 flex-row items-center gap-1.5 rounded-[10px] px-2.5 active:bg-accent"
+                  >
+                    <Text
+                      class="text-[13px] text-muted-foreground"
+                      style={{ numberOfLines: 1 }}
+                    >
+                      {reasoningTitle()}
+                    </Text>
+                    <UiIcon
+                      name="chevron-down"
+                      size={13}
+                      color={token("muted-foreground")}
+                    />
+                  </View>
+                }
+              />
+            </View>
+          </If>
+        </If>
+
+        <If when={!props.narrow()}>
+          <Button
+            testID="activity-button"
+            accessibilityLabel="活动"
+            onPress={props.onOpenActivity}
+            class="h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+          >
+            <UiIcon name="activity" size={18} color={token("foreground")} />
+          </Button>
+          <Button
+            testID="notifications-button"
+            accessibilityLabel="通知"
+            onPress={props.onOpenNotifications}
+            class="relative h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+          >
+            <UiIcon name="bell" size={18} color={token("foreground")} />
+            <If when={props.unreadNotifications() > 0}>
+              <View class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-destructive" />
+            </If>
+          </Button>
+          <Button
+            testID="pulse-button"
+            accessibilityLabel="Pulse"
+            onPress={props.onOpenPulse}
+            class="h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+          >
+            <UiIcon name="sparkles" size={18} color={token("foreground")} />
+          </Button>
+        </If>
+        <Button
+          testID="settings-button"
+          accessibilityLabel="设置"
+          onPress={props.onOpenSettings}
+          class="h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+        >
+          <UiIcon name="settings" size={18} color={token("foreground")} />
+        </Button>
+
+        <If when={!props.narrow()}>
+          <View class="max-w-32">
+            <Select
+              testID="account-select"
+              items={accountItems()}
+              value={props.activeAccountId() ?? ""}
+              onChange={({ value }) => {
+                if (value === "__add__") {
+                  props.onAddAccount();
+                  return;
+                }
+                if (typeof value === "string" && value) {
+                  props.onSwitchAccount(value);
+                }
+              }}
+              accessibilityLabel="账号"
+              popupClass={popupClass}
+              backdropClass="bg-black/30"
+              itemClass={itemClass}
+              trigger={
+                <View
+                  testID="account-trigger"
+                  class="h-8 flex-row items-center gap-1.5 rounded-full active:opacity-80"
+                >
+                  <View class="h-8 w-8 items-center justify-center rounded-full bg-primary">
+                    <Text class="text-xs font-semibold text-primary-foreground">
+                      {accountInitial()}
+                    </Text>
+                  </View>
+                  <If when={windowSize().width >= 1200}>
+                    <Text
+                      class="text-xs text-muted-foreground"
+                      style={{ numberOfLines: 1 }}
+                    >
+                      账号：{activeAccountTitle()}
+                    </Text>
+                  </If>
+                </View>
+              }
+            />
+          </View>
+        </If>
       </View>
     </View>
   );

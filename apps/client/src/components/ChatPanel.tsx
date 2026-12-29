@@ -6,6 +6,7 @@ import {
   platform,
   signal,
   Text,
+  token,
   Video,
   View,
   WebView,
@@ -38,6 +39,7 @@ import {
   ComposerContextPicker,
 } from "./ComposerContextPicker";
 import type { ComposerContextController } from "./ComposerContextPicker";
+import { UiIcon } from "./UiIcon";
 
 export type ChatSendMode =
   | "chat"
@@ -195,6 +197,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const selectionStart = signal<number | null>(null);
   const selectionEnd = signal<number | null>(null);
   const dismissedContextKey = signal<string | null>(null);
+  const toolsOpen = signal(false);
   let composerInputRef: InputRef | null = null;
 
   const readReceipt = (): string | null =>
@@ -292,112 +295,136 @@ export function ChatPanel(props: ChatPanelProps) {
     composerInputRef?.setSelection(replaced.cursor, replaced.cursor);
   };
 
+  const runComposerTool = (action: () => void): void => {
+    toolsOpen.set(false);
+    action();
+  };
+
+  const submitComposer = (): void => {
+    toolsOpen.set(false);
+    props.onSend();
+  };
+
+  const hasComposerContext = (): boolean =>
+    props.pendingAttachments().length > 0 ||
+    Boolean(props.composerContext?.selectedAgentId()) ||
+    (props.composerContext?.selectedKnowledgeCollectionIds().length ?? 0) > 0 ||
+    Object.keys(props.composerContext?.selectedMcpAccounts() ?? {}).length > 0;
+
+  const showVoiceButton = (): boolean =>
+    !props.running() &&
+    props.draft().trim().length === 0 &&
+    !hasComposerContext() &&
+    Boolean(props.onToggleVoice);
+
+  const toolButtonClass =
+    "h-9 flex-row items-center gap-2 rounded-full bg-secondary px-3 active:bg-accent disabled:opacity-40";
+
   return (
-    <View class="flex-1" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
-      <View class="flex-row items-center justify-between gap-2 border-b border-border px-3 py-2">
-        <Text
-          testID="chat-title"
-          class="flex-1 text-sm font-semibold text-foreground"
-          style={{ numberOfLines: 1 }}
-        >
-          {props.title() ?? "新会话"}
-        </Text>
-        <If when={props.groupChat?.() ?? false}>
+    <View class="flex-1 bg-background" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
+      <View class="h-12 flex-row items-center gap-2 px-3">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text
-            testID="group-chat-badge"
-            class="rounded-(--radius) bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
+            testID="chat-title"
+            class="text-[15px] font-semibold text-foreground"
+            style={{ numberOfLines: 1 }}
           >
-            群聊 · {props.participants?.().length ?? 0} 人
+            {props.title() ?? "新会话"}
           </Text>
-          <If when={readReceipt() !== null}>
+          <If when={props.groupChat?.() ?? false}>
             <Text
-              testID="group-chat-read-count"
-              class="rounded-(--radius) bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+              testID="group-chat-badge"
+              class="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground"
             >
-              {readReceipt()}
+              群聊 · {props.participants?.().length ?? 0} 人
             </Text>
+            <If when={readReceipt() !== null}>
+              <Text
+                testID="group-chat-read-count"
+                class="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground"
+              >
+                {readReceipt()}
+              </Text>
+            </If>
           </If>
-        </If>
-        <View class="flex-row items-center gap-1">
+        </View>
+        <View class="flex-row items-center gap-0.5">
           <If when={Boolean(props.onOpenPrompts)}>
             <Button
               testID="prompt-library"
+              accessibilityLabel="提示词"
               onPress={() => props.onOpenPrompts?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
             >
-              <Text class="text-xs text-foreground">提示词</Text>
-            </Button>
-          </If>
-          <If when={Boolean(props.onToggleVoice)}>
-            <Button
-              testID="voice-mode"
-              onPress={() => props.onToggleVoice?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-            >
-              <Text class="text-xs text-foreground">语音</Text>
+              <UiIcon name="message-square" size={18} color={token("foreground")} />
             </Button>
           </If>
           <If when={Boolean(props.onOpenCanvas && props.title())}>
             <Button
               testID="open-canvas"
+              accessibilityLabel="画布"
               onPress={() => props.onOpenCanvas?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
             >
-              <Text class="text-xs text-foreground">画布</Text>
+              <UiIcon name="panel-top" size={18} color={token("foreground")} />
             </Button>
           </If>
           <If when={Boolean(props.onShare && props.title())}>
             <Button
               testID="share-session"
+              accessibilityLabel="分享"
               onPress={() => props.onShare?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
             >
-              <Text class="text-xs text-foreground">分享</Text>
+              <UiIcon name="share" size={17} color={token("foreground")} />
             </Button>
           </If>
           <If when={Boolean(props.onExport && props.title())}>
             <Button
               testID="export-session"
+              accessibilityLabel="导出"
               onPress={() => props.onExport?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
             >
-              <Text class="text-xs text-foreground">导出</Text>
+              <UiIcon name="download" size={17} color={token("foreground")} />
             </Button>
           </If>
         </View>
       </View>
 
       <If when={(props.branchCount ?? 0) > 1}>
-        <View class="flex-row items-center gap-2 border-b border-border bg-muted/20 px-3 py-1">
+        <View class="flex-row items-center justify-center gap-2 py-1">
           <Button
             testID="branch-prev"
+            accessibilityLabel="上一条分支"
             onPress={() => props.onBranchPrev?.()}
-            class="rounded-(--radius) px-2 py-0.5 active:bg-muted"
+            class="h-8 w-8 items-center justify-center rounded-full active:bg-accent"
           >
-            <Text class="text-xs text-foreground">‹</Text>
+            <Text class="text-base text-foreground">‹</Text>
           </Button>
           <Text testID="branch-indicator" class="text-xs text-muted-foreground">
-            分支 {(props.branchIndex ?? 0) + 1}/{(props.branchCount ?? 0)}
+            分支 {(props.branchIndex ?? 0) + 1}/{props.branchCount ?? 0}
           </Text>
           <Button
             testID="branch-next"
+            accessibilityLabel="下一条分支"
             onPress={() => props.onBranchNext?.()}
-            class="rounded-(--radius) px-2 py-0.5 active:bg-muted"
+            class="h-8 w-8 items-center justify-center rounded-full active:bg-accent"
           >
-            <Text class="text-xs text-foreground">›</Text>
+            <Text class="text-base text-foreground">›</Text>
           </Button>
         </View>
       </If>
 
       <If when={props.hasMoreMessages?.() ?? false}>
-        <View class="items-center border-b border-border bg-muted/20 px-3 py-1.5">
+        <View class="items-center py-2">
           <Button
             testID="load-older-messages"
             disabled={props.loadingMoreMessages?.() ?? false}
             onPress={() => props.onLoadMoreMessages?.()}
-            class="rounded-(--radius) border border-border bg-background px-3 py-1 active:bg-muted disabled:opacity-50"
+            class="rounded-full px-3 py-1.5 active:bg-accent disabled:opacity-40"
           >
-            <Text class="text-xs text-foreground">
+            <Text class="text-xs text-muted-foreground">
               {(props.loadingMoreMessages?.() ?? false) ? "加载中…" : "加载更早消息"}
             </Text>
           </Button>
@@ -408,48 +435,50 @@ export function ChatPanel(props: ChatPanelProps) {
         testID="messages"
         each={props.messages()}
         keyExtractor={(message) => message.id}
-        estimatedItemSize={72}
+        estimatedItemSize={88}
         style={{ flex: 1 }}
-        contentStyle={{ padding: 12, gap: 8 }}
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 80 }}
+        contentStyle={{
+          paddingHorizontal: props.narrow() ? 16 : 24,
+          paddingVertical: 20,
+          gap: 22,
+        }}
+        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 100 }}
         keyboardDismissMode={keyboardDismissMode}
         empty={
-          <View class="items-center justify-center gap-3 p-6">
-            <If when={props.agent?.()}>
-              {(agent) => (
-                <View class="items-center gap-2">
-                  <Text class="text-sm font-medium text-foreground">
-                    {agent()?.name}
-                  </Text>
-                  <If when={agent()?.description}>
-                    <Text class="text-center text-xs text-muted-foreground">
-                      {agent()?.description}
-                    </Text>
-                  </If>
-                  <If when={(agent()?.conversation_starters?.length ?? 0) > 0}>
-                    <View class="mt-2 flex-row flex-wrap justify-center gap-2">
-                      <Each
-                        of={agent()?.conversation_starters ?? []}
-                        key={(starter) => starter}
-                      >
-                        {(starter) => (
-                          <Button
-                            onPress={() => {
-                              props.onDraftChange(starter());
-                              props.onSend();
-                            }}
-                            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
-                          >
-                            <Text class="text-xs text-foreground">{starter()}</Text>
-                          </Button>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
-              )}
+          <View
+            class="items-center justify-center gap-4 px-5 py-12"
+            style={{ minHeight: 420 }}
+          >
+            <Text class="text-center text-[30px] font-medium text-foreground">
+              {props.agent?.()?.name
+                ? `与 ${props.agent?.()?.name} 开始对话`
+                : "今天有什么可以帮你？"}
+            </Text>
+            <If when={props.agent?.()?.description}>
+              <Text class="max-w-[560px] text-center text-sm text-muted-foreground">
+                {props.agent?.()?.description}
+              </Text>
             </If>
-            <Text class="text-sm text-muted-foreground">发送一条消息开始对话</Text>
+            <If when={(props.agent?.()?.conversation_starters?.length ?? 0) > 0}>
+              <View class="mt-2 flex-row flex-wrap justify-center gap-2">
+                <Each
+                  of={props.agent?.()?.conversation_starters ?? []}
+                  key={(starter) => starter}
+                >
+                  {(starter) => (
+                    <Button
+                      onPress={() => {
+                        props.onDraftChange(starter());
+                        props.onSend();
+                      }}
+                      class="rounded-full border border-border bg-background px-4 py-2 shadow-sm active:bg-accent"
+                    >
+                      <Text class="text-[13px] text-foreground">{starter()}</Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </If>
           </View>
         }
       >
@@ -470,32 +499,34 @@ export function ChatPanel(props: ChatPanelProps) {
       </List>
 
       <If when={props.runTree().length > 1}>
-        <View class="gap-1 border-t border-border px-3 py-2">
-          <Text class="text-xs font-medium text-foreground">Agent 团队</Text>
-          <Each of={props.runTree()} key={(node) => node.id}>
-            {(node) => (
-              <View
-                testID={`run-tree-${node().id}`}
-                class="flex-row items-center gap-2"
-                style={{ paddingLeft: runTreeDepth(node(), props.runTree()) * 14 }}
-              >
-                <Text class="text-xs text-muted-foreground">
-                  {node().parent_run_id ? "└" : "●"}
-                </Text>
-                <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                  {node().id}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {node().status} · {node().model}
-                </Text>
-              </View>
-            )}
-          </Each>
+        <View class="w-full max-w-[768px] self-center px-4 pb-2">
+          <View class="gap-1 rounded-2xl border border-border bg-background p-3">
+            <Text class="text-xs font-medium text-foreground">Agent 团队</Text>
+            <Each of={props.runTree()} key={(node) => node.id}>
+              {(node) => (
+                <View
+                  testID={`run-tree-${node().id}`}
+                  class="flex-row items-center gap-2"
+                  style={{ paddingLeft: runTreeDepth(node(), props.runTree()) * 14 }}
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    {node().parent_run_id ? "└" : "●"}
+                  </Text>
+                  <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
+                    {node().id}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {node().status} · {node().model}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
         </View>
       </If>
 
       <If when={props.approvals().some((approval) => approval.status === "pending")}>
-        <View class="gap-2 border-t border-border px-3 py-2">
+        <View class="w-full max-w-[768px] self-center gap-2 px-4 pb-2">
           <Each
             of={props.approvals().filter((approval) => approval.status === "pending")}
             key={(approval) => approval.id}
@@ -503,9 +534,9 @@ export function ChatPanel(props: ChatPanelProps) {
             {(approval) => (
               <View
                 testID={`approval-card-${approval().id}`}
-                class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-2"
+                class="gap-2 rounded-2xl border border-border bg-background p-3 shadow-sm"
               >
-                <Text class="text-xs font-medium text-foreground">
+                <Text class="text-sm font-medium text-foreground">
                   需要审批：{approval().tool_name}
                 </Text>
                 <Text class="text-xs text-muted-foreground">
@@ -515,14 +546,14 @@ export function ChatPanel(props: ChatPanelProps) {
                   <Button
                     testID={`approval-approve-${approval().id}`}
                     onPress={() => props.onDecideApproval(approval().id, "approved")}
-                    class="rounded-(--radius) bg-primary px-3 py-1 active:bg-primary/90"
+                    class="rounded-full bg-primary px-3 py-1.5 active:bg-primary/90"
                   >
                     <Text class="text-xs text-primary-foreground">批准</Text>
                   </Button>
                   <Button
                     testID={`approval-deny-${approval().id}`}
                     onPress={() => props.onDecideApproval(approval().id, "denied")}
-                    class="rounded-(--radius) border border-destructive/40 px-3 py-1 active:bg-destructive/10"
+                    class="rounded-full px-3 py-1.5 active:bg-destructive/10"
                   >
                     <Text class="text-xs text-destructive">拒绝</Text>
                   </Button>
@@ -533,55 +564,50 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
-      <If when={Boolean(props.composerContext)}>
-        <ComposerContextChips
-          controller={props.composerContext!}
-          attachments={props.pendingAttachments}
-          onRemoveAttachment={props.onRemoveAttachment}
-        />
-      </If>
-
       <If when={props.queuedMessages().length > 0}>
-        <View
-          testID="message-queue"
-          class="gap-2 border-t border-border bg-muted/20 px-3 py-2"
-        >
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-xs font-medium text-foreground">
-              待发送 · {props.queuedMessages().length}
-            </Text>
-            <If when={!props.running()}>
-              <Button
-                testID="resume-queue"
-                onPress={props.onResumeQueue}
-                class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
-              >
-                <Text class="text-[11px] text-primary-foreground">继续发送</Text>
-              </Button>
-            </If>
-          </View>
-          <Each of={props.queuedMessages()} key={(item) => item.id}>
-            {(item) => (
-              <View
-                testID={`queued-message-${item().id}`}
-                class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-background px-2 py-1.5"
-              >
-                <Text
-                  class="flex-1 text-xs text-foreground"
-                  style={{ numberOfLines: 1 }}
-                >
-                  {queuePreview(item())}
-                </Text>
+        <View class="w-full max-w-[768px] self-center px-3 pb-2">
+          <View
+            testID="message-queue"
+            class="gap-2 rounded-2xl border border-border bg-background p-3 shadow-sm"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-xs font-medium text-foreground">
+                待发送 · {props.queuedMessages().length}
+              </Text>
+              <If when={!props.running()}>
                 <Button
-                  testID={`remove-queued-${item().id}`}
-                  onPress={() => props.onRemoveQueued(item().id)}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  testID="resume-queue"
+                  onPress={props.onResumeQueue}
+                  class="rounded-full bg-primary px-3 py-1 active:bg-primary/90"
                 >
-                  <Text class="text-[11px] text-destructive">移除</Text>
+                  <Text class="text-[11px] text-primary-foreground">继续发送</Text>
                 </Button>
-              </View>
-            )}
-          </Each>
+              </If>
+            </View>
+            <Each of={props.queuedMessages()} key={(item) => item.id}>
+              {(item) => (
+                <View
+                  testID={`queued-message-${item().id}`}
+                  class="flex-row items-center gap-2 rounded-xl bg-secondary px-2.5 py-2"
+                >
+                  <Text
+                    class="flex-1 text-xs text-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {queuePreview(item())}
+                  </Text>
+                  <Button
+                    testID={`remove-queued-${item().id}`}
+                    accessibilityLabel="移除排队消息"
+                    onPress={() => props.onRemoveQueued(item().id)}
+                    class="h-7 w-7 items-center justify-center rounded-full active:bg-background/70"
+                  >
+                    <UiIcon name="x" size={14} color={token("muted-foreground")} />
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </View>
         </View>
       </If>
 
@@ -594,15 +620,15 @@ export function ChatPanel(props: ChatPanelProps) {
           !props.running()
         }
       >
-        <View class="border-t border-border bg-muted/20 px-3 py-2">
+        <View class="w-full max-w-[768px] self-center items-end px-4 pb-2">
           <Button
             testID="accept-prediction"
             onPress={() => props.onAcceptPrediction?.()}
-            class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-border bg-background px-3 py-2 active:bg-muted"
+            class="max-w-[560px] flex-row items-center gap-3 rounded-full border border-border bg-background px-4 py-2 shadow-sm active:bg-accent"
           >
             <Text
               testID="composer-prediction"
-              class="flex-1 text-xs text-foreground"
+              class="flex-1 text-[13px] text-foreground"
               style={{ numberOfLines: 2 }}
             >
               {props.prediction?.()}
@@ -622,13 +648,13 @@ export function ChatPanel(props: ChatPanelProps) {
           Boolean(props.dictationError?.())
         }
       >
-        <View class="border-t border-border bg-muted/20 px-3 py-1.5">
+        <View class="w-full max-w-[768px] self-center items-center px-4 pb-2">
           <Text
             testID="composer-dictation-status"
             class={
               props.dictationError?.()
-                ? "text-xs text-destructive"
-                : "text-xs text-muted-foreground"
+                ? "rounded-full bg-destructive/10 px-3 py-1 text-xs text-destructive"
+                : "rounded-full bg-secondary px-3 py-1 text-xs text-muted-foreground"
             }
           >
             {props.dictationError?.() ||
@@ -642,241 +668,327 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <If when={Boolean(props.composerContext)}>
-        <ComposerContextPicker
-          controller={props.composerContext!}
-          mention={contextMention}
-          attachmentCount={() => props.pendingAttachments().length}
-          onSelect={selectContextOption}
-          onDismiss={dismissContextMenu}
-          onManageMcp={
-            props.onOpenMcpAccounts
-              ? () => {
-                  dismissContextMenu();
-                  props.onOpenMcpAccounts?.();
-                }
-              : undefined
-          }
-        />
+        <View class="w-full max-w-[768px] self-center px-3">
+          <ComposerContextPicker
+            controller={props.composerContext!}
+            mention={contextMention}
+            attachmentCount={() => props.pendingAttachments().length}
+            onSelect={selectContextOption}
+            onDismiss={dismissContextMenu}
+            onManageMcp={
+              props.onOpenMcpAccounts
+                ? () => {
+                    dismissContextMenu();
+                    props.onOpenMcpAccounts?.();
+                  }
+                : undefined
+            }
+          />
+        </View>
       </If>
 
-      <View class="flex-row flex-wrap items-end gap-2 border-t border-border p-3">
-        <Button
-          testID="attach-file"
-          onPress={props.onPickFiles}
-          class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
-        >
-          <Text class="text-xs text-foreground">文件</Text>
-        </Button>
-        <Button
-          testID="attach-image"
-          onPress={props.onPickImages}
-          class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
-        >
-          <Text class="text-xs text-foreground">图片</Text>
-        </Button>
-        <If when={Boolean(props.onPickAudio)}>
-          <Button
-            testID="attach-audio"
-            onPress={() => props.onPickAudio?.()}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">音频</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onPickVideo)}>
-          <Button
-            testID="attach-video"
-            onPress={() => props.onPickVideo?.()}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">视频文件</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendSearch)}>
-          <Button
-            testID="search-mode"
-            onPress={() => props.onSendSearch?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">搜索</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendStudy)}>
-          <Button
-            testID="study-mode"
-            onPress={() => props.onSendStudy?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">学习</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendCode)}>
-          <Button
-            testID="code-mode"
-            onPress={() => props.onSendCode?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">代码</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendShopping)}>
-          <Button
-            testID="shopping-mode"
-            onPress={() => props.onSendShopping?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">购物</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendImage)}>
-          <Button
-            testID="generate-image"
-            onPress={() => props.onSendImage?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">生图</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendEditImage)}>
-          <Button
-            testID="edit-image"
-            onPress={() => props.onSendEditImage?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">改图</Text>
-          </Button>
-        </If>
-        <If when={Boolean(props.onSendVideo)}>
-          <Button
-            testID="generate-video"
-            onPress={() => props.onSendVideo?.()}
-            disabled={props.draft().trim().length === 0}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">视频</Text>
-          </Button>
-        </If>
-        <Input
-          testID="message-input"
-          ref={(node) => {
-            composerInputRef = node;
-          }}
-          value={props.draft()}
-          onChange={({ value }) => updateComposerValue(value)}
-          onSelectionChange={({ start, end }) =>
-            updateComposerSelection(start, end)
-          }
-          onFocus={() =>
-            ensureContextDataFor(
-              props.draft(),
-              selectionStart() ?? props.draft().length,
-            )
-          }
-          onSubmit={() => props.onSend()}
-          placeholder={props.running() ? "输入消息并排队，回车发送" : "输入消息，回车发送"}
-          returnKeyType={returnKeyType}
-          submitBehavior="submit"
-          style={{
-            flex: 1,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            borderWidth: 1,
-            borderColor: "#d0d7de",
-            borderRadius: 8,
-          }}
-        />
-        <If when={Boolean(props.onToggleDictation)}>
-          <Button
-            testID="composer-dictation"
-            onPress={() => props.onToggleDictation?.()}
-            disabled={
-              (props.dictationStarting?.() ?? false) ||
-              (props.dictationStopping?.() ?? false)
-            }
-            class={
-              props.dictationActive?.()
-                ? "rounded-(--radius) bg-destructive px-2.5 py-2.5 active:bg-destructive/90 disabled:opacity-50"
-                : "rounded-(--radius) border border-border px-2.5 py-2.5 active:bg-muted disabled:opacity-50"
-            }
-          >
-            <Text
+      <If when={Boolean(props.composerContext)}>
+        <View class="w-full max-w-[768px] self-center px-4">
+          <ComposerContextChips
+            controller={props.composerContext!}
+            attachments={props.pendingAttachments}
+            onRemoveAttachment={props.onRemoveAttachment}
+          />
+        </View>
+      </If>
+
+      <View class="px-3 pb-4 pt-2">
+        <View class="w-full max-w-[768px] self-center rounded-[28px] border border-border bg-background px-2.5 pb-2.5 pt-2 shadow-sm">
+          <If when={toolsOpen()}>
+            <View
+              testID="composer-tools"
+              class="mb-2 flex-row flex-wrap items-center gap-2 border-b border-border/70 px-1 pb-2.5"
+            >
+              <Button
+                testID="attach-file"
+                onPress={() => runComposerTool(props.onPickFiles)}
+                class={toolButtonClass}
+              >
+                <UiIcon name="paperclip" size={15} color={token("foreground")} />
+                <Text class="text-xs text-foreground">文件</Text>
+              </Button>
+              <Button
+                testID="attach-image"
+                onPress={() => runComposerTool(props.onPickImages)}
+                class={toolButtonClass}
+              >
+                <UiIcon name="image" size={15} color={token("foreground")} />
+                <Text class="text-xs text-foreground">图片</Text>
+              </Button>
+              <If when={Boolean(props.onPickAudio)}>
+                <Button
+                  testID="attach-audio"
+                  onPress={() => runComposerTool(() => props.onPickAudio?.())}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="music" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">音频</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onPickVideo)}>
+                <Button
+                  testID="attach-video"
+                  onPress={() => runComposerTool(() => props.onPickVideo?.())}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="video" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">视频</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendSearch)}>
+                <Button
+                  testID="search-mode"
+                  onPress={() => runComposerTool(() => props.onSendSearch?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="search" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">搜索</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendStudy)}>
+                <Button
+                  testID="study-mode"
+                  onPress={() => runComposerTool(() => props.onSendStudy?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="graduation-cap" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">学习</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendCode)}>
+                <Button
+                  testID="code-mode"
+                  onPress={() => runComposerTool(() => props.onSendCode?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="code" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">代码</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendShopping)}>
+                <Button
+                  testID="shopping-mode"
+                  onPress={() => runComposerTool(() => props.onSendShopping?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="shopping-bag" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">购物</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendImage)}>
+                <Button
+                  testID="generate-image"
+                  onPress={() => runComposerTool(() => props.onSendImage?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="wand-sparkles" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">生图</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendEditImage)}>
+                <Button
+                  testID="edit-image"
+                  onPress={() => runComposerTool(() => props.onSendEditImage?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="images" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">改图</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendVideo)}>
+                <Button
+                  testID="generate-video"
+                  onPress={() => runComposerTool(() => props.onSendVideo?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="clapperboard" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">视频</Text>
+                </Button>
+              </If>
+            </View>
+          </If>
+
+          <View class="flex-row items-end gap-1.5">
+            <Button
+              testID="composer-tools-toggle"
+              accessibilityLabel={toolsOpen() ? "收起工具" : "添加文件等"}
+              accessibilityState={{ expanded: toolsOpen() }}
+              onPress={() => toolsOpen.update((open) => !open)}
               class={
-                props.dictationActive?.()
-                  ? "text-xs text-primary-foreground"
-                  : "text-xs text-foreground"
+                toolsOpen()
+                  ? "h-10 w-10 items-center justify-center rounded-full bg-accent active:opacity-80"
+                  : "h-10 w-10 items-center justify-center rounded-full border border-border active:bg-accent"
               }
             >
-              {props.dictationStarting?.()
-                ? "准备中"
-                : props.dictationStopping?.()
-                  ? "完成中"
-                  : props.dictationActive?.()
-                    ? "停止"
-                    : "听写"}
-            </Text>
-          </Button>
-        </If>
-        <If
-          when={
-            (Boolean(props.dictationActive?.()) ||
-              Boolean(props.dictationStarting?.())) &&
-            Boolean(props.onCancelDictation)
-          }
-        >
-          <Button
-            testID="composer-dictation-cancel"
-            onPress={() => props.onCancelDictation?.()}
-            class="rounded-(--radius) border border-border px-2.5 py-2.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">取消</Text>
-          </Button>
-        </If>
-        <If
-          when={props.running()}
-          else={
+              <UiIcon
+                name={toolsOpen() ? "x" : "plus"}
+                size={20}
+                color={token("foreground")}
+              />
+            </Button>
+
+            <Input
+              testID="message-input"
+              ref={(node) => {
+                composerInputRef = node;
+              }}
+              value={props.draft()}
+              onChange={({ value }) => updateComposerValue(value)}
+              onSelectionChange={({ start, end }) =>
+                updateComposerSelection(start, end)
+              }
+              onFocus={() =>
+                ensureContextDataFor(
+                  props.draft(),
+                  selectionStart() ?? props.draft().length,
+                )
+              }
+              onSubmit={() => submitComposer()}
+              placeholder={
+                props.running() ? "输入消息并排队" : "询问 Lanting"
+              }
+              returnKeyType={returnKeyType}
+              submitBehavior="submit"
+              style={{
+                flex: 1,
+                minHeight: 40,
+                paddingHorizontal: 4,
+                paddingVertical: 10,
+                borderWidth: 0,
+                backgroundColor: "transparent",
+                color: token("foreground"),
+              }}
+            />
+
+            <If when={Boolean(props.onToggleDictation)}>
+              <Button
+                testID="composer-dictation"
+                accessibilityLabel={
+                  props.dictationActive?.() ? "停止听写" : "开始听写"
+                }
+                onPress={() => props.onToggleDictation?.()}
+                disabled={
+                  (props.dictationStarting?.() ?? false) ||
+                  (props.dictationStopping?.() ?? false)
+                }
+                class={
+                  props.dictationActive?.()
+                    ? "h-10 w-10 items-center justify-center rounded-full bg-destructive disabled:opacity-50"
+                    : "h-10 w-10 items-center justify-center rounded-full active:bg-accent disabled:opacity-40"
+                }
+              >
+                <UiIcon
+                  name={props.dictationActive?.() ? "square" : "mic"}
+                  size={18}
+                  color={
+                    props.dictationActive?.()
+                      ? token("primary-foreground")
+                      : token("foreground")
+                  }
+                />
+              </Button>
+            </If>
+
+            <If
+              when={
+                (Boolean(props.dictationActive?.()) ||
+                  Boolean(props.dictationStarting?.())) &&
+                Boolean(props.onCancelDictation)
+              }
+            >
+              <Button
+                testID="composer-dictation-cancel"
+                accessibilityLabel="取消听写"
+                onPress={() => props.onCancelDictation?.()}
+                class="h-10 w-10 items-center justify-center rounded-full active:bg-accent"
+              >
+                <UiIcon name="x" size={18} color={token("foreground")} />
+              </Button>
+            </If>
+
+            <If when={props.running()}>
+              <View class="flex-row items-center gap-1">
+                <If
+                  when={
+                    props.draft().trim().length > 0 ||
+                    props.pendingAttachments().length > 0
+                  }
+                >
+                  <Button
+                    testID="queue-message"
+                    onPress={() => submitComposer()}
+                    class="h-10 rounded-full bg-secondary px-3 active:bg-accent"
+                  >
+                    <Text class="text-xs font-medium text-foreground">排队</Text>
+                  </Button>
+                </If>
+                <Button
+                  testID="stop-run"
+                  accessibilityLabel="停止生成"
+                  onPress={props.onStop}
+                  class="h-10 w-10 items-center justify-center rounded-full bg-primary active:opacity-80"
+                >
+                  <UiIcon name="square" size={16} color={token("primary-foreground")} />
+                </Button>
+              </View>
+            </If>
+            <If
+              when={showVoiceButton()}
+            >
+              <Button
+                testID="voice-mode"
+                accessibilityLabel="语音模式"
+                onPress={() => props.onToggleVoice?.()}
+                class="h-10 w-10 items-center justify-center rounded-full active:opacity-80"
+                style={{ backgroundColor: "#0b7ff0" }}
+              >
+                <UiIcon
+                  name="audio-lines"
+                  size={19}
+                  strokeWidth={2}
+                  color="#ffffff"
+                />
+              </Button>
+            </If>
             <Button
               testID="send-message"
-              onPress={() => props.onSend()}
+              accessibilityLabel="发送"
+              onPress={() => submitComposer()}
               disabled={
                 props.draft().trim().length === 0 &&
                 props.pendingAttachments().length === 0
               }
-              class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
+              class="h-10 w-10 items-center justify-center rounded-full bg-primary active:opacity-80 disabled:bg-muted"
+              style={{
+                display: !props.running() && !showVoiceButton() ? "flex" : "none",
+              }}
             >
-              <Text class="text-sm text-primary-foreground">发送</Text>
-            </Button>
-          }
-        >
-          <View class="flex-row items-center gap-1">
-            <If
-              when={
-                props.draft().trim().length > 0 ||
-                props.pendingAttachments().length > 0
-              }
-            >
-              <Button
-                testID="queue-message"
-                onPress={() => props.onSend()}
-                class="rounded-(--radius) bg-primary px-3 py-2.5 active:bg-primary/90"
-              >
-                <Text class="text-xs text-primary-foreground">排队</Text>
-              </Button>
-            </If>
-            <Button
-              testID="stop-run"
-              onPress={props.onStop}
-              class="rounded-(--radius) bg-destructive px-4 py-2.5"
-            >
-              <Text class="text-sm text-primary-foreground">停止</Text>
+              <UiIcon
+                name="arrow-up"
+                size={19}
+                strokeWidth={2.2}
+                color={
+                  props.draft().trim().length === 0 &&
+                  props.pendingAttachments().length === 0
+                    ? token("muted-foreground")
+                    : token("primary-foreground")
+                }
+              />
             </Button>
           </View>
-        </If>
+        </View>
       </View>
     </View>
   );
@@ -936,17 +1048,18 @@ function MessageRow(props: {
   };
 
   return (
-    <If
-      when={props.message().role === "tool"}
-      else={
-        <View class={props.message().role === "user" ? "items-end" : "items-start"}>
-          <View
-            class={
-              props.message().role === "user"
-                ? "max-w-[80%] rounded-(--radius) bg-muted px-3 py-2"
-                : "w-full"
-            }
-          >
+    <View class="w-full max-w-[768px] self-center">
+      <If
+        when={props.message().role === "tool"}
+        else={
+          <View class={props.message().role === "user" ? "items-end" : "items-start"}>
+            <View
+              class={
+                props.message().role === "user"
+                  ? "max-w-[78%] rounded-[24px] bg-secondary px-4 py-3"
+                  : "w-full"
+              }
+            >
             <If when={Boolean(props.message().authorName)}>
               <Text
                 testID={`message-author-${props.message().messageId ?? props.message().id}`}
@@ -1019,15 +1132,19 @@ function MessageRow(props: {
               markdown={props.message().text}
               options={{ streaming: props.message().streaming }}
               selectable
-              class={props.message().role === "user" ? "text-sm text-foreground" : "text-foreground"}
+              class={
+                props.message().role === "user"
+                  ? "text-[15px] text-foreground"
+                  : "text-[15px] text-foreground"
+              }
             />
             <If when={Boolean(props.message().messageId && !props.message().streaming)}>
-              <View class="mt-1.5 flex-row flex-wrap items-center gap-1">
+              <View class="mt-2 flex-row flex-wrap items-center gap-0.5">
                 <If when={Boolean(props.message().text)}>
                   <Button
                     testID={`copy-message-${props.message().messageId ?? props.message().id}`}
                     onPress={() => props.onCopyMessage?.(props.message())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-7 rounded-lg px-2 active:bg-accent"
                   >
                     <Text class="text-[11px] text-muted-foreground">复制</Text>
                   </Button>
@@ -1036,7 +1153,7 @@ function MessageRow(props: {
                   <Button
                     testID={`edit-message-${props.message().messageId ?? props.message().id}`}
                     onPress={() => props.onEditMessage?.(props.message())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-7 rounded-lg px-2 active:bg-accent"
                   >
                     <Text class="text-[11px] text-muted-foreground">编辑</Text>
                   </Button>
@@ -1050,7 +1167,7 @@ function MessageRow(props: {
                   <Button
                     testID={`regenerate-message-${props.message().messageId ?? props.message().id}`}
                     onPress={() => props.onRegenerate?.(props.message())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-7 rounded-lg px-2 active:bg-accent"
                   >
                     <Text class="text-[11px] text-muted-foreground">重新生成</Text>
                   </Button>
@@ -1065,7 +1182,7 @@ function MessageRow(props: {
                   <Button
                     testID={`speak-message-${props.message().messageId ?? props.message().id}`}
                     onPress={() => props.onSpeakMessage?.(props.message())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-7 rounded-lg px-2 active:bg-accent"
                   >
                     <Text class="text-[11px] text-muted-foreground">朗读</Text>
                   </Button>
@@ -1080,7 +1197,7 @@ function MessageRow(props: {
                   <Button
                     testID={`canvas-message-${props.message().messageId ?? props.message().id}`}
                     onPress={() => props.onSaveArtifact?.(props.message())}
-                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                    class="h-7 rounded-lg px-2 active:bg-accent"
                   >
                     <Text class="text-[11px] text-muted-foreground">画布</Text>
                   </Button>
@@ -1096,8 +1213,8 @@ function MessageRow(props: {
                     onPress={() => props.onFeedback?.(props.message(), "up")}
                     class={
                       currentRating() === "up"
-                        ? "rounded-(--radius) bg-primary/10 px-1.5 py-0.5 active:bg-primary/20"
-                        : "rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                        ? "h-7 rounded-lg bg-primary/10 px-2 active:bg-primary/20"
+                        : "h-7 rounded-lg px-2 active:bg-accent"
                     }
                   >
                     <Text class="text-[11px] text-muted-foreground">赞</Text>
@@ -1107,8 +1224,8 @@ function MessageRow(props: {
                     onPress={() => props.onFeedback?.(props.message(), "down")}
                     class={
                       currentRating() === "down"
-                        ? "rounded-(--radius) bg-destructive/10 px-1.5 py-0.5 active:bg-destructive/20"
-                        : "rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                        ? "h-7 rounded-lg bg-destructive/10 px-2 active:bg-destructive/20"
+                        : "h-7 rounded-lg px-2 active:bg-accent"
                     }
                   >
                     <Text class="text-[11px] text-muted-foreground">踩</Text>
@@ -1116,17 +1233,18 @@ function MessageRow(props: {
                 </If>
               </View>
             </If>
+            </View>
           </View>
-        </View>
-      }
-    >
-      <If
-        when={(props.message().sources?.length ?? 0) > 0}
-        else={<ToolRow message={props.message} onToggle={props.onToggleTool} />}
+        }
       >
-        <SourcesRow message={props.message} />
+        <If
+          when={(props.message().sources?.length ?? 0) > 0}
+          else={<ToolRow message={props.message} onToggle={props.onToggleTool} />}
+        >
+          <SourcesRow message={props.message} />
+        </If>
       </If>
-    </If>
+    </View>
   );
 }
 

@@ -61,8 +61,8 @@ test("按网关真实信封流式渲染回复", async () => {
   await app.press("id:send-message");
   // The delta arrives inside the envelope and is rendered as the reply.
   await app.waitFor("text:hello");
-  // run.completed ends the stream: the stop button gives way to send again.
-  await app.waitFor("id:send-message");
+  // run.completed ends the stream: the stop button gives way to the empty-state voice action.
+  await app.waitFor("id:voice-mode");
   expect(app.shows("id:stop-run")).toBe(false);
   expect(requests).toEqual([CREATE_RUN_URL]);
   expect(app.texts()).toContain("hi");
@@ -91,7 +91,7 @@ test("run 完成后刷新自动生成的会话标题", async () => {
 
   await app.type("id:message-input", "解释 Rust 异步运行时");
   await app.press("id:send-message");
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
   await app.waitUntil(() =>
     app.texts().some((text) => text.includes("Future 调度与线程模型")),
   );
@@ -124,7 +124,7 @@ test("tool_result 的 is_error 渲染成失败提示", async () => {
 
   await app.type("id:message-input", "hi");
   await app.press("id:send-message");
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 
   expect(app.texts()).toContain("tool.result · call_1 · 失败");
 });
@@ -162,7 +162,7 @@ test("需要审批的工具调用显示批准与拒绝按钮", async () => {
   expect(app.shows("id:approval-approve-approval-1")).toBe(true);
   expect(app.shows("id:approval-deny-approval-1")).toBe(true);
   await app.press("id:approval-approve-approval-1");
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 
   const decision = app
     .requests()

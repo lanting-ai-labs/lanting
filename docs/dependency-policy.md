@@ -2,7 +2,7 @@
 
 - Rust dependency upgrades and NSH runtime upgrades land in dedicated pull
   requests; feature work does not silently mix lockfile or runtime bumps.
-- `nsh` is pinned to `0.10.1` in scripts and CI. Upgrade it only after
+- `nsh` is pinned to `0.11.1` in scripts and CI. Upgrade it only after
   `nsh check`, `nsh test` and `nsh compat`/package validation pass on all
   available hosts.
 - New crates must be available in the approved registry/cache, pass

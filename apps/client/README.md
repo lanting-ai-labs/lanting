@@ -4,19 +4,22 @@
 知识库、云电脑/终端/桌面串流、记忆、Agent 团队、MCP/Skill 管理、space 模型策略、
 OIDC PKCE 登录和签名扩展更新。
 
+界面采用中性浅色/深色主题：桌面端提供可收起侧栏、单行顶栏、居中对话流和圆角输入器；
+移动端使用会话抽屉；输入框空白时提供语音入口，输入内容或选择上下文后切换为发送。
+
 ## 运行与检查
 
 在仓库根目录执行（只使用相对路径）：
 
 ```sh
-mise x nsh@0.10.1 -- nsh run apps/client --target macos
-mise x nsh@0.10.1 -- nsh run apps/client --target web
-mise x nsh@0.10.1 -- nsh check apps/client
-mise x nsh@0.10.1 -- nsh test apps/client
-mise x nsh@0.10.1 -- nsh build apps/client
+mise x nsh@0.11.1 -- nsh run apps/client --target macos
+mise x nsh@0.11.1 -- nsh run apps/client --target web
+mise x nsh@0.11.1 -- nsh check apps/client
+mise x nsh@0.11.1 -- nsh test apps/client
+mise x nsh@0.11.1 -- nsh build apps/client
 ```
 
-`nsh` 需通过 `mise x nsh@0.10.1 --` 调用；直接运行 `nsh` 会报 shim 未设版本。
+`nsh` 需通过 `mise x nsh@0.11.1 --` 调用；直接运行 `nsh` 会报 shim 未设版本。
 
 ## 目录说明
 
@@ -291,7 +294,7 @@ mise x nsh@0.10.1 -- nsh build apps/client
 ## 桌面端/手机端构建与发布
 
 - 本地单目标打包：`scripts/build-client-release.sh linux web`、`macos ios`、`windows` 或 `android`；可设置 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖 `nsh.json` 的版本与 build。输出统一为 `lanting-<version>-<os>-<arch>.*`。
-- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.129），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.129 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
+- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.131），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.131 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
 - 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
 - 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、扩展 feed zip、`SHA256SUMS` 并发布 GitHub Release。
 - 商店提交可在 GitHub Release 完成后用 `nsh publish ios|macos|android|windows` 对同一份签名包执行；商店凭据不进入仓库。

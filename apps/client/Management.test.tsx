@@ -60,6 +60,7 @@ test("重命名会话后列表更新", async () => {
   });
   await app.waitFor(`id:session-title-${SESSION_ALPHA_ID}`);
 
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-rename-${SESSION_ALPHA_ID}`);
   await app.waitFor("id:rename-input");
   await app.clear("id:rename-input");
@@ -374,7 +375,7 @@ test("群聊 @ChatGPT 消息进入 SSE 运行路径", async () => {
           request.url === `${BASE}/runs/${RUN_ID}/events?from_seq=0`,
       ),
   );
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 });
 
 test("群聊普通消息发送失败后恢复草稿", async () => {
@@ -416,6 +417,7 @@ test("置顶后会话排到列表最前", async () => {
     return alpha !== null && beta !== null && beta.y > alpha.y;
   });
 
+  await app.press(`id:session-menu-${SESSION_BETA_ID}`);
   await app.press(`id:session-pin-${SESSION_BETA_ID}`);
   await app.waitUntil(() => {
     const alpha = app.layout(`id:session-row-${SESSION_ALPHA_ID}`);
@@ -444,6 +446,7 @@ test("归档后会话从默认列表消失", async () => {
   });
   await app.waitFor(`id:session-row-${SESSION_BETA_ID}`);
 
+  await app.press(`id:session-menu-${SESSION_BETA_ID}`);
   await app.press(`id:session-archive-${SESSION_BETA_ID}`);
   await app.waitFor(`id:session-row-${SESSION_BETA_ID}`, { state: "gone" });
 
@@ -464,6 +467,7 @@ test("单会话可移入项目并更新本地项目状态", async () => {
       return { body: { action: body.action ?? "move", affected: 1 } };
     },
   });
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.waitFor(`id:session-move-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
   await app.waitFor("id:session-move-dialog");
@@ -503,6 +507,7 @@ test("单会话可移入项目并更新本地项目状态", async () => {
       ),
   ).toBe(false);
 
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
   await app.waitFor("id:session-move-dialog");
   expect(app.texts()).toContain("研究项目");
@@ -526,6 +531,7 @@ test("移出项目发送空目标并从当前项目视图移除", async () => {
       .some((request) => request.url === `${BASE}/sessions?project_id=${PROJECT_ID}`),
   );
 
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
   await app.waitFor("id:session-move-dialog");
   expect(app.texts()).toContain("研究项目");
@@ -615,6 +621,7 @@ test("批量选择会话移动并排除临时会话", async () => {
   ).toBe(false);
   await app.waitFor("id:session-batch-toolbar", { state: "gone" });
 
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
   await app.waitFor("id:session-move-dialog");
   expect(app.texts()).toContain("研究项目");

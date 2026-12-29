@@ -114,6 +114,7 @@ test("锁定会话会隐藏、验证 PIN 后显示并支持解除锁定", async 
   });
 
   await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  await app.press(`id:session-menu-${SESSION_ALPHA_ID}`);
   await app.press(`id:session-lock-${SESSION_ALPHA_ID}`);
   await app.waitUntil(() => !app.shows(`id:session-row-${SESSION_ALPHA_ID}`));
   expect(app.texts()).toContain("会话已锁定");

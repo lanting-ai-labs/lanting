@@ -15,10 +15,10 @@ build:
 check: fmt lint test
 
 nsh-check:
-    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.10.1 -- nsh check apps/client
+    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.11.1 -- nsh check apps/client
 
 nsh-test:
-    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.10.1 -- nsh test apps/client
+    PATH="$HOME/.local/bin:$PATH" mise x nsh@0.11.1 -- nsh test apps/client
 
 perf:
     scripts/perf-baseline.sh

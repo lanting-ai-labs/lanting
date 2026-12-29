@@ -188,7 +188,7 @@ test("生成中的消息会排队并在当前回复完成后自动发送", async
     text: "queued follow-up",
   });
   await app.waitUntil(() => !app.shows("id:message-queue"));
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 });
 
 test("停止当前回复后可以保留队列并手动继续发送", async () => {
@@ -238,5 +238,5 @@ test("停止当前回复后可以保留队列并手动继续发送", async () =>
   await app.press("id:resume-queue");
   await app.waitUntil(() => runBodies.length === 2);
   expect(runBodies[1]?.input).toEqual({ type: "text", text: "after stop" });
-  await app.waitFor("id:send-message");
+  await app.waitFor("id:voice-mode");
 });

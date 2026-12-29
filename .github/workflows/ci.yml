@@ -149,16 +149,16 @@ jobs:
 
       # The NSH client is checked and tested in the same job: a type error or a
       # failing client case has to fail CI, not just the Rust workspace. `nsh`
-      # is pinned to 0.10.1 (the version documented in apps/client/README.md)
+      # is pinned to 0.11.1 (the version documented in apps/client/README.md)
       # so a new release cannot turn the job red on its own.
       - name: Install mise
         uses: jdx/mise-action@v2
 
       - name: Install nsh
-        run: mise install nsh@0.10.1
+        run: mise install nsh@0.11.1
 
       - name: Check the client
-        run: mise x nsh@0.10.1 -- nsh check apps/client
+        run: mise x nsh@0.11.1 -- nsh check apps/client
 
       - name: Test the client
-        run: mise x nsh@0.10.1 -- nsh test apps/client
+        run: mise x nsh@0.11.1 -- nsh test apps/client

@@ -126,7 +126,7 @@ cargo run -p lanting-computerd
 ### 4. 启动客户端
 
 ```bash
-mise x nsh@0.10.1 -- nsh run apps/client --target linux
+mise x nsh@0.11.1 -- nsh run apps/client --target linux
 ```
 
 其他目标包括 `web`、`macos`、`windows`、`ios` 与 `android`。详见
