@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 lanting-authz = { path = "../authz" }
+argon2.workspace = true
 base64.workspace = true
 chacha20poly1305 = "0.10"
 chrono.workspace = true

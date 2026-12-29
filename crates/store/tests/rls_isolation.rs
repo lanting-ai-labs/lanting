@@ -20,9 +20,9 @@ use chrono::{Duration, Utc};
 use lanting_authz::Role as AuthzRole;
 use lanting_store::{
     Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
-    compliance, credentials, events, identities, integrations, invitations, memberships, memories,
-    messages, runs, scim_users, session_drafts, sessions, spaces, tenants, usage, user_files,
-    users,
+    compliance, credentials, events, identities, integrations, invitations, locked_chat,
+    memberships, memories, messages, runs, scim_users, session_drafts, sessions, spaces, tenants,
+    usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -611,7 +611,8 @@ async fn raw_tx_with_user(
         "SELECT set_config('app.user_id', $1, true),
                 set_config('app.space_role', 'member', true),
                 set_config('app.is_space_admin', 'off', true),
-                set_config('app.project_acl_bypass', 'off', true)",
+                set_config('app.project_acl_bypass', 'off', true),
+                set_config('app.locked_chat_unlock_hash', '', true)",
     )
     .bind(user_id.to_string())
     .execute(&mut *tx)
@@ -1961,4 +1962,194 @@ async fn generated_session_titles_never_overwrite_existing_titles() {
         "Rust async runtime"
     );
     tx.commit().await.expect("commit tenant");
+}
+
+#[tokio::test]
+async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let seeded = seed_tenant(&db).await;
+    let suffix = Uuid::new_v4();
+
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let alice = users::upsert_by_email(&mut tx, &format!("locked-{suffix}"), "Alice")
+        .await
+        .expect("create Alice");
+    memberships::upsert(&mut tx, seeded.space, alice.id, AuthzRole::Member)
+        .await
+        .expect("add Alice");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: None,
+            title: "Private plan",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(alice.id),
+        },
+    )
+    .await
+    .expect("create locked session");
+    messages::insert(
+        &mut tx,
+        messages::NewMessage {
+            session_id: session.id,
+            role: Role::User,
+            parts: &[Part::Text {
+                text: "private note".to_owned(),
+            }],
+            run_id: None,
+        },
+    )
+    .await
+    .expect("insert locked message");
+    let artifact = artifacts::create(
+        &mut tx,
+        artifacts::NewArtifact {
+            space_id: seeded.space,
+            session_id: session.id,
+            run_id: None,
+            message_id: None,
+            user_id: Some(alice.id),
+            title: "Secret canvas",
+            kind: "document",
+            language: "markdown",
+            content: "hidden",
+        },
+    )
+    .await
+    .expect("create locked artifact");
+    session_drafts::save(&mut tx, seeded.space, session.id, alice.id, "hidden draft")
+        .await
+        .expect("save locked draft");
+    let pin_hash = locked_chat::hash_pin("1234").expect("hash pin");
+    locked_chat::set_pin(&mut tx, alice.id, &pin_hash)
+        .await
+        .expect("set pin");
+    tx.commit().await.expect("commit seed");
+
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice");
+    let locked = sessions::set_family_locked(&mut tx, seeded.space, alice.id, session.id, true)
+        .await
+        .expect("lock session");
+    assert!(locked.locked);
+    tx.commit().await.expect("commit lock");
+
+    let unlock_hash = "c".repeat(64);
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice unlock setup");
+    locked_chat::create_unlock(
+        &mut tx,
+        seeded.tenant,
+        alice.id,
+        &unlock_hash,
+        Utc::now() + Duration::minutes(15),
+    )
+    .await
+    .expect("create unlock");
+    tx.commit().await.expect("commit unlock");
+
+    let mut tx = db
+        .store
+        .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
+        .await
+        .expect("begin Alice without unlock");
+    assert!(sessions::get(&mut tx, session.id).await.is_err());
+    assert!(
+        messages::list_recent_by_session(&mut tx, session.id, 50)
+            .await
+            .expect("list hidden messages")
+            .is_empty()
+    );
+    assert!(artifacts::get(&mut tx, artifact.id).await.is_err());
+    assert!(
+        session_drafts::get(&mut tx, seeded.space, session.id, alice.id)
+            .await
+            .is_err()
+    );
+    tx.commit().await.expect("commit hidden read");
+
+    let mut tx = db
+        .store
+        .begin_user_with_unlock(
+            seeded.tenant,
+            alice.id,
+            AuthzRole::Member,
+            Some(&unlock_hash),
+        )
+        .await
+        .expect("begin Alice with unlock");
+    assert_eq!(
+        sessions::get(&mut tx, session.id)
+            .await
+            .expect("read unlocked session")
+            .title,
+        "Private plan"
+    );
+    assert_eq!(
+        messages::list_recent_by_session(&mut tx, session.id, 50)
+            .await
+            .expect("read unlocked messages")
+            .len(),
+        1
+    );
+    assert_eq!(
+        artifacts::get(&mut tx, artifact.id)
+            .await
+            .expect("read unlocked artifact")
+            .content,
+        "hidden"
+    );
+    assert_eq!(
+        session_drafts::get(&mut tx, seeded.space, session.id, alice.id)
+            .await
+            .expect("read unlocked draft")
+            .expect("draft")
+            .text,
+        "hidden draft"
+    );
+    tx.commit().await.expect("commit unlocked read");
+
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin worker");
+    assert_eq!(
+        sessions::get(&mut tx, session.id)
+            .await
+            .expect("worker reads locked session")
+            .title,
+        "Private plan"
+    );
+    locked_chat::revoke_all_unlocks(&mut tx, alice.id)
+        .await
+        .expect("revoke unlock");
+    tx.commit().await.expect("commit worker read");
+
+    let mut tx = db
+        .store
+        .begin_user_with_unlock(
+            seeded.tenant,
+            alice.id,
+            AuthzRole::Member,
+            Some(&unlock_hash),
+        )
+        .await
+        .expect("begin revoked unlock");
+    assert!(sessions::get(&mut tx, session.id).await.is_err());
+    tx.commit().await.expect("commit revoked read");
 }

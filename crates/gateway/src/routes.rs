@@ -111,19 +111,19 @@ use crate::state::{
     ComputerView, CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
     CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView,
     CredentialView, DocumentView, ImportedArtifactShareView, InvitationView,
-    KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
-    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
-    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileView,
-    PublicProjectShareView, PublicSessionShareView, PublicSiteView, PublicTaskShareView,
-    PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
-    SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView,
-    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
-    SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
-    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView,
-    UserFileView, WorkspaceSearchView,
+    KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput,
+    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
+    NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
+    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
+    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
+    UsageView, UserFileView, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -540,6 +540,130 @@ pub async fn update_me(
             .update_me(&identity, display_name.as_deref(), body.preferences)
             .await?,
     ))
+}
+
+fn validate_locked_chat_pin(pin: &str) -> Result<(), ApiError> {
+    if pin.len() != 4 || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ApiError::bad_request(
+            "invalid_locked_chat_pin_format",
+            "locked chat PIN must contain exactly 4 digits",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /me/locked-chat-pin` — whether the caller configured a PIN.
+pub async fn get_locked_chat_pin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<LockedChatPinView>, ApiError> {
+    Ok(Json(
+        state
+            .backend
+            .get_locked_chat_pin(principal.tenant_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /me/locked-chat-pin`.
+#[derive(Debug, Deserialize)]
+pub struct SetLockedChatPinRequest {
+    /// Current PIN when rotating an existing PIN.
+    #[serde(default)]
+    pub current_pin: Option<String>,
+    /// New 4-digit PIN.
+    pub pin: String,
+}
+
+/// `PUT /me/locked-chat-pin` — configures or rotates the account PIN.
+pub async fn set_locked_chat_pin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<SetLockedChatPinRequest>,
+) -> Result<Json<LockedChatPinView>, ApiError> {
+    validate_locked_chat_pin(&body.pin)?;
+    if let Some(current) = body.current_pin.as_deref() {
+        validate_locked_chat_pin(current)?;
+    }
+    let status = state
+        .backend
+        .set_locked_chat_pin(
+            principal.tenant_id,
+            principal.user_id,
+            body.current_pin.as_deref(),
+            &body.pin,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "locked_chat.pin.set",
+        )
+        .await;
+    Ok(Json(status))
+}
+
+/// Request body of `DELETE /me/locked-chat-pin`.
+#[derive(Debug, Deserialize)]
+pub struct LockedChatPinRequest {
+    /// Current PIN.
+    pub pin: String,
+}
+
+/// `DELETE /me/locked-chat-pin` — removes the PIN and unlocks owned chats.
+pub async fn remove_locked_chat_pin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<LockedChatPinRequest>,
+) -> Result<Json<LockedChatPinView>, ApiError> {
+    validate_locked_chat_pin(&body.pin)?;
+    let status = state
+        .backend
+        .remove_locked_chat_pin(principal.tenant_id, principal.user_id, &body.pin)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "locked_chat.pin.remove",
+        )
+        .await;
+    Ok(Json(status))
+}
+
+/// Request body of `POST /me/locked-chat/unlock`.
+#[derive(Debug, Deserialize)]
+pub struct UnlockLockedChatRequest {
+    /// Current 4-digit PIN.
+    pub pin: String,
+}
+
+/// `POST /me/locked-chat/unlock` — issues a short-lived unlock grant.
+pub async fn unlock_locked_chat(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<UnlockLockedChatRequest>,
+) -> Result<Json<LockedChatUnlockView>, ApiError> {
+    validate_locked_chat_pin(&body.pin)?;
+    let grant = state
+        .backend
+        .unlock_locked_chat(principal.tenant_id, principal.user_id, &body.pin)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "locked_chat.unlock",
+        )
+        .await;
+    Ok(Json(grant))
 }
 
 /// `GET /me/builder-profile` — the caller's public builder profile.
@@ -1724,6 +1848,41 @@ pub async fn list_sessions(
     Ok(Json(sessions))
 }
 
+/// `GET /sessions/locked` — locked conversations after PIN verification.
+pub async fn list_locked_sessions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    headers: HeaderMap,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<Vec<SessionView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let token = headers
+        .get(crate::LOCKED_CHAT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "locked_chat_locked",
+                "locked chat unlock token is required",
+            )
+        })?;
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let sessions = state
+        .backend
+        .list_locked_sessions(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &token_hash,
+            query.limit.unwrap_or(50),
+            query.offset.unwrap_or(0),
+        )
+        .await?;
+    Ok(Json(sessions))
+}
+
 /// `GET /sessions/{id}/family` — the root conversation and its hidden branches.
 pub async fn session_family(
     State(state): State<AppState>,
@@ -1828,6 +1987,62 @@ pub async fn update_session(
         )
         .await?;
 
+    Ok(Json(session))
+}
+
+/// `POST /sessions/{id}/lock` — locks a caller-owned conversation family.
+pub async fn lock_session(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<SessionView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let session = state
+        .backend
+        .lock_session(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            session_id,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "session.lock",
+        )
+        .await;
+    Ok(Json(session))
+}
+
+/// `POST /sessions/{id}/unlock` — removes the lock with a valid grant.
+pub async fn unlock_session(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<SessionView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let session = state
+        .backend
+        .unlock_session(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            session_id,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "session.unlock",
+        )
+        .await;
     Ok(Json(session))
 }
 

@@ -7,6 +7,7 @@ use lanting_types::{MessageId, ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
+use crate::locked_chat;
 use crate::models::SessionRow;
 use crate::projects;
 use crate::tx::TenantTx;
@@ -202,6 +203,7 @@ pub async fn list(tx: &mut TenantTx<'_>, filter: SessionFilter) -> Result<Vec<Se
             AND ($3::uuid IS NULL OR project_id = $3)
             AND archived = $4
             AND NOT temporary
+            AND NOT locked
             AND parent_session_id IS NULL
           ORDER BY updated_at DESC, id
           LIMIT $5 OFFSET $6",
@@ -244,6 +246,7 @@ const SEARCH_SQL: &str = r"SELECT * FROM sessions
              AND ($3::uuid IS NULL OR project_id = $3)
              AND archived = $4
              AND NOT temporary
+             AND NOT locked
              AND parent_session_id IS NULL
              AND (
                  title ILIKE $5 ESCAPE '\'
@@ -498,6 +501,156 @@ pub async fn set_archived(
     row.ok_or_else(|| StoreError::not_found("session", id))
 }
 
+/// Lists the caller's locked root conversations after an unlock grant.
+pub async fn list_locked(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<SessionRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, SessionRow>(
+        "SELECT *
+           FROM sessions
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND locked
+            AND NOT temporary
+            AND parent_session_id IS NULL
+          ORDER BY updated_at DESC, id
+          LIMIT $3 OFFSET $4",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(limit.clamp(1, MAX_LIST_LIMIT))
+    .bind(offset.max(0))
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Locks or unlocks one owned conversation family.
+pub async fn set_family_locked(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    session_id: SessionId,
+    locked: bool,
+) -> Result<SessionRow> {
+    let tenant_id = tx.tenant_id();
+    let session = get(tx, session_id).await?;
+    if session.space_id != space_id
+        || session.created_by_user_id != Some(user_id)
+        || session.temporary
+        || session.group_chat
+    {
+        return Err(StoreError::not_found("session", session_id));
+    }
+    if locked && !locked_chat::configured(tx, user_id).await? {
+        return Err(StoreError::Conflict(
+            "configure a locked chat PIN before locking a conversation".to_owned(),
+        ));
+    }
+    let root_id = session.parent_session_id.unwrap_or(session.id);
+    let family_ids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id
+           FROM sessions
+          WHERE tenant_id = $1
+            AND (id = $2 OR parent_session_id = $2)",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(root_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    if !family_ids.contains(&root_id.into_inner()) {
+        return Err(StoreError::not_found("session", root_id));
+    }
+    if locked {
+        sqlx::query(
+            "UPDATE session_shares
+                SET revoked_at = COALESCE(revoked_at, now())
+              WHERE tenant_id = $1
+                AND session_id = ANY($2::uuid[])
+                AND revoked_at IS NULL",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(&family_ids)
+        .execute(tx.conn())
+        .await?;
+        sqlx::query(
+            "UPDATE artifact_shares
+                SET revoked_at = COALESCE(revoked_at, now())
+              WHERE tenant_id = $1
+                AND artifact_id IN (
+                    SELECT id FROM artifacts
+                     WHERE tenant_id = $1 AND session_id = ANY($2::uuid[])
+                )
+                AND revoked_at IS NULL",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(&family_ids)
+        .execute(tx.conn())
+        .await?;
+        sqlx::query(
+            "DELETE FROM artifact_export_tokens
+              WHERE tenant_id = $1
+                AND artifact_id IN (
+                    SELECT id FROM artifacts
+                     WHERE tenant_id = $1 AND session_id = ANY($2::uuid[])
+                )",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(&family_ids)
+        .execute(tx.conn())
+        .await?;
+        sqlx::query(
+            "DELETE FROM generated_media_tokens
+              WHERE tenant_id = $1
+                AND media_id IN (
+                    SELECT id FROM generated_media
+                     WHERE tenant_id = $1 AND session_id = ANY($2::uuid[])
+                )",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(&family_ids)
+        .execute(tx.conn())
+        .await?;
+        let links = family_ids
+            .iter()
+            .map(|id| format!("session:{id}"))
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "DELETE FROM notifications
+              WHERE tenant_id = $1
+                AND user_id = $2
+                AND link = ANY($3::text[])",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(&links)
+        .execute(tx.conn())
+        .await?;
+    }
+    let updated = sqlx::query_as::<_, SessionRow>(
+        "UPDATE sessions
+            SET locked = $3,
+                locked_at = CASE WHEN $3 THEN now() ELSE NULL END,
+                updated_at = now()
+          WHERE tenant_id = $1
+            AND id = ANY($2::uuid[])
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(&family_ids)
+    .bind(locked)
+    .fetch_all(tx.conn())
+    .await?;
+    updated
+        .into_iter()
+        .find(|row| row.id == root_id)
+        .ok_or_else(|| StoreError::not_found("session", root_id))
+}
+
 /// Makes sure `project_id` names a project of `space_id` in this tenant.
 async fn ensure_project_in_space(
     tx: &mut TenantTx<'_>,
@@ -702,6 +855,10 @@ mod tests {
         assert!(
             SEARCH_SQL.contains("AND NOT temporary"),
             "search must hide temporary chats"
+        );
+        assert!(
+            SEARCH_SQL.contains("AND NOT locked"),
+            "search must hide locked chats even while unlocked"
         );
     }
 }

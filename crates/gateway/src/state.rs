@@ -45,10 +45,10 @@ use lanting_store::{
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
-    identities, integrations, invitations, media, memberships, memories, messages, notifications,
-    pats, project_members, project_shares, projects, prompts, public_profiles, pulse, runs, saml,
-    schedule, scim_users, session_drafts, sessions, shares, sites, spaces, task_shares,
-    task_webhooks, tasks, usage, user_files, users,
+    identities, integrations, invitations, locked_chat, media, memberships, memories, messages,
+    notifications, pats, project_members, project_shares, projects, prompts, public_profiles,
+    pulse, runs, saml, schedule, scim_users, session_drafts, sessions, shares, sites, spaces,
+    task_shares, task_webhooks, tasks, usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -86,6 +86,7 @@ use crate::video::{FfmpegVideoProcessor, VideoProcessor};
 
 tokio::task_local! {
     static REQUEST_ACTOR: Principal;
+    static REQUEST_LOCKED_CHAT_UNLOCK_HASH: Option<String>;
 }
 
 /// Runs a request future with the authenticated principal available to
@@ -97,8 +98,44 @@ where
     REQUEST_ACTOR.scope(principal, future).await
 }
 
+/// Installs the hashed locked-chat unlock token for the current request.
+pub async fn scope_locked_chat_unlock<F, T>(unlock_hash: Option<String>, future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    REQUEST_LOCKED_CHAT_UNLOCK_HASH
+        .scope(unlock_hash, future)
+        .await
+}
+
 pub(crate) fn current_actor() -> Option<Principal> {
     REQUEST_ACTOR.try_with(|principal| *principal).ok()
+}
+
+pub(crate) fn current_locked_chat_unlock_hash() -> Option<String> {
+    REQUEST_LOCKED_CHAT_UNLOCK_HASH
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+}
+
+fn locked_chat_pin_view(status: locked_chat::LockedChatPinStatus) -> LockedChatPinView {
+    LockedChatPinView {
+        configured: status.configured,
+        locked_until: status.locked_until,
+        attempts_remaining: status.attempts_remaining,
+    }
+}
+
+fn require_valid_locked_chat_pin(
+    result: locked_chat::VerifyPinResult,
+) -> Result<(), LockedChatError> {
+    match result {
+        locked_chat::VerifyPinResult::Valid => Ok(()),
+        locked_chat::VerifyPinResult::Invalid => Err(LockedChatError::InvalidPin),
+        locked_chat::VerifyPinResult::Locked(until) => Err(LockedChatError::Throttled(until)),
+        locked_chat::VerifyPinResult::NotConfigured => Err(LockedChatError::PinNotConfigured),
+    }
 }
 
 /// The model runs are created against when the caller does not choose one.
@@ -146,6 +183,46 @@ pub struct SessionView {
     pub created_at: DateTime<Utc>,
     /// Last modification timestamp (UTC).
     pub updated_at: DateTime<Utc>,
+}
+
+/// Whether the caller has configured a locked-chat PIN.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedChatPinView {
+    /// Whether a PIN is configured.
+    pub configured: bool,
+    /// Temporary lockout deadline after repeated failures.
+    pub locked_until: Option<DateTime<Utc>>,
+    /// Attempts remaining before the next lockout.
+    pub attempts_remaining: i32,
+}
+
+/// One short-lived locked-chat unlock grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedChatUnlockView {
+    /// Plaintext bearer token returned once.
+    pub token: String,
+    /// Expiration timestamp.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Locked-chat PIN failures that need stable API responses.
+#[derive(Debug, thiserror::Error)]
+pub enum LockedChatError {
+    /// Underlying persistence failure.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// No PIN has been configured.
+    #[error("locked chat PIN is not configured")]
+    PinNotConfigured,
+    /// A current PIN is required to rotate or remove an existing PIN.
+    #[error("current locked chat PIN is required")]
+    CurrentPinRequired,
+    /// The supplied PIN does not match.
+    #[error("invalid locked chat PIN")]
+    InvalidPin,
+    /// Repeated failures temporarily blocked verification.
+    #[error("locked chat PIN is temporarily throttled until {0}")]
+    Throttled(DateTime<Utc>),
 }
 
 /// One user's private composer draft for a session.
@@ -2315,6 +2392,67 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
     ) -> Result<(), StoreError>;
 
+    /// Loads the caller's locked-chat PIN status.
+    async fn get_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<LockedChatPinView, LockedChatError>;
+
+    /// Creates or rotates the caller's locked-chat PIN.
+    async fn set_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        current_pin: Option<&str>,
+        new_pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError>;
+
+    /// Removes the caller's PIN after verifying it and unlocks their chats.
+    async fn remove_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError>;
+
+    /// Verifies the PIN and issues a short-lived unlock grant.
+    async fn unlock_locked_chat(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatUnlockView, LockedChatError>;
+
+    /// Lists locked conversations when the presented unlock hash is valid.
+    async fn list_locked_sessions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SessionView>, StoreError>;
+
+    /// Locks one caller-owned conversation family.
+    async fn lock_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError>;
+
+    /// Unlocks one conversation family with a valid unlock grant.
+    async fn unlock_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError>;
+
     /// Lists participants of a group conversation.
     async fn list_session_participants(
         &self,
@@ -3993,12 +4131,28 @@ impl PgBackend {
         if let Some(actor) = current_actor()
             && actor.tenant_id == tenant_id
         {
+            let unlock_hash = current_locked_chat_unlock_hash();
             return self
                 .store
-                .begin_user(tenant_id, actor.user_id, actor.role)
+                .begin_user_with_unlock(
+                    tenant_id,
+                    actor.user_id,
+                    actor.role,
+                    unlock_hash.as_deref(),
+                )
                 .await;
         }
         self.store.begin_tenant(tenant_id).await
+    }
+
+    fn new_locked_chat_unlock() -> (String, String) {
+        let token = format!(
+            "{:032x}{:032x}",
+            Uuid::new_v4().as_u128(),
+            Uuid::new_v4().as_u128()
+        );
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        (token, hash)
     }
 
     /// Wraps a [`Store`]; runs are created against [`DEFAULT_MODEL`].
@@ -5777,6 +5931,114 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn get_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let status = locked_chat::status(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(locked_chat_pin_view(status))
+    }
+
+    async fn set_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        current_pin: Option<&str>,
+        new_pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        let mut tx = self.begin(tenant_id).await?;
+        if locked_chat::configured(&mut tx, user_id).await? {
+            let current_pin = current_pin.ok_or(LockedChatError::CurrentPinRequired)?;
+            let result = locked_chat::verify(&mut tx, user_id, current_pin).await?;
+            require_valid_locked_chat_pin(result)?;
+        }
+        let hash = locked_chat::hash_pin(new_pin)?;
+        locked_chat::set_pin(&mut tx, user_id, &hash).await?;
+        let status = locked_chat::status(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(locked_chat_pin_view(status))
+    }
+
+    async fn remove_locked_chat_pin(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let result = locked_chat::verify(&mut tx, user_id, pin).await?;
+        require_valid_locked_chat_pin(result)?;
+        locked_chat::remove_pin_and_unlock_sessions(&mut tx, user_id).await?;
+        let status = locked_chat::status(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(locked_chat_pin_view(status))
+    }
+
+    async fn unlock_locked_chat(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatUnlockView, LockedChatError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let result = locked_chat::verify(&mut tx, user_id, pin).await?;
+        require_valid_locked_chat_pin(result)?;
+        let (token, token_hash) = Self::new_locked_chat_unlock();
+        let expires_at = Utc::now() + Duration::minutes(15);
+        locked_chat::create_unlock(&mut tx, tenant_id, user_id, &token_hash, expires_at).await?;
+        tx.commit().await?;
+        Ok(LockedChatUnlockView { token, expires_at })
+    }
+
+    async fn list_locked_sessions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token_hash: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SessionView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        if !locked_chat::unlock_is_valid(&mut tx, tenant_id, user_id, token_hash).await? {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let rows = sessions::list_locked(&mut tx, space_id, limit, offset).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(session_view).collect())
+    }
+
+    async fn lock_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = sessions::set_family_locked(&mut tx, space_id, user_id, session_id, true).await?;
+        tx.commit().await?;
+        Ok(session_view(row))
+    }
+
+    async fn unlock_session(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row =
+            sessions::set_family_locked(&mut tx, space_id, user_id, session_id, false).await?;
+        tx.commit().await?;
+        Ok(session_view(row))
+    }
+
     async fn list_session_participants(
         &self,
         tenant_id: TenantId,
@@ -6462,7 +6724,7 @@ impl Backend for PgBackend {
             Err(StoreError::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err),
         };
-        if session.space_id != share.space_id || session.temporary {
+        if session.space_id != share.space_id || session.temporary || session.locked {
             return Ok(None);
         }
         let rows = messages::list_all_by_session(&mut tx, session.id).await?;
@@ -7601,6 +7863,10 @@ impl Backend for PgBackend {
             Err(StoreError::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let session = sessions::get(&mut tx, artifact.session_id).await?;
+        if session.locked {
+            return Ok(None);
+        }
         tx.commit().await?;
         if artifact.space_id != ticket.space_id {
             return Ok(None);
@@ -7652,6 +7918,10 @@ impl Backend for PgBackend {
             Err(StoreError::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let session = sessions::get(&mut tx, artifact.session_id).await?;
+        if session.locked {
+            return Ok(None);
+        }
         tx.commit().await?;
         if artifact.space_id != share.space_id {
             return Ok(None);
@@ -7682,6 +7952,12 @@ impl Backend for PgBackend {
             .ok_or_else(|| StoreError::not_found("artifact_share", "token"))?;
         let mut source = self.store.begin_tenant(share.tenant_id).await?;
         let artifact = artifacts::get(&mut source, share.artifact_id).await?;
+        if sessions::get(&mut source, artifact.session_id)
+            .await?
+            .locked
+        {
+            return Err(StoreError::not_found("artifact_share", share.id));
+        }
         source.commit().await?;
         if artifact.space_id != share.space_id {
             return Err(StoreError::not_found("artifact_share", share.id));
@@ -10723,7 +10999,7 @@ impl Backend for PgBackend {
                 task_view(task, webhook)
             })
             .collect::<Vec<_>>();
-        let artifacts = artifacts::list_for_space(&mut tx, space_id)
+        let artifacts = artifacts::list_for_export(&mut tx, space_id)
             .await?
             .into_iter()
             .map(artifact_view)

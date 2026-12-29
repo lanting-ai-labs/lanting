@@ -61,6 +61,13 @@ function openProfile(current: { value: Me }, overrides: Routes = {}) {
           updated_at: null,
         },
       },
+      [`GET ${BASE}/me/locked-chat-pin`]: {
+        body: {
+          configured: false,
+          locked_until: null,
+          attempts_remaining: 5,
+        },
+      },
       [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
       [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
       [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
@@ -154,6 +161,48 @@ test("偏好 show_archived 会在启动时加载归档会话", async () => {
       .requests()
       .some((request) => request.url === `${BASE}/sessions?archived=true`),
   );
+});
+
+test("可以设置和保存锁定会话 PIN", async () => {
+  const current = { value: baseMe() };
+  let configured = false;
+  const app = await openProfile(current, {
+    [`GET ${BASE}/me/locked-chat-pin`]: () => ({
+      body: {
+        configured,
+        locked_until: null,
+        attempts_remaining: 5,
+      },
+    }),
+    [`PUT ${BASE}/me/locked-chat-pin`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { pin: string };
+      configured = body.pin === "1234";
+      return {
+        body: {
+          configured,
+          locked_until: null,
+          attempts_remaining: 5,
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:locked-chat-panel");
+  await app.type("id:locked-chat-new-pin", "1234");
+  await app.type("id:locked-chat-confirm-pin", "1234");
+  await app.press("id:locked-chat-pin-save");
+  await app.waitFor("id:locked-chat-pin-saved");
+  const saved = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PUT" &&
+        request.url === `${BASE}/me/locked-chat-pin`,
+    );
+  expect(JSON.parse(saved?.body ?? "{}")).toEqual({ pin: "1234" });
 });
 
 test("可以保存公开资料并选择展示已发布 Site", async () => {

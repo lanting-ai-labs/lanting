@@ -68,6 +68,7 @@ import {
   listProjectShares,
   listProjectMembers,
   listSessions,
+  lockSession,
   predictSessionMessage,
   readActiveSpace,
   readToken,
@@ -82,6 +83,7 @@ import {
   removeProjectMember,
   remixSite,
   setProjectMember,
+  setLockedChatUnlockToken,
   setMessageFeedback,
   updateArtifact,
   updateProject,
@@ -172,6 +174,7 @@ import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
 import { ActivityPanel } from "./components/ActivityPanel";
 import { GlobalSearchPanel } from "./components/GlobalSearchPanel";
+import { LockedChatsPanel } from "./components/LockedChatsPanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -349,6 +352,8 @@ function artifactKindLabel(kind: "auto" | Artifact["kind"]): string {
 
 export function App() {
   const sessions = signal<Session[]>([]);
+  const lockedSessions = signal<Session[]>([]);
+  const lockedChatsOpen = signal(false);
   const activeSessionId = signal<string | null>(null);
   const branchRootId = signal<string | null>(null);
   const branchFamily = signal<SessionFamilyMember[]>([]);
@@ -547,6 +552,8 @@ export function App() {
     if (!id) return null;
     const found = sessions().find((session) => session.id === id);
     if (found) return found.title || found.id;
+    const locked = lockedSessions().find((session) => session.id === id);
+    if (locked) return locked.title || locked.id;
     const member = branchFamily().find((item) => item.id === id) ?? branchFamily()[0];
     return member ? member.title || member.id : id;
   };
@@ -2989,6 +2996,12 @@ export function App() {
     if (opts.append) return;
     const active = activeSessionId();
     const root = branchRootId() ?? active;
+    if (
+      (active && lockedSessions().some((session) => session.id === active)) ||
+      (root && lockedSessions().some((session) => session.id === root))
+    ) {
+      return;
+    }
     if (root && sorted.some((session) => session.id === root)) return;
     if (active && sorted.some((session) => session.id === active)) return;
     if (opts.keepActive && active) return;
@@ -3311,6 +3324,9 @@ export function App() {
   const selectSpace = (spaceId: string): void => {
     if (spaceId === activeSpace()) return;
     stop();
+    setLockedChatUnlockToken(null);
+    lockedSessions.set([]);
+    lockedChatsOpen.set(false);
     activeSpace.set(spaceId);
     void writeActiveSpace(spaceId).then(() => {
       resetDraftState();
@@ -3333,6 +3349,9 @@ export function App() {
 
   const logout = async (): Promise<void> => {
     stop();
+    setLockedChatUnlockToken(null);
+    lockedSessions.set([]);
+    lockedChatsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
     const currentAccount = activeAccountId();
@@ -3400,6 +3419,9 @@ export function App() {
   const switchAccount = async (userId: string): Promise<void> => {
     if (userId === activeAccountId()) return;
     stop();
+    setLockedChatUnlockToken(null);
+    lockedSessions.set([]);
+    lockedChatsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
     errorText.set(null);
@@ -3600,6 +3622,45 @@ export function App() {
     } catch (error) {
       errorText.set(describeError(error));
     }
+  };
+
+  const lockSessionAction = async (session: Session): Promise<void> => {
+    errorText.set(null);
+    if (activeSessionId() === session.id || activeRootId() === session.id) {
+      if (running()) stop();
+    }
+    try {
+      const locked = await lockSession(session.id);
+      const remaining = sortSessions(
+        sessions().filter((item) => item.id !== session.id),
+      );
+      sessions.set(remaining);
+      lockedSessions.update((list) => [
+        { ...session, ...locked },
+        ...list.filter((item) => item.id !== session.id),
+      ]);
+      if (activeSessionId() === session.id || activeRootId() === session.id) {
+        const next = remaining.length > 0 ? remaining[0].id : null;
+        activeSessionId.set(next);
+        branchRootId.set(next);
+        branchFamily.set([]);
+        clearMessages();
+        void loadSessionMessages(next);
+      }
+      statusText.set("会话已锁定");
+    } catch (error) {
+      errorText.set(describeError(error));
+    }
+  };
+
+  const openLockedSession = (session: Session): void => {
+    if (running()) stop();
+    pendingAttachments.set([]);
+    editMessage.set(null);
+    errorText.set(null);
+    statusText.set(null);
+    if (narrow()) section.set("chat");
+    void openSession(session.id, true);
   };
 
   const newSession = async (): Promise<void> => {
@@ -3998,11 +4059,13 @@ export function App() {
               spaceInitialTab.set("pages");
               spaceOpen.set(true);
             }}
+            onOpenLockedChats={() => lockedChatsOpen.set(true)}
             onCreateGroupChat={createGroupChat}
             onImportShare={importSharedConversation}
             onRenameSession={renameSession}
             onTogglePin={togglePin}
             onToggleArchive={toggleArchive}
+            onLockSession={lockSessionAction}
             onDeleteSession={confirmDeleteSession}
             onSearchChange={handleSearchChange}
             onOpenSearch={() => searchOpen.set(true)}
@@ -4183,6 +4246,10 @@ export function App() {
               canManageCredentials={isAdmin()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onLockedChatPinChanged={() => {
+                lockedSessions.set([]);
+                void loadSessions();
+              }}
               onOpenSession={(sessionId) => {
                 settingsOpen.set(false);
                 selectSession(sessionId);
@@ -4223,6 +4290,10 @@ export function App() {
               canManageCredentials={isAdmin()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onLockedChatPinChanged={() => {
+                lockedSessions.set([]);
+                void loadSessions();
+              }}
               onOpenSession={(sessionId) => {
                 settingsOpen.set(false);
                 selectSession(sessionId);
@@ -5663,6 +5734,16 @@ export function App() {
           onOpenFiles={openSearchFiles}
           onOpenKnowledge={openSearchKnowledge}
           onClose={() => searchOpen.set(false)}
+        />
+      </If>
+      <If when={lockedChatsOpen()}>
+        <LockedChatsPanel
+          onClose={() => lockedChatsOpen.set(false)}
+          onOpenSession={openLockedSession}
+          onSessionsChanged={(rows) => lockedSessions.set(rows)}
+          onSessionUnlocked={() => {
+            void loadSessions();
+          }}
         />
       </If>
       <If when={spaceOpen()}>

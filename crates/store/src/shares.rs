@@ -78,7 +78,16 @@ pub async fn list_for_session(
     let tenant_id = tx.tenant_id();
     let rows = sqlx::query_as::<_, SessionShareRow>(
         "SELECT * FROM session_shares
-          WHERE tenant_id = $1 AND space_id = $2 AND session_id = $3
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND session_id = $3
+            AND EXISTS (
+                SELECT 1 FROM sessions AS s
+                 WHERE s.tenant_id = session_shares.tenant_id
+                   AND s.space_id = session_shares.space_id
+                   AND s.id = session_shares.session_id
+                   AND app_session_read_access(s.id)
+            )
           ORDER BY created_at DESC, id",
     )
     .bind(tenant_id.into_inner())

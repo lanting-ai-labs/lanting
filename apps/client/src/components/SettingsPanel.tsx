@@ -56,6 +56,7 @@ export interface SettingsPanelProps {
   canManageCredentials?: boolean;
   activeProjectId?: string | null;
   onProfileUpdated?: () => void;
+  onLockedChatPinChanged?: () => void;
   onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
   onClose?: () => void;
@@ -389,6 +390,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <ProfilePanel
           onUpdated={props.onProfileUpdated}
           onAccountDeleted={props.onLogout}
+          onLockedChatPinChanged={props.onLockedChatPinChanged}
         />
       </If>
       <If when={tab() === "knowledge"}>

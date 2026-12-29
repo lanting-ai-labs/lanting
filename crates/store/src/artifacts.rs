@@ -79,6 +79,27 @@ pub async fn list_for_space(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<
     let rows = sqlx::query_as::<_, ArtifactRow>(
         "SELECT * FROM artifacts
           WHERE tenant_id = $1 AND space_id = $2
+            AND EXISTS (
+                SELECT 1 FROM sessions AS s
+                 WHERE s.tenant_id = artifacts.tenant_id
+                   AND s.id = artifacts.session_id
+                   AND NOT s.locked
+            )
+          ORDER BY updated_at DESC, id",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Lists every artifact visible to the caller for personal-data export.
+pub async fn list_for_export(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<ArtifactRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, ArtifactRow>(
+        "SELECT * FROM artifacts
+          WHERE tenant_id = $1 AND space_id = $2
           ORDER BY updated_at DESC, id",
     )
     .bind(tenant_id.into_inner())

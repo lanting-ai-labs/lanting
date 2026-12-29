@@ -164,6 +164,7 @@ pub async fn snapshot(
             AND space_id = $2
             AND project_id = $3
             AND NOT temporary
+            AND NOT locked
             AND parent_session_id IS NULL
           ORDER BY updated_at DESC, id
           LIMIT $4",

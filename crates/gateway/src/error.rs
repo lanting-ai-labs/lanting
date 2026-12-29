@@ -19,6 +19,7 @@ use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::predictions::PredictionError;
 use crate::speech::SpeechError;
+use crate::state::LockedChatError;
 use crate::video::VideoError;
 
 /// An error that maps onto an HTTP status and a stable code.
@@ -82,6 +83,30 @@ impl From<StoreError> for ApiError {
         } else {
             tracing::error!(error = %err, "storage failure while serving a request");
             Self::internal("storage failure")
+        }
+    }
+}
+
+impl From<LockedChatError> for ApiError {
+    fn from(err: LockedChatError) -> Self {
+        match err {
+            LockedChatError::Store(store) => Self::from(store),
+            LockedChatError::PinNotConfigured => Self::new(
+                StatusCode::CONFLICT,
+                "locked_chat_pin_required",
+                err.to_string(),
+            ),
+            LockedChatError::CurrentPinRequired => {
+                Self::bad_request("current_locked_chat_pin_required", err.to_string())
+            }
+            LockedChatError::InvalidPin => {
+                Self::bad_request("invalid_locked_chat_pin", err.to_string())
+            }
+            LockedChatError::Throttled(_) => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "locked_chat_pin_throttled",
+                err.to_string(),
+            ),
         }
     }
 }

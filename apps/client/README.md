@@ -28,6 +28,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；Space 面板的“网站”页签列出已发布站点。
 - `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
+- `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
@@ -133,6 +134,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /auth/saml/metadata`、`GET /auth/saml/login?redirect_uri=&state=`、`POST /auth/saml/acs`、`POST /auth/saml/exchange` → SAML 2.0 SP 登录与一次性 code 换票
   - `GET/PATCH /me` → `{user_id,email,display_name,tenant_id,memberships,preferences}`（显示名称与偏好）
   - `GET/PUT /me/public-profile`、`PUT/DELETE /me/public-profile/sites/{site_id}`、`GET /profiles/{slug}` → 公开资料、精选 Sites 与公开资料页
+  - `GET/PUT/DELETE /me/locked-chat-pin`、`POST /me/locked-chat/unlock`、`GET /sessions/locked`、`POST /sessions/{id}/lock|unlock` → 锁定会话 PIN、15 分钟解锁令牌与锁定列表
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
@@ -192,6 +194,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 画布新建时可选择“演示文稿”，通过幻灯片计数器、上一页/下一页、添加/删除与标题/正文输入编辑结构化幻灯片；保存后复用版本历史、协作、评论、分享与 `.json` 下载。
 - 画布工具栏“网站”打开 Sites 面板：可将当前已保存画布发布为稳定公开网址、更新或下线，复制/打开链接；侧栏“导入”粘贴 `/sites/` 链接会把站点 Remix 为当前空间的新会话与可编辑画布。
 - 设置 → 个人“公开资料”可保存唯一 slug、简介与公开开关，并勾选本人已发布的 Sites 展示到资料页；保存后显示 `/profiles/{slug}` 链接，支持复制或打开。资料页只展示显示名称、简介与 Site 摘要，不包含邮箱、用户 ID、会话或消息。
+- 设置 → 个人“锁定会话 PIN”可设置、更换或关闭 4 位 PIN；会话行“锁定”把本人会话及分支从普通历史、置顶、搜索中隐藏并撤销相关公开链接。侧栏“锁定”入口输入 PIN 后显示锁定列表，可打开会话或解除锁定；解锁令牌仅保存在当前进程内存并通过 `X-Lanting-Locked-Chat` 随 REST/SSE 请求发送，15 分钟后自动失效。
 - 输入框“生图”按钮会明确要求模型调用 `generate_image` 工具；生成的图片作为 assistant `Part::Image` 持久化并在消息气泡中展示。
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。
 - 生成视频的上游任务标识会随媒体入库；在同一会话中可让模型调用 `remix_video` 重混最新视频（或指定 `video_id`），也可用 `video_storyboard` 按顺序生成 2–4 个分镜片段。

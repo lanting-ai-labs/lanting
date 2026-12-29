@@ -636,6 +636,10 @@ pub struct SessionRow {
     pub temporary: bool,
     /// Whether this is a shared group conversation.
     pub group_chat: bool,
+    /// Whether the conversation is hidden behind the account PIN.
+    pub locked: bool,
+    /// When the conversation was locked.
+    pub locked_at: Option<DateTime<Utc>>,
     /// User who created the session, used for per-user custom instructions.
     pub created_by_user_id: Option<UserId>,
     /// Root conversation this session branches from, when it is a branch.
@@ -660,6 +664,8 @@ pg_row!(SessionRow, |row| {
     archived: row.try_get("archived")?,
     temporary: row.try_get("temporary")?,
     group_chat: row.try_get("group_chat")?,
+    locked: row.try_get("locked")?,
+    locked_at: row.try_get("locked_at")?,
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
@@ -670,6 +676,32 @@ pg_row!(SessionRow, |row| {
         .try_get::<Option<Uuid>, _>("branch_point_message_id")?
         .map(MessageId::new),
     branch_point_index: row.try_get("branch_point_index")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A user's locked-chat PIN state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedChatPinRow {
+    /// Owning user.
+    pub user_id: UserId,
+    /// Argon2 PHC hash of the 4-digit PIN.
+    pub pin_hash: String,
+    /// Consecutive failed attempts in the current throttle window.
+    pub failed_attempts: i32,
+    /// Temporary lockout after repeated failures.
+    pub locked_until: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(LockedChatPinRow, |row| {
+    user_id: UserId::new(row.try_get("user_id")?),
+    pin_hash: row.try_get("pin_hash")?,
+    failed_attempts: row.try_get("failed_attempts")?,
+    locked_until: row.try_get("locked_until")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });

@@ -6,12 +6,13 @@ import {
   deleteMyAccount,
   exportMyData,
   getBuilderProfile,
+  getLockedChatPin,
   getMe,
   updateBuilderProfile,
   updateMe,
   verifyBuilderProfile,
 } from "../api";
-import type { BuilderProfile } from "../api";
+import type { BuilderProfile, LockedChatPinStatus } from "../api";
 import { describeError } from "../format";
 import {
   parseSpeechLanguage,
@@ -27,6 +28,7 @@ import type {
   TtsVoice,
 } from "../personalization";
 import { PublicProfilePanel } from "./PublicProfilePanel";
+import { LockedChatPanel } from "./LockedChatPanel";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -78,6 +80,7 @@ const speechLanguageItems: SelectItem[] = SPEECH_LANGUAGES.map((value) => ({
 export interface ProfilePanelProps {
   onUpdated?: () => void;
   onAccountDeleted?: () => void;
+  onLockedChatPinChanged?: () => void;
 }
 
 export function ProfilePanel(props: ProfilePanelProps = {}) {
@@ -113,6 +116,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const builderSaved = signal(false);
   const builderBusy = signal(false);
   const builderVerifying = signal(false);
+  const lockedChatPin = signal<LockedChatPinStatus | null>(null);
 
   const applyBuilderProfile = (profile: BuilderProfile): void => {
     builderName.set(profile.display_name);
@@ -156,6 +160,11 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         applyBuilderProfile(await getBuilderProfile());
       } catch (error) {
         builderMessage.set(describeError(error));
+      }
+      try {
+        lockedChatPin.set(await getLockedChatPin());
+      } catch {
+        lockedChatPin.set(null);
       }
     } catch (error) {
       message.set(describeError(error));
@@ -354,6 +363,12 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       </View>
 
       <PublicProfilePanel onUpdated={props.onUpdated} />
+      <LockedChatPanel
+        status={lockedChatPin}
+        onStatusChange={(status) => lockedChatPin.set(status)}
+        onUpdated={props.onUpdated}
+        onChanged={props.onLockedChatPinChanged}
+      />
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">偏好设置</Text>

@@ -1,4 +1,5 @@
 import { API_BASE_URL } from "./config";
+import { getLockedChatUnlockToken } from "./api";
 
 /** The shape of `fetch` the SSE client and the REST wrapper depend on. */
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -357,6 +358,8 @@ export function subscribeRun(options: SubscribeRunOptions): RunSubscription {
   const headers: Record<string, string> = { Accept: "text/event-stream" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (spaceId) headers["X-Lanting-Space"] = spaceId;
+  const lockedChatToken = getLockedChatUnlockToken();
+  if (lockedChatToken) headers["X-Lanting-Locked-Chat"] = lockedChatToken;
 
   const done = (async () => {
     while (!closed && !controller.signal.aborted) {

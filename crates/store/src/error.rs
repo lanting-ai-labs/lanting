@@ -36,6 +36,10 @@ pub enum StoreError {
     /// A migration could not be loaded or applied.
     #[error("migration error: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
+
+    /// A credential hash could not be encoded or verified.
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(String),
 }
 
 impl StoreError {

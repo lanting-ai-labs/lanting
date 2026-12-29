@@ -57,22 +57,22 @@ pub use state::{
     ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
     CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
     CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportedArtifactShareView,
-    InvitationView, KnowledgeSearchRequest, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
-    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProfileSiteView, PublicProfileView, PublicProjectShareView,
-    PublicSessionShareView, PublicShareMessage, PublicSiteView, PublicTaskShareView,
-    PublishSiteInput, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion,
-    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
-    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
-    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
-    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
-    WorkspaceSearchView,
+    InvitationView, KnowledgeSearchRequest, LockedChatError, LockedChatPinView,
+    LockedChatUnlockView, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
+    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView, ProjectPatch,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
+    PublicProfileSiteView, PublicProfileView, PublicProjectShareView, PublicSessionShareView,
+    PublicShareMessage, PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView,
+    PulseItemView, RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
+    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
+    ScimUserView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    TaskShareView, TaskWebhookView, UsageBreakdownView, UsageDayView, UsageMemberView,
+    UsageModelView, UsageView, UserFileView, WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -92,6 +92,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, patch, post, put};
 use lanting_auth::{AuthState, SPACE_HEADER};
+use sha2::{Digest, Sha256};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -100,6 +101,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 /// this leaves room for a 25 MiB audio attachment encoded as base64 and a few
 /// compressed images.
 pub const MAX_REQUEST_BYTES: usize = 36 * 1024 * 1024;
+pub(crate) const LOCKED_CHAT_HEADER: &str = "x-lanting-locked-chat";
 
 async fn scope_request_actor(
     State(state): State<AppState>,
@@ -121,8 +123,19 @@ async fn scope_request_actor(
         .authenticate_with_space(authorization.as_deref(), requested_space)
         .await
     {
+        let unlock_hash = request
+            .headers()
+            .get(LOCKED_CHAT_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|token| hex::encode(Sha256::digest(token.as_bytes())));
         request.extensions_mut().insert(principal);
-        return state::scope_actor(principal, next.run(request)).await;
+        return state::scope_locked_chat_unlock(
+            unlock_hash,
+            state::scope_actor(principal, next.run(request)),
+        )
+        .await;
     }
     next.run(request).await
 }
@@ -138,6 +151,13 @@ async fn scope_request_actor(
 /// GET    /auth/saml/login?redirect_uri=&state=
 /// POST   /auth/saml/acs
 /// POST   /auth/saml/exchange
+/// GET    /me/locked-chat-pin
+/// PUT    /me/locked-chat-pin
+/// DELETE /me/locked-chat-pin
+/// POST   /me/locked-chat/unlock
+/// GET    /sessions/locked
+/// POST   /sessions/{id}/lock
+/// POST   /sessions/{id}/unlock
 /// GET    /me/public-profile
 /// PUT    /me/public-profile
 /// PUT    /me/public-profile/sites/{site_id}
@@ -276,6 +296,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles/{slug}/json", get(routes::public_profile_json))
         .route("/me/export", get(routes::export_me))
         .route(
+            "/me/locked-chat-pin",
+            get(routes::get_locked_chat_pin)
+                .put(routes::set_locked_chat_pin)
+                .delete(routes::remove_locked_chat_pin),
+        )
+        .route("/me/locked-chat/unlock", post(routes::unlock_locked_chat))
+        .route(
             "/spaces",
             get(routes::list_spaces).post(routes::create_space),
         )
@@ -367,11 +394,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_sessions).post(routes::create_session),
         )
         .route("/sessions/search", get(routes::search_sessions))
+        .route("/sessions/locked", get(routes::list_locked_sessions))
         .route("/search", get(routes::search_workspace))
         .route(
             "/sessions/{id}",
             patch(routes::update_session).delete(routes::delete_session),
         )
+        .route("/sessions/{id}/lock", post(routes::lock_session))
+        .route("/sessions/{id}/unlock", post(routes::unlock_session))
         .route(
             "/sessions/{id}/draft",
             get(routes::get_session_draft).put(routes::save_session_draft),

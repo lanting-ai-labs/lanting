@@ -95,6 +95,7 @@ pub mod feedback;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
+pub mod locked_chat;
 pub mod media;
 pub mod memberships;
 pub mod memories;
@@ -136,13 +137,14 @@ pub use models::{
     ArtifactExportTokenRow, ArtifactRow, ArtifactShareRow, ArtifactVersionRow, AuditEventRow,
     BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
     ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
-    EventRow, GeneratedMediaRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, MemoryId,
-    MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
-    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PublicProfileRow,
-    PublicProfileSiteRow, PulseDigestRow, RunRow, SamlAuthCodeRow, SamlAuthRequestRow,
-    ScheduledTaskRow, ScimUserRow, ScoredChunkRow, SessionDraftRow, SessionRow, SessionShareRow,
-    SessionSummaryRow, SiteRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus,
-    TaskShareRow, TaskWebhookRow, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    EventRow, GeneratedMediaRow, InvitationRow, LockedChatPinRow, McpServerId, McpServerRow,
+    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
+    NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
+    PromptTemplateRow, PublicProfileRow, PublicProfileSiteRow, PulseDigestRow, RunRow,
+    SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
+    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
+    SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
+    UsageRecordRow, UserFileId, UserFileRow, UserRow,
 };
 pub use tx::TenantTx;
 
@@ -206,7 +208,8 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "SELECT set_config('app.tenant_id', $1, true),
-                    set_config('app.project_acl_bypass', 'on', true)",
+                    set_config('app.project_acl_bypass', 'on', true),
+                    set_config('app.locked_chat_unlock_hash', '', true)",
         )
         .bind(tenant.to_string())
         .execute(&mut *tx)
@@ -227,6 +230,19 @@ impl Store {
         user_id: lanting_types::UserId,
         space_role: lanting_authz::Role,
     ) -> Result<TenantTx<'_>> {
+        self.begin_user_with_unlock(tenant, user_id, space_role, None)
+            .await
+    }
+
+    /// Opens a user-scoped transaction with an optional locked-chat unlock
+    /// token hash installed for restrictive RLS policies.
+    pub async fn begin_user_with_unlock(
+        &self,
+        tenant: TenantId,
+        user_id: lanting_types::UserId,
+        space_role: lanting_authz::Role,
+        locked_chat_unlock_hash: Option<&str>,
+    ) -> Result<TenantTx<'_>> {
         let mut tx = self.pool.begin().await?;
         let is_space_admin = matches!(
             space_role,
@@ -237,12 +253,14 @@ impl Store {
                     set_config('app.user_id', $2, true),
                     set_config('app.space_role', $3, true),
                     set_config('app.is_space_admin', $4, true),
-                    set_config('app.project_acl_bypass', 'off', true)",
+                    set_config('app.project_acl_bypass', 'off', true),
+                    set_config('app.locked_chat_unlock_hash', $5, true)",
         )
         .bind(tenant.to_string())
         .bind(user_id.to_string())
         .bind(space_role.as_db())
         .bind(if is_space_admin { "on" } else { "off" })
+        .bind(locked_chat_unlock_hash.unwrap_or(""))
         .execute(&mut *tx)
         .await?;
 

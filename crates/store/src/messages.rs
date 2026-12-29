@@ -264,6 +264,7 @@ const HISTORY_SEARCH_SQL: &str = "SELECT s.id, s.title, m.role,
         AND m.session_id <> $3
         AND m.role IN ('user', 'assistant')
         AND NOT s.temporary
+        AND NOT s.locked
         AND p.part->>'type' = 'text'
         AND p.part->>'text' ILIKE ANY($4::text[])
       GROUP BY s.id, s.title, m.id, m.role, m.created_at
@@ -361,6 +362,7 @@ mod tests {
         assert!(HISTORY_SEARCH_SQL.contains("m.space_id = $2"));
         assert!(HISTORY_SEARCH_SQL.contains("m.session_id <> $3"));
         assert!(HISTORY_SEARCH_SQL.contains("AND NOT s.temporary"));
+        assert!(HISTORY_SEARCH_SQL.contains("AND NOT s.locked"));
         assert!(HISTORY_SEARCH_SQL.contains("ILIKE ANY($4::text[])"));
         assert!(HISTORY_SEARCH_SQL.contains("m.role IN ('user', 'assistant')"));
     }

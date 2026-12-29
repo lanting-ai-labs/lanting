@@ -32,11 +32,13 @@ export interface SessionSidebarProps {
   onNewSession: () => void;
   onNewTemporarySession: () => void;
   onOpenSpace?: () => void;
+  onOpenLockedChats: () => void;
   onCreateGroupChat: (title: string, userIds: string[]) => Promise<boolean>;
   onImportShare: (input: string) => Promise<boolean>;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePin: (session: Session) => Promise<void>;
   onToggleArchive: (session: Session) => Promise<void>;
+  onLockSession: (session: Session) => Promise<void>;
   onDeleteSession: (session: Session) => Promise<void>;
   onSearchChange: (query: string) => void;
   onOpenSearch?: () => void;
@@ -346,6 +348,13 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </Button>
         </If>
         <Button
+          testID="locked-chats-button"
+          onPress={props.onOpenLockedChats}
+          class="rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+        >
+          <Text class="text-xs text-foreground">锁定</Text>
+        </Button>
+        <Button
           testID="archived-toggle"
           onPress={props.onToggleArchived}
           class={
@@ -464,6 +473,17 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   {session().archived ? "取消归档" : "归档"}
                 </Text>
               </Button>
+              <If when={!session().group_chat && !session().temporary}>
+                <Button
+                  testID={`session-lock-${session().id}`}
+                  onPress={() => {
+                    void props.onLockSession(session());
+                  }}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-xs text-muted-foreground">锁定</Text>
+                </Button>
+              </If>
               <Button
                 testID={`session-delete-${session().id}`}
                 onPress={() => {

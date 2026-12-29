@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState, GeneratedIds, Principal, PrincipalResolver, SamlConfig};
 use lanting_authz::Role;
@@ -34,6 +34,7 @@ use uuid::Uuid;
 use super::*;
 use crate::predictions::{mock_prediction, prediction_transcript};
 use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS, MAX_SESSION_DRAFT_CHARS};
+use crate::state::current_locked_chat_unlock_hash;
 
 const TOKEN: &str = "dev-token";
 
@@ -191,6 +192,9 @@ pub(crate) struct MockBackend {
     preferences: Mutex<Value>,
     builder_profile: Mutex<BuilderProfileView>,
     public_profile: Mutex<MockPublicProfile>,
+    locked_sessions: Mutex<HashSet<SessionId>>,
+    locked_pin: Mutex<Option<MockLockedChatPin>>,
+    locked_unlock: Mutex<Option<MockLockedChatUnlock>>,
     runs: Mutex<Vec<RunView>>,
     last_run_options: Mutex<Option<RunOptions>>,
     events: Mutex<Vec<EventRow>>,
@@ -290,6 +294,19 @@ struct MockPublicProfile {
     updated_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug)]
+struct MockLockedChatPin {
+    hash: String,
+    failed_attempts: i32,
+    locked_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+struct MockLockedChatUnlock {
+    hash: String,
+    expires_at: DateTime<Utc>,
+}
+
 impl Default for MockBackend {
     fn default() -> Self {
         Self {
@@ -312,6 +329,9 @@ impl Default for MockBackend {
                 updated_at: None,
             }),
             public_profile: Mutex::new(MockPublicProfile::default()),
+            locked_sessions: Mutex::new(HashSet::new()),
+            locked_pin: Mutex::new(None),
+            locked_unlock: Mutex::new(None),
             runs: Mutex::new(Vec::new()),
             last_run_options: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -396,6 +416,72 @@ impl Default for MockBackend {
 }
 
 impl MockBackend {
+    fn locked_chat_unlocked(&self) -> bool {
+        let Some(presented) = current_locked_chat_unlock_hash() else {
+            return false;
+        };
+        self.locked_unlock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|grant| grant.hash == presented && grant.expires_at > Utc::now())
+    }
+
+    fn session_accessible(&self, session_id: SessionId) -> bool {
+        !self.locked_sessions.lock().unwrap().contains(&session_id) || self.locked_chat_unlocked()
+    }
+
+    fn locked_pin_view(&self) -> LockedChatPinView {
+        let pin = self.locked_pin.lock().unwrap().clone();
+        let now = Utc::now();
+        match pin {
+            None => LockedChatPinView {
+                configured: false,
+                locked_until: None,
+                attempts_remaining: lanting_store::locked_chat::MAX_FAILED_PIN_ATTEMPTS,
+            },
+            Some(pin) => {
+                let locked_until = pin.locked_until.filter(|until| *until > now);
+                LockedChatPinView {
+                    configured: true,
+                    locked_until,
+                    attempts_remaining: if locked_until.is_some() {
+                        0
+                    } else {
+                        (lanting_store::locked_chat::MAX_FAILED_PIN_ATTEMPTS - pin.failed_attempts)
+                            .max(0)
+                    },
+                }
+            }
+        }
+    }
+
+    fn verify_mock_pin(&self, pin: &str) -> Result<(), LockedChatError> {
+        let mut stored = self.locked_pin.lock().unwrap();
+        let Some(current) = stored.as_mut() else {
+            return Err(LockedChatError::PinNotConfigured);
+        };
+        let now = Utc::now();
+        if let Some(until) = current.locked_until.filter(|until| *until > now) {
+            return Err(LockedChatError::Throttled(until));
+        }
+        if lanting_store::locked_chat::verify_pin_hash(pin, &current.hash)? {
+            current.failed_attempts = 0;
+            current.locked_until = None;
+            return Ok(());
+        }
+        current.failed_attempts = current.failed_attempts.saturating_add(1);
+        if current.failed_attempts >= lanting_store::locked_chat::MAX_FAILED_PIN_ATTEMPTS {
+            current.failed_attempts = 0;
+            let until =
+                now + ChronoDuration::minutes(lanting_store::locked_chat::PIN_LOCKOUT_MINUTES);
+            current.locked_until = Some(until);
+            Err(LockedChatError::Throttled(until))
+        } else {
+            Err(LockedChatError::InvalidPin)
+        }
+    }
+
     fn profile_site(view: &SiteView) -> PublicProfileSiteView {
         PublicProfileSiteView {
             id: view.id,
@@ -796,9 +882,11 @@ impl Backend for MockBackend {
         let limit = filter.limit.clamp(1, 200) as usize;
         let offset = filter.offset.max(0) as usize;
         let sessions = self.sessions.lock().unwrap();
+        let locked = self.locked_sessions.lock().unwrap();
         Ok(sessions
             .iter()
             .filter(|session| !session.temporary)
+            .filter(|session| !locked.contains(&session.id))
             .filter(|session| session.archived == want_archived)
             .filter(|session| {
                 filter
@@ -954,6 +1042,9 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
         self.ensure_deletions_allowed()?;
         let mut sessions = self.sessions.lock().unwrap();
         let before = sessions.len();
@@ -962,6 +1053,143 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("session", session_id));
         }
         Ok(())
+    }
+
+    async fn get_locked_chat_pin(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        Ok(self.locked_pin_view())
+    }
+
+    async fn set_locked_chat_pin(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        current_pin: Option<&str>,
+        new_pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        if self.locked_pin.lock().unwrap().is_some() {
+            let current = current_pin.ok_or(LockedChatError::CurrentPinRequired)?;
+            self.verify_mock_pin(current)?;
+        }
+        let hash = lanting_store::locked_chat::hash_pin(new_pin)?;
+        *self.locked_pin.lock().unwrap() = Some(MockLockedChatPin {
+            hash,
+            failed_attempts: 0,
+            locked_until: None,
+        });
+        *self.locked_unlock.lock().unwrap() = None;
+        Ok(self.locked_pin_view())
+    }
+
+    async fn remove_locked_chat_pin(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatPinView, LockedChatError> {
+        self.verify_mock_pin(pin)?;
+        *self.locked_pin.lock().unwrap() = None;
+        self.locked_sessions.lock().unwrap().clear();
+        *self.locked_unlock.lock().unwrap() = None;
+        Ok(self.locked_pin_view())
+    }
+
+    async fn unlock_locked_chat(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        pin: &str,
+    ) -> Result<LockedChatUnlockView, LockedChatError> {
+        self.verify_mock_pin(pin)?;
+        let token = format!(
+            "{:032x}{:032x}",
+            Uuid::new_v4().as_u128(),
+            Uuid::new_v4().as_u128()
+        );
+        let expires_at = Utc::now() + ChronoDuration::minutes(15);
+        *self.locked_unlock.lock().unwrap() = Some(MockLockedChatUnlock {
+            hash: hex::encode(Sha256::digest(token.as_bytes())),
+            expires_at,
+        });
+        Ok(LockedChatUnlockView { token, expires_at })
+    }
+
+    async fn list_locked_sessions(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        token_hash: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SessionView>, StoreError> {
+        let valid = self
+            .locked_unlock
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|grant| grant.hash == token_hash && grant.expires_at > Utc::now());
+        if !valid {
+            return Ok(Vec::new());
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let locked = self.locked_sessions.lock().unwrap();
+        Ok(sessions
+            .iter()
+            .filter(|session| locked.contains(&session.id))
+            .skip(offset.max(0) as usize)
+            .take(limit.clamp(1, 200) as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn lock_session(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError> {
+        if self.locked_pin.lock().unwrap().is_none() {
+            return Err(StoreError::Conflict(
+                "configure a locked chat PIN before locking a conversation".to_owned(),
+            ));
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id && !session.temporary && !session.group_chat)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        self.locked_sessions.lock().unwrap().insert(session_id);
+        Ok(session)
+    }
+
+    async fn unlock_session(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        session_id: SessionId,
+    ) -> Result<SessionView, StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        self.locked_sessions.lock().unwrap().remove(&session_id);
+        Ok(session)
     }
 
     async fn list_session_participants(
@@ -1055,6 +1283,9 @@ impl Backend for MockBackend {
         session_id: SessionId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
         let messages = self.messages.lock().unwrap();
         let filtered: Vec<Message> = messages
             .iter()
@@ -1074,6 +1305,9 @@ impl Backend for MockBackend {
         before_message_id: MessageId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
         let messages = self.messages.lock().unwrap();
         let filtered: Vec<Message> = messages
             .iter()
@@ -1252,6 +1486,7 @@ impl Backend for MockBackend {
         let limit = filter.limit.clamp(1, 200) as usize;
         let offset = filter.offset.max(0) as usize;
         let sessions = self.sessions.lock().unwrap();
+        let locked = self.locked_sessions.lock().unwrap();
         let message_sessions: Vec<SessionId> = self
             .messages
             .lock()
@@ -1270,6 +1505,7 @@ impl Backend for MockBackend {
         Ok(sessions
             .iter()
             .filter(|session| !session.temporary)
+            .filter(|session| !locked.contains(&session.id))
             .filter(|session| session.archived == want_archived)
             .filter(|session| {
                 filter
@@ -1562,6 +1798,9 @@ impl Backend for MockBackend {
         _space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<SessionFamilyView>, StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
         let sessions = self.sessions.lock().unwrap();
         let session = sessions
             .iter()
@@ -6460,6 +6699,14 @@ fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) ->
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     }
+}
+
+fn with_locked_chat_token(mut request: Request<Body>, token: &str) -> Request<Body> {
+    request.headers_mut().insert(
+        "x-lanting-locked-chat",
+        HeaderValue::from_str(token).unwrap(),
+    );
+    request
 }
 
 fn raw_request(
@@ -13243,6 +13490,210 @@ async fn project_collections_are_created_and_filtered() {
         .await
         .unwrap();
     assert_eq!(body_json(all).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn locked_chats_require_pin_and_unlock_grant_across_session_endpoints() {
+    let app = router(
+        Role::Owner,
+        MockBackend::default().with_session(session_id()),
+    );
+
+    let initial = app
+        .clone()
+        .oneshot(request("GET", "/me/locked-chat-pin", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(initial).await["configured"], false);
+
+    let configured = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/locked-chat-pin",
+            Some(TOKEN),
+            Some(json!({"pin": "1234"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(configured.status(), StatusCode::OK);
+    assert_eq!(body_json(configured).await["configured"], true);
+
+    let locked = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/lock", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::OK);
+
+    let hidden = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(hidden).await.as_array().unwrap().is_empty());
+
+    let denied = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/messages?limit=200", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+    let unlocked = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/me/locked-chat/unlock",
+            Some(TOKEN),
+            Some(json!({"pin": "1234"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unlocked.status(), StatusCode::OK);
+    let token = body_json(unlocked).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let listed = app
+        .clone()
+        .oneshot(with_locked_chat_token(
+            request("GET", "/sessions/locked", Some(TOKEN), None),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let messages = app
+        .clone()
+        .oneshot(with_locked_chat_token(
+            request(
+                "GET",
+                &format!("/sessions/{}/messages?limit=200", session_id()),
+                Some(TOKEN),
+                None,
+            ),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(messages.status(), StatusCode::OK);
+
+    let unlocked_session = app
+        .clone()
+        .oneshot(with_locked_chat_token(
+            request(
+                "POST",
+                &format!("/sessions/{}/unlock", session_id()),
+                Some(TOKEN),
+                None,
+            ),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unlocked_session.status(), StatusCode::OK);
+
+    let visible = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(visible).await.as_array().unwrap().len(), 1);
+
+    let _ = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/lock", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let removed = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            "/me/locked-chat-pin",
+            Some(TOKEN),
+            Some(json!({"pin": "1234"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    let visible = app
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(visible).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn locked_chat_pin_throttles_repeated_failures() {
+    let app = router(Role::Owner, MockBackend::default());
+    let configured = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/locked-chat-pin",
+            Some(TOKEN),
+            Some(json!({"pin": "1234"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(configured.status(), StatusCode::OK);
+
+    for attempt in 1..=5 {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/me/locked-chat/unlock",
+                Some(TOKEN),
+                Some(json!({"pin": "0000"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 5 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+    }
+    let throttled = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/me/locked-chat/unlock",
+            Some(TOKEN),
+            Some(json!({"pin": "1234"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    let status = app
+        .oneshot(request("GET", "/me/locked-chat-pin", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let status = body_json(status).await;
+    assert_eq!(status["attempts_remaining"], json!(0));
+    assert!(status["locked_until"].is_string());
 }
 
 #[tokio::test]

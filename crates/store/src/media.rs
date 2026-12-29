@@ -131,6 +131,16 @@ pub async fn list_for_space(
           WHERE tenant_id = $1
             AND space_id = $2
             AND ($3::uuid IS NULL OR session_id = $3)
+            AND (
+                $3::uuid IS NOT NULL
+                OR session_id IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM sessions AS s
+                     WHERE s.tenant_id = generated_media.tenant_id
+                       AND s.id = generated_media.session_id
+                       AND NOT s.locked
+                )
+            )
           ORDER BY created_at DESC, id DESC
           LIMIT $4",
     )

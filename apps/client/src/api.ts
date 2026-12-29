@@ -26,6 +26,19 @@ export interface ApiOptions {
 
 /** Page size used when loading more sessions. */
 export const SESSION_PAGE_SIZE = 50;
+const LOCKED_CHAT_HEADER = "X-Lanting-Locked-Chat";
+
+let lockedChatUnlockToken: string | null = null;
+
+/** Set or clear the in-memory unlock grant used for locked conversations. */
+export function setLockedChatUnlockToken(token: string | null): void {
+  lockedChatUnlockToken = token;
+}
+
+/** Return the current in-memory locked-chat unlock grant. */
+export function getLockedChatUnlockToken(): string | null {
+  return lockedChatUnlockToken;
+}
 
 export interface Session {
   id: string;
@@ -43,6 +56,17 @@ export interface SessionDraft {
   session_id: string;
   text: string;
   updated_at?: string | null;
+}
+
+export interface LockedChatPinStatus {
+  configured: boolean;
+  locked_until?: string | null;
+  attempts_remaining: number;
+}
+
+export interface LockedChatUnlockGrant {
+  token: string;
+  expires_at: string;
 }
 
 export interface ComposerPrediction {
@@ -1396,6 +1420,9 @@ async function request<T>(
   if (activeSpace?.trim()) {
     headers["X-Lanting-Space"] = activeSpace.trim();
   }
+  if (lockedChatUnlockToken) {
+    headers[LOCKED_CHAT_HEADER] = lockedChatUnlockToken;
+  }
   let payload: string | undefined;
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -1434,6 +1461,9 @@ async function requestText(path: string, options: ApiOptions = {}): Promise<stri
   const activeSpace = await Storage.getItem(ACTIVE_SPACE_STORAGE_KEY);
   if (activeSpace?.trim()) {
     headers["X-Lanting-Space"] = activeSpace.trim();
+  }
+  if (lockedChatUnlockToken) {
+    headers[LOCKED_CHAT_HEADER] = lockedChatUnlockToken;
   }
   const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
   const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
@@ -1772,6 +1802,21 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
   return data?.sessions ?? [];
 }
 
+/** List locked conversations after entering the account PIN. */
+export function listLockedSessions(
+  options: ListSessionsOptions = {},
+): Promise<Session[]> {
+  return request<Session[]>(
+    "GET",
+    withQuery("/sessions/locked", [
+      ["limit", options.limit],
+      ["offset", options.offset],
+    ]),
+    undefined,
+    options,
+  );
+}
+
 /** The root conversation and every hidden branch of it, root first. */
 export function getSessionFamily(
   sessionId: string,
@@ -1940,6 +1985,78 @@ export function updateSession(
     "PATCH",
     `/sessions/${encodeURIComponent(sessionId)}`,
     body,
+    options,
+  );
+}
+
+/** Whether the account has configured a locked-chat PIN. */
+export function getLockedChatPin(
+  options: ApiOptions = {},
+): Promise<LockedChatPinStatus> {
+  return request<LockedChatPinStatus>("GET", "/me/locked-chat-pin", undefined, options);
+}
+
+/** Configure or rotate the locked-chat PIN. */
+export async function setLockedChatPin(
+  input: { pin: string; current_pin?: string },
+  options: ApiOptions = {},
+): Promise<LockedChatPinStatus> {
+  const status = await request<LockedChatPinStatus>(
+    "PUT",
+    "/me/locked-chat-pin",
+    definedFields(input),
+    options,
+  );
+  lockedChatUnlockToken = null;
+  return status;
+}
+
+/** Remove the locked-chat PIN and restore all locked conversations. */
+export async function removeLockedChatPin(
+  pin: string,
+  options: ApiOptions = {},
+): Promise<LockedChatPinStatus> {
+  const status = await request<LockedChatPinStatus>(
+    "DELETE",
+    "/me/locked-chat-pin",
+    { pin },
+    options,
+  );
+  lockedChatUnlockToken = null;
+  return status;
+}
+
+/** Verify the PIN and receive a short-lived in-memory unlock grant. */
+export async function unlockLockedChat(
+  pin: string,
+  options: ApiOptions = {},
+): Promise<LockedChatUnlockGrant> {
+  const grant = await request<LockedChatUnlockGrant>(
+    "POST",
+    "/me/locked-chat/unlock",
+    { pin },
+    options,
+  );
+  lockedChatUnlockToken = grant.token;
+  return grant;
+}
+
+/** Lock a conversation family behind the account PIN. */
+export function lockSession(sessionId: string, options: ApiOptions = {}): Promise<Session> {
+  return request<Session>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/lock`,
+    {},
+    options,
+  );
+}
+
+/** Unlock a conversation family with the current in-memory grant. */
+export function unlockSession(sessionId: string, options: ApiOptions = {}): Promise<Session> {
+  return request<Session>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/unlock`,
+    {},
     options,
   );
 }

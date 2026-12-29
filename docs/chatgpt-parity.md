@@ -17,6 +17,7 @@
 | 回答反馈 | 赞/踩与原因 | `message_feedback` 按用户持久化，支持赞、踩、取消 | 本轮补齐 |
 | Composer 预测 | 回复后预测下一条消息，Tab/点击填入 | `POST /sessions/{id}/prediction` 只从最近 12 条可见消息生成一条自然的下一条用户消息，过滤推理与工具内容并限制输入/输出长度；优先使用当前选择模型，遵守空间模型白名单与 BYOK/部署凭据，`mock-model` 提供离线确定性建议；客户端在助手回复完成后异步加载建议，输入框为空时显示预测条，桌面/Web 按 `Tab` 或点击、手机按空格或点击即可填入并继续编辑，发送、切换会话或已有输入时自动隐藏 | 本轮补齐 |
 | 临时会话 | 不进历史、不用长期记忆 | `sessions.temporary`，隐藏于列表/搜索，跳过记忆与摘要，24 小时后清理 | 本轮补齐 |
+| 锁定会话 | Locked chats / PIN | 用户先在设置 → 个人配置 4 位 PIN（Argon2id 哈希，连续 5 次失败后锁定 5 分钟）；会话列表“锁定”可隐藏本人创建的普通会话及其分支，普通历史、置顶、归档、会话/全局搜索、项目分享和 Space 内容中心始终排除锁定项；`POST /me/locked-chat/unlock` 验证 PIN 后签发 15 分钟随机令牌，客户端仅在内存保存并通过 `X-Lanting-Locked-Chat` 发送；PostgreSQL 限制性 RLS 将令牌有效性传播到会话、消息、运行、事件、用量、画布、评论、草稿与运行中读写，未知 session id 也返回 404；锁定动作撤销会话/画布公开分享与下载票据、清理媒体库令牌和关联通知；`GET /sessions/locked` 列出锁定会话，`POST /sessions/{id}/unlock` 解除锁定；关闭 PIN 会在验证当前 PIN 后解锁全部本人会话 | 本轮补齐 |
 | 分享会话 | 只读公开链接、可撤销、继续对话 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON 排除推理、工具与账号信息；登录用户可粘贴链接或 token 导入当前空间，只复制公开可见的用户/助手文本并生成可继续发送消息的新会话；撤销后公开访问与导入均立即失效 | 本轮补齐 |
 | 文本/代码附件 | 支持 | NSH 系统文件选择器，最多 8 个、单文件 256 KB；文本作为 `Part::Attachment` 注入模型上下文 | 本轮补齐 |
 | 图片输入 | 支持视觉模型 | 图片选择器压缩到 2048px，支持 data URL 与视觉模型 `Part::Image` | 本轮补齐 |
@@ -131,6 +132,14 @@
   被拒绝，简介上限 1,000 字符，只能展示当前用户自己已发布的 Sites。
   `GET /profiles/{slug}` 与 `/json` 仅在公开开关开启时返回显示名称、简介和 Site 摘要，关闭或
   未知 slug 返回 404；账号导出同时包含公开资料配置，但公开响应绝不包含邮箱、用户 ID 或会话数据。
+- `GET/PUT/DELETE /me/locked-chat-pin`：读取、设置/更换或关闭 4 位锁定会话 PIN；PIN 使用随机盐
+  Argon2id 哈希，连续 5 次失败后临时锁定 5 分钟，更换或关闭 PIN 会撤销全部已有解锁令牌。
+  `POST /me/locked-chat/unlock` 验证成功后返回 15 分钟有效的 256-bit 随机令牌，数据库只保存
+  SHA-256 摘要。`GET /sessions/locked` 仅在请求头 `X-Lanting-Locked-Chat` 有效时返回锁定会话。
+- `POST /sessions/{id}/lock` 只允许创建者锁定非临时、非群聊会话，并同步锁定其全部分支；
+  `POST /sessions/{id}/unlock` 需要有效解锁令牌。锁定后会话与关联消息、运行、用量、画布、评论、
+  草稿通过限制性 RLS 对普通用户事务隐藏，worker 与公开解析事务仍可继续运行；锁定动作会立即撤销
+  会话与画布公开链接、下载票据和关联通知，普通列表/搜索仍显式排除锁定会话，即使当前持有解锁令牌。
 - `GET /pulse?limit=`、`POST /pulse/generate`、`POST /pulse/{id}/read`：Pulse 每日摘要列表、
   生成与已读状态；摘要项聚合最近会话、长期记忆和待办任务。
 - `GET /notifications?limit=`、`POST /notifications/{id}/read`、`POST /notifications/read-all`：

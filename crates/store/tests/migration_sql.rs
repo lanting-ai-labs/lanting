@@ -99,6 +99,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0057_sites.sql"),
     "\n",
     include_str!("../migrations/0058_public_profiles.sql"),
+    "\n",
+    include_str!("../migrations/0059_locked_chats.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
@@ -167,6 +169,8 @@ const GLOBAL_TABLES: &[&str] = &[
     "sites",
     "public_profiles",
     "public_profile_sites",
+    "locked_chat_pins",
+    "locked_chat_unlocks",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -341,6 +345,9 @@ fn project_collaboration_uses_restrictive_acl_policies() {
         "artifacts_project_acl",
         "memories_project_acl",
         "session_drafts_project_acl",
+        "sessions_locked_select",
+        "sessions_locked_update",
+        "sessions_locked_delete",
     ] {
         assert!(
             sql.iter().any(|statement| {
@@ -374,7 +381,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 57, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 59, "unexpected extra table in the migration");
 }
 
 #[test]
