@@ -145,6 +145,7 @@ flowchart LR
 | `0058_public_profiles.sql` | 全局 `public_profiles` 保存账号公开 slug、简介与公开开关；`public_profile_sites` 关联用户精选的已发布 Sites，Site 下线时级联移除展示 |
 | `0059_locked_chats.sql` | `sessions.locked` / `locked_at`；全局 `locked_chat_pins` 保存 Argon2 PIN 哈希与失败节流状态，`locked_chat_unlocks` 仅存 15 分钟解锁令牌的 SHA-256 摘要；限制性 RLS 将会话锁定传播到消息、运行、事件、用量、画布、评论和草稿 |
 | `0060_mcp_multi_account_oauth.sql` | `mcp_user_oauth_accounts`：按 tenant/space/server/user 保存多个命名 OAuth 账号、非敏感提示与默认标记，带 RLS、标签唯一和单默认部分唯一索引；旧 `mcp_user_oauth` 记录迁移为默认账号，`mcp_oauth_states` 增加连接 ID、标签与账号提示 |
+| `0061_locked_chat_mutation.sql` | 更新 `app_locked_chat_access`：允许仓库层在事务内以 `app.locked_chat_mutation=on` 完成所有者锁会话写入，普通读取仍需有效解锁令牌，worker 继续使用受控 bypass |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。

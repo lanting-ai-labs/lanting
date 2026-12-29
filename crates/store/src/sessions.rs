@@ -3,6 +3,7 @@
 //! Every statement filters on `tenant_id` as well as relying on row level
 //! security, so a missing tenant context can never widen the result set.
 
+use chrono::Utc;
 use lanting_types::{MessageId, ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
@@ -565,6 +566,7 @@ pub async fn set_family_locked(
     if !family_ids.contains(&root_id.into_inner()) {
         return Err(StoreError::not_found("session", root_id));
     }
+    let mut root = get(tx, root_id).await?;
     if locked {
         sqlx::query(
             "UPDATE session_shares
@@ -631,24 +633,40 @@ pub async fn set_family_locked(
         .execute(tx.conn())
         .await?;
     }
-    let updated = sqlx::query_as::<_, SessionRow>(
+    let updated_at = Utc::now();
+    if locked {
+        sqlx::query("SELECT set_config('app.locked_chat_mutation', 'on', true)")
+            .execute(tx.conn())
+            .await?;
+    }
+    let changed = sqlx::query(
         "UPDATE sessions
             SET locked = $3,
-                locked_at = CASE WHEN $3 THEN now() ELSE NULL END,
-                updated_at = now()
+                locked_at = $4,
+                updated_at = $5
           WHERE tenant_id = $1
-            AND id = ANY($2::uuid[])
-         RETURNING *",
+            AND id = ANY($2::uuid[])",
     )
     .bind(tenant_id.into_inner())
     .bind(&family_ids)
     .bind(locked)
-    .fetch_all(tx.conn())
-    .await?;
-    updated
-        .into_iter()
-        .find(|row| row.id == root_id)
-        .ok_or_else(|| StoreError::not_found("session", root_id))
+    .bind(locked.then_some(updated_at))
+    .bind(updated_at)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if locked {
+        sqlx::query("SELECT set_config('app.locked_chat_mutation', 'off', true)")
+            .execute(tx.conn())
+            .await?;
+    }
+    if changed == 0 {
+        return Err(StoreError::not_found("session", root_id));
+    }
+    root.locked = locked;
+    root.locked_at = locked.then_some(updated_at);
+    root.updated_at = updated_at;
+    Ok(root)
 }
 
 /// Makes sure `project_id` names a project of `space_id` in this tenant.

@@ -42,6 +42,8 @@ struct TestDb {
     /// Pool for the role that is subject to row level security, when
     /// `LANTING_TEST_APP_DATABASE_URL` is set.
     app: Option<PgPool>,
+    /// Store backed by the role that is subject to row level security.
+    app_store: Option<Store>,
 }
 
 impl TestDb {
@@ -80,18 +82,27 @@ impl TestDb {
 
         // The application role cannot migrate and does not need to: the
         // administrative connection above already did.
-        let app = match std::env::var(TEST_APP_DATABASE_URL_ENV) {
-            Ok(url) if !url.trim().is_empty() => Some(
-                PgPoolOptions::new()
+        let (app, app_store) = match std::env::var(TEST_APP_DATABASE_URL_ENV) {
+            Ok(url) if !url.trim().is_empty() => {
+                let pool = PgPoolOptions::new()
                     .max_connections(2)
                     .connect(&url)
                     .await
-                    .expect("connect to the application test database"),
-            ),
-            _ => None,
+                    .expect("connect to the application test database");
+                let store = Store::connect(&url)
+                    .await
+                    .expect("build the application-role store");
+                (Some(pool), Some(store))
+            }
+            _ => (None, None),
         };
 
-        Some(Self { store, raw, app })
+        Some(Self {
+            store,
+            raw,
+            app,
+            app_store,
+        })
     }
 
     /// The pool the probes that need enforced row level security run on.
@@ -2091,6 +2102,11 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
     let Some(db) = TestDb::connect().await else {
         return;
     };
+    if !rls_enforced(db.probe_pool()).await {
+        println!("skipping: locked-session assertions require a role subject to RLS");
+        return;
+    }
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
     let seeded = seed_tenant(&db).await;
     let suffix = Uuid::new_v4();
 
@@ -2156,8 +2172,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
         .expect("set pin");
     tx.commit().await.expect("commit seed");
 
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
         .await
         .expect("begin Alice");
@@ -2168,8 +2183,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
     tx.commit().await.expect("commit lock");
 
     let unlock_hash = "c".repeat(64);
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
         .await
         .expect("begin Alice unlock setup");
@@ -2184,8 +2198,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
     .expect("create unlock");
     tx.commit().await.expect("commit unlock");
 
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_user(seeded.tenant, alice.id, AuthzRole::Member)
         .await
         .expect("begin Alice without unlock");
@@ -2204,8 +2217,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
     );
     tx.commit().await.expect("commit hidden read");
 
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_user_with_unlock(
             seeded.tenant,
             alice.id,
@@ -2245,8 +2257,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
     );
     tx.commit().await.expect("commit unlocked read");
 
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_tenant(seeded.tenant)
         .await
         .expect("begin worker");
@@ -2262,8 +2273,7 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
         .expect("revoke unlock");
     tx.commit().await.expect("commit worker read");
 
-    let mut tx = db
-        .store
+    let mut tx = rls_store
         .begin_user_with_unlock(
             seeded.tenant,
             alice.id,

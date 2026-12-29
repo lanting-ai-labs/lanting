@@ -103,6 +103,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0059_locked_chats.sql"),
     "\n",
     include_str!("../migrations/0060_mcp_multi_account_oauth.sql"),
+    "\n",
+    include_str!("../migrations/0061_locked_chat_mutation.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 
