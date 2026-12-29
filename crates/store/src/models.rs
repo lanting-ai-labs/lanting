@@ -779,7 +779,7 @@ pg_row!(GitHubConnectionRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
-/// One managed MCP lifecycle hook.
+/// One managed lifecycle hook.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentHookRow {
     /// Hook identifier.
@@ -794,10 +794,14 @@ pub struct AgentHookRow {
     pub event: String,
     /// Optional regex matcher.
     pub matcher: String,
+    /// `mcp_tool` or `command`.
+    pub handler_type: String,
     /// MCP server name.
-    pub server_name: String,
+    pub server_name: Option<String>,
     /// MCP tool name.
-    pub tool_name: String,
+    pub tool_name: Option<String>,
+    /// Shell command for command handlers.
+    pub command: Option<String>,
     /// Tool argument template.
     pub input_template: Value,
     /// Per-hook timeout in seconds.
@@ -819,8 +823,10 @@ pg_row!(AgentHookRow, |row| {
     name: row.try_get("name")?,
     event: row.try_get("event")?,
     matcher: row.try_get("matcher")?,
+    handler_type: row.try_get("handler_type")?,
     server_name: row.try_get("server_name")?,
     tool_name: row.try_get("tool_name")?,
+    command: row.try_get("command")?,
     input_template: row.try_get("input_template")?,
     timeout_secs: row.try_get("timeout_secs")?,
     enabled: row.try_get("enabled")?,

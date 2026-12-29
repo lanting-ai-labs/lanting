@@ -44,7 +44,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
-- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、MCP Server/Tool、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
+- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
@@ -116,7 +116,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
   - `POST /mcp-servers/{id}/oauth/start` `{label?, account_hint?}`、`GET /mcp-servers/oauth/callback`、`PUT /mcp-servers/{id}/oauth/{connection_id}/default`、`DELETE /mcp-servers/{id}/oauth/{connection_id}`、`DELETE /mcp-servers/{id}/oauth` → 多账号 OAuth 连接管理
   - `GET/PUT/DELETE /github/connection` → 查询、验证并加密保存或断开当前用户的 GitHub Token
-  - `GET/POST /hooks`、`PUT/DELETE /hooks/{id}` → 管理受信任的 MCP 生命周期 Hook
+  - `GET/POST /hooks`、`PUT/DELETE /hooks/{id}` → 管理受信任的 MCP Tool / Command 生命周期 Hook
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
   - `GET/PATCH /space/settings`
   - `GET /agent-templates`、`POST /agent-templates/{id}/install`
@@ -184,7 +184,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
 - 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。对话页“连接器”面板可临时选择单次 run 使用的账号或跟随默认。
 - 设置 → 工具：GitHub 卡片支持填写 Personal Access Token，网关验证后加密保存并显示 `@login` 与显示名称，可随时替换或断开；连接令牌只供当前用户发起的 run 使用，Coding Agent 可通过 `github_read` 搜索仓库并检查 Issue/PR/源码，并通过需审批的 `github_write` 创建分支、原子提交多文件、创建 PR 或评论。
-- 设置 → 工具：Agent Hooks 卡片支持选择 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop`，填写正则 matcher、MCP Server/Tool、JSON 参数模板与超时，支持启停和删除；Hook 由 worker 在对应生命周期并发执行。
+- 设置 → 工具：Agent Hooks 卡片支持选择 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` 与 `mcp_tool` / `command` handler，填写正则 matcher、MCP Server/Tool 与 JSON 参数模板，或填写由已连接云电脑执行的 Shell 命令；支持 1–600 秒超时、启停和删除，Hook 由 worker 在对应生命周期并发执行。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
 - TopBar “Pulse” 打开每日摘要面板：列出最近会话、长期记忆与待办任务卡片，支持“生成今日 Pulse”和“标记已读”。
 - TopBar “通知”显示未读数量并打开通知面板：群聊新消息与定时任务运行提醒支持单条已读、全部已读和跳转对应会话。

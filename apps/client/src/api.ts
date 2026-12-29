@@ -679,13 +679,17 @@ export type AgentHookEvent =
   | "PostToolUse"
   | "Stop";
 
+export type AgentHookHandlerType = "mcp_tool" | "command";
+
 export interface AgentHook {
   id: string;
   name: string;
   event: AgentHookEvent;
   matcher: string;
-  server_name: string;
-  tool_name: string;
+  handler_type: AgentHookHandlerType;
+  server_name?: string | null;
+  tool_name?: string | null;
+  command?: string | null;
   input_template: Record<string, unknown>;
   timeout_secs: number;
   enabled: boolean;
@@ -698,8 +702,10 @@ export interface AgentHookInput {
   name: string;
   event: AgentHookEvent;
   matcher?: string;
-  server_name: string;
-  tool_name: string;
+  handler_type?: AgentHookHandlerType;
+  server_name?: string;
+  tool_name?: string;
+  command?: string;
   input_template?: Record<string, unknown>;
   timeout_secs?: number;
   enabled?: boolean;

@@ -100,7 +100,7 @@ export LANTING_QUOTA_MAX_RUNS_PER_DAY=0
 export LANTING_MAX_COMPUTERS_PER_SPACE=2
 # 可选（M3）：网关连接 computerd 的 WebSocket 地址；{computer_id} 会替换成电脑 id
 export LANTING_COMPUTERD_URL='ws://127.0.0.1:7777/terminal'
-# 可选（M3）：exec/fs 的 HTTP 地址与 daemon 工作区根目录
+# 可选（M3）：网关 exec/fs 与 worker Command Hook 的 HTTP 地址，以及 daemon 工作区根目录
 export LANTING_COMPUTERD_HTTP_URL='http://127.0.0.1:7777'
 export LANTING_COMPUTERD_WORKSPACE='.'
 # 可选（OIDC）：同时设置 issuer 与 audience 后关闭 dev token，改用 JWT + JWKS
@@ -218,7 +218,7 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `crates/computer` | 每个 space 同时存活的云电脑上限，默认 `2`；超限时 `POST /computers` 返回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `crates/computerd` | daemon 监听地址，默认 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `crates/gateway` | 网关连接 `computerd` 的 WebSocket URL，默认 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
-| `LANTING_COMPUTERD_HTTP_URL` | `crates/gateway` | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`；支持 `{computer_id}` 模板 |
+| `LANTING_COMPUTERD_HTTP_URL` | `crates/gateway`、`crates/worker` | 网关调用 `exec/fs`、worker 执行 Command Hook 的 HTTP URL，默认 `http://127.0.0.1:7777`；支持 `{computer_id}` 模板 |
 | `LANTING_COMPUTERD_WORKSPACE` | `crates/computerd` | 文件与命令操作的工作区根目录；容器内默认 `/workspace`，本机调试回退到当前目录 |
 | `LANTING_OIDC_ISSUER` / `LANTING_OIDC_AUDIENCE` / `LANTING_OIDC_JWKS_URL` | `crates/auth` | 同时配置 issuer 与 audience 后启用 OIDC JWT 校验；JWKS 缓存 5 分钟。token 需要 `sub`、`email`，多租户时再提供 `tenant_id`；`space_id`/`role` 由数据库 membership 解析，不信任令牌中的这两个值 |
 | `LANTING_OIDC_CLIENT_ID` | `crates/auth` | 客户端自动发现使用的公开 OIDC client id，默认 `lanting-client` |
@@ -317,10 +317,12 @@ GitHub / Codex 工作流：设置 → 工具可连接 GitHub Personal Access Tok
 （创建分支、原子多文件提交、创建/更新单文件、创建 PR、评论），Coding Agent 模板默认启用这两个工具，
 支持从仓库理解、改代码到提交 PR 的完整工作流。
 
-Managed MCP Hooks：owner/admin 可在设置 → 工具配置 `SessionStart`、`UserPromptSubmit`、
-`PreToolUse`、`PostToolUse`、`Stop` Hook，指定 MCP Server/Tool、正则 matcher、参数模板和超时。
-worker 按事件并发执行匹配工具，支持工具输入改写、显式拒绝、工具结果替换、附加模型上下文和
-Stop 继续验证；Hook 错误或超时不会误阻断工具，CRUD 操作记录审计。
+Managed Hooks：owner/admin 可在设置 → 工具配置 `SessionStart`、`UserPromptSubmit`、
+`PreToolUse`、`PostToolUse`、`Stop` Hook，并选择 `mcp_tool` 或 `command` handler。MCP handler
+指定 Server/Tool、正则 matcher、JSON 参数模板；Command handler 在已连接云电脑中通过
+`computerd /exec` 执行，stdin 接收 Hook 事件 JSON，exit `0` 解析 stdout、exit `2` 用 stderr
+作为阻断原因。worker 按事件并发执行匹配 Hook，支持工具输入改写、显式拒绝、工具结果替换、
+附加模型上下文和 Stop 继续验证；其他错误或超时只记录不阻断，CRUD 操作记录审计。
 
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
 个人记忆仅对所属用户可见，空间/项目记忆对空间成员可见。run 上下文按置顶优先并用

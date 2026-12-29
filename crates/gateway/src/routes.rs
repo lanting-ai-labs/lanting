@@ -9883,10 +9883,18 @@ pub struct AgentHookRequest {
     /// Optional regex matcher.
     #[serde(default)]
     pub matcher: String,
+    /// Handler type: `mcp_tool` or `command`.
+    #[serde(default = "default_hook_handler_type")]
+    pub handler_type: String,
     /// Connected MCP server name.
-    pub server_name: String,
+    #[serde(default)]
+    pub server_name: Option<String>,
     /// MCP tool to invoke.
-    pub tool_name: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// Shell command for command handlers.
+    #[serde(default)]
+    pub command: Option<String>,
     /// JSON object template for tool arguments.
     #[serde(default = "empty_json_object")]
     pub input_template: serde_json::Value,
@@ -9904,6 +9912,10 @@ fn empty_json_object() -> serde_json::Value {
 
 fn default_hook_timeout() -> i32 {
     600
+}
+
+fn default_hook_handler_type() -> String {
+    "mcp_tool".to_owned()
 }
 
 fn default_hook_enabled() -> bool {
@@ -9940,18 +9952,70 @@ fn validate_agent_hook(body: AgentHookRequest) -> Result<AgentHookInput, ApiErro
             "hook matcher must be a valid regular expression",
         ));
     }
-    let server_name = body.server_name.trim().to_owned();
-    let tool_name = body.tool_name.trim().to_owned();
-    if server_name.is_empty()
-        || server_name.chars().count() > 120
-        || tool_name.is_empty()
-        || tool_name.chars().count() > 120
-    {
-        return Err(ApiError::bad_request(
-            "invalid_hook_target",
-            "hook server_name and tool_name must be between 1 and 120 characters",
-        ));
-    }
+    let handler_type = body.handler_type.trim().to_ascii_lowercase();
+    let (server_name, tool_name, command) = match handler_type.as_str() {
+        "mcp_tool" => {
+            let server_name = body
+                .server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_hook_target",
+                        "MCP hooks require server_name and tool_name",
+                    )
+                })?;
+            let tool_name = body
+                .tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_hook_target",
+                        "MCP hooks require server_name and tool_name",
+                    )
+                })?;
+            if server_name.chars().count() > 120 || tool_name.chars().count() > 120 {
+                return Err(ApiError::bad_request(
+                    "invalid_hook_target",
+                    "hook server_name and tool_name must be at most 120 characters",
+                ));
+            }
+            (
+                Some(server_name.to_owned()),
+                Some(tool_name.to_owned()),
+                None,
+            )
+        }
+        "command" => {
+            let command = body
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_hook_command",
+                        "command hooks require a non-empty command",
+                    )
+                })?;
+            if command.chars().count() > 4000 {
+                return Err(ApiError::bad_request(
+                    "invalid_hook_command",
+                    "hook command must be at most 4000 characters",
+                ));
+            }
+            (None, None, Some(command.to_owned()))
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_hook_handler_type",
+                "handler_type must be mcp_tool or command",
+            ));
+        }
+    };
     if !body.input_template.is_object() || body.input_template.to_string().len() > 64 * 1024 {
         return Err(ApiError::bad_request(
             "invalid_hook_input_template",
@@ -9968,8 +10032,10 @@ fn validate_agent_hook(body: AgentHookRequest) -> Result<AgentHookInput, ApiErro
         name,
         event: body.event,
         matcher,
+        handler_type,
         server_name,
         tool_name,
+        command,
         input_template: body.input_template,
         timeout_secs: body.timeout_secs,
         enabled: body.enabled,

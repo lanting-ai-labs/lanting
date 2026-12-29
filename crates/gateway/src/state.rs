@@ -1738,7 +1738,7 @@ pub struct McpOAuthConnectionView {
     pub connected_at: Option<DateTime<Utc>>,
 }
 
-/// One managed MCP lifecycle hook configured for a space.
+/// One managed lifecycle hook configured for a space.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentHookView {
     /// Hook identifier.
@@ -1749,10 +1749,14 @@ pub struct AgentHookView {
     pub event: String,
     /// Optional regex matcher.
     pub matcher: String,
+    /// `mcp_tool` or `command`.
+    pub handler_type: String,
     /// Connected MCP server name.
-    pub server_name: String,
+    pub server_name: Option<String>,
     /// MCP tool invoked by the hook.
-    pub tool_name: String,
+    pub tool_name: Option<String>,
+    /// Shell command for command handlers.
+    pub command: Option<String>,
     /// JSON object template for tool arguments.
     pub input_template: serde_json::Value,
     /// Per-hook execution timeout.
@@ -1776,10 +1780,14 @@ pub struct AgentHookInput {
     pub event: String,
     /// Optional regex matcher.
     pub matcher: String,
+    /// `mcp_tool` or `command`.
+    pub handler_type: String,
     /// Connected MCP server name.
-    pub server_name: String,
+    pub server_name: Option<String>,
     /// MCP tool invoked by the hook.
-    pub tool_name: String,
+    pub tool_name: Option<String>,
+    /// Shell command for command handlers.
+    pub command: Option<String>,
     /// JSON object template for tool arguments.
     pub input_template: serde_json::Value,
     /// Per-hook execution timeout.
@@ -5669,8 +5677,10 @@ fn agent_hook_view(row: lanting_store::AgentHookRow) -> AgentHookView {
         name: row.name,
         event: row.event,
         matcher: row.matcher,
+        handler_type: row.handler_type,
         server_name: row.server_name,
         tool_name: row.tool_name,
+        command: row.command,
         input_template: row.input_template,
         timeout_secs: row.timeout_secs,
         enabled: row.enabled,
@@ -10838,8 +10848,10 @@ impl Backend for PgBackend {
                 name: &input.name,
                 event: &input.event,
                 matcher: &input.matcher,
-                server_name: &input.server_name,
-                tool_name: &input.tool_name,
+                handler_type: &input.handler_type,
+                server_name: input.server_name.as_deref(),
+                tool_name: input.tool_name.as_deref(),
+                command: input.command.as_deref(),
                 input_template: &input.input_template,
                 timeout_secs: input.timeout_secs,
                 enabled: input.enabled,
@@ -10865,8 +10877,10 @@ impl Backend for PgBackend {
                 name: &input.name,
                 event: &input.event,
                 matcher: &input.matcher,
-                server_name: &input.server_name,
-                tool_name: &input.tool_name,
+                handler_type: &input.handler_type,
+                server_name: input.server_name.as_deref(),
+                tool_name: input.tool_name.as_deref(),
+                command: input.command.as_deref(),
                 input_template: &input.input_template,
                 timeout_secs: input.timeout_secs,
                 enabled: input.enabled,

@@ -5994,8 +5994,10 @@ impl Backend for MockBackend {
             name: input.name,
             event: input.event,
             matcher: input.matcher,
+            handler_type: input.handler_type,
             server_name: input.server_name,
             tool_name: input.tool_name,
+            command: input.command,
             input_template: input.input_template,
             timeout_secs: input.timeout_secs,
             enabled: input.enabled,
@@ -6021,8 +6023,10 @@ impl Backend for MockBackend {
         hook.name = input.name;
         hook.event = input.event;
         hook.matcher = input.matcher;
+        hook.handler_type = input.handler_type;
         hook.server_name = input.server_name;
         hook.tool_name = input.tool_name;
+        hook.command = input.command;
         hook.input_template = input.input_template;
         hook.timeout_secs = input.timeout_secs;
         hook.enabled = input.enabled;
@@ -12537,6 +12541,10 @@ async fn managed_mcp_hooks_can_be_validated_updated_and_deleted() {
     assert_eq!(created.status(), StatusCode::CREATED);
     let created = body_json(created).await;
     let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["handler_type"], json!("mcp_tool"));
+    assert_eq!(created["server_name"], json!("scanner"));
+    assert_eq!(created["tool_name"], json!("scan_command"));
+    assert_eq!(created["command"], Value::Null);
     assert_eq!(created["enabled"], json!(true));
 
     let updated = app
@@ -12579,6 +12587,75 @@ async fn managed_mcp_hooks_can_be_validated_updated_and_deleted() {
         .await
         .unwrap();
     assert!(body_json(listed).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_command_hooks_validate_and_preserve_command_target() {
+    let app = router(Role::Owner, MockBackend::default());
+    let missing_command = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/hooks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-command",
+                "event": "UserPromptSubmit",
+                "handler_type": "command"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_command.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(missing_command).await["code"],
+        json!("invalid_hook_command")
+    );
+
+    let invalid_handler = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/hooks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-handler",
+                "event": "UserPromptSubmit",
+                "handler_type": "prompt",
+                "command": "true"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_handler.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_handler).await["code"],
+        json!("invalid_hook_handler_type")
+    );
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/hooks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "prompt-policy",
+                "event": "UserPromptSubmit",
+                "handler_type": "command",
+                "command": "jq -e '.prompt | length > 0'",
+                "timeout_secs": 120
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    assert_eq!(created["handler_type"], json!("command"));
+    assert_eq!(created["command"], json!("jq -e '.prompt | length > 0'"));
+    assert_eq!(created["server_name"], Value::Null);
+    assert_eq!(created["tool_name"], Value::Null);
+    assert_eq!(created["timeout_secs"], json!(120));
 }
 
 #[tokio::test]

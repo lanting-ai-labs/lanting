@@ -109,6 +109,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0062_github_connections.sql"),
     "\n",
     include_str!("../migrations/0063_agent_hooks.sql"),
+    "\n",
+    include_str!("../migrations/0064_agent_command_hooks.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 

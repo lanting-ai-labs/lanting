@@ -25,6 +25,7 @@ import {
 import type {
   AgentHook,
   AgentHookEvent,
+  AgentHookHandlerType,
   GitHubConnection,
   McpServer,
   Skill,
@@ -103,8 +104,10 @@ export function IntegrationsPanel() {
   const hookName = signal("");
   const hookEvent = signal<AgentHookEvent>("PreToolUse");
   const hookMatcher = signal("");
+  const hookHandlerType = signal<AgentHookHandlerType>("mcp_tool");
   const hookServer = signal("");
   const hookTool = signal("");
+  const hookCommand = signal("");
   const hookInput = signal('{"command":"${tool_input.command}"}');
   const hookTimeout = signal("30");
   const hookMessage = signal<string | null>(null);
@@ -181,11 +184,21 @@ export function IntegrationsPanel() {
 
   const addHook = async (): Promise<void> => {
     const name = hookName().trim();
+    const handlerType = hookHandlerType();
     const server = hookServer().trim();
     const tool = hookTool().trim();
+    const command = hookCommand().trim();
     const timeout = Number(hookTimeout());
-    if (!name || !server || !tool) {
-      hookMessage.set("请填写 Hook 名称、MCP Server 和工具名");
+    if (!name) {
+      hookMessage.set("请填写 Hook 名称");
+      return;
+    }
+    if (handlerType === "mcp_tool" && (!server || !tool)) {
+      hookMessage.set("请填写 MCP Server 和工具名");
+      return;
+    }
+    if (handlerType === "command" && !command) {
+      hookMessage.set("请填写命令");
       return;
     }
     let inputTemplate: Record<string, unknown>;
@@ -210,9 +223,11 @@ export function IntegrationsPanel() {
         name,
         event: hookEvent(),
         matcher: hookMatcher().trim() || undefined,
-        server_name: server,
-        tool_name: tool,
-        input_template: inputTemplate,
+        handler_type: handlerType,
+        server_name: handlerType === "mcp_tool" ? server : undefined,
+        tool_name: handlerType === "mcp_tool" ? tool : undefined,
+        command: handlerType === "command" ? command : undefined,
+        input_template: handlerType === "mcp_tool" ? inputTemplate : undefined,
         timeout_secs: timeout,
         enabled: true,
       });
@@ -221,6 +236,7 @@ export function IntegrationsPanel() {
       hookMatcher.set("");
       hookServer.set("");
       hookTool.set("");
+      hookCommand.set("");
       hookMessage.set("已创建 Hook");
     } catch (error) {
       hookMessage.set(describeError(error));
@@ -236,8 +252,10 @@ export function IntegrationsPanel() {
         name: hook.name,
         event: hook.event,
         matcher: hook.matcher,
-        server_name: hook.server_name,
-        tool_name: hook.tool_name,
+        handler_type: hook.handler_type,
+        server_name: hook.server_name ?? undefined,
+        tool_name: hook.tool_name ?? undefined,
+        command: hook.command ?? undefined,
         input_template: hook.input_template,
         timeout_secs: hook.timeout_secs,
         enabled: !hook.enabled,
@@ -669,35 +687,76 @@ export function IntegrationsPanel() {
           autoCorrect={false}
           style={fieldStyle}
         />
-        <View class="flex-row gap-2">
-          <Input
-            testID="hook-server-input"
-            value={hookServer()}
-            onChange={({ value }) => hookServer.set(value)}
-            placeholder="MCP Server"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={{ ...fieldStyle, flex: 1 }}
-          />
-          <Input
-            testID="hook-tool-input"
-            value={hookTool()}
-            onChange={({ value }) => hookTool.set(value)}
-            placeholder="工具名"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={{ ...fieldStyle, flex: 1 }}
-          />
+        <View class="flex-row gap-1">
+          <Button
+            testID="hook-handler-mcp_tool"
+            onPress={() => hookHandlerType.set("mcp_tool")}
+            class={
+              hookHandlerType() === "mcp_tool"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-xs text-foreground">MCP Tool</Text>
+          </Button>
+          <Button
+            testID="hook-handler-command"
+            onPress={() => hookHandlerType.set("command")}
+            class={
+              hookHandlerType() === "command"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-xs text-foreground">Command</Text>
+          </Button>
         </View>
-        <Input
-          testID="hook-input-template"
-          value={hookInput()}
-          onChange={({ value }) => hookInput.set(value)}
-          placeholder={'{"command":"${tool_input.command}"}'}
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={fieldStyle}
-        />
+        <If
+          when={hookHandlerType() === "mcp_tool"}
+          else={
+            <Input
+              testID="hook-command-input"
+              value={hookCommand()}
+              onChange={({ value }) => hookCommand.set(value)}
+              placeholder="Shell 命令"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+          }
+        >
+          <View class="gap-2">
+            <View class="flex-row gap-2">
+              <Input
+                testID="hook-server-input"
+                value={hookServer()}
+                onChange={({ value }) => hookServer.set(value)}
+                placeholder="MCP Server"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, flex: 1 }}
+              />
+              <Input
+                testID="hook-tool-input"
+                value={hookTool()}
+                onChange={({ value }) => hookTool.set(value)}
+                placeholder="工具名"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, flex: 1 }}
+              />
+            </View>
+            <Input
+              testID="hook-input-template"
+              value={hookInput()}
+              onChange={({ value }) => hookInput.set(value)}
+              placeholder={'{"command":"${tool_input.command}"}'}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+          </View>
+        </If>
         <View class="flex-row items-center gap-2">
           <Input
             testID="hook-timeout-input"
@@ -741,7 +800,9 @@ export function IntegrationsPanel() {
                   class="text-[11px] text-muted-foreground"
                   style={{ numberOfLines: 1 }}
                 >
-                  {hook().server_name}/{hook().tool_name}
+                  {hook().handler_type === "command"
+                    ? `command · ${hook().command ?? ""}`
+                    : `mcp_tool · ${hook().server_name ?? ""}/${hook().tool_name ?? ""}`}
                   {hook().matcher ? ` · ${hook().matcher}` : ""}
                 </Text>
               </View>

@@ -177,10 +177,10 @@ async fn main() -> ExitCode {
     let tools = Arc::new(SpaceScopedTools::new(
         store.clone(),
         embedder.clone(),
-        computerd_url,
+        computerd_url.clone(),
         provider_resolver.clone(),
     ));
-    let hooks = Arc::new(WorkspaceMcpHooks::new(store.clone()));
+    let hooks = Arc::new(WorkspaceHooks::new(store.clone(), computerd_url));
     let executor = Arc::new(
         RunExecutor::new(provider, publisher, cancel)
             .with_tools(tools)
@@ -1523,18 +1523,24 @@ struct HookMcpServer {
     allowed_tools: Vec<String>,
 }
 
-struct WorkspaceMcpHooks {
+struct WorkspaceHooks {
     store: Store,
+    computerd_url: String,
+    http: reqwest::Client,
 }
 
-impl WorkspaceMcpHooks {
-    fn new(store: Store) -> Self {
-        Self { store }
+impl WorkspaceHooks {
+    fn new(store: Store, computerd_url: String) -> Self {
+        Self {
+            store,
+            computerd_url,
+            http: reqwest::Client::new(),
+        }
     }
 }
 
 #[async_trait::async_trait]
-impl HookExecutor for WorkspaceMcpHooks {
+impl HookExecutor for WorkspaceHooks {
     async fn run(&self, context: HookContext) -> HookResult {
         let mut tx = match self.store.begin_tenant(context.tenant_id).await {
             Ok(tx) => tx,
@@ -1561,42 +1567,77 @@ impl HookExecutor for WorkspaceMcpHooks {
         if configured.is_empty() {
             return HookResult::default();
         }
-        let servers = match load_persisted_mcp_servers(
-            &self.store,
-            context.tenant_id,
-            context.space_id,
-            context.user_id,
-            &HashMap::new(),
-        )
-        .await
+        let servers = if configured
+            .iter()
+            .any(|hook| hook.handler_type == "mcp_tool")
         {
-            Ok(servers) => servers
-                .into_iter()
-                .map(|(name, client, allowed_tools, _)| HookMcpServer {
-                    name,
-                    client,
-                    allowed_tools,
-                })
-                .collect::<Vec<_>>(),
-            Err(err) => {
-                return HookResult {
-                    failures: vec![format!("could not load MCP servers for hooks: {err}")],
-                    ..HookResult::default()
-                };
+            match load_persisted_mcp_servers(
+                &self.store,
+                context.tenant_id,
+                context.space_id,
+                context.user_id,
+                &HashMap::new(),
+            )
+            .await
+            {
+                Ok(servers) => servers
+                    .into_iter()
+                    .map(|(name, client, allowed_tools, _)| HookMcpServer {
+                        name,
+                        client,
+                        allowed_tools,
+                    })
+                    .collect::<Vec<_>>(),
+                Err(err) => {
+                    return HookResult {
+                        failures: vec![format!("could not load MCP servers for hooks: {err}")],
+                        ..HookResult::default()
+                    };
+                }
             }
+        } else {
+            Vec::new()
         };
         let payload = hook_payload(&context);
-        let futures = configured.into_iter().map(|hook| {
-            let servers = servers.clone();
-            let payload = payload.clone();
-            let context = context.clone();
-            async move { execute_mcp_hook(&hook, &servers, &payload, &context).await }
-        });
+        let computerd_url = self.computerd_url.clone();
+        let http = self.http.clone();
+        let futures =
+            configured.into_iter().map(|hook| {
+                let servers = servers.clone();
+                let payload = payload.clone();
+                let context = context.clone();
+                let computerd_url = computerd_url.clone();
+                let http = http.clone();
+                async move {
+                    execute_hook(&hook, &servers, &payload, &context, &computerd_url, &http).await
+                }
+            });
         let mut merged = HookResult::default();
         for result in join_all(futures).await {
             merged.merge(result);
         }
         merged
+    }
+}
+
+async fn execute_hook(
+    hook: &lanting_store::AgentHookRow,
+    servers: &[HookMcpServer],
+    payload: &serde_json::Value,
+    context: &HookContext,
+    computerd_url: &str,
+    http: &reqwest::Client,
+) -> HookResult {
+    match hook.handler_type.as_str() {
+        "mcp_tool" => execute_mcp_hook(hook, servers, payload, context).await,
+        "command" => execute_command_hook(hook, payload, context, computerd_url, http).await,
+        other => HookResult {
+            failures: vec![format!(
+                "hook {} has unknown handler type {other}",
+                hook.name
+            )],
+            ..HookResult::default()
+        },
     }
 }
 
@@ -1609,28 +1650,34 @@ async fn execute_mcp_hook(
     if !hook_matches(hook, context) {
         return HookResult::default();
     }
-    let Some(server) = servers
-        .iter()
-        .find(|server| server.name == hook.server_name)
-    else {
+    let Some(server_name) = hook.server_name.as_deref() else {
+        return HookResult {
+            failures: vec![format!("hook {} is missing server_name", hook.name)],
+            ..HookResult::default()
+        };
+    };
+    let Some(tool_name) = hook.tool_name.as_deref() else {
+        return HookResult {
+            failures: vec![format!("hook {} is missing tool_name", hook.name)],
+            ..HookResult::default()
+        };
+    };
+    let Some(server) = servers.iter().find(|server| server.name == server_name) else {
         return HookResult {
             failures: vec![format!(
                 "hook {} references unavailable MCP server {}",
-                hook.name, hook.server_name
+                hook.name, server_name
             )],
             ..HookResult::default()
         };
     };
     if !server.allowed_tools.is_empty()
-        && !server
-            .allowed_tools
-            .iter()
-            .any(|tool| tool == &hook.tool_name)
+        && !server.allowed_tools.iter().any(|tool| tool == tool_name)
     {
         return HookResult {
             failures: vec![format!(
                 "hook {} tool {} is not in the MCP server allowlist",
-                hook.name, hook.tool_name
+                hook.name, tool_name
             )],
             ..HookResult::default()
         };
@@ -1638,7 +1685,7 @@ async fn execute_mcp_hook(
     let arguments = expand_hook_template(&hook.input_template, payload);
     let request = server.client.request(
         "tools/call",
-        serde_json::json!({"name": hook.tool_name, "arguments": arguments}),
+        serde_json::json!({"name": tool_name, "arguments": arguments}),
     );
     match tokio::time::timeout(
         Duration::from_secs(hook.timeout_secs.max(1) as u64),
@@ -1655,6 +1702,123 @@ async fn execute_mcp_hook(
             failures: vec![format!(
                 "hook {} timed out after {}s",
                 hook.name, hook.timeout_secs
+            )],
+            ..HookResult::default()
+        },
+    }
+}
+
+async fn execute_command_hook(
+    hook: &lanting_store::AgentHookRow,
+    payload: &serde_json::Value,
+    context: &HookContext,
+    computerd_url: &str,
+    http: &reqwest::Client,
+) -> HookResult {
+    if !hook_matches(hook, context) {
+        return HookResult::default();
+    }
+    let Some(command) = hook
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return HookResult {
+            failures: vec![format!("command hook {} has no command", hook.name)],
+            ..HookResult::default()
+        };
+    };
+    let Some(computer_id) = context.computer_id else {
+        return HookResult {
+            failures: vec![format!(
+                "command hook {} requires an attached cloud computer",
+                hook.name
+            )],
+            ..HookResult::default()
+        };
+    };
+    let base = computerd_url
+        .replace("{computer_id}", &computer_id.to_string())
+        .trim_end_matches('/')
+        .to_owned();
+    let timeout_ms = u64::try_from(hook.timeout_secs.max(1))
+        .unwrap_or(600)
+        .saturating_mul(1000)
+        .min(600_000);
+    let timeout = Duration::from_secs(
+        u64::try_from(hook.timeout_secs.max(1))
+            .unwrap_or(600)
+            .min(600),
+    );
+    let request = async {
+        let response = http
+            .post(format!("{base}/exec"))
+            .json(&lanting_computerd::ops::ExecRequest {
+                command: command.to_owned(),
+                cwd: None,
+                timeout_ms: Some(timeout_ms),
+                stdin: Some(payload.to_string()),
+            })
+            .send()
+            .await
+            .map_err(|err| format!("failed: {err}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "failed to start ({status}): {}",
+                body.chars().take(300).collect::<String>()
+            ));
+        }
+        response
+            .json::<lanting_computerd::ops::ExecResponse>()
+            .await
+            .map_err(|err| format!("returned an invalid response: {err}"))
+    };
+    let result = match tokio::time::timeout(timeout, request).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(detail)) => {
+            return HookResult {
+                failures: vec![format!("command hook {} {detail}", hook.name)],
+                ..HookResult::default()
+            };
+        }
+        Err(_) => {
+            return HookResult {
+                failures: vec![format!(
+                    "command hook {} timed out after {}s",
+                    hook.name, hook.timeout_secs
+                )],
+                ..HookResult::default()
+            };
+        }
+    };
+    match result.exit_code {
+        Some(0) => {
+            let stdout = result.stdout.trim();
+            if stdout.is_empty() {
+                HookResult::default()
+            } else {
+                match serde_json::from_str::<serde_json::Value>(stdout) {
+                    Ok(value) => parse_hook_output(context.event, value),
+                    Err(_) => parse_hook_plain_text(context.event, stdout),
+                }
+            }
+        }
+        Some(2) => HookResult {
+            blocked: true,
+            reason: Some(result.stderr.trim().chars().take(2000).collect::<String>())
+                .filter(|reason| !reason.is_empty())
+                .or_else(|| Some(format!("command hook {} blocked the action", hook.name))),
+            ..HookResult::default()
+        },
+        code => HookResult {
+            failures: vec![format!(
+                "command hook {} exited with {:?}: {}",
+                hook.name,
+                code,
+                result.stderr.trim().chars().take(500).collect::<String>()
             )],
             ..HookResult::default()
         },
@@ -3922,8 +4086,10 @@ mod tests {
             name: "policy".to_owned(),
             event: event.to_owned(),
             matcher: matcher.to_owned(),
-            server_name: "scanner".to_owned(),
-            tool_name: "scan".to_owned(),
+            handler_type: "mcp_tool".to_owned(),
+            server_name: Some("scanner".to_owned()),
+            tool_name: Some("scan".to_owned()),
+            command: None,
             input_template: serde_json::json!({}),
             timeout_secs: 30,
             enabled: true,
@@ -4082,5 +4248,86 @@ mod tests {
         assert!(result.blocked);
         assert_eq!(result.reason.as_deref(), Some("destructive command"));
         assert!(result.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn managed_command_hook_posts_event_stdin_and_honors_output_contracts() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hook computerd");
+        let address = listener.local_addr().expect("hook computerd address");
+        let app = axum::Router::new().route(
+            "/computers/{computer_id}/exec",
+            axum::routing::post(
+                |axum::Json(request): axum::Json<lanting_computerd::ops::ExecRequest>| async move {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(request.stdin.as_deref().expect("hook stdin"))
+                            .expect("hook stdin JSON");
+                    assert_eq!(
+                        payload["hook_event_name"],
+                        serde_json::json!("PreToolUse")
+                    );
+                    assert_eq!(payload["tool_name"], serde_json::json!("computer_exec"));
+                    assert_eq!(
+                        payload["tool_input"]["command"],
+                        serde_json::json!("rm -rf build")
+                    );
+                    if request.command == "block-command" {
+                        axum::Json(lanting_computerd::ops::ExecResponse {
+                            stdout: String::new(),
+                            stderr: "blocked by command policy".to_owned(),
+                            exit_code: Some(2),
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                        })
+                    } else {
+                        axum::Json(lanting_computerd::ops::ExecResponse {
+                            stdout: serde_json::json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "deny",
+                                    "permissionDecisionReason": "command policy rejected the tool call"
+                                }
+                            })
+                            .to_string(),
+                            stderr: String::new(),
+                            exit_code: Some(0),
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                        })
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut hook = hook_row("PreToolUse", "^Bash$");
+        hook.handler_type = "command".to_owned();
+        hook.server_name = None;
+        hook.tool_name = None;
+        hook.command = Some("policy-command".to_owned());
+        let mut context = hook_context(HookEvent::PreToolUse);
+        context.computer_id = Some(ComputerId::new(uuid::Uuid::from_u128(0xabc)));
+        context.tool_name = Some("computer_exec".to_owned());
+        context.tool_input = Some(serde_json::json!({"command": "rm -rf build"}));
+        let payload = hook_payload(&context);
+        let url = format!("http://{address}/computers/{{computer_id}}");
+
+        let http = reqwest::Client::new();
+        let denied = execute_command_hook(&hook, &payload, &context, &url, &http).await;
+        assert!(denied.blocked);
+        assert_eq!(
+            denied.reason.as_deref(),
+            Some("command policy rejected the tool call")
+        );
+        assert!(denied.failures.is_empty());
+
+        hook.command = Some("block-command".to_owned());
+        let blocked = execute_command_hook(&hook, &payload, &context, &url, &http).await;
+        assert!(blocked.blocked);
+        assert_eq!(blocked.reason.as_deref(), Some("blocked by command policy"));
+        assert!(blocked.failures.is_empty());
     }
 }

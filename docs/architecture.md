@@ -74,10 +74,10 @@ flowchart LR
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接、图片块与 `_meta.ui.resourceUri` MCP App HTML；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、MCP App 资源、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
-| `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed MCP Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed MCP Hooks，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
 上表与 `Cargo.toml` 的 workspace 成员一一对应。
 
@@ -148,6 +148,7 @@ flowchart LR
 | `0061_locked_chat_mutation.sql` | 更新 `app_locked_chat_access`：允许仓库层在事务内以 `app.locked_chat_mutation=on` 完成所有者锁会话写入，普通读取仍需有效解锁令牌，worker 继续使用受控 bypass |
 | `0062_github_connections.sql` | `github_connections`：按 tenant/space/user 保存 GitHub 登录名、显示名、头像及主密钥密封的 access token；复合主键、强制 RLS，只允许当前用户查询和替换自己的连接 |
 | `0063_agent_hooks.sql` | `agent_hooks`：按 tenant/space 保存受信任的 Managed MCP Hook 名称、事件、正则 matcher、MCP server/tool、JSON 参数模板、超时、启停与创建者，带 RLS 和事件查询索引 |
+| `0064_agent_command_hooks.sql` | 为 `agent_hooks` 增加 `handler_type`（`mcp_tool` / `command`）与 `command`；允许 Command handler 不填 server/tool，并约束两种 handler 的目标字段与命令长度 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -191,7 +192,7 @@ flowchart LR
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `lanting-computerd` | daemon 监听地址，缺省 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `lanting-gateway`（`WsTerminalConnector`） | 终端代理连接 `computerd` 的 WebSocket URL，缺省 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
-| `LANTING_COMPUTERD_HTTP_URL` | `lanting-gateway`（`HttpComputerOps`） | 网关调用 `exec/fs` 的 HTTP URL，默认 `http://127.0.0.1:7777`，支持 `{computer_id}` |
+| `LANTING_COMPUTERD_HTTP_URL` | `lanting-gateway`（`HttpComputerOps`）、`lanting-worker`（Command Hooks） | 网关调用 `exec/fs` 与 worker 执行 Command Hook 的 HTTP URL，默认 `http://127.0.0.1:7777`，支持 `{computer_id}` |
 | `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机调试回退当前目录 |
 | `LANTING_SKILLS_DIR` | `lanting-worker` | 导入 `SKILL.md` 的本地仓库目录 |
 | `LANTING_MCP_SERVERS` | `lanting-worker` | HTTP MCP server JSON 数组，元素为 `{name,url,bearer?}` |
@@ -562,7 +563,7 @@ sequenceDiagram
 | `GET` | `/github/connection` | — | 当前用户的 GitHub 登录名、显示名、头像与连接时间（不含 token） | `ReadTooling` |
 | `PUT` | `/github/connection` | `{token}` | 验证 GitHub Token、加密保存并返回脱敏连接状态 | `WriteTooling` |
 | `DELETE` | `/github/connection` | — | 删除当前用户保存的 GitHub Token | `WriteTooling` |
-| `GET` / `POST` | `/hooks` | Hook 配置 / `{name, event, matcher?, server_name, tool_name, input_template?, timeout_secs?, enabled?}` | 当前空间 Hook 列表 / 新建 Hook（201） | `ReadTooling` / `WriteTooling` |
+| `GET` / `POST` | `/hooks` | Hook 配置 / `{name, event, matcher?, handler_type?, server_name?, tool_name?, command?, input_template?, timeout_secs?, enabled?}` | 当前空间 Hook 列表 / 新建 Hook（201）；`handler_type` 缺省为 `mcp_tool` | `ReadTooling` / `WriteTooling` |
 | `PUT` / `DELETE` | `/hooks/{id}` | 替换 Hook 配置 | 更新后的 Hook / 204 | `WriteTooling` |
 | `GET` | `/memories` | — | `Memory[]` | `ReadMemory` |
 | `POST` | `/memories` | `{scope, content, pinned?, project_id?}` | `Memory`（201） | `WriteMemory` |

@@ -654,7 +654,7 @@ async fn github_connection_validates_and_encrypts_the_access_token() {
 }
 
 #[tokio::test]
-async fn managed_mcp_hooks_roundtrip_in_postgres() {
+async fn managed_hooks_roundtrip_in_postgres() {
     let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -690,8 +690,10 @@ async fn managed_mcp_hooks_roundtrip_in_postgres() {
                 name: "shell-policy".to_owned(),
                 event: "PreToolUse".to_owned(),
                 matcher: "^Bash$".to_owned(),
-                server_name: "scanner".to_owned(),
-                tool_name: "scan_command".to_owned(),
+                handler_type: "mcp_tool".to_owned(),
+                server_name: Some("scanner".to_owned()),
+                tool_name: Some("scan_command".to_owned()),
+                command: None,
                 input_template: json!({"command": "${tool_input.command}"}),
                 timeout_secs: 30,
                 enabled: true,
@@ -717,8 +719,10 @@ async fn managed_mcp_hooks_roundtrip_in_postgres() {
                 name: "shell-policy".to_owned(),
                 event: "PreToolUse".to_owned(),
                 matcher: "computer_.*".to_owned(),
-                server_name: "scanner".to_owned(),
-                tool_name: "scan_command".to_owned(),
+                handler_type: "mcp_tool".to_owned(),
+                server_name: Some("scanner".to_owned()),
+                tool_name: Some("scan_command".to_owned()),
+                command: None,
                 input_template: json!({"command": "${tool_input.command}"}),
                 timeout_secs: 45,
                 enabled: false,
@@ -729,17 +733,44 @@ async fn managed_mcp_hooks_roundtrip_in_postgres() {
     assert!(!updated.enabled);
     assert_eq!(updated.timeout_secs, 45);
 
+    let command = backend
+        .create_agent_hook(
+            tenant,
+            space.id,
+            user.id,
+            AgentHookInput {
+                name: "prompt-policy".to_owned(),
+                event: "UserPromptSubmit".to_owned(),
+                matcher: String::new(),
+                handler_type: "command".to_owned(),
+                server_name: None,
+                tool_name: None,
+                command: Some("jq -e '.prompt | length > 0'".to_owned()),
+                input_template: json!({}),
+                timeout_secs: 120,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create command hook");
+    assert_eq!(command.handler_type, "command");
+    assert_eq!(
+        command.command.as_deref(),
+        Some("jq -e '.prompt | length > 0'")
+    );
+    assert!(command.server_name.is_none());
+    assert!(command.tool_name.is_none());
+
     backend
         .delete_agent_hook(tenant, created.id)
         .await
         .expect("delete managed hook");
-    assert!(
-        backend
-            .list_agent_hooks(tenant, space.id)
-            .await
-            .expect("list hooks after delete")
-            .is_empty()
-    );
+    let remaining = backend
+        .list_agent_hooks(tenant, space.id)
+        .await
+        .expect("list hooks after delete");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, command.id);
 }
 
 #[tokio::test]

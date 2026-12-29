@@ -301,6 +301,7 @@ test("可以创建、停用并删除 Managed MCP Hook", async () => {
         name: "shell-policy",
         event: "PreToolUse",
         matcher: "^Bash$",
+        handler_type: "mcp_tool",
         server_name: "scanner",
         tool_name: "scan_command",
         input_template: { command: "${tool_input.command}" },
@@ -341,6 +342,56 @@ test("可以创建、停用并删除 Managed MCP Hook", async () => {
   app.onDialog(() => "删除");
   await app.press("id:hook-delete-hook-1");
   await app.waitUntil(() => !app.shows("id:hook-row-hook-1"));
+});
+
+test("可以创建 Command Hook 并校验必填命令", async () => {
+  let hooks: Array<Record<string, unknown>> = [];
+  const app = await openIntegrations({
+    [`GET ${BASE}/hooks`]: () => ({ body: hooks }),
+    [`POST ${BASE}/hooks`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body).toMatchObject({
+        name: "prompt-audit",
+        event: "UserPromptSubmit",
+        handler_type: "command",
+        command: "jq -e '.prompt | length > 0'",
+        timeout_secs: 30,
+        enabled: true,
+      });
+      expect(body.server_name).toBeUndefined();
+      expect(body.tool_name).toBeUndefined();
+      expect(body.input_template).toBeUndefined();
+      const created = {
+        id: "hook-command-1",
+        ...body,
+        server_name: null,
+        tool_name: null,
+        command: body.command,
+        input_template: {},
+        created_by_user_id: "owner-1",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      };
+      hooks = [created];
+      return { status: 201, body: created };
+    },
+  });
+
+  await app.waitFor("id:hook-handler-command");
+  await app.press("id:hook-handler-command");
+  await app.waitFor("id:hook-command-input");
+  await app.type("id:hook-name-input", "prompt-audit");
+  await app.press("id:hook-event-UserPromptSubmit");
+  await app.press("id:hook-create");
+  await app.waitFor("id:hook-message");
+  expect(app.texts()).toContain("请填写命令");
+
+  await app.type("id:hook-command-input", "jq -e '.prompt | length > 0'");
+  await app.press("id:hook-create");
+  await app.waitFor("id:hook-row-hook-command-1");
+  expect(
+    app.texts().some((text) => text.includes("command · jq -e '.prompt | length > 0'")),
+  ).toBe(true);
 });
 
 test("导入 SKILL.md 后出现在列表", async () => {

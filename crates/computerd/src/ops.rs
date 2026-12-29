@@ -1,6 +1,7 @@
 //! Workspace-confined command execution and file operations.
 
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// Largest command output retained from either stream.
@@ -17,7 +19,9 @@ pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// Largest file read or write accepted by the daemon.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Longest command timeout accepted.
-pub const MAX_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Largest stdin payload accepted by one command execution.
+pub const MAX_COMMAND_STDIN_BYTES: usize = 1024 * 1024;
 
 /// A workspace root that all file paths are confined to.
 #[derive(Clone, Debug)]
@@ -184,14 +188,37 @@ impl Workspace {
             .timeout_ms
             .unwrap_or(30_000)
             .clamp(1, MAX_TIMEOUT_MS);
+        if request
+            .stdin
+            .as_ref()
+            .is_some_and(|stdin| stdin.len() > MAX_COMMAND_STDIN_BYTES)
+        {
+            return Err(OpsError::TooLarge(format!(
+                "command stdin exceeds {MAX_COMMAND_STDIN_BYTES} bytes"
+            )));
+        }
 
         let mut process = Command::new("/bin/sh");
         process
             .arg("-c")
             .arg(command)
             .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_millis(timeout_ms), process.output())
+        let operation = async move {
+            let mut child = process.spawn()?;
+            if let Some(input) = request.stdin {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(input.as_bytes()).await?;
+                }
+            } else {
+                drop(child.stdin.take());
+            }
+            child.wait_with_output().await
+        };
+        let output = tokio::time::timeout(Duration::from_millis(timeout_ms), operation)
             .await
             .map_err(|_| OpsError::Timeout)??;
 
@@ -295,6 +322,9 @@ pub struct ExecRequest {
     /// Optional timeout in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional bytes written to the process standard input.
+    #[serde(default)]
+    pub stdin: Option<String>,
 }
 
 /// Result of `POST /exec`.
@@ -425,10 +455,28 @@ mod tests {
                 command: "cat note.txt".to_owned(),
                 cwd: None,
                 timeout_ms: Some(5_000),
+                stdin: None,
             })
             .await
             .unwrap();
         assert_eq!(result.exit_code, Some(0));
         assert_eq!(result.stdout, "lanting");
+    }
+
+    #[tokio::test]
+    async fn exec_forwards_stdin_to_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).await.unwrap();
+        let result = workspace
+            .exec(ExecRequest {
+                command: "cat".to_owned(),
+                cwd: None,
+                timeout_ms: Some(5_000),
+                stdin: Some(r#"{"hook_event_name":"PreToolUse"}"#.to_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, r#"{"hook_event_name":"PreToolUse"}"#);
     }
 }

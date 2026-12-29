@@ -11,6 +11,7 @@ base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 lanting-agent = { path = "../agent" }
+lanting-computerd = { path = "../computerd" }
 futures-util.workspace = true
 lanting-auth = { path = "../auth" }
 lanting-config = { path = "../config" }
@@ -19,6 +20,7 @@ lanting-mcp = { path = "../mcp" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 regex.workspace = true
+reqwest.workspace = true
 lanting-store = { path = "../store" }
 lanting-tools = { path = "../tools" }
 lanting-skills = { path = "../skills" }
