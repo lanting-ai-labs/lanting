@@ -291,6 +291,58 @@ test("可以连接、替换并断开 GitHub Token", async () => {
   await app.waitFor("id:github-token-input");
 });
 
+test("可以创建、停用并删除 Managed MCP Hook", async () => {
+  let hooks: Array<Record<string, unknown>> = [];
+  const app = await openIntegrations({
+    [`GET ${BASE}/hooks`]: () => ({ body: hooks }),
+    [`POST ${BASE}/hooks`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body).toMatchObject({
+        name: "shell-policy",
+        event: "PreToolUse",
+        matcher: "^Bash$",
+        server_name: "scanner",
+        tool_name: "scan_command",
+        input_template: { command: "${tool_input.command}" },
+        timeout_secs: 30,
+        enabled: true,
+      });
+      const created = {
+        id: "hook-1",
+        ...body,
+        created_by_user_id: "owner-1",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      };
+      hooks = [created];
+      return { status: 201, body: created };
+    },
+    [`PUT ${BASE}/hooks/hook-1`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.enabled).toBe(false);
+      hooks = [{ ...hooks[0], ...body, updated_at: "2026-01-02T00:00:00Z" }];
+      return { body: hooks[0] };
+    },
+    [`DELETE ${BASE}/hooks/hook-1`]: () => {
+      hooks = [];
+      return { status: 204, body: {} };
+    },
+  });
+
+  await app.waitFor("id:hook-name-input");
+  await app.type("id:hook-name-input", "shell-policy");
+  await app.type("id:hook-matcher-input", "^Bash$");
+  await app.type("id:hook-server-input", "scanner");
+  await app.type("id:hook-tool-input", "scan_command");
+  await app.press("id:hook-create");
+  await app.waitFor("id:hook-row-hook-1");
+  await app.press("id:hook-toggle-hook-1");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("启用")));
+  app.onDialog(() => "删除");
+  await app.press("id:hook-delete-hook-1");
+  await app.waitUntil(() => !app.shows("id:hook-row-hook-1"));
+});
+
 test("导入 SKILL.md 后出现在列表", async () => {
   const app = await openIntegrations({
     [`POST ${BASE}/skills/import`]: {

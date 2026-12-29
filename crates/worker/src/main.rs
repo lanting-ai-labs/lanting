@@ -19,15 +19,16 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use lanting_agent::{
-    CancelRegistry, EventPublisher, MemoryPublisher, ModelProviderResolver, Quota, RedisPublisher,
-    RunExecutor,
+    CancelRegistry, EventPublisher, HookContext, HookEvent, HookExecutor, HookResult,
+    MemoryPublisher, ModelProviderResolver, Quota, RedisPublisher, RunExecutor,
 };
 use lanting_auth::AuthConfig;
 use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
-use lanting_mcp::{CompositeTools, HttpMcpClient, McpToolset, StdioMcpClient};
+use lanting_mcp::{CompositeTools, HttpMcpClient, McpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
     ModelProvider, OpenAiProvider, RemixVideoRequest, ScriptedTurn, StreamEvent, ToolSpec,
@@ -38,14 +39,15 @@ use lanting_store::crypto::Cipher;
 use lanting_store::{
     AgentId, ComputerId, ComputerState, DocumentWithContent, McpServerId, RunRow, Store,
     agent_actions::{self, StoredAgentAction},
-    agents, computers, credentials, documents, github_connections, integrations, media, messages,
-    notifications, projects, provisioning, runs, sessions, tasks,
+    agents, computers, credentials, documents, github_connections, hooks, integrations, media,
+    messages, notifications, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
     ToolRegistry,
 };
 use lanting_types::{Role, RunId, SpaceId, TenantId, UserId};
+use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -178,9 +180,11 @@ async fn main() -> ExitCode {
         computerd_url,
         provider_resolver.clone(),
     ));
+    let hooks = Arc::new(WorkspaceMcpHooks::new(store.clone()));
     let executor = Arc::new(
         RunExecutor::new(provider, publisher, cancel)
             .with_tools(tools)
+            .with_hooks(hooks)
             .with_provider_resolver(provider_resolver.clone()),
     );
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
@@ -1510,6 +1514,447 @@ impl ToolExecutor for SpaceScopedTools {
         .execute(ctx, name, args)
         .await
     }
+}
+
+#[derive(Clone)]
+struct HookMcpServer {
+    name: String,
+    client: Arc<dyn McpClient>,
+    allowed_tools: Vec<String>,
+}
+
+struct WorkspaceMcpHooks {
+    store: Store,
+}
+
+impl WorkspaceMcpHooks {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait::async_trait]
+impl HookExecutor for WorkspaceMcpHooks {
+    async fn run(&self, context: HookContext) -> HookResult {
+        let mut tx = match self.store.begin_tenant(context.tenant_id).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                return HookResult {
+                    failures: vec![format!("could not load hooks: {err}")],
+                    ..HookResult::default()
+                };
+            }
+        };
+        let configured =
+            match hooks::list_enabled_for_event(&mut tx, context.space_id, context.event.as_str())
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    return HookResult {
+                        failures: vec![format!("could not load hooks: {err}")],
+                        ..HookResult::default()
+                    };
+                }
+            };
+        let _ = tx.commit().await;
+        if configured.is_empty() {
+            return HookResult::default();
+        }
+        let servers = match load_persisted_mcp_servers(
+            &self.store,
+            context.tenant_id,
+            context.space_id,
+            context.user_id,
+            &HashMap::new(),
+        )
+        .await
+        {
+            Ok(servers) => servers
+                .into_iter()
+                .map(|(name, client, allowed_tools, _)| HookMcpServer {
+                    name,
+                    client,
+                    allowed_tools,
+                })
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                return HookResult {
+                    failures: vec![format!("could not load MCP servers for hooks: {err}")],
+                    ..HookResult::default()
+                };
+            }
+        };
+        let payload = hook_payload(&context);
+        let futures = configured.into_iter().map(|hook| {
+            let servers = servers.clone();
+            let payload = payload.clone();
+            let context = context.clone();
+            async move { execute_mcp_hook(&hook, &servers, &payload, &context).await }
+        });
+        let mut merged = HookResult::default();
+        for result in join_all(futures).await {
+            merged.merge(result);
+        }
+        merged
+    }
+}
+
+async fn execute_mcp_hook(
+    hook: &lanting_store::AgentHookRow,
+    servers: &[HookMcpServer],
+    payload: &serde_json::Value,
+    context: &HookContext,
+) -> HookResult {
+    if !hook_matches(hook, context) {
+        return HookResult::default();
+    }
+    let Some(server) = servers
+        .iter()
+        .find(|server| server.name == hook.server_name)
+    else {
+        return HookResult {
+            failures: vec![format!(
+                "hook {} references unavailable MCP server {}",
+                hook.name, hook.server_name
+            )],
+            ..HookResult::default()
+        };
+    };
+    if !server.allowed_tools.is_empty()
+        && !server
+            .allowed_tools
+            .iter()
+            .any(|tool| tool == &hook.tool_name)
+    {
+        return HookResult {
+            failures: vec![format!(
+                "hook {} tool {} is not in the MCP server allowlist",
+                hook.name, hook.tool_name
+            )],
+            ..HookResult::default()
+        };
+    }
+    let arguments = expand_hook_template(&hook.input_template, payload);
+    let request = server.client.request(
+        "tools/call",
+        serde_json::json!({"name": hook.tool_name, "arguments": arguments}),
+    );
+    match tokio::time::timeout(
+        Duration::from_secs(hook.timeout_secs.max(1) as u64),
+        request,
+    )
+    .await
+    {
+        Ok(Ok(result)) => hook_result_from_mcp(context.event, result),
+        Ok(Err(err)) => HookResult {
+            failures: vec![format!("hook {} failed: {err}", hook.name)],
+            ..HookResult::default()
+        },
+        Err(_) => HookResult {
+            failures: vec![format!(
+                "hook {} timed out after {}s",
+                hook.name, hook.timeout_secs
+            )],
+            ..HookResult::default()
+        },
+    }
+}
+
+fn hook_matches(hook: &lanting_store::AgentHookRow, context: &HookContext) -> bool {
+    if hook.matcher.trim().is_empty()
+        || matches!(context.event, HookEvent::UserPromptSubmit | HookEvent::Stop)
+    {
+        return true;
+    }
+    let matcher = match Regex::new(&hook.matcher) {
+        Ok(matcher) => matcher,
+        Err(_) => return false,
+    };
+    match context.event {
+        HookEvent::SessionStart => matcher.is_match("startup"),
+        HookEvent::PreToolUse | HookEvent::PostToolUse => {
+            let Some(tool) = context.tool_name.as_deref() else {
+                return false;
+            };
+            matcher.is_match(tool)
+                || hook_tool_aliases(tool)
+                    .iter()
+                    .any(|alias| matcher.is_match(alias))
+        }
+        HookEvent::UserPromptSubmit | HookEvent::Stop => true,
+    }
+}
+
+fn hook_tool_aliases(tool: &str) -> Vec<&'static str> {
+    match tool {
+        "computer_exec" => vec!["Bash"],
+        "computer_fs" => vec!["apply_patch", "Edit", "Write"],
+        "spawn_agent" => vec!["Agent"],
+        _ => Vec::new(),
+    }
+}
+
+fn hook_payload(context: &HookContext) -> serde_json::Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "session_id".to_owned(),
+        serde_json::json!(context.session_id.to_string()),
+    );
+    payload.insert("transcript_path".to_owned(), serde_json::Value::Null);
+    payload.insert("cwd".to_owned(), serde_json::Value::Null);
+    payload.insert(
+        "hook_event_name".to_owned(),
+        serde_json::json!(context.event.as_str()),
+    );
+    payload.insert("model".to_owned(), serde_json::json!(context.model));
+    payload.insert(
+        "turn_id".to_owned(),
+        serde_json::json!(context.run_id.to_string()),
+    );
+    payload.insert("permission_mode".to_owned(), serde_json::json!("default"));
+    if context.event == HookEvent::SessionStart {
+        payload.insert("source".to_owned(), serde_json::json!("startup"));
+    }
+    if let Some(prompt) = &context.prompt {
+        payload.insert("prompt".to_owned(), serde_json::json!(prompt));
+    }
+    if let Some(tool_name) = &context.tool_name {
+        payload.insert("tool_name".to_owned(), serde_json::json!(tool_name));
+    }
+    if let Some(tool_call_id) = &context.tool_call_id {
+        payload.insert("tool_use_id".to_owned(), serde_json::json!(tool_call_id));
+    }
+    if let Some(tool_input) = &context.tool_input {
+        payload.insert("tool_input".to_owned(), tool_input.clone());
+    }
+    if let Some(tool_response) = &context.tool_response {
+        payload.insert("tool_response".to_owned(), tool_response.clone());
+    }
+    if let Some(message) = &context.last_assistant_message {
+        payload.insert(
+            "last_assistant_message".to_owned(),
+            serde_json::json!(message),
+        );
+    }
+    if context.event == HookEvent::Stop {
+        payload.insert(
+            "stop_hook_active".to_owned(),
+            serde_json::json!(context.stop_hook_active),
+        );
+    }
+    serde_json::Value::Object(payload)
+}
+
+fn expand_hook_template(
+    template: &serde_json::Value,
+    payload: &serde_json::Value,
+) -> serde_json::Value {
+    match template {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), expand_hook_template(value, payload)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|value| expand_hook_template(value, payload))
+                .collect(),
+        ),
+        serde_json::Value::String(value) => expand_hook_string(value, payload),
+        other => other.clone(),
+    }
+}
+
+fn expand_hook_string(value: &str, payload: &serde_json::Value) -> serde_json::Value {
+    if let Some(path) = value
+        .strip_prefix("${")
+        .and_then(|value| value.strip_suffix('}'))
+        .filter(|path| !path.contains('}'))
+    {
+        return lookup_hook_field(payload, path)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+    }
+    let mut expanded = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            expanded.push_str(&rest[start..]);
+            return serde_json::Value::String(expanded);
+        };
+        let path = &after[..end];
+        match lookup_hook_field(payload, path) {
+            Some(serde_json::Value::String(text)) => expanded.push_str(text),
+            Some(serde_json::Value::Null) | None => {}
+            Some(other) => expanded.push_str(&other.to_string()),
+        }
+        rest = &after[end + 1..];
+    }
+    expanded.push_str(rest);
+    serde_json::Value::String(expanded)
+}
+
+fn lookup_hook_field<'a>(
+    payload: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut current = payload;
+    for segment in path.split('.').filter(|segment| !segment.is_empty()) {
+        current = if let Ok(index) = segment.parse::<usize>() {
+            current.get(index)?
+        } else {
+            current.get(segment)?
+        };
+    }
+    Some(current)
+}
+
+fn hook_result_from_mcp(event: HookEvent, result: serde_json::Value) -> HookResult {
+    if result.get("isError").and_then(serde_json::Value::as_bool) == Some(true) {
+        return HookResult {
+            failures: vec![format!(
+                "MCP hook tool returned isError: {}",
+                mcp_text_content(&result)
+            )],
+            ..HookResult::default()
+        };
+    }
+    if let Some(structured) = result
+        .get("structuredContent")
+        .filter(|value| !value.is_null())
+    {
+        return parse_hook_output(event, structured.clone());
+    }
+    let text = mcp_text_content(&result);
+    if !text.trim().is_empty() {
+        return match serde_json::from_str::<serde_json::Value>(text.trim()) {
+            Ok(value) => parse_hook_output(event, value),
+            Err(_) => parse_hook_plain_text(event, text.trim()),
+        };
+    }
+    if result.get("content").is_some() {
+        HookResult::default()
+    } else {
+        parse_hook_output(event, result)
+    }
+}
+
+fn mcp_text_content(result: &serde_json::Value) -> String {
+    result
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn parse_hook_output(event: HookEvent, value: serde_json::Value) -> HookResult {
+    match value {
+        serde_json::Value::Object(map) => parse_hook_json(event, &map),
+        serde_json::Value::String(text) => parse_hook_plain_text(event, &text),
+        _ => HookResult {
+            failures: vec!["hook output must be a JSON object or text".to_owned()],
+            ..HookResult::default()
+        },
+    }
+}
+
+fn parse_hook_plain_text(event: HookEvent, text: &str) -> HookResult {
+    if text.trim().is_empty() {
+        return HookResult::default();
+    }
+    match event {
+        HookEvent::SessionStart | HookEvent::UserPromptSubmit => HookResult {
+            additional_context: vec![text.trim().to_owned()],
+            ..HookResult::default()
+        },
+        HookEvent::Stop => HookResult {
+            failures: vec!["Stop hook output must be valid JSON".to_owned()],
+            ..HookResult::default()
+        },
+        HookEvent::PreToolUse | HookEvent::PostToolUse => HookResult::default(),
+    }
+}
+
+fn parse_hook_json(
+    _event: HookEvent,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> HookResult {
+    let mut result = HookResult::default();
+    if let Some(message) = map.get("systemMessage").and_then(serde_json::Value::as_str) {
+        result.system_messages.push(message.to_owned());
+    }
+    if map.get("continue").and_then(serde_json::Value::as_bool) == Some(false) {
+        result.stop = true;
+    }
+    if let Some(reason) = map
+        .get("stopReason")
+        .or_else(|| map.get("reason"))
+        .and_then(serde_json::Value::as_str)
+    {
+        result.reason = Some(reason.to_owned());
+    }
+    if map.get("decision").and_then(serde_json::Value::as_str) == Some("block") {
+        result.blocked = true;
+        if result.reason.is_none() {
+            result.reason = Some("blocked by managed hook".to_owned());
+        }
+    }
+    if let Some(specific) = map
+        .get("hookSpecificOutput")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(context) = specific
+            .get("additionalContext")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            result.additional_context.push(context.to_owned());
+        }
+        if specific
+            .get("permissionDecision")
+            .and_then(serde_json::Value::as_str)
+            == Some("deny")
+        {
+            result.blocked = true;
+            result.reason = specific
+                .get("permissionDecisionReason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or(result.reason);
+        }
+        if specific
+            .get("permissionDecision")
+            .and_then(serde_json::Value::as_str)
+            == Some("allow")
+            && let Some(updated) = specific.get("updatedInput")
+        {
+            result.updated_input = Some(updated.clone());
+        }
+        if let Some(decision) = specific
+            .get("decision")
+            .and_then(serde_json::Value::as_object)
+            && decision.get("behavior").and_then(serde_json::Value::as_str) == Some("deny")
+        {
+            result.blocked = true;
+            result.reason = decision
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or(result.reason);
+        }
+    }
+    result
 }
 
 async fn load_run_mcp_accounts(
@@ -3446,5 +3891,196 @@ mod tests {
         assert!(!output.is_error);
         assert_eq!(output.image_urls, vec!["data:image/png;base64,Rk9Y"]);
         assert!(output.content.contains("a fox with a hat"));
+    }
+
+    fn hook_context(event: HookEvent) -> HookContext {
+        HookContext {
+            tenant_id: tenant_id(1),
+            space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            session_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+            run_id: "00000000-0000-0000-0000-000000000004".parse().unwrap(),
+            user_id: None,
+            agent_id: None,
+            computer_id: None,
+            model: "gpt-5".to_owned(),
+            event,
+            prompt: None,
+            tool_name: None,
+            tool_call_id: None,
+            tool_input: None,
+            tool_response: None,
+            last_assistant_message: None,
+            stop_hook_active: false,
+        }
+    }
+
+    fn hook_row(event: &str, matcher: &str) -> lanting_store::AgentHookRow {
+        lanting_store::AgentHookRow {
+            id: uuid::Uuid::new_v4(),
+            tenant_id: tenant_id(1),
+            space_id: "00000000-0000-0000-0000-000000000002".parse().unwrap(),
+            name: "policy".to_owned(),
+            event: event.to_owned(),
+            matcher: matcher.to_owned(),
+            server_name: "scanner".to_owned(),
+            tool_name: "scan".to_owned(),
+            input_template: serde_json::json!({}),
+            timeout_secs: 30,
+            enabled: true,
+            created_by_user_id: "00000000-0000-0000-0000-000000000005".parse().unwrap(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn hook_templates_expand_typed_fields_and_embedded_values() {
+        let payload = serde_json::json!({
+            "tool_input": {"path": "src/main.rs", "count": 3},
+            "turn_id": "turn-1"
+        });
+        let template = serde_json::json!({
+            "path": "${tool_input.path}",
+            "count": "${tool_input.count}",
+            "message": "scan ${tool_input.path} for ${turn_id}",
+            "nested": [{"missing": "${tool_input.missing}"}]
+        });
+        let expanded = expand_hook_template(&template, &payload);
+        assert_eq!(expanded["path"], serde_json::json!("src/main.rs"));
+        assert_eq!(expanded["count"], serde_json::json!(3));
+        assert_eq!(
+            expanded["message"],
+            serde_json::json!("scan src/main.rs for turn-1")
+        );
+        assert_eq!(expanded["nested"][0]["missing"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn hook_outputs_support_block_rewrite_context_and_stop() {
+        let denied = parse_hook_output(
+            HookEvent::PreToolUse,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "generated files are protected",
+                    "additionalContext": "Use the source file instead."
+                }
+            }),
+        );
+        assert!(denied.blocked);
+        assert_eq!(
+            denied.reason.as_deref(),
+            Some("generated files are protected")
+        );
+        assert_eq!(denied.additional_context.len(), 1);
+
+        let rewritten = parse_hook_output(
+            HookEvent::PreToolUse,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "permissionDecision": "allow",
+                    "updatedInput": {"command": "echo safe"}
+                }
+            }),
+        );
+        assert_eq!(
+            rewritten.updated_input,
+            Some(serde_json::json!({"command": "echo safe"}))
+        );
+
+        let stopped = parse_hook_output(
+            HookEvent::Stop,
+            serde_json::json!({"continue": false, "stopReason": "done"}),
+        );
+        assert!(stopped.stop);
+        assert_eq!(stopped.reason.as_deref(), Some("done"));
+
+        let mcp = hook_result_from_mcp(
+            HookEvent::PostToolUse,
+            serde_json::json!({
+                "content": [{"type": "text", "text": "ignored"}],
+                "structuredContent": {
+                    "decision": "block",
+                    "reason": "review failed",
+                    "hookSpecificOutput": {"additionalContext": "Fix the warning."}
+                },
+                "isError": false
+            }),
+        );
+        assert!(mcp.blocked);
+        assert_eq!(mcp.reason.as_deref(), Some("review failed"));
+        assert_eq!(mcp.additional_context, vec!["Fix the warning."]);
+    }
+
+    #[test]
+    fn hook_matchers_support_tool_aliases_and_ignore_invalid_regex() {
+        let mut context = hook_context(HookEvent::PreToolUse);
+        context.tool_name = Some("computer_exec".to_owned());
+        assert!(hook_matches(&hook_row("PreToolUse", "^Bash$"), &context));
+        assert!(hook_matches(
+            &hook_row("PreToolUse", "computer_.*"),
+            &context
+        ));
+        assert!(!hook_matches(&hook_row("PreToolUse", "["), &context));
+        assert!(hook_matches(
+            &hook_row("Stop", "["),
+            &hook_context(HookEvent::Stop)
+        ));
+    }
+
+    #[tokio::test]
+    async fn managed_mcp_hook_invokes_configured_tool_and_parses_denial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hook MCP server");
+        let address = listener.local_addr().expect("hook MCP server address");
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(body["method"], serde_json::json!("tools/call"));
+                    assert_eq!(body["params"]["name"], serde_json::json!("scan"));
+                    assert_eq!(
+                        body["params"]["arguments"]["command"],
+                        serde_json::json!("rm -rf build")
+                    );
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": "blocked"}],
+                            "structuredContent": {
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "deny",
+                                    "permissionDecisionReason": "destructive command"
+                                }
+                            },
+                            "isError": false
+                        }
+                    }))
+                },
+            ),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut hook = hook_row("PreToolUse", "^Bash$");
+        hook.input_template = serde_json::json!({"command": "${tool_input.command}"});
+        let server = HookMcpServer {
+            name: "scanner".to_owned(),
+            client: Arc::new(HttpMcpClient::new(format!("http://{address}/mcp"), None)),
+            allowed_tools: vec!["scan".to_owned()],
+        };
+        let mut context = hook_context(HookEvent::PreToolUse);
+        context.tool_name = Some("computer_exec".to_owned());
+        context.tool_input = Some(serde_json::json!({"command": "rm -rf build"}));
+        let payload = hook_payload(&context);
+        let result = execute_mcp_hook(&hook, &[server], &payload, &context).await;
+        assert!(result.blocked);
+        assert_eq!(result.reason.as_deref(), Some("destructive command"));
+        assert!(result.failures.is_empty());
     }
 }

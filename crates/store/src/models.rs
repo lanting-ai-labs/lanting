@@ -779,6 +779,56 @@ pg_row!(GitHubConnectionRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// One managed MCP lifecycle hook.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentHookRow {
+    /// Hook identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Owning space.
+    pub space_id: SpaceId,
+    /// Stable display name.
+    pub name: String,
+    /// Lifecycle event name.
+    pub event: String,
+    /// Optional regex matcher.
+    pub matcher: String,
+    /// MCP server name.
+    pub server_name: String,
+    /// MCP tool name.
+    pub tool_name: String,
+    /// Tool argument template.
+    pub input_template: Value,
+    /// Per-hook timeout in seconds.
+    pub timeout_secs: i32,
+    /// Whether the hook is enabled.
+    pub enabled: bool,
+    /// Administrator who created the hook.
+    pub created_by_user_id: UserId,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(AgentHookRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    event: row.try_get("event")?,
+    matcher: row.try_get("matcher")?,
+    server_name: row.try_get("server_name")?,
+    tool_name: row.try_get("tool_name")?,
+    input_template: row.try_get("input_template")?,
+    timeout_secs: row.try_get("timeout_secs")?,
+    enabled: row.try_get("enabled")?,
+    created_by_user_id: UserId::new(row.try_get("created_by_user_id")?),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// One user's private composer draft for a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDraftRow {

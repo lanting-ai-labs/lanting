@@ -3,7 +3,9 @@ import { AlertDialog, Button, Checkbox, Dialog, Input } from "nsh/base";
 
 import {
   connectGitHub,
+  createAgentHook,
   createMcpServer,
+  deleteAgentHook,
   deleteMcpServer,
   deleteSkill,
   disconnectGitHub,
@@ -11,14 +13,22 @@ import {
   disconnectMcpOAuthAccount,
   getGitHubConnection,
   importSkills,
+  listAgentHooks,
   listMcpServers,
   listSkills,
   setDefaultMcpOAuthAccount,
   startMcpOAuth,
+  updateAgentHook,
   updateMcpServer,
   updateSkill,
 } from "../api";
-import type { GitHubConnection, McpServer, Skill } from "../api";
+import type {
+  AgentHook,
+  AgentHookEvent,
+  GitHubConnection,
+  McpServer,
+  Skill,
+} from "../api";
 import { describeError } from "../format";
 import {
   listInstalledExtensions,
@@ -47,6 +57,14 @@ function splitArgs(value: string): string[] {
     .map((item) => item.trim())
     .filter(Boolean);
 }
+
+const HOOK_EVENTS: AgentHookEvent[] = [
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolUse",
+  "Stop",
+];
 
 export function IntegrationsPanel() {
   const servers = signal<McpServer[]>([]);
@@ -81,15 +99,33 @@ export function IntegrationsPanel() {
   const githubConnection = signal<GitHubConnection>({ connected: false });
   const githubToken = signal("");
   const githubMessage = signal<string | null>(null);
+  const agentHooks = signal<AgentHook[]>([]);
+  const hookName = signal("");
+  const hookEvent = signal<AgentHookEvent>("PreToolUse");
+  const hookMatcher = signal("");
+  const hookServer = signal("");
+  const hookTool = signal("");
+  const hookInput = signal('{"command":"${tool_input.command}"}');
+  const hookTimeout = signal("30");
+  const hookMessage = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
     void loadGitHub();
+    void loadHooks();
     try {
       const [serverList, skillList] = await Promise.all([listMcpServers(), listSkills()]);
       servers.set(serverList);
       skills.set(skillList);
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const loadHooks = async (): Promise<void> => {
+    try {
+      agentHooks.set(await listAgentHooks());
+    } catch {
+      agentHooks.set([]);
     }
   };
 
@@ -140,6 +176,96 @@ export function IntegrationsPanel() {
       githubMessage.set(describeError(error));
     } finally {
       busy.set(false);
+    }
+  };
+
+  const addHook = async (): Promise<void> => {
+    const name = hookName().trim();
+    const server = hookServer().trim();
+    const tool = hookTool().trim();
+    const timeout = Number(hookTimeout());
+    if (!name || !server || !tool) {
+      hookMessage.set("请填写 Hook 名称、MCP Server 和工具名");
+      return;
+    }
+    let inputTemplate: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(hookInput().trim() || "{}") as unknown;
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+        throw new Error("not an object");
+      }
+      inputTemplate = parsed as Record<string, unknown>;
+    } catch {
+      hookMessage.set("参数模板必须是 JSON 对象");
+      return;
+    }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
+      hookMessage.set("超时必须是 1–600 秒");
+      return;
+    }
+    hookMessage.set(null);
+    busy.set(true);
+    try {
+      const created = await createAgentHook({
+        name,
+        event: hookEvent(),
+        matcher: hookMatcher().trim() || undefined,
+        server_name: server,
+        tool_name: tool,
+        input_template: inputTemplate,
+        timeout_secs: timeout,
+        enabled: true,
+      });
+      agentHooks.update((items) => [...items, created]);
+      hookName.set("");
+      hookMatcher.set("");
+      hookServer.set("");
+      hookTool.set("");
+      hookMessage.set("已创建 Hook");
+    } catch (error) {
+      hookMessage.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const toggleHook = async (hook: AgentHook): Promise<void> => {
+    hookMessage.set(null);
+    try {
+      const updated = await updateAgentHook(hook.id, {
+        name: hook.name,
+        event: hook.event,
+        matcher: hook.matcher,
+        server_name: hook.server_name,
+        tool_name: hook.tool_name,
+        input_template: hook.input_template,
+        timeout_secs: hook.timeout_secs,
+        enabled: !hook.enabled,
+      });
+      agentHooks.update((items) =>
+        items.map((item) => (item.id === hook.id ? updated : item)),
+      );
+    } catch (error) {
+      hookMessage.set(describeError(error));
+    }
+  };
+
+  const removeHook = async (hook: AgentHook): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除 Hook？",
+      description: hook.name,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    hookMessage.set(null);
+    try {
+      await deleteAgentHook(hook.id);
+      agentHooks.update((items) => items.filter((item) => item.id !== hook.id));
+    } catch (error) {
+      hookMessage.set(describeError(error));
     }
   };
 
@@ -495,6 +621,155 @@ export function IntegrationsPanel() {
             </Text>
           )}
         </If>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <View class="flex-row items-center justify-between">
+          <Text class="text-sm font-medium text-foreground">Agent Hooks</Text>
+          <Button
+            testID="hooks-refresh"
+            onPress={() => {
+              void loadHooks();
+            }}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
+        <Input
+          testID="hook-name-input"
+          value={hookName()}
+          onChange={({ value }) => hookName.set(value)}
+          placeholder="Hook 名称"
+          style={fieldStyle}
+        />
+        <View class="flex-row flex-wrap gap-1">
+          <Each of={HOOK_EVENTS} key={(event) => event}>
+            {(event) => (
+              <Button
+                testID={`hook-event-${event()}`}
+                onPress={() => hookEvent.set(event())}
+                class={
+                  hookEvent() === event()
+                    ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                    : "rounded-(--radius) px-2 py-1 active:bg-muted"
+                }
+              >
+                <Text class="text-[11px] text-foreground">{event()}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+        <Input
+          testID="hook-matcher-input"
+          value={hookMatcher()}
+          onChange={({ value }) => hookMatcher.set(value)}
+          placeholder="Matcher 正则（可选，如 ^Bash$）"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={fieldStyle}
+        />
+        <View class="flex-row gap-2">
+          <Input
+            testID="hook-server-input"
+            value={hookServer()}
+            onChange={({ value }) => hookServer.set(value)}
+            placeholder="MCP Server"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{ ...fieldStyle, flex: 1 }}
+          />
+          <Input
+            testID="hook-tool-input"
+            value={hookTool()}
+            onChange={({ value }) => hookTool.set(value)}
+            placeholder="工具名"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{ ...fieldStyle, flex: 1 }}
+          />
+        </View>
+        <Input
+          testID="hook-input-template"
+          value={hookInput()}
+          onChange={({ value }) => hookInput.set(value)}
+          placeholder={'{"command":"${tool_input.command}"}'}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={fieldStyle}
+        />
+        <View class="flex-row items-center gap-2">
+          <Input
+            testID="hook-timeout-input"
+            value={hookTimeout()}
+            onChange={({ value }) => hookTimeout.set(value)}
+            placeholder="超时秒数"
+            style={{ ...fieldStyle, width: 120 }}
+          />
+          <Button
+            testID="hook-create"
+            disabled={busy()}
+            onPress={() => {
+              void addHook();
+            }}
+            class="flex-1 items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">创建 Hook</Text>
+          </Button>
+        </View>
+        <If when={hookMessage()}>
+          {(text) => (
+            <Text testID="hook-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
+        </If>
+        <If when={agentHooks().length === 0}>
+          <Text class="text-xs text-muted-foreground">暂无 Hook</Text>
+        </If>
+        <Each of={agentHooks()} key={(hook) => hook.id}>
+          {(hook) => (
+            <View
+              testID={`hook-row-${hook().id}`}
+              class="flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/40 px-2 py-1.5"
+            >
+              <View class="flex-1">
+                <Text class="text-xs text-foreground">
+                  {hook().name} · {hook().event}
+                </Text>
+                <Text
+                  class="text-[11px] text-muted-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {hook().server_name}/{hook().tool_name}
+                  {hook().matcher ? ` · ${hook().matcher}` : ""}
+                </Text>
+              </View>
+              <Button
+                testID={`hook-toggle-${hook().id}`}
+                disabled={busy()}
+                onPress={() => {
+                  void toggleHook(hook());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-[11px] text-primary">
+                  {hook().enabled ? "停用" : "启用"}
+                </Text>
+              </Button>
+              <Button
+                testID={`hook-delete-${hook().id}`}
+                disabled={busy()}
+                onPress={() => {
+                  void removeHook(hook());
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-[11px] text-destructive">删除</Text>
+              </Button>
+            </View>
+          )}
+        </Each>
       </View>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">

@@ -7,10 +7,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
-    AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend, ComplianceSearchFilter,
-    CreateSessionInput, NewArtifactInput, NewMcpServerInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions,
-    SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
+    AgentHookInput, AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend,
+    ComplianceSearchFilter, CreateSessionInput, NewArtifactInput, NewMcpServerInput,
+    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver,
+    PublishSiteInput, RunOptions, SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate,
+    SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
@@ -650,6 +651,95 @@ async fn github_connection_validates_and_encrypts_the_access_token() {
         None
     );
     tx.commit().await.expect("commit delete read");
+}
+
+#[tokio::test]
+async fn managed_mcp_hooks_roundtrip_in_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("hooks-{tenant}"), "Hooks Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("hooks-{}@example.invalid", Uuid::new_v4()),
+        "Hook Admin",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit tenant");
+
+    let backend = PgBackend::new(store);
+    let created = backend
+        .create_agent_hook(
+            tenant,
+            space.id,
+            user.id,
+            AgentHookInput {
+                name: "shell-policy".to_owned(),
+                event: "PreToolUse".to_owned(),
+                matcher: "^Bash$".to_owned(),
+                server_name: "scanner".to_owned(),
+                tool_name: "scan_command".to_owned(),
+                input_template: json!({"command": "${tool_input.command}"}),
+                timeout_secs: 30,
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create managed hook");
+    assert_eq!(created.name, "shell-policy");
+    assert!(created.enabled);
+
+    let listed = backend
+        .list_agent_hooks(tenant, space.id)
+        .await
+        .expect("list managed hooks");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, created.id);
+
+    let updated = backend
+        .update_agent_hook(
+            tenant,
+            created.id,
+            AgentHookInput {
+                name: "shell-policy".to_owned(),
+                event: "PreToolUse".to_owned(),
+                matcher: "computer_.*".to_owned(),
+                server_name: "scanner".to_owned(),
+                tool_name: "scan_command".to_owned(),
+                input_template: json!({"command": "${tool_input.command}"}),
+                timeout_secs: 45,
+                enabled: false,
+            },
+        )
+        .await
+        .expect("update managed hook");
+    assert!(!updated.enabled);
+    assert_eq!(updated.timeout_secs, 45);
+
+    backend
+        .delete_agent_hook(tenant, created.id)
+        .await
+        .expect("delete managed hook");
+    assert!(
+        backend
+            .list_agent_hooks(tenant, space.id)
+            .await
+            .expect("list hooks after delete")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

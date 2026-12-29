@@ -105,27 +105,28 @@ use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
 use crate::state::{
-    AGENT_STORE_CATEGORIES, ActivityView, AgentActionInput, AgentPatch, AgentShareView,
-    AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView, AgentStoreSort,
-    AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCommentView, ArtifactExportView,
-    ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView,
-    BuilderProfileView, CitationView, CollectionView, ComplianceExportView, ComplianceSearchFilter,
-    ComputerView, CreatedAgentShareView, CreatedArtifactShareView, CreatedInvitationView,
-    CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView,
-    CredentialView, DocumentView, ImportedArtifactShareView, InvitationView,
-    KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput,
-    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
-    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
-    SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
-    UsageView, UserFileView, WorkspaceSearchView,
+    AGENT_STORE_CATEGORIES, ActivityView, AgentActionInput, AgentHookInput, AgentHookView,
+    AgentPatch, AgentShareView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
+    AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCommentView,
+    ArtifactExportView, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
+    AuditEventView, BuilderProfileView, CitationView, CollectionView, ComplianceExportView,
+    ComplianceSearchFilter, ComputerView, CreatedAgentShareView, CreatedArtifactShareView,
+    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
+    CreatedTaskWebhookView, CredentialView, DocumentView, ImportedArtifactShareView,
+    InvitationView, KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView,
+    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
+    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, MyPublicProfileView,
+    NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
+    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView,
+    ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView, PromptView,
+    PublicAgentShareView, PublicArtifactShareView, PublicProfileView, PublicProjectShareView,
+    PublicSessionShareView, PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView,
+    RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput, SamlLoginCompletion,
+    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
+    SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
+    TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
+    WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -9870,6 +9871,200 @@ pub async fn disconnect_github_connection(
         )
         .await;
     Ok(Json(connection))
+}
+
+/// Request body used to create or replace one managed lifecycle hook.
+#[derive(Debug, Deserialize)]
+pub struct AgentHookRequest {
+    /// Stable display name.
+    pub name: String,
+    /// Lifecycle event name.
+    pub event: String,
+    /// Optional regex matcher.
+    #[serde(default)]
+    pub matcher: String,
+    /// Connected MCP server name.
+    pub server_name: String,
+    /// MCP tool to invoke.
+    pub tool_name: String,
+    /// JSON object template for tool arguments.
+    #[serde(default = "empty_json_object")]
+    pub input_template: serde_json::Value,
+    /// Per-hook execution timeout.
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: i32,
+    /// Whether the hook is enabled.
+    #[serde(default = "default_hook_enabled")]
+    pub enabled: bool,
+}
+
+fn empty_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn default_hook_timeout() -> i32 {
+    600
+}
+
+fn default_hook_enabled() -> bool {
+    true
+}
+
+fn validate_agent_hook(body: AgentHookRequest) -> Result<AgentHookInput, ApiError> {
+    let name = body.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "invalid_hook_name",
+            "hook name must be between 1 and 120 characters",
+        ));
+    }
+    if !matches!(
+        body.event.as_str(),
+        "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop"
+    ) {
+        return Err(ApiError::bad_request(
+            "invalid_hook_event",
+            "hook event must be SessionStart, UserPromptSubmit, PreToolUse, PostToolUse or Stop",
+        ));
+    }
+    let matcher = body.matcher.trim().to_owned();
+    if matcher.chars().count() > 500 {
+        return Err(ApiError::bad_request(
+            "invalid_hook_matcher",
+            "hook matcher must be at most 500 characters",
+        ));
+    }
+    if !matcher.is_empty() && regex::Regex::new(&matcher).is_err() {
+        return Err(ApiError::bad_request(
+            "invalid_hook_matcher",
+            "hook matcher must be a valid regular expression",
+        ));
+    }
+    let server_name = body.server_name.trim().to_owned();
+    let tool_name = body.tool_name.trim().to_owned();
+    if server_name.is_empty()
+        || server_name.chars().count() > 120
+        || tool_name.is_empty()
+        || tool_name.chars().count() > 120
+    {
+        return Err(ApiError::bad_request(
+            "invalid_hook_target",
+            "hook server_name and tool_name must be between 1 and 120 characters",
+        ));
+    }
+    if !body.input_template.is_object() || body.input_template.to_string().len() > 64 * 1024 {
+        return Err(ApiError::bad_request(
+            "invalid_hook_input_template",
+            "input_template must be a JSON object no larger than 64 KiB",
+        ));
+    }
+    if !(1..=600).contains(&body.timeout_secs) {
+        return Err(ApiError::bad_request(
+            "invalid_hook_timeout",
+            "timeout_secs must be between 1 and 600",
+        ));
+    }
+    Ok(AgentHookInput {
+        name,
+        event: body.event,
+        matcher,
+        server_name,
+        tool_name,
+        input_template: body.input_template,
+        timeout_secs: body.timeout_secs,
+        enabled: body.enabled,
+    })
+}
+
+/// `GET /hooks` — lists managed lifecycle hooks in the current space.
+pub async fn list_agent_hooks(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<AgentHookView>>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .list_agent_hooks(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// `POST /hooks` — creates one managed lifecycle hook.
+pub async fn create_agent_hook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<AgentHookRequest>,
+) -> Result<(StatusCode, Json<AgentHookView>), ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let input = validate_agent_hook(body)?;
+    let hook = state
+        .backend
+        .create_agent_hook(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            input,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent_hook.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(hook)))
+}
+
+/// `PUT /hooks/{id}` — replaces one managed lifecycle hook.
+pub async fn update_agent_hook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    Json(body): Json<AgentHookRequest>,
+) -> Result<Json<AgentHookView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let input = validate_agent_hook(body)?;
+    let hook = state
+        .backend
+        .update_agent_hook(principal.tenant_id, id, input)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent_hook.update",
+        )
+        .await;
+    Ok(Json(hook))
+}
+
+/// `DELETE /hooks/{id}` — deletes one managed lifecycle hook.
+pub async fn delete_agent_hook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    state
+        .backend
+        .delete_agent_hook(principal.tenant_id, id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent_hook.delete",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /agents/{id}/actions/{name}/oauth/start` — starts an Agent Action

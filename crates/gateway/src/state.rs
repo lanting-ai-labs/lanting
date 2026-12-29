@@ -45,10 +45,10 @@ use lanting_store::{
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
-    github_connections, identities, integrations, invitations, locked_chat, media, memberships,
-    memories, messages, notifications, pats, project_members, project_shares, projects, prompts,
-    public_profiles, pulse, runs, saml, schedule, scim_users, session_drafts, sessions, shares,
-    sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
+    github_connections, hooks, identities, integrations, invitations, locked_chat, media,
+    memberships, memories, messages, notifications, pats, project_members, project_shares,
+    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, session_drafts,
+    sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -1736,6 +1736,56 @@ pub struct McpOAuthConnectionView {
     pub scope: Option<String>,
     /// When the account was connected.
     pub connected_at: Option<DateTime<Utc>>,
+}
+
+/// One managed MCP lifecycle hook configured for a space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentHookView {
+    /// Hook identifier.
+    pub id: Uuid,
+    /// Stable display name.
+    pub name: String,
+    /// Lifecycle event name.
+    pub event: String,
+    /// Optional regex matcher.
+    pub matcher: String,
+    /// Connected MCP server name.
+    pub server_name: String,
+    /// MCP tool invoked by the hook.
+    pub tool_name: String,
+    /// JSON object template for tool arguments.
+    pub input_template: serde_json::Value,
+    /// Per-hook execution timeout.
+    pub timeout_secs: i32,
+    /// Whether the hook is enabled.
+    pub enabled: bool,
+    /// Administrator who created the hook.
+    pub created_by_user_id: UserId,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create or replace one managed hook.
+#[derive(Clone, Debug)]
+pub struct AgentHookInput {
+    /// Stable display name.
+    pub name: String,
+    /// Lifecycle event name.
+    pub event: String,
+    /// Optional regex matcher.
+    pub matcher: String,
+    /// Connected MCP server name.
+    pub server_name: String,
+    /// MCP tool invoked by the hook.
+    pub tool_name: String,
+    /// JSON object template for tool arguments.
+    pub input_template: serde_json::Value,
+    /// Per-hook execution timeout.
+    pub timeout_secs: i32,
+    /// Whether the hook is enabled.
+    pub enabled: bool,
 }
 
 /// Fields required to register an MCP server.
@@ -3825,6 +3875,33 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
     ) -> Result<GitHubConnectionView, StoreError>;
 
+    /// Lists managed lifecycle hooks in a space.
+    async fn list_agent_hooks(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<AgentHookView>, StoreError>;
+
+    /// Creates one managed lifecycle hook.
+    async fn create_agent_hook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError>;
+
+    /// Replaces one managed lifecycle hook.
+    async fn update_agent_hook(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError>;
+
+    /// Deletes one managed lifecycle hook.
+    async fn delete_agent_hook(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError>;
+
     /// Lists imported skills.
     async fn list_skills(
         &self,
@@ -5583,6 +5660,23 @@ fn mcp_oauth_connection_view(
         connected_at: oauth
             .connected_at
             .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
+    }
+}
+
+fn agent_hook_view(row: lanting_store::AgentHookRow) -> AgentHookView {
+    AgentHookView {
+        id: row.id,
+        name: row.name,
+        event: row.event,
+        matcher: row.matcher,
+        server_name: row.server_name,
+        tool_name: row.tool_name,
+        input_template: row.input_template,
+        timeout_secs: row.timeout_secs,
+        enabled: row.enabled,
+        created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -10716,6 +10810,78 @@ impl Backend for PgBackend {
         github_connections::delete(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(GitHubConnectionView::disconnected())
+    }
+
+    async fn list_agent_hooks(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<AgentHookView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = hooks::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(agent_hook_view).collect())
+    }
+
+    async fn create_agent_hook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = hooks::create(
+            &mut tx,
+            hooks::NewAgentHook {
+                space_id,
+                name: &input.name,
+                event: &input.event,
+                matcher: &input.matcher,
+                server_name: &input.server_name,
+                tool_name: &input.tool_name,
+                input_template: &input.input_template,
+                timeout_secs: input.timeout_secs,
+                enabled: input.enabled,
+                created_by_user_id: user_id,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_hook_view(row))
+    }
+
+    async fn update_agent_hook(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = hooks::update(
+            &mut tx,
+            id,
+            hooks::UpdateAgentHook {
+                name: &input.name,
+                event: &input.event,
+                matcher: &input.matcher,
+                server_name: &input.server_name,
+                tool_name: &input.tool_name,
+                input_template: &input.input_template,
+                timeout_secs: input.timeout_secs,
+                enabled: input.enabled,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_hook_view(row))
+    }
+
+    async fn delete_agent_hook(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        hooks::delete(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn list_skills(

@@ -22,6 +22,7 @@
 pub mod cancel;
 mod error;
 mod executor;
+pub mod hooks;
 pub mod map;
 pub mod publisher;
 pub mod quota;
@@ -36,6 +37,7 @@ pub use executor::{
     CODE_CANCELLED, CODE_PROVIDER_ERROR, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_DELAY, RunExecutor,
     RunOutcome, split_turn,
 };
+pub use hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 pub use publisher::{EventPublisher, MemoryPublisher, RedisPublisher};
 pub use quota::{ENV_QUOTA_MAX_RUNS_PER_DAY, Quota};

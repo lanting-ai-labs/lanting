@@ -672,6 +672,39 @@ export interface GitHubConnection {
   updated_at?: string | null;
 }
 
+export type AgentHookEvent =
+  | "SessionStart"
+  | "UserPromptSubmit"
+  | "PreToolUse"
+  | "PostToolUse"
+  | "Stop";
+
+export interface AgentHook {
+  id: string;
+  name: string;
+  event: AgentHookEvent;
+  matcher: string;
+  server_name: string;
+  tool_name: string;
+  input_template: Record<string, unknown>;
+  timeout_secs: number;
+  enabled: boolean;
+  created_by_user_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentHookInput {
+  name: string;
+  event: AgentHookEvent;
+  matcher?: string;
+  server_name: string;
+  tool_name: string;
+  input_template?: Record<string, unknown>;
+  timeout_secs?: number;
+  enabled?: boolean;
+}
+
 export interface CreateMcpServerInput {
   name: string;
   transport: "http" | "stdio";
@@ -3879,6 +3912,46 @@ export function disconnectGitHub(
   return request<GitHubConnection>(
     "DELETE",
     "/github/connection",
+    undefined,
+    options,
+  );
+}
+
+/** List managed MCP lifecycle hooks in the active space. */
+export function listAgentHooks(options: ApiOptions = {}): Promise<AgentHook[]> {
+  return request<AgentHook[]>("GET", "/hooks", undefined, options);
+}
+
+/** Create one managed MCP lifecycle hook. */
+export function createAgentHook(
+  input: AgentHookInput,
+  options: ApiOptions = {},
+): Promise<AgentHook> {
+  return request<AgentHook>("POST", "/hooks", input, options);
+}
+
+/** Replace one managed MCP lifecycle hook. */
+export function updateAgentHook(
+  id: string,
+  input: AgentHookInput,
+  options: ApiOptions = {},
+): Promise<AgentHook> {
+  return request<AgentHook>(
+    "PUT",
+    `/hooks/${encodeURIComponent(id)}`,
+    input,
+    options,
+  );
+}
+
+/** Delete one managed MCP lifecycle hook. */
+export function deleteAgentHook(
+  id: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/hooks/${encodeURIComponent(id)}`,
     undefined,
     options,
   );

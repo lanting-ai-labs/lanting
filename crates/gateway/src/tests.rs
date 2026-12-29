@@ -241,6 +241,7 @@ pub(crate) struct MockBackend {
     mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), Vec<MockMcpOAuthAccount>>>,
     mcp_oauth_pending: Mutex<HashMap<String, MockMcpOAuthPending>>,
     github_connection: Mutex<GitHubConnectionView>,
+    agent_hooks: Mutex<Vec<AgentHookView>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
@@ -397,6 +398,7 @@ impl Default for MockBackend {
             mcp_oauth_connections: Mutex::new(HashMap::new()),
             mcp_oauth_pending: Mutex::new(HashMap::new()),
             github_connection: Mutex::new(GitHubConnectionView::disconnected()),
+            agent_hooks: Mutex::new(Vec::new()),
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
@@ -5963,6 +5965,79 @@ impl Backend for MockBackend {
         let view = GitHubConnectionView::disconnected();
         *self.github_connection.lock().unwrap() = view.clone();
         Ok(view)
+    }
+
+    async fn list_agent_hooks(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<AgentHookView>, StoreError> {
+        Ok(self.agent_hooks.lock().unwrap().clone())
+    }
+
+    async fn create_agent_hook(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError> {
+        let mut hooks = self.agent_hooks.lock().unwrap();
+        if hooks.iter().any(|hook| hook.name == input.name) {
+            return Err(StoreError::Conflict(format!(
+                "duplicate agent hook {}",
+                input.name
+            )));
+        }
+        let view = AgentHookView {
+            id: Uuid::new_v4(),
+            name: input.name,
+            event: input.event,
+            matcher: input.matcher,
+            server_name: input.server_name,
+            tool_name: input.tool_name,
+            input_template: input.input_template,
+            timeout_secs: input.timeout_secs,
+            enabled: input.enabled,
+            created_by_user_id: user_id,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        hooks.push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_agent_hook(
+        &self,
+        _tenant_id: TenantId,
+        id: Uuid,
+        input: AgentHookInput,
+    ) -> Result<AgentHookView, StoreError> {
+        let mut hooks = self.agent_hooks.lock().unwrap();
+        let hook = hooks
+            .iter_mut()
+            .find(|hook| hook.id == id)
+            .ok_or_else(|| StoreError::not_found("agent_hook", id))?;
+        hook.name = input.name;
+        hook.event = input.event;
+        hook.matcher = input.matcher;
+        hook.server_name = input.server_name;
+        hook.tool_name = input.tool_name;
+        hook.input_template = input.input_template;
+        hook.timeout_secs = input.timeout_secs;
+        hook.enabled = input.enabled;
+        hook.updated_at = timestamp();
+        Ok(hook.clone())
+    }
+
+    async fn delete_agent_hook(&self, _tenant_id: TenantId, id: Uuid) -> Result<(), StoreError> {
+        let mut hooks = self.agent_hooks.lock().unwrap();
+        let position = hooks
+            .iter()
+            .position(|hook| hook.id == id)
+            .ok_or_else(|| StoreError::not_found("agent_hook", id))?;
+        hooks.remove(position);
+        Ok(())
     }
 
     async fn list_skills(
@@ -12406,6 +12481,104 @@ async fn github_connection_can_be_validated_replaced_and_disconnected() {
         .unwrap();
     assert_eq!(disconnected.status(), StatusCode::OK);
     assert_eq!(body_json(disconnected).await["connected"], json!(false));
+}
+
+#[tokio::test]
+async fn managed_mcp_hooks_can_be_validated_updated_and_deleted() {
+    let app = router(Role::Owner, MockBackend::default());
+    let initial = app
+        .clone()
+        .oneshot(request("GET", "/hooks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    assert!(body_json(initial).await.as_array().unwrap().is_empty());
+
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/hooks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-policy",
+                "event": "PreToolUse",
+                "matcher": "[",
+                "server_name": "scanner",
+                "tool_name": "scan"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_hook_matcher")
+    );
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/hooks",
+            Some(TOKEN),
+            Some(json!({
+                "name": "shell-policy",
+                "event": "PreToolUse",
+                "matcher": "^Bash$",
+                "server_name": "scanner",
+                "tool_name": "scan_command",
+                "input_template": {"command": "${tool_input.command}"},
+                "timeout_secs": 30
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["enabled"], json!(true));
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/hooks/{id}"),
+            Some(TOKEN),
+            Some(json!({
+                "name": "shell-policy",
+                "event": "PreToolUse",
+                "matcher": "computer_.*",
+                "server_name": "scanner",
+                "tool_name": "scan_command",
+                "input_template": {"command": "${tool_input.command}"},
+                "timeout_secs": 45,
+                "enabled": false
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated = body_json(updated).await;
+    assert_eq!(updated["enabled"], json!(false));
+    assert_eq!(updated["timeout_secs"], json!(45));
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/hooks/{id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let listed = app
+        .oneshot(request("GET", "/hooks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(listed).await.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

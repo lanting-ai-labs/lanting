@@ -18,6 +18,7 @@ lanting-knowledge = { path = "../knowledge" }
 lanting-mcp = { path = "../mcp" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
+regex.workspace = true
 lanting-store = { path = "../store" }
 lanting-tools = { path = "../tools" }
 lanting-skills = { path = "../skills" }
@@ -29,6 +30,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 lanting-types = { path = "../types" }
 uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
 
 [lints]
 workspace = true

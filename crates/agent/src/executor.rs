@@ -29,6 +29,7 @@ use lanting_types::{
 
 use crate::cancel::CancelCheck;
 use crate::error::AgentError;
+use crate::hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
 use crate::publisher::EventPublisher;
 use crate::resolver::ModelProviderResolver;
@@ -79,6 +80,7 @@ pub struct RunExecutor {
     publisher: Arc<dyn EventPublisher>,
     cancel: Arc<dyn CancelCheck>,
     tools: Arc<dyn ToolExecutor>,
+    hooks: Arc<dyn HookExecutor>,
     computer_id: Option<ComputerId>,
     batch_delay: Duration,
     batch_bytes: usize,
@@ -97,6 +99,7 @@ impl RunExecutor {
             publisher,
             cancel,
             tools: Arc::new(NoTools),
+            hooks: Arc::new(NoHooks),
             computer_id: None,
             batch_delay: DEFAULT_BATCH_DELAY,
             batch_bytes: DEFAULT_BATCH_BYTES,
@@ -113,6 +116,12 @@ impl RunExecutor {
     /// Installs the tool executor used by the run loop.
     pub fn with_tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Installs the managed lifecycle hook executor used by the run loop.
+    pub fn with_hooks(mut self, hooks: Arc<dyn HookExecutor>) -> Self {
+        self.hooks = hooks;
         self
     }
 
@@ -193,7 +202,7 @@ impl RunExecutor {
                 .load_chat_history(tenant_id, run.space_id, run.session_id, &input_text)
                 .await?
         };
-        let system = build_system_prompt(&run, &recalled, &past_history);
+        let mut system = build_system_prompt(&run, &recalled, &past_history);
 
         storage
             .set_status(tenant_id, run_id, RunStatus::Streaming, None)
@@ -260,6 +269,38 @@ impl RunExecutor {
                 .await?
                 .len();
         }
+        let start_hooks = self
+            .hooks
+            .run(self.hook_context(
+                tenant_id,
+                &run,
+                run_id,
+                &tool_context,
+                HookEvent::SessionStart,
+            ))
+            .await;
+        self.record_hook_messages(HookEvent::SessionStart, &start_hooks);
+        append_hook_context(&mut system, &start_hooks.additional_context);
+        if start_hooks.blocked || start_hooks.stop {
+            return self
+                .fail(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    &run,
+                    if start_hooks.blocked {
+                        "hook_blocked"
+                    } else {
+                        "hook_stopped"
+                    },
+                    start_hooks
+                        .reason
+                        .unwrap_or_else(|| "SessionStart hook stopped the run".to_owned()),
+                    appended,
+                    None,
+                )
+                .await;
+        }
 
         let mut batcher = EventBatcher::new(self.batch_delay, self.batch_bytes);
         let mut kinds: Vec<RunEventKind> = Vec::new();
@@ -269,11 +310,43 @@ impl RunExecutor {
         if !input.is_empty() {
             messages.push(ChatMessage::new(Role::User, input));
         }
+        let mut prompt_context = self.hook_context(
+            tenant_id,
+            &run,
+            run_id,
+            &tool_context,
+            HookEvent::UserPromptSubmit,
+        );
+        prompt_context.prompt = Some(input_text.clone());
+        let prompt_hooks = self.hooks.run(prompt_context).await;
+        self.record_hook_messages(HookEvent::UserPromptSubmit, &prompt_hooks);
+        append_hook_context(&mut system, &prompt_hooks.additional_context);
+        if prompt_hooks.blocked || prompt_hooks.stop {
+            return self
+                .fail(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    &run,
+                    if prompt_hooks.blocked {
+                        "hook_blocked"
+                    } else {
+                        "hook_stopped"
+                    },
+                    prompt_hooks
+                        .reason
+                        .unwrap_or_else(|| "UserPromptSubmit hook blocked the prompt".to_owned()),
+                    appended,
+                    None,
+                )
+                .await;
+        }
         // Token accounting reported by the provider; `None` when the stream
         // never emitted a `Usage` event, which is recorded as zero tokens.
         let mut usage: Option<(u32, u32)> = None;
         let mut tool_calls = 0usize;
         let mut memory_tool_called = false;
+        let mut stop_hook_active = false;
 
         // A run may have been cancelled while it was still queued; do not spend
         // an upstream call on it.
@@ -472,6 +545,25 @@ impl RunExecutor {
                 .collect();
 
             if calls.is_empty() || advertised_tools.is_empty() {
+                let mut stop_context =
+                    self.hook_context(tenant_id, &run, run_id, &tool_context, HookEvent::Stop);
+                stop_context.last_assistant_message = Some(part_text(&step_parts));
+                stop_context.stop_hook_active = stop_hook_active;
+                let stop_hooks = self.hooks.run(stop_context).await;
+                self.record_hook_messages(HookEvent::Stop, &stop_hooks);
+                append_hook_context(&mut system, &stop_hooks.additional_context);
+                if stop_hooks.blocked && !stop_hooks.stop && !stop_hook_active {
+                    stop_hook_active = true;
+                    let reason = stop_hooks
+                        .reason
+                        .unwrap_or_else(|| "continue with another verification pass".to_owned());
+                    messages.push(ChatMessage::new(Role::Assistant, step_parts.clone()));
+                    messages.push(ChatMessage::new(
+                        Role::User,
+                        vec![Part::Text { text: reason }],
+                    ));
+                    continue;
+                }
                 let mut parts = fold_parts(&kinds);
                 parts.extend(generated_images);
                 parts.extend(generated_videos);
@@ -532,7 +624,7 @@ impl RunExecutor {
                 .set_status(tenant_id, run_id, RunStatus::ToolCall, None)
                 .await?;
             messages.push(ChatMessage::new(Role::Assistant, step_parts));
-            for (call_id, name, args) in calls {
+            for (call_id, name, mut args) in calls {
                 tool_calls += 1;
                 if tool_calls > budget.max_tool_calls {
                     return self
@@ -549,7 +641,39 @@ impl RunExecutor {
                         .await;
                 }
 
-                let denied_reason = tool_denial_reason(&run, &name, &args);
+                let mut pre_context = self.hook_context(
+                    tenant_id,
+                    &run,
+                    run_id,
+                    &tool_context,
+                    HookEvent::PreToolUse,
+                );
+                pre_context.tool_name = Some(name.clone());
+                pre_context.tool_call_id = Some(call_id.clone());
+                pre_context.tool_input = Some(args.clone());
+                let pre_hooks = self.hooks.run(pre_context).await;
+                self.record_hook_messages(HookEvent::PreToolUse, &pre_hooks);
+                append_hook_context(&mut system, &pre_hooks.additional_context);
+                if let Some(updated) = pre_hooks.updated_input.clone() {
+                    if updated.is_object() {
+                        args = updated;
+                    } else {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            tool = %name,
+                            "PreToolUse hook returned a non-object updatedInput; keeping original arguments"
+                        );
+                    }
+                }
+                let mut denied_reason = tool_denial_reason(&run, &name, &args);
+                if denied_reason.is_none() && pre_hooks.blocked {
+                    denied_reason = Some(
+                        pre_hooks
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("tool {name} was blocked by a hook")),
+                    );
+                }
                 let policy = if denied_reason.is_some() {
                     ApprovalPolicy::Deny
                 } else {
@@ -633,7 +757,7 @@ impl RunExecutor {
                     .unwrap_or_default()
                     .to_owned();
                 let mut output = if denial.is_none() {
-                    match self.tools.execute(&tool_context, &name, args).await {
+                    match self.tools.execute(&tool_context, &name, args.clone()).await {
                         Ok(output) => output,
                         Err(err) => ToolOutput {
                             content: err.to_string(),
@@ -650,9 +774,6 @@ impl RunExecutor {
                         video_urls: Vec::new(),
                     }
                 };
-                if name == "save_memory" && !output.is_error {
-                    memory_tool_called = true;
-                }
                 if !output.is_error
                     && (name == "spawn_agent" || name == "handoff")
                     && let Some(child_id) = output
@@ -739,6 +860,38 @@ impl RunExecutor {
                         };
                     }
                 }
+                let mut post_context = self.hook_context(
+                    tenant_id,
+                    &run,
+                    run_id,
+                    &tool_context,
+                    HookEvent::PostToolUse,
+                );
+                post_context.tool_name = Some(name.clone());
+                post_context.tool_call_id = Some(call_id.clone());
+                post_context.tool_input = Some(args);
+                post_context.tool_response = Some(serde_json::json!({
+                    "content": &output.content,
+                    "is_error": output.is_error,
+                    "image_urls": &output.image_urls,
+                    "video_urls": &output.video_urls,
+                }));
+                let post_hooks = self.hooks.run(post_context).await;
+                self.record_hook_messages(HookEvent::PostToolUse, &post_hooks);
+                append_hook_context(&mut system, &post_hooks.additional_context);
+                if post_hooks.blocked || post_hooks.stop {
+                    output = ToolOutput {
+                        content: post_hooks.reason.unwrap_or_else(|| {
+                            format!("tool {name} result was blocked by a PostToolUse hook")
+                        }),
+                        is_error: true,
+                        image_urls: Vec::new(),
+                        video_urls: Vec::new(),
+                    };
+                }
+                if name == "save_memory" && !output.is_error {
+                    memory_tool_called = true;
+                }
                 for url in output.image_urls.drain(..) {
                     generated_images.push(Part::Image { url });
                 }
@@ -823,6 +976,43 @@ impl RunExecutor {
             .await?;
 
         Ok(())
+    }
+
+    fn hook_context(
+        &self,
+        tenant_id: TenantId,
+        run: &RunRecord,
+        run_id: RunId,
+        tool_context: &ToolContext,
+        event: HookEvent,
+    ) -> HookContext {
+        HookContext {
+            tenant_id,
+            space_id: run.space_id,
+            session_id: run.session_id,
+            run_id,
+            user_id: run.user_id,
+            agent_id: run.agent_id,
+            computer_id: tool_context.computer_id,
+            model: run.model.clone(),
+            event,
+            prompt: None,
+            tool_name: None,
+            tool_call_id: None,
+            tool_input: None,
+            tool_response: None,
+            last_assistant_message: None,
+            stop_hook_active: false,
+        }
+    }
+
+    fn record_hook_messages(&self, event: HookEvent, result: &HookResult) {
+        for message in &result.system_messages {
+            tracing::warn!(hook_event = event.as_str(), "{message}");
+        }
+        for failure in &result.failures {
+            tracing::warn!(hook_event = event.as_str(), "{failure}");
+        }
     }
 
     async fn flush(
@@ -996,6 +1186,49 @@ impl RunExecutor {
             ),
         }
     }
+}
+
+const MAX_HOOK_CONTEXT_CHARS: usize = 40_000;
+
+fn append_hook_context(system: &mut Option<String>, contexts: &[String]) {
+    let mut remaining = MAX_HOOK_CONTEXT_CHARS;
+    let mut sections = Vec::new();
+    for context in contexts {
+        let trimmed = context.trim();
+        if trimmed.is_empty() || remaining == 0 {
+            continue;
+        }
+        let count = trimmed.chars().count();
+        if count <= remaining {
+            sections.push(trimmed.to_owned());
+            remaining -= count;
+        } else {
+            sections.push(trimmed.chars().take(remaining).collect());
+            remaining = 0;
+        }
+    }
+    if sections.is_empty() {
+        return;
+    }
+    let addition = format!("# Hook context\n\n{}", sections.join("\n\n"));
+    match system {
+        Some(existing) => {
+            existing.push_str("\n\n");
+            existing.push_str(&addition);
+        }
+        None => *system = Some(addition),
+    }
+}
+
+fn part_text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2251,6 +2484,50 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestHooks {
+        calls: Mutex<Vec<HookEvent>>,
+        pre_updated_input: Option<Value>,
+        post_block: Option<String>,
+        prompt_block: Option<String>,
+        stop_once: bool,
+        stop_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HookExecutor for TestHooks {
+        async fn run(&self, context: HookContext) -> HookResult {
+            self.calls.lock().unwrap().push(context.event);
+            match context.event {
+                HookEvent::PreToolUse => HookResult {
+                    updated_input: self.pre_updated_input.clone(),
+                    additional_context: vec!["pre-tool context".to_owned()],
+                    ..HookResult::default()
+                },
+                HookEvent::PostToolUse if self.post_block.is_some() => HookResult {
+                    blocked: true,
+                    reason: self.post_block.clone(),
+                    ..HookResult::default()
+                },
+                HookEvent::UserPromptSubmit if self.prompt_block.is_some() => HookResult {
+                    blocked: true,
+                    reason: self.prompt_block.clone(),
+                    ..HookResult::default()
+                },
+                HookEvent::Stop
+                    if self.stop_once && self.stop_calls.fetch_add(1, Ordering::SeqCst) == 0 =>
+                {
+                    HookResult {
+                        blocked: true,
+                        reason: Some("run one more verification pass".to_owned()),
+                        ..HookResult::default()
+                    }
+                }
+                _ => HookResult::default(),
+            }
+        }
+    }
+
     struct MemoryToolExecutor;
 
     #[async_trait]
@@ -2556,6 +2833,119 @@ mod tests {
             RunEventKind::ToolResult { content, .. } if content == "ran pwd"
         )));
         assert_eq!(storage.inserted_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pre_tool_hook_rewrites_arguments_and_post_tool_hook_blocks_output() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        storage.approve_automatically();
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("computer_exec", json!({"command": "rm -rf build"})),
+            ScriptedTurn::text("done"),
+        ]));
+        let hooks = Arc::new(TestHooks {
+            pre_updated_input: Some(json!({"command": "echo safe"})),
+            post_block: Some("review failed".to_owned()),
+            ..TestHooks::default()
+        });
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(EchoTool))
+        .with_hooks(hooks.clone());
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let events = storage.event_kinds();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolCall { args, .. }
+                if args["command"] == json!("echo safe")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolResult { content, is_error, .. }
+                if content == "review failed" && *is_error
+        )));
+        assert_eq!(
+            hooks.calls.lock().unwrap().as_slice(),
+            &[
+                HookEvent::SessionStart,
+                HookEvent::UserPromptSubmit,
+                HookEvent::PreToolUse,
+                HookEvent::PostToolUse,
+                HookEvent::Stop,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_hook_continues_once_and_then_allows_completion() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::text("first pass"),
+            ScriptedTurn::text("second pass"),
+        ]));
+        let hooks = Arc::new(TestHooks {
+            stop_once: true,
+            ..TestHooks::default()
+        });
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_hooks(hooks.clone());
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(hooks.stop_calls.load(Ordering::SeqCst), 2);
+        let message = &storage.inserted_messages()[0];
+        let text = part_text(&message.parts);
+        assert!(text.contains("first pass"));
+        assert!(text.contains("second pass"));
+    }
+
+    #[tokio::test]
+    async fn user_prompt_hook_blocks_before_any_model_request() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let hooks = Arc::new(TestHooks {
+            prompt_block: Some("secret detected in prompt".to_owned()),
+            ..TestHooks::default()
+        });
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_hooks(hooks);
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::RunError { code, message }
+                if code == "hook_blocked" && message == "secret detected in prompt"
+        )));
     }
 
     #[tokio::test]

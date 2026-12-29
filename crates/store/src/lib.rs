@@ -93,6 +93,7 @@ pub mod error;
 pub mod events;
 pub mod feedback;
 pub mod github_connections;
+pub mod hooks;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
@@ -133,8 +134,8 @@ pub mod users;
 
 pub use error::{Result, StoreError};
 pub use models::{
-    AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow, AgentShareRow,
-    AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactCommentRow,
+    AgentHookRow, AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow,
+    AgentShareRow, AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactCommentRow,
     ArtifactExportTokenRow, ArtifactRow, ArtifactShareRow, ArtifactVersionRow, AuditEventRow,
     BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
     ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,

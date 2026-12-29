@@ -20,9 +20,9 @@ use chrono::{Duration, Utc};
 use lanting_authz::Role as AuthzRole;
 use lanting_store::{
     Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
-    compliance, credentials, events, github_connections, identities, integrations, invitations,
-    locked_chat, memberships, memories, messages, runs, scim_users, session_drafts, sessions,
-    spaces, tenants, usage, user_files, users,
+    compliance, credentials, events, github_connections, hooks, identities, integrations,
+    invitations, locked_chat, memberships, memories, messages, runs, scim_users, session_drafts,
+    sessions, spaces, tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1358,6 +1358,106 @@ async fn github_connections_are_isolated_per_user_and_tenant() {
         !github_connections::delete(&mut tx, a.space, bob.id)
             .await
             .expect("foreign GitHub delete")
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn managed_hooks_are_isolated_per_space_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create second space");
+    let admin = users::upsert_by_email(
+        &mut tx,
+        &format!("hooks-{}@example.invalid", Uuid::new_v4()),
+        "Hook Admin",
+    )
+    .await
+    .expect("create hook admin");
+    let template = json!({"command": "${tool_input.command}"});
+    let hook = hooks::create(
+        &mut tx,
+        hooks::NewAgentHook {
+            space_id: a.space,
+            name: "shell-policy",
+            event: "PreToolUse",
+            matcher: "^Bash$",
+            server_name: "scanner",
+            tool_name: "scan_command",
+            input_template: &template,
+            timeout_secs: 30,
+            enabled: true,
+            created_by_user_id: admin.id,
+        },
+    )
+    .await
+    .expect("create managed hook");
+    assert_eq!(
+        hooks::list_enabled_for_event(&mut tx, a.space, "PreToolUse")
+            .await
+            .expect("list enabled hooks")
+            .len(),
+        1
+    );
+    assert!(
+        hooks::list(&mut tx, other_space.id)
+            .await
+            .expect("list other space hooks")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        hooks::list(&mut tx, a.space)
+            .await
+            .expect("list foreign hooks")
+            .is_empty()
+    );
+    assert!(
+        hooks::get(&mut tx, hook.id)
+            .await
+            .expect_err("foreign hook lookup")
+            .is_not_found()
+    );
+    assert!(
+        hooks::update(
+            &mut tx,
+            hook.id,
+            hooks::UpdateAgentHook {
+                name: "foreign",
+                event: "PreToolUse",
+                matcher: "",
+                server_name: "scanner",
+                tool_name: "scan",
+                input_template: &template,
+                timeout_secs: 30,
+                enabled: false,
+            },
+        )
+        .await
+        .expect_err("foreign hook update")
+        .is_not_found()
+    );
+    assert!(
+        hooks::delete(&mut tx, hook.id)
+            .await
+            .expect_err("foreign hook delete")
+            .is_not_found()
     );
     tx.commit().await.expect("commit tenant b");
 }

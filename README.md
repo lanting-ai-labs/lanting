@@ -317,6 +317,11 @@ GitHub / Codex 工作流：设置 → 工具可连接 GitHub Personal Access Tok
 （创建分支、原子多文件提交、创建/更新单文件、创建 PR、评论），Coding Agent 模板默认启用这两个工具，
 支持从仓库理解、改代码到提交 PR 的完整工作流。
 
+Managed MCP Hooks：owner/admin 可在设置 → 工具配置 `SessionStart`、`UserPromptSubmit`、
+`PreToolUse`、`PostToolUse`、`Stop` Hook，指定 MCP Server/Tool、正则 matcher、参数模板和超时。
+worker 按事件并发执行匹配工具，支持工具输入改写、显式拒绝、工具结果替换、附加模型上下文和
+Stop 继续验证；Hook 错误或超时不会误阻断工具，CRUD 操作记录审计。
+
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
 个人记忆仅对所属用户可见，空间/项目记忆对空间成员可见。run 上下文按置顶优先并用
 pgvector 相似度召回；模型可在用户透露长期偏好时调用 `save_memory` 自动保存，用户消息含

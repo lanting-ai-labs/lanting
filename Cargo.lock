@@ -1680,6 +1680,7 @@ dependencies = [
  "lanting-types",
  "rand 0.9.5",
  "redis",
+ "regex",
  "reqwest",
  "samael",
  "serde",
@@ -1850,6 +1851,7 @@ name = "lanting-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "futures-util",
@@ -1865,6 +1867,7 @@ dependencies = [
  "lanting-tools",
  "lanting-types",
  "redis",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2613,6 +2616,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

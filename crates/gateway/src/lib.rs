@@ -51,11 +51,11 @@ pub use rate_limit::RateLimiter;
 pub use speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 pub use state::{
     AGENT_STORE_CATEGORIES, ActivityItemView, ActivityView, AgentActionInput, AgentActionView,
-    AgentPatch, AgentShareView, AgentStoreAnalyticsDayView, AgentStoreAnalyticsView,
-    AgentStoreFilter, AgentStoreListingView, AgentStoreSort, AgentVersionView, AgentView, AppState,
-    ApprovalView, ArtifactCollabEdit, ArtifactCollabResult, ArtifactCommentView,
-    ArtifactExportDownloadView, ArtifactExportInput, ArtifactExportView, ArtifactPatch,
-    ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView, Backend,
+    AgentHookInput, AgentHookView, AgentPatch, AgentShareView, AgentStoreAnalyticsDayView,
+    AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView, AgentStoreSort,
+    AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
+    ArtifactCommentView, ArtifactExportDownloadView, ArtifactExportInput, ArtifactExportView,
+    ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView, Backend,
     BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
     ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
     ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
@@ -166,6 +166,10 @@ async fn scope_request_actor(
 /// GET    /github/connection
 /// PUT    /github/connection
 /// DELETE /github/connection
+/// GET    /hooks
+/// POST   /hooks
+/// PUT    /hooks/{id}
+/// DELETE /hooks/{id}
 /// GET    /me/public-profile
 /// PUT    /me/public-profile
 /// PUT    /me/public-profile/sites/{site_id}
@@ -646,6 +650,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_github_connection)
                 .put(routes::connect_github_connection)
                 .delete(routes::disconnect_github_connection),
+        )
+        .route(
+            "/hooks",
+            get(routes::list_agent_hooks).post(routes::create_agent_hook),
+        )
+        .route(
+            "/hooks/{id}",
+            put(routes::update_agent_hook).delete(routes::delete_agent_hook),
         )
         .route("/skills", get(routes::list_skills))
         .route("/skills/import", post(routes::import_skills))
