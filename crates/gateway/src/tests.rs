@@ -18312,6 +18312,208 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
 }
 
 #[tokio::test]
+async fn run_budget_includes_deduplicated_knowledge_collection_scope() {
+    let backend = Arc::new(MockBackend::default());
+    let state = AppState::new(
+        backend.clone(),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    );
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions",
+            Some(TOKEN),
+            Some(json!({"title": "Knowledge group", "group_chat": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let session = body_json(response).await;
+    let session_id: SessionId = serde_json::from_value(session["id"].clone()).unwrap();
+    let first = CollectionId::new(Uuid::from_u128(0x7001));
+    let second = CollectionId::new(Uuid::from_u128(0x7002));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/runs"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "use scoped knowledge"},
+                "knowledge_collection_ids": [first, second, first],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        options.budget,
+        Some(json!({"knowledge_collection_ids": [first, second]}))
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/runs"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "empty selection"},
+                "knowledge_collection_ids": [],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, None);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/runs"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "omitted selection"},
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, None);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/branches"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "branch with scope"},
+                "knowledge_collection_ids": [second, first, second],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        options.budget,
+        Some(json!({"knowledge_collection_ids": [second, first]}))
+    );
+
+    let runs_before = backend.runs.lock().unwrap().len();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/messages"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "human only"},
+                "knowledge_collection_ids": [first, second],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let human = body_json(response).await;
+    assert_eq!(human["run"], Value::Null);
+    assert_eq!(backend.runs.lock().unwrap().len(), runs_before);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/messages"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "@ChatGPT use scoped knowledge"},
+                "knowledge_collection_ids": [second, first, second],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let assistant = body_json(response).await;
+    assert!(assistant["run"]["id"].is_string());
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        options.budget,
+        Some(json!({"knowledge_collection_ids": [second, first]}))
+    );
+
+    let too_many: Vec<CollectionId> = (0..21)
+        .map(|index| CollectionId::new(Uuid::from_u128(0x7100 + index)))
+        .collect();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/runs"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "too many"},
+                "knowledge_collection_ids": too_many.clone(),
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("too_many_knowledge_collections")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/branches"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "too many"},
+                "knowledge_collection_ids": too_many.clone(),
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("too_many_knowledge_collections")
+    );
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{session_id}/messages"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "@ChatGPT too many"},
+                "knowledge_collection_ids": too_many,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("too_many_knowledge_collections")
+    );
+}
+
+#[tokio::test]
 async fn agent_templates_include_deep_research_with_its_own_budget() {
     let app = router(Role::Owner, MockBackend::default());
     let response = app

@@ -5180,6 +5180,8 @@ impl PgBackend {
         options: RunOptions,
     ) -> Result<(Option<AgentId>, String, Option<serde_json::Value>), StoreError> {
         let actor_user_id = options.actor_user_id;
+        let requested_knowledge_collections =
+            knowledge_collections_from_budget(options.budget.as_ref())?;
         let agent = match options.agent_id {
             Some(agent_id) => {
                 let agent = agents::get(tx, agent_id).await?;
@@ -5196,6 +5198,23 @@ impl PgBackend {
             }
             None => None,
         };
+        for collection_id in &requested_knowledge_collections {
+            if !collections::exists_in_space(tx, space_id, *collection_id).await? {
+                return Err(StoreError::not_found("collection", collection_id));
+            }
+        }
+        if let Some(agent) = agent.as_ref()
+            && !requested_knowledge_collections.is_empty()
+            && !agent.knowledge_collection_ids.is_empty()
+            && requested_knowledge_collections
+                .iter()
+                .any(|id| !agent.knowledge_collection_ids.contains(&id.into_inner()))
+        {
+            return Err(StoreError::Conflict(format!(
+                "knowledge collections selected for this run must be attached to agent {}",
+                agent.name
+            )));
+        }
         let project_model = match project_id {
             Some(project_id) => projects::get(tx, project_id).await?.default_model,
             None => None,
@@ -7294,12 +7313,37 @@ fn merge_run_budget(
     let mut merged = base
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
+    merged.remove("knowledge_collection_ids");
     if let Some(extra) = extra.and_then(|value| value.as_object().cloned()) {
         for (key, value) in extra {
             merged.insert(key, value);
         }
     }
     (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
+}
+
+fn knowledge_collections_from_budget(
+    budget: Option<&serde_json::Value>,
+) -> Result<Vec<CollectionId>, StoreError> {
+    let Some(value) = budget.and_then(|budget| budget.get("knowledge_collection_ids")) else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().ok_or_else(|| {
+        StoreError::Conflict("knowledge_collection_ids must be an array".to_owned())
+    })?;
+    let mut selected = Vec::with_capacity(values.len());
+    for value in values {
+        let raw = value.as_str().ok_or_else(|| {
+            StoreError::Conflict("knowledge collection identifiers must be strings".to_owned())
+        })?;
+        let id = raw.parse::<CollectionId>().map_err(|_| {
+            StoreError::Conflict("invalid knowledge collection identifier".to_owned())
+        })?;
+        if !selected.contains(&id) {
+            selected.push(id);
+        }
+    }
+    Ok(selected)
 }
 
 async fn embed_text(
@@ -14394,6 +14438,30 @@ mod tests {
         assert_eq!(
             select_run_model(None, None, None, None, "deployment"),
             "deployment"
+        );
+    }
+
+    #[test]
+    fn knowledge_scope_budget_only_comes_from_the_validated_request() {
+        let base = serde_json::json!({
+            "max_steps": 4,
+            "knowledge_collection_ids": ["agent-budget-must-not-leak"]
+        });
+        let request = serde_json::json!({"reasoning_effort": "high"});
+        assert_eq!(
+            merge_run_budget(Some(base.clone()), Some(request)),
+            Some(serde_json::json!({"max_steps": 4, "reasoning_effort": "high"}))
+        );
+
+        let request = serde_json::json!({
+            "knowledge_collection_ids": ["validated-request-scope"]
+        });
+        assert_eq!(
+            merge_run_budget(Some(base), Some(request)),
+            Some(serde_json::json!({
+                "max_steps": 4,
+                "knowledge_collection_ids": ["validated-request-scope"]
+            }))
         );
     }
 

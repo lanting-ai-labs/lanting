@@ -18,6 +18,7 @@
 | 复制消息 | 支持 | 每条用户/助手消息可复制到系统剪贴板 | 本轮补齐 |
 | 回答反馈 | 赞/踩与原因 | `message_feedback` 按用户持久化，支持赞、踩、取消 | 本轮补齐 |
 | Composer 预测 | 回复后预测下一条消息，Tab/点击填入 | `POST /sessions/{id}/prediction` 只从最近 12 条可见消息生成一条自然的下一条用户消息，过滤推理与工具内容并限制输入/输出长度；优先使用当前选择模型，遵守空间模型白名单与 BYOK/部署凭据，`mock-model` 提供离线确定性建议；客户端在助手回复完成后异步加载建议，输入框为空时显示预测条，桌面/Web 按 `Tab` 或点击、手机按空格或点击即可填入并继续编辑，发送、切换会话或已有输入时自动隐藏 | 本轮补齐 |
+| Composer `@` 上下文选择器 | Chat composer `@` mentions for tools, files, projects | 输入框按光标识别 `@query`，支持 Agent / 文件库文件 / 知识库集合 / MCP 账号四类上下文，排除邮箱与群聊 `@ChatGPT`；菜单支持过滤、分组、键盘上下/Enter/Tab/Escape、加载/空结果/错误和窄屏换行。选择后移除精确 token 并显示可移除芯片；Agent 单选并复用全局选择，文件只发送 `file_id` 且受 8 附件上限，知识集合多选并随 run/branch/群聊 `@ChatGPT` 发送 `knowledge_collection_ids`，MCP 每 Server 单选并复用 `mcp_accounts`。生成中队列会快照 Agent/MCP/知识选择；服务端按空间、项目 RLS 与 Agent 绑定集合校验知识范围，worker 的 `search_knowledge` 仅检索本次有效集合 | 本轮补齐 |
 | 临时会话 | 不进历史、不用长期记忆 | `sessions.temporary`，隐藏于列表/搜索，跳过记忆与摘要，24 小时后清理 | 本轮补齐 |
 | 锁定会话 | Locked chats / PIN | 用户先在设置 → 个人配置 4 位 PIN（Argon2id 哈希，连续 5 次失败后锁定 5 分钟）；会话列表“锁定”可隐藏本人创建的普通会话及其分支，普通历史、置顶、归档、会话/全局搜索、项目分享和 Space 内容中心始终排除锁定项；`POST /me/locked-chat/unlock` 验证 PIN 后签发 15 分钟随机令牌，客户端仅在内存保存并通过 `X-Lanting-Locked-Chat` 发送；PostgreSQL 限制性 RLS 将令牌有效性传播到会话、消息、运行、事件、用量、画布、评论、草稿与运行中读写，未知 session id 也返回 404；锁定动作撤销会话/画布公开分享与下载票据、清理媒体库令牌和关联通知；`GET /sessions/locked` 列出锁定会话，`POST /sessions/{id}/unlock` 解除锁定；关闭 PIN 会在验证当前 PIN 后解锁全部本人会话 | 本轮补齐 |
 | 分享会话 | 只读公开链接、可撤销、继续对话 | 256-bit 随机 token，仅存 SHA-256；公开 HTML/JSON 排除推理、工具与账号信息；登录用户可粘贴链接或 token 导入当前空间，只复制公开可见的用户/助手文本并生成可继续发送消息的新会话；撤销后公开访问与导入均立即失效 | 本轮补齐 |
@@ -99,13 +100,11 @@
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
 
-## 深度对齐清单（持续补齐）
+## 深度对齐状态
 
-当前矩阵列出的能力已有实现，但 2026-12 的并行产品/代码审计仍确认以下端到端差异，继续保持目标为未完成：
-
-1. **Composer 统一 `@` 上下文选择器（P2）**：Agent、文件、知识库与 MCP 账号仍分散在多个控件，尚未统一为输入框内的类型化引用与上下文芯片。
-
-后续继续跟踪 ChatGPT 新发布能力并补充到矩阵；完成上述差异并逐项验证后，才可把整体目标标记为完成。
+2026-12 的并行产品/代码审计列出的端到端差异已全部完成，并通过 Rust workspace、真实
+PostgreSQL/RLS、Gateway 与 NSH 客户端回归。当前矩阵没有已知待补齐项；后续继续跟踪
+ChatGPT 新发布能力并补充到矩阵。
 
 ## 本轮新增接口
 
@@ -141,6 +140,10 @@
   可见可写，`all=true` 只移动调用者拥有的普通根会话并可按 `project_id` 过滤来源；根会话移动时
   隐藏分支同步迁移，`affected` 按选择或匹配的根会话计数。`PATCH /sessions/{id}` 的项目变更同样
   保持分支家族一致。
+- `POST /sessions/{id}/runs`、`POST /sessions/{id}/branches` 与群聊 mention 请求新增可选
+  `knowledge_collection_ids`：去重保序、最多 20 个，空数组不写入 budget；集合必须属于当前空间
+  且对调用者可见，选择 Agent 时还必须在其绑定集合内。worker 的 `search_knowledge` 优先使用本次
+  run 集合，越界 `collection_id` 被拒绝，有限定范围时不能被 `project_id` 绕过。
 - `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
   `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；
   `GET /sessions/{id}/message-authors` 返回消息作者映射。

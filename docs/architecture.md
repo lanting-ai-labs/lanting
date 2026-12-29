@@ -519,8 +519,8 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/messages` | `GET`：`?limit=&before=<message_id>`；`POST`：与 run 相同的 `input` / `attachments` / 模型与模式字段 | `GET`：最近一页或锚点之前的 `Message[]`；`POST`：`{message, run}`，普通群聊消息只保存，显式 `@ChatGPT` 才创建 run（201） | `ReadSession` / `WriteSession`（触发 run 时另需 `CreateRun`） |
 | `GET` / `POST` | `/sessions/{id}/reads` | `POST`：`{message_id}` | 群聊参与者已读游标列表 / 当前用户推进后的游标 | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
-| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}`；attachments 支持 `text` / `image` / `document` / `audio` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
-| `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?}` | `{session, run}`（201） | `CreateRun` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids?}`；attachments 支持 `text` / `image` / `document` / `audio` / `video` / `file` | `Run`（201）／`429 quota_exceeded`；知识集合按空间、项目 ACL 与 Agent 绑定校验 | `CreateRun` |
+| `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids?}` | `{session, run}`（201） | `CreateRun` |
 | `GET` | `/sessions/{id}/family` | — | 根会话与全部隐藏分支（`SessionFamilyView[]`，根在前） | `ReadSession` |
 | `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |
 | `PUT` | `/messages/{id}/feedback` | `{rating:"up"\|"down"\|null, reason?}` | feedback / null | `WriteSession` |

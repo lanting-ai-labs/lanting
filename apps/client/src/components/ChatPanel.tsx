@@ -4,32 +4,40 @@ import {
   List,
   openUrl,
   platform,
-  Scroll,
   signal,
   Text,
   Video,
   View,
   WebView,
 } from "nsh";
-import type { Accessor, WebViewRef } from "nsh";
+import type { Accessor, InputRef, WebViewRef } from "nsh";
 import { AlertDialog, Button, Input, TextView } from "nsh/base";
 
-import { callMcpAppTool, getCitation, searchKnowledge } from "../api";
+import { callMcpAppTool } from "../api";
 import type {
   Agent,
   Approval,
-  Citation,
   FeedbackRating,
   RunTreeNode,
-  SearchHit,
   SessionParticipant,
   SessionReadCursor,
-  UserFile,
 } from "../api";
-import { describeError, formatDetail, formatScore, truncateText } from "../format";
+import {
+  detectComposerContextMention,
+  replaceComposerContextMention,
+} from "../composer-context";
+import type {
+  ComposerContextMention,
+  ComposerContextOption,
+} from "../composer-context";
+import { describeError, formatDetail, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
 import { mcpAppDocument } from "../mcp-app";
-import { FileLibraryPanel } from "./FileLibraryPanel";
+import {
+  ComposerContextChips,
+  ComposerContextPicker,
+} from "./ComposerContextPicker";
+import type { ComposerContextController } from "./ComposerContextPicker";
 
 export type ChatSendMode =
   | "chat"
@@ -65,7 +73,7 @@ export interface ChatPanelProps {
   groupChat?: Accessor<boolean>;
   participants?: Accessor<SessionParticipant[]>;
   readCursors?: Accessor<SessionReadCursor[]>;
-  activeProjectId?: string | null;
+  composerContext?: ComposerContextController;
   agent?: Accessor<Agent | null>;
   branchCount?: number;
   branchIndex?: number;
@@ -92,7 +100,6 @@ export interface ChatPanelProps {
   onPickImages: () => void;
   onPickAudio?: () => void;
   onPickVideo?: () => void;
-  onAttachLibraryFile?: (file: UserFile) => void;
   onRemoveAttachment: (index: number) => void;
   onRemoveQueued: (id: string) => void;
   onResumeQueue: () => void;
@@ -158,12 +165,38 @@ function groupReadReceipt(
   return `已读 ${readers.size}/${participantIds.size}`;
 }
 
+function cursorAfterEdit(
+  previous: string,
+  next: string,
+  cursor: number | null,
+): number {
+  if (cursor === null || cursor < 0 || cursor > previous.length) return next.length;
+  let prefix = 0;
+  while (
+    prefix < previous.length &&
+    prefix < next.length &&
+    previous.charAt(prefix) === next.charAt(prefix)
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < previous.length - prefix &&
+    suffix < next.length - prefix &&
+    previous.charAt(previous.length - 1 - suffix) ===
+      next.charAt(next.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  return Math.max(prefix, next.length - suffix);
+}
+
 export function ChatPanel(props: ChatPanelProps) {
-  const hits = signal<SearchHit[]>([]);
-  const kbError = signal<string | null>(null);
-  const kbSearching = signal(false);
-  const kbSearched = signal(false);
-  const libraryOpen = signal(false);
+  const selectionStart = signal<number | null>(null);
+  const selectionEnd = signal<number | null>(null);
+  const dismissedContextKey = signal<string | null>(null);
+  let composerInputRef: InputRef | null = null;
+
   const readReceipt = (): string | null =>
     props.groupChat?.()
       ? groupReadReceipt(
@@ -173,27 +206,90 @@ export function ChatPanel(props: ChatPanelProps) {
         )
       : null;
 
-  const searchDraft = async (): Promise<void> => {
-    const query = props.draft().trim();
-    if (!query) {
-      kbError.set("请输入检索内容");
-      return;
+  const contextMention = (): ComposerContextMention | null => {
+    if (!props.composerContext) return null;
+    const start = selectionStart();
+    const end = selectionEnd();
+    if (start !== null && end !== null && start !== end) return null;
+    const text = props.draft();
+    const cursor =
+      start !== null && start >= 0 && start <= text.length
+        ? start
+        : text.length;
+    const mention = detectComposerContextMention(text, cursor, {
+      groupChat: props.groupChat?.() ?? false,
+    });
+    if (!mention) return null;
+    const key = `${mention.start}:${mention.end}:${mention.query}`;
+    return dismissedContextKey() === key ? null : mention;
+  };
+
+  const dismissContextMenu = (): void => {
+    const mention = contextMention();
+    if (!mention) return;
+    dismissedContextKey.set(
+      `${mention.start}:${mention.end}:${mention.query}`,
+    );
+  };
+
+  const ensureContextDataFor = (text: string, cursor: number): void => {
+    const controller = props.composerContext;
+    if (!controller) return;
+    const mention = detectComposerContextMention(text, cursor, {
+      groupChat: props.groupChat?.() ?? false,
+    });
+    if (!mention) return;
+    controller.ensureFiles();
+    controller.ensureCollections();
+  };
+
+  const updateComposerValue = (value: string): void => {
+    const nextCursor = cursorAfterEdit(
+      props.draft(),
+      value,
+      selectionStart(),
+    );
+    selectionStart.set(nextCursor);
+    selectionEnd.set(nextCursor);
+    dismissedContextKey.set(null);
+    props.onDraftChange(value);
+    ensureContextDataFor(value, nextCursor);
+  };
+
+  const updateComposerSelection = (start: number, end: number): void => {
+    const previousStart = selectionStart();
+    const previousEnd = selectionEnd();
+    selectionStart.set(start);
+    selectionEnd.set(end);
+    if (start !== end || previousStart !== start || previousEnd !== end) {
+      dismissedContextKey.set(null);
     }
-    kbError.set(null);
-    kbSearching.set(true);
-    try {
-      hits.set(
-        await searchKnowledge(query, {
-          topK: 10,
-          projectId: props.activeProjectId ?? undefined,
-        }),
-      );
-      kbSearched.set(true);
-    } catch (error) {
-      kbError.set(describeError(error));
-    } finally {
-      kbSearching.set(false);
+    if (start === end) ensureContextDataFor(props.draft(), start);
+  };
+
+  const selectContextOption = (option: ComposerContextOption): void => {
+    const controller = props.composerContext;
+    const mention = contextMention();
+    if (!controller || !mention) return;
+    const replaced = replaceComposerContextMention(props.draft(), mention);
+    selectionStart.set(replaced.cursor);
+    selectionEnd.set(replaced.cursor);
+    dismissedContextKey.set(null);
+    props.onDraftChange(replaced.text);
+
+    if (option.kind === "agent") {
+      controller.onSelectAgent(option.id);
+    } else if (option.kind === "file") {
+      const file = controller.files().find((item) => item.id === option.id);
+      if (file) controller.onAttachFile(file);
+    } else if (option.kind === "knowledge") {
+      controller.onToggleKnowledgeCollection(option.id);
+    } else if (option.serverId && option.connectionId) {
+      controller.onSelectMcpAccount(option.serverId, option.connectionId);
     }
+
+    composerInputRef?.focus();
+    composerInputRef?.setSelection(replaced.cursor, replaced.cursor);
   };
 
   return (
@@ -230,15 +326,6 @@ export function ChatPanel(props: ChatPanelProps) {
               class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
             >
               <Text class="text-xs text-foreground">提示词</Text>
-            </Button>
-          </If>
-          <If when={Boolean(props.onOpenMcpAccounts)}>
-            <Button
-              testID="open-mcp-accounts"
-              onPress={() => props.onOpenMcpAccounts?.()}
-              class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-            >
-              <Text class="text-xs text-foreground">连接器</Text>
             </Button>
           </If>
           <If when={Boolean(props.onToggleVoice)}>
@@ -446,102 +533,12 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
-      <If when={kbError() !== null || kbSearched()}>
-        <View class="gap-1 border-t border-border px-3 py-2">
-          <If when={kbError()}>
-            {(text) => (
-              <Text testID="chat-kb-error" class="text-xs text-destructive">
-                {text()}
-              </Text>
-            )}
-          </If>
-          <If when={kbSearched() && hits().length === 0}>
-            <Text class="text-xs text-muted-foreground">没有命中</Text>
-          </If>
-          <If when={hits().length > 0}>
-            <Scroll style={{ maxHeight: 180 }} contentStyle={{ gap: 4 }}>
-              <Each of={hits()} key={(hit) => hit.chunk_id}>
-                {(hit) => <HitCard hit={hit} />}
-              </Each>
-            </Scroll>
-          </If>
-        </View>
-      </If>
-
-      <View class="flex-row items-center gap-2 border-t border-border px-3 py-2">
-        <Button
-          testID="chat-knowledge-search"
-          onPress={() => {
-            void searchDraft();
-          }}
-          disabled={kbSearching()}
-          class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
-        >
-          <Text class="text-xs text-foreground">知识库检索</Text>
-        </Button>
-        <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-          用输入框内容检索知识库
-        </Text>
-      </View>
-
-      <If when={libraryOpen()}>
-        <View class="border-t border-border bg-muted/20 p-3">
-          <FileLibraryPanel
-            compact
-            onAttach={(file) => {
-              props.onAttachLibraryFile?.(file);
-              libraryOpen.set(false);
-            }}
-          />
-        </View>
-      </If>
-
-      <If when={props.pendingAttachments().length > 0}>
-        <View class="flex-row flex-wrap gap-2 border-t border-border px-3 py-2">
-          <Each
-            of={props.pendingAttachments()}
-            key={(attachment, index) => `${attachment.name}-${index}`}
-          >
-            {(attachment, index) => (
-              <View
-                testID={`pending-attachment-${index()}`}
-                class="flex-row items-center gap-2 rounded-(--radius) border border-border bg-muted/40 px-2 py-1.5"
-              >
-                <If when={attachment().type === "image" && Boolean(attachment().url)}>
-                  <Image
-                    src={attachment().url}
-                    style={{ width: 36, height: 36, borderRadius: 4 }}
-                  />
-                </If>
-                <View style={{ maxWidth: 180 }}>
-                  <Text class="text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                    {attachment().name}
-                  </Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    {attachment().type === "image"
-                      ? "图片"
-                      : attachment().type === "file"
-                        ? "文件库"
-                        : attachment().type === "document"
-                          ? "PDF / Office"
-                          : attachment().type === "audio"
-                            ? "音频"
-                            : attachment().type === "video"
-                              ? "视频"
-                              : "文本文件"}
-                  </Text>
-                </View>
-                <Button
-                  testID={`remove-attachment-${index()}`}
-                  onPress={() => props.onRemoveAttachment(index())}
-                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
-                >
-                  <Text class="text-xs text-destructive">移除</Text>
-                </Button>
-              </View>
-            )}
-          </Each>
-        </View>
+      <If when={Boolean(props.composerContext)}>
+        <ComposerContextChips
+          controller={props.composerContext!}
+          attachments={props.pendingAttachments}
+          onRemoveAttachment={props.onRemoveAttachment}
+        />
       </If>
 
       <If when={props.queuedMessages().length > 0}>
@@ -644,6 +641,24 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
+      <If when={Boolean(props.composerContext)}>
+        <ComposerContextPicker
+          controller={props.composerContext!}
+          mention={contextMention}
+          attachmentCount={() => props.pendingAttachments().length}
+          onSelect={selectContextOption}
+          onDismiss={dismissContextMenu}
+          onManageMcp={
+            props.onOpenMcpAccounts
+              ? () => {
+                  dismissContextMenu();
+                  props.onOpenMcpAccounts?.();
+                }
+              : undefined
+          }
+        />
+      </If>
+
       <View class="flex-row flex-wrap items-end gap-2 border-t border-border p-3">
         <Button
           testID="attach-file"
@@ -652,15 +667,6 @@ export function ChatPanel(props: ChatPanelProps) {
         >
           <Text class="text-xs text-foreground">文件</Text>
         </Button>
-        <If when={Boolean(props.onAttachLibraryFile)}>
-          <Button
-            testID="open-file-library"
-            onPress={() => libraryOpen.update((value) => !value)}
-            class="rounded-(--radius) border border-border px-2 py-2.5 active:bg-muted"
-          >
-            <Text class="text-xs text-foreground">文件库</Text>
-          </Button>
-        </If>
         <Button
           testID="attach-image"
           onPress={props.onPickImages}
@@ -758,8 +764,20 @@ export function ChatPanel(props: ChatPanelProps) {
         </If>
         <Input
           testID="message-input"
+          ref={(node) => {
+            composerInputRef = node;
+          }}
           value={props.draft()}
-          onChange={({ value }) => props.onDraftChange(value)}
+          onChange={({ value }) => updateComposerValue(value)}
+          onSelectionChange={({ start, end }) =>
+            updateComposerSelection(start, end)
+          }
+          onFocus={() =>
+            ensureContextDataFor(
+              props.draft(),
+              selectionStart() ?? props.draft().length,
+            )
+          }
           onSubmit={() => props.onSend()}
           placeholder={props.running() ? "输入消息并排队，回车发送" : "输入消息，回车发送"}
           returnKeyType={returnKeyType}
@@ -1109,81 +1127,6 @@ function MessageRow(props: {
         <SourcesRow message={props.message} />
       </If>
     </If>
-  );
-}
-
-function hitLocation(hit: Pick<SearchHit, "page" | "char_offset">): string {
-  if (hit.page !== undefined && hit.page !== null) {
-    return `第 ${hit.page} 页 · 偏移 ${hit.char_offset}`;
-  }
-  return `偏移 ${hit.char_offset}`;
-}
-
-function HitCard(props: { hit: Accessor<SearchHit> }) {
-  const collapsed = signal(true);
-  const source = signal<Citation | null>(null);
-  const sourceError = signal<string | null>(null);
-  const openSource = async (): Promise<void> => {
-    sourceError.set(null);
-    try {
-      source.set(await getCitation(props.hit().chunk_id));
-    } catch (error) {
-      sourceError.set(describeError(error));
-    }
-  };
-  return (
-    <View
-      testID={`chat-kb-hit-${props.hit().chunk_id}`}
-      class="rounded-(--radius) border border-border bg-muted/40"
-    >
-      <View
-        testID={`chat-kb-hit-header-${props.hit().chunk_id}`}
-        onPress={() => collapsed.update((value) => !value)}
-        class="flex-row items-center gap-2 px-2 py-1.5 active:bg-muted"
-      >
-        <Text class="text-xs text-muted-foreground">{collapsed() ? "▸" : "▾"}</Text>
-        <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
-          {props.hit().document_name}
-        </Text>
-        <Text class="text-xs text-muted-foreground">{formatScore(props.hit().score)}</Text>
-      </View>
-      <If when={!collapsed()}>
-        <View class="gap-1 border-t border-border px-2 py-1.5">
-          <Text class="text-xs text-muted-foreground">{hitLocation(props.hit())}</Text>
-          <Text
-            testID={`chat-kb-hit-content-${props.hit().chunk_id}`}
-            class="text-xs text-foreground"
-          >
-            {truncateText(props.hit().content, 240)}
-          </Text>
-          <Button
-            testID={`chat-kb-source-${props.hit().chunk_id}`}
-            onPress={() => {
-              void openSource();
-            }}
-            class="self-start rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-          >
-            <Text class="text-xs text-primary">打开原文位置</Text>
-          </Button>
-          <If when={sourceError()}>
-            {(text) => <Text class="text-xs text-destructive">{text()}</Text>}
-          </If>
-          <If when={source()}>
-            {(citation) => (
-              <View
-                testID={`chat-kb-source-view-${props.hit().chunk_id}`}
-                class="gap-1 rounded-(--radius) bg-background p-2"
-              >
-                <Text class="text-xs font-medium text-foreground">
-                  {citation().document_name} · {hitLocation(citation())}
-                </Text>
-                <Text class="text-xs text-foreground">{citation().content}</Text>
-              </View>
-            )}
-          </If>
-        </View>
-      </If>
-    </View>
   );
 }
 

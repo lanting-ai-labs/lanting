@@ -43,6 +43,8 @@ test("对话中可以为单次 run 选择 MCP 连接器账号", async () => {
       [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
       [`GET ${BASE}/models`]: { body: MODELS },
       [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
+      [`GET ${BASE}/collections`]: { body: [] },
+      [`GET ${BASE}/files?limit=200`]: { body: [] },
       [`GET ${BASE}/mcp-servers`]: {
         body: [
           {
@@ -86,11 +88,21 @@ test("对话中可以为单次 run 选择 MCP 连接器账号", async () => {
   });
 
   await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
-  await app.press("id:open-mcp-accounts");
+  await app.type("id:message-input", "@mcp");
+  await app.waitFor("id:composer-context-menu");
+  await app.press("id:composer-context-manage-mcp");
   await app.waitFor("id:mcp-account-panel");
   await app.waitFor(`id:mcp-account-server-${SERVER_ID}`);
-  await app.press(`id:mcp-account-choice-${SERVER_ID}-work`);
   await app.press("id:mcp-account-panel-close");
+
+  await app.clear("id:message-input");
+  await app.type("id:message-input", "@mcp");
+  await app.waitFor(
+    `id:composer-context-option-mcp-${SERVER_ID}-work`,
+  );
+  await app.press(`id:composer-context-option-mcp-${SERVER_ID}-work`);
+  await app.waitFor(`id:composer-context-chip-mcp-${SERVER_ID}`);
+  expect(app.value("id:message-input")).toBe("");
   await app.type("id:message-input", "summarize work docs");
   await app.press("id:send-message");
   await app.waitUntil(() =>

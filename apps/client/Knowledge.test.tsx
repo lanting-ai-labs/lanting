@@ -22,9 +22,15 @@ import {
   SESSION_ALPHA,
   USAGE_SUMMARY,
 } from "./src/api-fixtures";
+import {
+  RUN_COMPLETED_FRAME,
+  RUN_ID,
+  RUN_STARTED_FRAME,
+} from "./src/gateway-frames";
 import type { Collection, Document } from "./src/api";
 
 const BASE = "https://api.lanting.example";
+const TEMP_SESSION_ID = "00000000-0000-0000-0000-0000000000f1";
 
 type Routes = Record<
   string,
@@ -38,6 +44,7 @@ function baseRoutes(overrides: Routes = {}): Routes {
     [`GET ${BASE}/models`]: { body: MODELS },
     [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
     [`GET ${BASE}/collections`]: { body: [COLLECTION_HANDBOOK] },
+    [`GET ${BASE}/files?limit=200`]: { body: [] },
     [`GET ${BASE}/documents`]: { body: [DOCUMENT_READY] },
     ...overrides,
   };
@@ -291,47 +298,59 @@ test("选择项目后按项目过滤集合、创建项目集合并在检索时�
   );
 });
 
-test("对话页知识库检索用当前输入作为 query 并展示可折叠命中卡片", async () => {
+test("对话页通过 @ 知识选择集合并随 run 发送 knowledge_collection_ids", async () => {
+  const runBodies: Record<string, unknown>[] = [];
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
     platform: "macos",
     storage: { "auth.token": "test-token" },
     network: baseRoutes({
-      [`GET ${BASE}/knowledge/search?q=*`]: { body: [SEARCH_HIT_HANDBOOK] },
-      [`GET ${BASE}/chunks/${SEARCH_HIT_HANDBOOK.chunk_id}`]: {
+      [`POST ${BASE}/sessions`]: {
+        status: 201,
         body: {
-          chunk_id: SEARCH_HIT_HANDBOOK.chunk_id,
-          document_id: SEARCH_HIT_HANDBOOK.document_id,
-          document_name: SEARCH_HIT_HANDBOOK.document_name,
-          content: SEARCH_HIT_HANDBOOK.content,
-          page: SEARCH_HIT_HANDBOOK.page,
-          char_offset: SEARCH_HIT_HANDBOOK.char_offset,
+          id: TEMP_SESSION_ID,
+          title: "",
+          pinned: false,
+          temporary: true,
+          project_id: null,
         },
+      },
+      [`GET ${BASE}/sessions/${TEMP_SESSION_ID}/messages?limit=200`]: {
+        body: [],
+      },
+      [`GET ${BASE}/sessions/${TEMP_SESSION_ID}/feedback`]: { body: [] },
+      [`POST ${BASE}/sessions/${TEMP_SESSION_ID}/runs`]: (request) => {
+        runBodies.push(JSON.parse(request.body ?? "{}"));
+        return {
+          status: 201,
+          body: {
+            id: RUN_ID,
+            session_id: TEMP_SESSION_ID,
+            status: "queued",
+          },
+        };
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_STARTED_FRAME + RUN_COMPLETED_FRAME,
       },
     }),
   });
-  await app.waitFor("id:chat-knowledge-search");
 
-  await app.type("id:message-input", "postgres");
-  await app.press("id:chat-knowledge-search");
-  await app.waitFor(`id:chat-kb-hit-${SEARCH_HIT_HANDBOOK.chunk_id}`);
-  expect(app.shows(`id:chat-kb-hit-content-${SEARCH_HIT_HANDBOOK.chunk_id}`)).toBe(false);
+  await app.press("id:new-temporary-session");
+  await app.waitFor(`id:session-title-${TEMP_SESSION_ID}`);
+  await app.type("id:message-input", "@知识");
+  await app.waitFor("id:composer-context-menu");
+  await app.waitFor(`id:composer-context-option-knowledge-${COLLECTION_ID}`);
+  await app.press(`id:composer-context-option-knowledge-${COLLECTION_ID}`);
+  await app.waitFor(`id:composer-context-chip-knowledge-${COLLECTION_ID}`);
+  expect(app.value("id:message-input")).toBe("");
 
-  await app.press(`id:chat-kb-hit-header-${SEARCH_HIT_HANDBOOK.chunk_id}`);
-  await app.waitFor(`id:chat-kb-hit-content-${SEARCH_HIT_HANDBOOK.chunk_id}`);
-  expect(app.texts()).toContain("lanting keeps run events in postgres");
-  await app.press(`id:chat-kb-source-${SEARCH_HIT_HANDBOOK.chunk_id}`);
-  await app.waitFor(`id:chat-kb-source-view-${SEARCH_HIT_HANDBOOK.chunk_id}`);
-  expect(
-    app
-      .requests()
-      .some(
-        (request) =>
-          request.method === "GET" &&
-          request.url === `${BASE}/knowledge/search?q=postgres&top_k=10`,
-      ),
-  ).toBe(true);
+  await app.type("id:message-input", "summarize handbook");
+  await app.press("id:send-message");
+  await app.waitUntil(() => runBodies.length === 1);
+  expect(runBodies[0]?.knowledge_collection_ids).toEqual([COLLECTION_ID]);
 });
 
 test("选中集合过滤文档，删除文档需二次确认", async () => {

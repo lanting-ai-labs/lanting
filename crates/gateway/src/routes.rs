@@ -2731,6 +2731,7 @@ pub async fn create_session_message(
             body.reasoning_effort.as_deref(),
             body.mode.as_deref(),
             &body.mcp_accounts,
+            &body.knowledge_collection_ids,
         )?;
         let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
         let run = state
@@ -5697,6 +5698,9 @@ pub struct CreateRunRequest {
     /// Optional MCP account overrides for this run.
     #[serde(default)]
     pub mcp_accounts: Vec<McpAccountSelection>,
+    /// Optional knowledge collections scoped to this run.
+    #[serde(default)]
+    pub knowledge_collection_ids: Vec<CollectionId>,
 }
 
 /// One run-level MCP OAuth account selection.
@@ -5734,6 +5738,9 @@ pub struct CreateBranchRequest {
     /// Optional MCP account overrides for this run.
     #[serde(default)]
     pub mcp_accounts: Vec<McpAccountSelection>,
+    /// Optional knowledge collections scoped to this run.
+    #[serde(default)]
+    pub knowledge_collection_ids: Vec<CollectionId>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -6358,6 +6365,7 @@ pub async fn create_run(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
         &body.mcp_accounts,
+        &body.knowledge_collection_ids,
     )?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
@@ -6399,6 +6407,7 @@ pub async fn create_branch(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
         &body.mcp_accounts,
+        &body.knowledge_collection_ids,
     )?;
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let branch = state
@@ -6424,6 +6433,7 @@ fn parse_run_budget(
     reasoning_effort: Option<&str>,
     mode: Option<&str>,
     mcp_accounts: &[McpAccountSelection],
+    knowledge_collection_ids: &[CollectionId],
 ) -> Result<Option<serde_json::Value>, ApiError> {
     let mut budget = serde_json::Map::new();
     if let Some(raw) = reasoning_effort
@@ -6477,6 +6487,24 @@ fn parse_run_budget(
         budget.insert(
             "mcp_accounts".to_owned(),
             serde_json::Value::Object(selected),
+        );
+    }
+    let mut selected_collections = Vec::new();
+    for collection_id in knowledge_collection_ids {
+        if !selected_collections.contains(collection_id) {
+            selected_collections.push(*collection_id);
+        }
+    }
+    if selected_collections.len() > 20 {
+        return Err(ApiError::bad_request(
+            "too_many_knowledge_collections",
+            "at most 20 knowledge collections may be selected for one run",
+        ));
+    }
+    if !selected_collections.is_empty() {
+        budget.insert(
+            "knowledge_collection_ids".to_owned(),
+            serde_json::json!(selected_collections),
         );
     }
     Ok((!budget.is_empty()).then_some(serde_json::Value::Object(budget)))

@@ -5468,3 +5468,374 @@ async fn service_accounts_authenticate_and_revoke_tokens_in_postgres() {
     );
     tx.commit().await.expect("commit delete read");
 }
+
+#[tokio::test]
+async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let Some(app_url) = std::env::var(TEST_APP_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_APP_DATABASE_URL_ENV} to run enforced RLS project tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("knowledge-{tenant}"), "Knowledge Scope")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create other space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("owner-{}@example.invalid", Uuid::new_v4()),
+        "Owner",
+    )
+    .await
+    .expect("create owner");
+    let outsider = users::upsert_by_email(
+        &mut tx,
+        &format!("outsider-{}@example.invalid", Uuid::new_v4()),
+        "Outsider",
+    )
+    .await
+    .expect("create outsider");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, outsider.id, Role::Member)
+        .await
+        .expect("outsider membership");
+    let project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Private knowledge",
+            instructions: "",
+            default_model: None,
+            visibility: "private",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private project");
+    let visible = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: space.id,
+            project_id: None,
+            name: "Visible",
+        },
+    )
+    .await
+    .expect("create visible collection");
+    let other = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: space.id,
+            project_id: None,
+            name: "Other",
+        },
+    )
+    .await
+    .expect("create other collection");
+    let hidden = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: space.id,
+            project_id: Some(project.id),
+            name: "Hidden",
+        },
+    )
+    .await
+    .expect("create hidden collection");
+    let cross_space = collections::create(
+        &mut tx,
+        collections::NewCollection {
+            space_id: other_space.id,
+            project_id: None,
+            name: "Cross space",
+        },
+    )
+    .await
+    .expect("create cross-space collection");
+    let empty_strings: Vec<String> = Vec::new();
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: space.id,
+            name: "knowledge-agent",
+            description: "test",
+            system_prompt: "",
+            model: "mock-model",
+            tools: &empty_strings,
+            skills: &empty_strings,
+            budget: None,
+            conversation_starters: &empty_strings,
+            knowledge_collection_ids: &[visible.id.into_inner()],
+            actions: &json!([]),
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create agent");
+    let owner_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Owner knowledge scope",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create owner session");
+    let outsider_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "Outsider knowledge scope",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(outsider.id),
+        },
+    )
+    .await
+    .expect("create outsider session");
+    tx.commit().await.expect("commit fixture");
+
+    let backend = Arc::new(PgBackend::new(
+        Store::connect(&app_url)
+            .await
+            .expect("connect application test database"),
+    ));
+    let owner_token = "postgres-knowledge-owner-token";
+    let outsider_token = "postgres-knowledge-outsider-token";
+    let owner_app = build_router(AppState::new(
+        backend.clone(),
+        AuthState::new(AuthConfig {
+            token: owner_token.to_owned(),
+            tenant_id: tenant,
+            space_id: space.id,
+            user_id: owner.id,
+            role: Role::Owner,
+            generated: Default::default(),
+            oidc: None,
+            saml: None,
+        }),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+    let outsider_app = build_router(AppState::new(
+        backend,
+        AuthState::new(AuthConfig {
+            token: outsider_token.to_owned(),
+            tenant_id: tenant,
+            space_id: space.id,
+            user_id: outsider.id,
+            role: Role::Member,
+            generated: Default::default(),
+            oidc: None,
+            saml: None,
+        }),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/runs", owner_session.id),
+            Some(owner_token),
+            Some(json!({
+                "input": {"type": "text", "text": "scope this run"},
+                "knowledge_collection_ids": [visible.id, visible.id],
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id: lanting_types::RunId = serde_json::from_value(body["id"].clone()).expect("run id");
+    let mut run_tx = store.begin_tenant(tenant).await.expect("begin run read");
+    let stored_run = runs::get(&mut run_tx, run_id)
+        .await
+        .expect("load scoped run");
+    assert_eq!(
+        stored_run.budget["knowledge_collection_ids"],
+        json!([visible.id.to_string()])
+    );
+    run_tx.commit().await.expect("commit run read");
+
+    let owner_runs_before = {
+        let mut tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin owner run count");
+        let count = runs::list_recent_for_space(&mut tx, space.id, owner.id, 200)
+            .await
+            .expect("list owner runs")
+            .len();
+        tx.commit().await.expect("commit owner run count");
+        count
+    };
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/runs", owner_session.id),
+            Some(owner_token),
+            Some(json!({
+                "input": {"type": "text", "text": "cross space"},
+                "knowledge_collection_ids": [cross_space.id],
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["code"], json!("not_found"));
+    let owner_runs_after_cross = {
+        let mut tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin owner run count");
+        let count = runs::list_recent_for_space(&mut tx, space.id, owner.id, 200)
+            .await
+            .expect("list owner runs")
+            .len();
+        tx.commit().await.expect("commit owner run count");
+        count
+    };
+    assert_eq!(owner_runs_after_cross, owner_runs_before);
+
+    let response = outsider_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/runs", outsider_session.id),
+            Some(outsider_token),
+            Some(json!({
+                "input": {"type": "text", "text": "hidden project collection"},
+                "knowledge_collection_ids": [hidden.id],
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["code"], json!("not_found"));
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin outsider run count");
+    assert!(
+        runs::list_recent_for_space(&mut tx, space.id, outsider.id, 200)
+            .await
+            .expect("list outsider runs")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit outsider run count");
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/runs", owner_session.id),
+            Some(owner_token),
+            Some(json!({
+                "input": {"type": "text", "text": "outside agent binding"},
+                "agent_id": agent.id,
+                "knowledge_collection_ids": [other.id],
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["code"], json!("conflict"));
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin owner run count");
+    assert_eq!(
+        runs::list_recent_for_space(&mut tx, space.id, owner.id, 200)
+            .await
+            .expect("list owner runs")
+            .len(),
+        owner_runs_after_cross
+    );
+    tx.commit().await.expect("commit owner run count");
+
+    let response = owner_app
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/runs", owner_session.id),
+            Some(owner_token),
+            Some(json!({
+                "input": {"type": "text", "text": "inside agent binding"},
+                "agent_id": agent.id,
+                "knowledge_collection_ids": [visible.id],
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id: lanting_types::RunId = serde_json::from_value(body["id"].clone()).expect("run id");
+    let mut run_tx = store.begin_tenant(tenant).await.expect("begin run read");
+    let stored_run = runs::get(&mut run_tx, run_id)
+        .await
+        .expect("load agent-scoped run");
+    assert_eq!(stored_run.agent_id, Some(agent.id));
+    assert_eq!(
+        stored_run.budget["knowledge_collection_ids"],
+        json!([visible.id.to_string()])
+    );
+    run_tx.commit().await.expect("commit run read");
+}

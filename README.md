@@ -458,6 +458,10 @@ SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`，输入
 输入框可直接挂载
 PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；个人文件库支持把文本、图片、PDF/Office 和音频
 经网关写入 S3，按用户隔离并跨会话通过 `file_id` 复用，客户端只访问网关而不直接访问对象存储；
+输入框内的统一 `@` 上下文选择器可按光标选择 Agent、文件库文件、知识库集合或 MCP 账号，
+选择结果以可移除芯片展示并映射到现有 `agent_id` / `attachments` / `mcp_accounts` /
+`knowledge_collection_ids` 协议；群聊 `@ChatGPT` 保持为模型触发词，知识集合范围受空间、
+项目 ACL 与 Agent 绑定校验，并限制 worker 的 `search_knowledge` 检索集合；
 输入框“视频文件”支持上传 mp4/mov/m4v/webm/mkv/avi/mpeg/ogv（≤25 MB、≤10 分钟），
 网关用 ffmpeg 抽取均匀视频帧并把音轨交给现有转写链路，帧与转写文本一起进入模型上下文；
 文件库也支持视频跨会话复用；

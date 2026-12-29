@@ -867,6 +867,27 @@ struct KnowledgeSearchTool {
     embedder: Option<Arc<dyn ModelProvider>>,
 }
 
+fn knowledge_collections_from_budget(budget: &Value) -> Vec<CollectionId> {
+    let mut selected = Vec::new();
+    if let Some(values) = budget
+        .get("knowledge_collection_ids")
+        .and_then(Value::as_array)
+    {
+        for value in values {
+            let Some(id) = value
+                .as_str()
+                .and_then(|raw| raw.parse::<CollectionId>().ok())
+            else {
+                continue;
+            };
+            if !selected.contains(&id) {
+                selected.push(id);
+            }
+        }
+    }
+    selected
+}
+
 struct SaveMemoryTool {
     store: Store,
     embedder: Option<Arc<dyn ModelProvider>>,
@@ -2192,10 +2213,20 @@ impl Tool for KnowledgeSearchTool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?;
-        let collection_id: Option<CollectionId> = args
-            .get("collection_id")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse().ok());
+        let collection_id = match args.get("collection_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) if raw.trim().is_empty() => None,
+            Some(Value::String(raw)) => Some(raw.parse::<CollectionId>().map_err(|_| {
+                ToolError::InvalidArguments(
+                    "collection_id must be a valid collection identifier".to_owned(),
+                )
+            })?),
+            Some(_) => {
+                return Err(ToolError::InvalidArguments(
+                    "collection_id must be a string".to_owned(),
+                ));
+            }
+        };
         let mut lookup = self
             .store
             .begin_tenant(ctx.tenant_id)
@@ -2205,16 +2236,31 @@ impl Tool for KnowledgeSearchTool {
             .await
             .ok()
             .and_then(|session| session.project_id);
-        let agent_collections = match runs::get(&mut lookup, ctx.run_id)
-            .await
-            .ok()
-            .and_then(|run| run.agent_id)
-        {
+        let run = runs::get(&mut lookup, ctx.run_id).await.ok();
+        let run_collections = run
+            .as_ref()
+            .map(|run| knowledge_collections_from_budget(&run.budget))
+            .unwrap_or_default();
+        let agent_collections = match run.as_ref().and_then(|run| run.agent_id) {
             Some(agent_id) => agents::get(&mut lookup, agent_id)
                 .await
-                .map(|agent| agent.knowledge_collection_ids)
+                .map(|agent| {
+                    let mut collections = Vec::new();
+                    for collection_id in agent.knowledge_collection_ids {
+                        let collection_id = CollectionId::new(collection_id);
+                        if !collections.contains(&collection_id) {
+                            collections.push(collection_id);
+                        }
+                    }
+                    collections
+                })
                 .unwrap_or_default(),
             None => Vec::new(),
+        };
+        let knowledge_collections = if run_collections.is_empty() {
+            agent_collections
+        } else {
+            run_collections
         };
         let _ = lookup.commit().await;
         let project_id = match args.get("project_id") {
@@ -2223,11 +2269,11 @@ impl Tool for KnowledgeSearchTool {
             _ => session_project,
         };
         if let Some(requested) = collection_id
-            && !agent_collections.is_empty()
-            && !agent_collections.contains(&requested.into_inner())
+            && !knowledge_collections.is_empty()
+            && !knowledge_collections.contains(&requested)
         {
             return Err(ToolError::InvalidArguments(
-                "collection_id is not attached to this agent".to_owned(),
+                "collection_id is not attached to this run's knowledge collection scope".to_owned(),
             ));
         }
         let top_k = args
@@ -2254,10 +2300,10 @@ impl Tool for KnowledgeSearchTool {
             .begin_tenant(ctx.tenant_id)
             .await
             .map_err(|err| ToolError::Daemon(err.to_string()))?;
-        let hits = if !agent_collections.is_empty() {
+        let hits = if !knowledge_collections.is_empty() {
             let targets = collection_id
-                .map(|id| vec![id.into_inner()])
-                .unwrap_or_else(|| agent_collections.clone());
+                .map(|id| vec![id])
+                .unwrap_or_else(|| knowledge_collections.clone());
             let mut hits = Vec::new();
             for collection in targets {
                 hits.extend(
@@ -2266,7 +2312,7 @@ impl Tool for KnowledgeSearchTool {
                         ctx.space_id,
                         query,
                         embedding.as_deref(),
-                        Some(CollectionId::new(collection)),
+                        Some(collection),
                         None,
                         top_k,
                     )
@@ -2982,6 +3028,48 @@ impl Tool for BrowserTool {
 mod tests {
     use super::*;
 
+    async fn insert_searchable_document(
+        store: &Store,
+        tenant: TenantId,
+        space: SpaceId,
+        collection: CollectionId,
+        name: &str,
+        content: &str,
+    ) {
+        let mut tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin document fixture");
+        let document = lanting_store::documents::create(
+            &mut tx,
+            lanting_store::documents::NewDocument {
+                space_id: space,
+                collection_id: Some(collection),
+                name,
+                mime: "text/plain",
+                content,
+                object_key: None,
+                byte_size: content.len() as i64,
+            },
+        )
+        .await
+        .expect("create searchable document");
+        lanting_store::chunks::insert_many(
+            &mut tx,
+            document.id,
+            &[lanting_store::chunks::NewChunk {
+                chunk_index: 0,
+                content,
+                page: Some(1),
+                char_offset: 0,
+                embedding: None,
+            }],
+        )
+        .await
+        .expect("insert searchable chunk");
+        tx.commit().await.expect("commit document fixture");
+    }
+
     #[test]
     fn registry_exposes_sorted_specs_and_policies() {
         let registry = ToolRegistry::new().with_computer_tools("http://127.0.0.1:7777");
@@ -3180,6 +3268,301 @@ mod tests {
         assert!(
             matches!(error, ToolError::InvalidArguments(message) if message.contains("not attached"))
         );
+    }
+
+    #[tokio::test]
+    async fn knowledge_search_scopes_run_collections_without_project_or_agent_bypass() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!("skipping: set LANTING_TEST_DATABASE_URL to run knowledge tool tests");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(
+            &mut tx,
+            &format!("knowledge-scope-{}", uuid::Uuid::new_v4().simple()),
+            "Knowledge Scope",
+        )
+        .await
+        .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let user = lanting_store::users::upsert_by_email(
+            &mut tx,
+            &format!("knowledge-scope-{}@example.invalid", uuid::Uuid::new_v4()),
+            "Knowledge User",
+        )
+        .await
+        .expect("create user");
+        let project = lanting_store::projects::create(
+            &mut tx,
+            lanting_store::projects::NewProject {
+                space_id: space.id,
+                name: "Scoped project",
+                instructions: "",
+                default_model: None,
+                visibility: "space",
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create project");
+        let run_allowed = lanting_store::collections::create(
+            &mut tx,
+            lanting_store::collections::NewCollection {
+                space_id: space.id,
+                project_id: None,
+                name: "Run allowed",
+            },
+        )
+        .await
+        .expect("create run-scoped collection");
+        let run_denied = lanting_store::collections::create(
+            &mut tx,
+            lanting_store::collections::NewCollection {
+                space_id: space.id,
+                project_id: Some(project.id),
+                name: "Run denied",
+            },
+        )
+        .await
+        .expect("create denied collection");
+        let agent_default = lanting_store::collections::create(
+            &mut tx,
+            lanting_store::collections::NewCollection {
+                space_id: space.id,
+                project_id: None,
+                name: "Agent default",
+            },
+        )
+        .await
+        .expect("create agent collection");
+        let empty_strings: Vec<String> = Vec::new();
+        let agent = agents::create(
+            &mut tx,
+            agents::NewAgent {
+                space_id: space.id,
+                name: "scoped-agent",
+                description: "test",
+                system_prompt: "",
+                model: "mock-model",
+                tools: &empty_strings,
+                skills: &empty_strings,
+                budget: None,
+                conversation_starters: &empty_strings,
+                knowledge_collection_ids: &[agent_default.id.into_inner()],
+                actions: &serde_json::json!([]),
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("create agent");
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id: space.id,
+                project_id: Some(project.id),
+                title: "Knowledge scope",
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create session");
+        let scoped_run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: session.id,
+                parent_run_id: None,
+                agent_id: Some(agent.id),
+                created_by_user_id: Some(user.id),
+                model: "mock-model",
+                budget: Some(json!({
+                    "knowledge_collection_ids": [run_allowed.id.to_string()]
+                })),
+            },
+        )
+        .await
+        .expect("create run-scoped run");
+        let agent_run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: session.id,
+                parent_run_id: None,
+                agent_id: Some(agent.id),
+                created_by_user_id: Some(user.id),
+                model: "mock-model",
+                budget: None,
+            },
+        )
+        .await
+        .expect("create agent-default run");
+        let unrestricted_run = runs::create(
+            &mut tx,
+            runs::NewRun {
+                session_id: session.id,
+                parent_run_id: None,
+                agent_id: None,
+                created_by_user_id: Some(user.id),
+                model: "mock-model",
+                budget: None,
+            },
+        )
+        .await
+        .expect("create unrestricted run");
+        tx.commit().await.expect("commit fixture");
+
+        insert_searchable_document(
+            &store,
+            tenant,
+            space.id,
+            run_allowed.id,
+            "run-allowed",
+            "scopeanchor allowedrun",
+        )
+        .await;
+        insert_searchable_document(
+            &store,
+            tenant,
+            space.id,
+            run_denied.id,
+            "run-denied",
+            "scopeanchor deniedrun",
+        )
+        .await;
+        insert_searchable_document(
+            &store,
+            tenant,
+            space.id,
+            agent_default.id,
+            "agent-default",
+            "scopeanchor agentdefault",
+        )
+        .await;
+
+        let registry = ToolRegistry::new().with_knowledge_search(store, None);
+        let context = |run_id: RunId, agent_id: Option<AgentId>| ToolContext {
+            tenant_id: tenant,
+            space_id: space.id,
+            session_id: session.id,
+            run_id,
+            user_id: Some(user.id),
+            agent_id,
+            computer_id: None,
+        };
+        let hit_names = |output: &ToolOutput| {
+            let hits: Vec<Value> =
+                serde_json::from_str(&output.content).expect("decode search output");
+            let mut names = hits
+                .iter()
+                .map(|hit| hit["document_name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        let output = registry
+            .execute(
+                &context(scoped_run.id, Some(agent.id)),
+                "search_knowledge",
+                json!({
+                    "query": "scopeanchor",
+                    "project_id": project.id.to_string(),
+                    "top_k": 20
+                }),
+            )
+            .await
+            .expect("run-scoped search ignores project and agent defaults");
+        assert_eq!(hit_names(&output), vec!["run-allowed"]);
+
+        let output = registry
+            .execute(
+                &context(scoped_run.id, Some(agent.id)),
+                "search_knowledge",
+                json!({
+                    "query": "scopeanchor",
+                    "collection_id": run_allowed.id.to_string(),
+                    "top_k": 20
+                }),
+            )
+            .await
+            .expect("allowed explicit collection");
+        assert_eq!(hit_names(&output), vec!["run-allowed"]);
+
+        for collection in [run_denied.id, agent_default.id] {
+            let error = registry
+                .execute(
+                    &context(scoped_run.id, Some(agent.id)),
+                    "search_knowledge",
+                    json!({
+                        "query": "scopeanchor",
+                        "collection_id": collection.to_string()
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::InvalidArguments(message) if message.contains("not attached"))
+            );
+        }
+
+        let output = registry
+            .execute(
+                &context(agent_run.id, Some(agent.id)),
+                "search_knowledge",
+                json!({"query": "scopeanchor", "top_k": 20}),
+            )
+            .await
+            .expect("agent default search");
+        assert_eq!(hit_names(&output), vec!["agent-default"]);
+
+        let output = registry
+            .execute(
+                &context(unrestricted_run.id, None),
+                "search_knowledge",
+                json!({"query": "scopeanchor", "top_k": 20}),
+            )
+            .await
+            .expect("project-filtered unrestricted search");
+        assert_eq!(hit_names(&output), vec!["run-denied"]);
+
+        let output = registry
+            .execute(
+                &context(unrestricted_run.id, None),
+                "search_knowledge",
+                json!({
+                    "query": "scopeanchor",
+                    "project_id": "",
+                    "top_k": 20
+                }),
+            )
+            .await
+            .expect("space-wide unrestricted search");
+        assert_eq!(
+            hit_names(&output),
+            vec!["agent-default", "run-allowed", "run-denied"]
+        );
+
+        let output = registry
+            .execute(
+                &context(unrestricted_run.id, None),
+                "search_knowledge",
+                json!({
+                    "query": "scopeanchor",
+                    "collection_id": run_denied.id.to_string(),
+                    "project_id": "",
+                    "top_k": 20
+                }),
+            )
+            .await
+            .expect("unrestricted explicit collection search");
+        assert_eq!(hit_names(&output), vec!["run-denied"]);
     }
 
     #[tokio::test]

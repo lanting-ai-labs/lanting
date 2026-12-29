@@ -55,6 +55,7 @@ import {
   listArtifactComments,
   listArtifactShares,
   listArtifactVersions,
+  listCollections,
   listMessageAuthors,
   listMessageFeedback,
   listMembers,
@@ -74,6 +75,7 @@ import {
   listProjectShares,
   listProjectMembers,
   listSessions,
+  listUserFiles,
   lockSession,
   predictSessionMessage,
   readActiveSpace,
@@ -104,6 +106,7 @@ import type {
   ArtifactComment,
   ArtifactShare,
   ArtifactVersion,
+  Collection,
   FeedbackRating,
   Membership,
   Member,
@@ -179,6 +182,7 @@ import {
 import type { StoredAccount } from "./vault";
 import { ChatPanel } from "./components/ChatPanel";
 import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
+import type { ComposerContextController } from "./components/ComposerContextPicker";
 import { MobileTabs } from "./components/MobileTabs";
 import type { MobileSection } from "./components/MobileTabs";
 import { PulsePanel } from "./components/PulsePanel";
@@ -203,6 +207,7 @@ interface QueuedMessage extends QueuedChatMessage {
   agentId: string | null;
   reasoningEffort: ReasoningEffort | null;
   mcpAccounts: Array<{ server_id: string; connection_id: string }>;
+  knowledgeCollectionIds: string[];
 }
 
 type DispatchResult = "started" | "cancelled" | "failed";
@@ -389,6 +394,13 @@ export function App() {
   const models = signal<ModelInfo[]>([]);
   const mcpServers = signal<McpServer[]>([]);
   const selectedMcpAccounts = signal<Record<string, string>>({});
+  const selectedKnowledgeCollectionIds = signal<string[]>([]);
+  const composerCollections = signal<Collection[]>([]);
+  const composerFiles = signal<UserFile[]>([]);
+  const composerCollectionsLoading = signal(false);
+  const composerFilesLoading = signal(false);
+  const composerCollectionsError = signal<string | null>(null);
+  const composerFilesError = signal<string | null>(null);
   const mcpAccountsOpen = signal(false);
   const spaces = signal<Membership[]>([]);
   const activeSpace = signal<string | null>(null);
@@ -501,6 +513,9 @@ export function App() {
 
   let subscription: RunSubscription | null = null;
   let deltaBuffer: DeltaBuffer | null = null;
+  let composerContextEpoch = 0;
+  let composerCollectionsRequested = false;
+  let composerFilesRequested = false;
   let activeAssistantId: string | null = null;
   let dictation: Dictation | null = null;
   let inlineDictation: Dictation | null = null;
@@ -783,6 +798,27 @@ export function App() {
     draft.set("");
   };
 
+  const clearComposerContextData = (): void => {
+    composerContextEpoch += 1;
+    composerCollectionsRequested = false;
+    composerFilesRequested = false;
+    selectedKnowledgeCollectionIds.set([]);
+    composerCollections.set([]);
+    composerFiles.set([]);
+    composerCollectionsLoading.set(false);
+    composerFilesLoading.set(false);
+    composerCollectionsError.set(null);
+    composerFilesError.set(null);
+  };
+
+  const toggleKnowledgeCollection = (collectionId: string): void => {
+    selectedKnowledgeCollectionIds.update((current) =>
+      current.includes(collectionId)
+        ? current.filter((id) => id !== collectionId)
+        : [...current, collectionId],
+    );
+  };
+
   const enqueueMessage = (
     mode: ChatSendMode,
     text: string,
@@ -804,6 +840,7 @@ export function App() {
       agentId: selectedAgentId(),
       reasoningEffort: selectedReasoningEffort(),
       mcpAccounts: selectedMcpAccountOverrides(),
+      knowledgeCollectionIds: [...selectedKnowledgeCollectionIds()],
     };
     sessionMessageQueues.set(key, [...existing, item]);
     syncQueuedMessages();
@@ -1768,7 +1805,7 @@ export function App() {
     attachments: ChatAttachment[],
     snapshot?: Pick<
       QueuedMessage,
-      "model" | "agentId" | "reasoningEffort" | "mcpAccounts"
+      "model" | "agentId" | "reasoningEffort" | "mcpAccounts" | "knowledgeCollectionIds"
     >,
   ): Promise<DispatchResult> => {
     const text = rawText.trim();
@@ -1782,6 +1819,9 @@ export function App() {
     const mcpAccounts = snapshot
       ? snapshot.mcpAccounts
       : selectedMcpAccountOverrides();
+    const knowledgeCollectionIds = snapshot
+      ? snapshot.knowledgeCollectionIds
+      : selectedKnowledgeCollectionIds();
     const groupChat = isGroupChatSession(activeSessionId());
     stopSpeaking(true);
     errorText.set(null);
@@ -1834,6 +1874,7 @@ export function App() {
         agentId,
         reasoningEffort: reasoning,
         mcpAccounts,
+        knowledgeCollectionIds,
         mode:
           mode === "search" ||
           mode === "study" ||
@@ -1970,6 +2011,7 @@ export function App() {
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
         mcpAccounts: selectedMcpAccountOverrides(),
+        knowledgeCollectionIds: selectedKnowledgeCollectionIds(),
       });
       branchRootId.set(branchRootId() ?? sessionId);
       activeSessionId.set(branch.session.id);
@@ -2189,17 +2231,28 @@ export function App() {
   };
 
   const attachLibraryFile = (file: UserFile): void => {
-    pendingAttachments.update((list) =>
-      [
-        ...list,
-        {
-          type: "file" as const,
-          fileId: file.id,
-          name: file.name,
-          mime: file.mime,
-        },
-      ].slice(0, 8),
-    );
+    const current = pendingAttachments();
+    if (
+      current.some(
+        (attachment) =>
+          attachment.type === "file" && attachment.fileId === file.id,
+      )
+    ) {
+      return;
+    }
+    if (current.length >= 8) {
+      errorText.set("最多附加 8 个文件");
+      return;
+    }
+    pendingAttachments.set([
+      ...current,
+      {
+        type: "file" as const,
+        fileId: file.id,
+        name: file.name,
+        mime: file.mime,
+      },
+    ]);
   };
 
   const downloadUserFile = async (fileId: string, name: string): Promise<void> => {
@@ -3291,6 +3344,55 @@ export function App() {
     }
   };
 
+  const ensureComposerCollections = (): void => {
+    if (composerCollectionsRequested) return;
+    composerCollectionsRequested = true;
+    const epoch = composerContextEpoch;
+    composerCollectionsLoading.set(true);
+    composerCollectionsError.set(null);
+    void listCollections()
+      .then((rows) => {
+        if (epoch !== composerContextEpoch) return;
+        composerCollections.set(rows);
+        selectedKnowledgeCollectionIds.update((current) =>
+          current.filter((id) => rows.some((collection) => collection.id === id)),
+        );
+      })
+      .catch((error) => {
+        if (epoch !== composerContextEpoch) return;
+        composerCollectionsRequested = false;
+        composerCollectionsError.set(describeError(error));
+      })
+      .finally(() => {
+        if (epoch === composerContextEpoch) {
+          composerCollectionsLoading.set(false);
+        }
+      });
+  };
+
+  const ensureComposerFiles = (): void => {
+    if (composerFilesRequested) return;
+    composerFilesRequested = true;
+    const epoch = composerContextEpoch;
+    composerFilesLoading.set(true);
+    composerFilesError.set(null);
+    void listUserFiles({ limit: 200 })
+      .then((rows) => {
+        if (epoch !== composerContextEpoch) return;
+        composerFiles.set(rows);
+      })
+      .catch((error) => {
+        if (epoch !== composerContextEpoch) return;
+        composerFilesRequested = false;
+        composerFilesError.set(describeError(error));
+      })
+      .finally(() => {
+        if (epoch === composerContextEpoch) {
+          composerFilesLoading.set(false);
+        }
+      });
+  };
+
   const selectedMcpAccountOverrides = (): Array<{
     server_id: string;
     connection_id: string;
@@ -3529,6 +3631,7 @@ export function App() {
         projects.set([]);
         models.set([]);
         usage.set(null);
+        clearComposerContextData();
         clearMessages();
         statusText.set("请先在“设置 → 团队”接受空间邀请");
       }
@@ -3553,6 +3656,7 @@ export function App() {
     lockedChatsOpen.set(false);
     mcpServers.set([]);
     selectedMcpAccounts.set({});
+    clearComposerContextData();
     mcpAccountsOpen.set(false);
     activeSpace.set(spaceId);
     void writeActiveSpace(spaceId).then(() => {
@@ -3581,6 +3685,7 @@ export function App() {
     lockedChatsOpen.set(false);
     mcpServers.set([]);
     selectedMcpAccounts.set({});
+    clearComposerContextData();
     mcpAccountsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
@@ -3655,6 +3760,7 @@ export function App() {
     lockedChatsOpen.set(false);
     mcpServers.set([]);
     selectedMcpAccounts.set({});
+    clearComposerContextData();
     mcpAccountsOpen.set(false);
     stopNotificationPolling();
     seenNotificationIds = null;
@@ -3730,6 +3836,16 @@ export function App() {
         console.warn("save agent failed:", describeError(error)),
       );
       const agent = agents().find((item) => item.id === value);
+      if (
+        agent &&
+        agent.knowledge_collection_ids.length > 0
+      ) {
+        selectedKnowledgeCollectionIds.update((current) =>
+          current.filter((id) =>
+            agent.knowledge_collection_ids.includes(id),
+          ),
+        );
+      }
       if (agent?.model) {
         const found = models().find(
           (model) => model.id === agent.model || `${model.provider}:${model.id}` === agent.model,
@@ -4298,6 +4414,32 @@ export function App() {
     resetCollab();
   });
 
+  const composerContextController: ComposerContextController = {
+    agents,
+    selectedAgentId,
+    onSelectAgent: selectAgent,
+    files: composerFiles,
+    filesLoading: composerFilesLoading,
+    filesError: composerFilesError,
+    ensureFiles: ensureComposerFiles,
+    collections: composerCollections,
+    collectionsLoading: composerCollectionsLoading,
+    collectionsError: composerCollectionsError,
+    ensureCollections: ensureComposerCollections,
+    selectedKnowledgeCollectionIds,
+    onToggleKnowledgeCollection: toggleKnowledgeCollection,
+    mcpServers,
+    selectedMcpAccounts,
+    onSelectMcpAccount: selectMcpAccount,
+    attachedFileIds: () =>
+      pendingAttachments().flatMap((attachment) =>
+        attachment.type === "file" && attachment.fileId
+          ? [attachment.fileId]
+          : [],
+      ),
+    onAttachFile: attachLibraryFile,
+  };
+
   return (
     <View class="flex-1 bg-background">
       <If when={errorText()}>
@@ -4434,7 +4576,7 @@ export function App() {
               }
               participants={sessionParticipants}
               readCursors={sessionReadCursors}
-              activeProjectId={activeProjectId()}
+              composerContext={composerContextController}
               agent={() =>
                 agents().find((item) => item.id === selectedAgentId()) ?? null
               }
@@ -4495,7 +4637,6 @@ export function App() {
               onPickVideo={() => {
                 void pickVideo();
               }}
-              onAttachLibraryFile={attachLibraryFile}
               onRemoveAttachment={removePendingAttachment}
               onCopyMessage={(message) => {
                 void copyMessage(message);

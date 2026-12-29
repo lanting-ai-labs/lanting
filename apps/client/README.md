@@ -31,8 +31,10 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
-- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
-- `src/components/McpAccountPanel.tsx`：对话页“连接器”选择器，按 OAuth MCP Server 列出当前用户已连接账号，可为下一次及后续消息选择指定账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
+- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；输入框上方挂载统一的 `@` 上下文菜单和芯片栏，保留本地文件/图片/音频/视频附件按钮；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
+- `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱与群聊 `@ChatGPT`，负责过滤/分组、精确移除 token 与 ID 去重。
+- `src/components/ComposerContextPicker.tsx`：统一上下文菜单（Agent / 文件 / 知识库 / MCP）与芯片栏；支持加载/空结果/错误、上下键/Enter/Tab/Escape、长名称截断和窄屏换行；Agent 单选、文件库文件多选并复用附件上限、知识集合多选、MCP 每个 Server 单选，MCP 菜单内可打开现有账号管理面板。
+- `src/components/McpAccountPanel.tsx`：OAuth MCP 账号管理面板，从 Composer 的 `@` 菜单「管理连接器」打开，也可在设置 → 工具中管理；列出当前用户已连接账号，可设置本次 run 的账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
 - `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出、批量归档/删除会话与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、工作区 IP 允许列表、Agent Store 访问与发布策略、审计日志外送、空间与成员每日 run 配额、会话保留天数、已验证工作区域名与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
@@ -94,7 +96,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /credentials` `{provider,label,api_key}` → 201（BYOK 关闭时 `503 {"code":"byok_disabled"}`）
   - `GET /credentials` → `Credential[]`（无明文）
   - `DELETE /credentials/{id}` → 204
-  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model? }` → 201 `Run`；超配额 `429 {"code":"quota_exceeded"}`
+  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids? }` → 201 `Run`；`knowledge_collection_ids` 仅在非空时发送，空数组不发送；超配额 `429 {"code":"quota_exceeded"}`
   - `POST /runs/{runId}/cancel` → `Run`
   - `GET /runs/{runId}/events?from_seq=<seq>` → `text/event-stream`
   - `GET /collections` → `Collection[]` = `{id,name,created_at}`
@@ -152,7 +154,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
   - `POST /sessions/bulk` → 原子归档、取消归档、置顶、取消置顶、删除或移动（`action: "move"`，`target_project_id` 可为 `null`）选定会话；`all=true` 只覆盖当前用户普通根会话
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
-  - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run
+  - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run；与 `/runs` 共用 `agent_id`、`attachments`、`reasoning_effort`、`mode`、`mcp_accounts` 与 `knowledge_collection_ids` 字段，空 `knowledge_collection_ids` 不发送
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
   - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}`、`POST /shares/{token}/fork` → 只读分享链接管理与导入继续对话
   - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
@@ -189,7 +191,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴会话分享链接或 token，将公开文本复制到当前空间的新会话并继续对话；粘贴 `/project-shares/` 项目链接时则把项目指令与默认模型导入为当前空间的新项目。
 - 消息操作支持复制、用户消息编辑后 fork 新分支、助手消息重新生成，以及赞/踩反馈；原会话历史保持不动。
 - 输入框支持“文件”和“图片”：文本文件读取 UTF-8，PDF/DOCX/PPTX/XLSX（≤8 MB）以 base64 上传并由服务端同步提取，图片经系统选择器压缩后作为视觉输入；每个 run 最多 8 个附件。
-- 设置 → 文件库与输入框“文件库”共享当前账号的个人文件：支持上传文本、图片、PDF/Office、音频和视频，删除后同步清理对象存储；选择文件后以 `file_id` 随消息发送，可跨会话复用。
+- 设置 → 文件库与 Composer `@文件` 共享当前账号的个人文件：支持上传文本、图片、PDF/Office、音频和视频，删除后同步清理对象存储；从 `@` 菜单选择文件后加入 `pendingAttachments`，只发送 `attachments: [{ type: "file", file_id }]`，不发送文件字节；重复选择同一文件会去重，最多 8 个附件，可跨会话复用。
+- Composer 的统一 `@` 上下文选择器按光标识别开头、空白、标点或中文后的 `@query`，不把邮箱识别为引用；群聊 `@ChatGPT` 始终保留给模型触发，不会被选择器吞掉。菜单按 Agent / 文件 / 知识库 / MCP 分组，支持过滤、加载/空结果/错误状态与上下键、Enter、Tab、Escape；选择后移除精确 `@query` 并显示可移除芯片。请求映射保持现有协议：Agent → `agent_id`，文件 → `attachments[{ type: "file", file_id }]`，MCP → `mcp_accounts[{ server_id, connection_id }]`，知识集合 → `knowledge_collection_ids`（仅非空发送）。原对话页头部“连接器”、底部“知识库检索”和“文件库”按钮已移除，入口统一到 `@` 菜单；设置页的 KnowledgePanel、FileLibraryPanel 与 MCP 管理保留。
 - 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。
 - 普通新会话在首轮回复完成后自动获得主题标题；已有标题不会被自动覆盖，run 完成时侧栏立即刷新。
 - 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数、最近消息已读人数与用户消息作者名。普通群聊消息经 `POST /sessions/{id}/messages` 发送，不启动模型也不显示运行态；仅正文包含 `@ChatGPT` 时由服务端创建 run 并进入事件流。群聊每 4 秒刷新消息、参与者、作者与已读游标，加载新消息后自动推进当前用户的已读位置。
@@ -197,7 +200,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 个人“数据控制”支持导出并复制当前账号数据（不含凭据、PAT、MCP/OAuth 密钥），以及二次确认删除账号；删除成功后复用登出流程清理本地会话。
 - 设置 → 定时任务可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间。
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
-- 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。对话页“连接器”面板可临时选择单次 run 使用的账号或跟随默认。
+- 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。Composer `@MCP` 可为每个 Server 单选连接账号或打开「管理连接器」，选择随 run/branch/群聊 run 的 `mcp_accounts` 发送。
 - 设置 → 工具：GitHub 卡片支持填写 Personal Access Token，网关验证后加密保存并显示 `@login` 与显示名称，可随时替换或断开；连接令牌只供当前用户发起的 run 使用，Coding Agent 可通过 `github_read` 搜索仓库并检查 Issue/PR/源码，并通过需审批的 `github_write` 创建分支、原子提交多文件、创建 PR 或评论。
 - 设置 → 工具：Agent Hooks 卡片支持选择 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` 与 `mcp_tool` / `command` handler，填写正则 matcher、MCP Server/Tool 与 JSON 参数模板，或填写由已连接云电脑执行的 Shell 命令；支持 1–600 秒超时、启停和删除，Hook 由 worker 在对应生命周期并发执行。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
@@ -237,7 +240,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 输入框“代码”按钮以 `mode: "code"` 创建 run，启用工作区检查、最小修改、测试与验证提示；Coding Agent 模板配备云电脑、浏览器、画布、知识库与子 Agent 工具。
 - 输入框“购物”按钮以 `mode: "shopping"` 创建 run，启用多来源商品比较、价格/规格/运费/退货与引用提示，并要求未经确认不得下单；Shopping Researcher 模板配备网页搜索、抓取、浏览器与画布工具。
 - 输入框“改图”按钮要求模型调用 `edit_image` 编辑会话中的最新图片；设置 → 媒体库通过 `GET /media` 列出当前空间生成的图片/视频/音频，支持预览、播放、打开与复制链接。
-- 设置 → 知识库顶部“项目范围”选择器可按项目过滤集合/文档并在该项目下新建集合；对话页知识库检索自动带上当前项目的 `project_id`。
+- 设置 → 知识库顶部“项目范围”选择器可按项目过滤集合/文档并在该项目下新建集合；Composer `@知识` 可选择多个集合作为本次 run/branch 的检索范围，以 `knowledge_collection_ids` 发送（空值不发送），芯片可逐个移除。
 - 编辑/重新生成后进入同一会话的隐藏分支；消息区上方显示 `分支 i/N` 切换器（`branch-prev` / `branch-next`），侧栏只显示根会话，`GET /sessions/{id}/family` 提供分支列表。
 - 标题栏“提示词”打开提示词库对话框：列出当前空间已保存的提示词，支持“使用”填入输入框、删除，以及把当前输入保存为新提示词（`GET/POST /prompts`、`DELETE /prompts/{id}`）。
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
@@ -264,9 +267,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 集合：输入名字新建（`POST /collections`，成功后重新 `GET /collections` 刷新列表）；行内“重命名”走 `PATCH /collections/{id}`；删除前用 `AlertDialog` 二次确认（`DELETE /collections/{id}`）；点集合（或「全部集合」）即按 `collection_id` 重新 `GET /documents` 过滤文档。
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
-- 对话页入口：`ChatPanel` 底部「知识库检索」按钮把当前输入框内容作为 query 发起检索，命中以可折叠卡片展示（默认折叠，点标题展开片段）。
-- 引用回链：展开命中后可点「打开原文位置」，通过 `GET /chunks/{id}` 显示文档名、页码/偏移与原始片段。
-- 服务端已注册 `search_knowledge` agent 工具，返回 `doc_id/chunk_id/page/offset` 引用；对话页的手动检索继续用于快速预览。
+- 对话页入口：Composer 输入 `@` 或 `@知识` 打开统一上下文菜单，选择集合后显示“知识库 · 集合名”芯片；选择结果通过 `knowledge_collection_ids` 随 run、branch 与群聊 `@ChatGPT` run 发送，切换空间/账号/清空工作区时清空选择。
+- 服务端已注册 `search_knowledge` agent 工具，返回 `doc_id/chunk_id/page/offset` 引用；设置 → 知识库保留手动检索，用于管理页快速预览。
 
 ## 云电脑与终端（M3）
 

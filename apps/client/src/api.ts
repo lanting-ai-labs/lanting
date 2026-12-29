@@ -981,6 +981,8 @@ export interface CreateRunOptions extends ApiOptions {
   mode?: "chat" | "search" | "study" | "code" | "shopping" | null;
   /** Per-run MCP OAuth account overrides. */
   mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
+  /** Knowledge collections explicitly scoped to this run. */
+  knowledgeCollectionIds?: string[];
 }
 
 export type RunAttachment =
@@ -2854,15 +2856,7 @@ export function createRun(
   text: string,
   options: CreateRunOptions = {},
 ): Promise<Run> {
-  const body = definedFields({
-    input: { type: "text", text },
-    model: options.model ?? undefined,
-    attachments: options.attachments?.length ? options.attachments : undefined,
-    agent_id: options.agentId ?? undefined,
-    reasoning_effort: options.reasoningEffort ?? undefined,
-    mode: options.mode ?? undefined,
-    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
-  });
+  const body = runOptionsBody(text, options);
   return request<Run>(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/runs`,
@@ -2877,15 +2871,7 @@ export function sendSessionMessage(
   text: string,
   options: CreateRunOptions = {},
 ): Promise<GroupMessageResponse> {
-  const body = definedFields({
-    input: { type: "text", text },
-    model: options.model ?? undefined,
-    attachments: options.attachments?.length ? options.attachments : undefined,
-    agent_id: options.agentId ?? undefined,
-    reasoning_effort: options.reasoningEffort ?? undefined,
-    mode: options.mode ?? undefined,
-    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
-  });
+  const body = runOptionsBody(text, options);
   return request<GroupMessageResponse>(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/messages`,
@@ -2902,14 +2888,8 @@ export function createBranch(
   options: CreateRunOptions = {},
 ): Promise<SessionBranch> {
   const body = definedFields({
+    ...runOptionsBody(text, options),
     before_message_id: beforeMessageId ?? undefined,
-    input: { type: "text", text },
-    model: options.model ?? undefined,
-    attachments: options.attachments?.length ? options.attachments : undefined,
-    agent_id: options.agentId ?? undefined,
-    reasoning_effort: options.reasoningEffort ?? undefined,
-    mode: options.mode ?? undefined,
-    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
   });
   return request<SessionBranch>(
     "POST",
@@ -2917,6 +2897,30 @@ export function createBranch(
     body,
     options,
   );
+}
+
+function runOptionsBody(
+  text: string,
+  options: CreateRunOptions,
+): Record<string, unknown> {
+  const knowledgeCollectionIds = Array.from(
+    new Set(
+      (options.knowledgeCollectionIds ?? [])
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  );
+  return definedFields({
+    input: { type: "text", text },
+    model: options.model ?? undefined,
+    attachments: options.attachments?.length ? options.attachments : undefined,
+    agent_id: options.agentId ?? undefined,
+    reasoning_effort: options.reasoningEffort ?? undefined,
+    mode: options.mode ?? undefined,
+    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
+    knowledge_collection_ids:
+      knowledgeCollectionIds.length > 0 ? knowledgeCollectionIds : undefined,
+  });
 }
 
 /** List scheduled tasks in the active space. */
