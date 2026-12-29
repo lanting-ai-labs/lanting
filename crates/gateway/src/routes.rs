@@ -2452,7 +2452,7 @@ pub async fn delete_session(
 /// Request body of `POST /sessions/bulk`.
 #[derive(Debug, Deserialize)]
 pub struct BulkSessionsRequest {
-    /// Archive, unarchive, pin, unpin or delete.
+    /// Archive, unarchive, pin, unpin, delete or move.
     pub action: SessionBulkAction,
     /// Explicit visible session ids.
     #[serde(default)]
@@ -2463,18 +2463,38 @@ pub struct BulkSessionsRequest {
     /// Optional project filter when `all` is true.
     #[serde(default)]
     pub project_id: Option<ProjectId>,
+    /// Destination project for `move`; `null` detaches sessions.
+    #[serde(default, deserialize_with = "double_option")]
+    pub target_project_id: Option<Option<ProjectId>>,
     /// Must be `DELETE_ALL` for an all-sessions delete.
     #[serde(default)]
     pub confirm: Option<String>,
 }
 
-/// `POST /sessions/bulk` — archives, restores, pins or deletes chats atomically.
+/// `POST /sessions/bulk` — archives, restores, pins, deletes or moves chats
+/// atomically.
 pub async fn bulk_sessions(
     State(state): State<AppState>,
     Auth(principal): Auth,
     Json(body): Json<BulkSessionsRequest>,
 ) -> Result<Json<SessionBulkResultView>, ApiError> {
     authorize(&state, principal, Action::WriteSession)?;
+    match (body.action, body.target_project_id.is_some()) {
+        (SessionBulkAction::Move, false) => {
+            return Err(ApiError::bad_request(
+                "invalid_session_bulk_target",
+                "target_project_id is required for move",
+            ));
+        }
+        (SessionBulkAction::Move, true) => {}
+        (_, true) => {
+            return Err(ApiError::bad_request(
+                "invalid_session_bulk_target",
+                "target_project_id is only valid for move",
+            ));
+        }
+        (_, false) => {}
+    }
     if body.all && !body.session_ids.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_session_bulk_scope",
@@ -2535,6 +2555,7 @@ pub async fn bulk_sessions(
                 action: body.action,
                 session_ids: (!body.all).then_some(unique_ids),
                 project_id: body.project_id,
+                target_project_id: body.target_project_id,
             },
         )
         .await?;

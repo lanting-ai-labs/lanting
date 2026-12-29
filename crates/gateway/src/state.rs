@@ -2451,6 +2451,8 @@ pub enum SessionBulkAction {
     Unpin,
     /// Permanently delete matching sessions.
     Delete,
+    /// Move selected sessions into a project or detach them.
+    Move,
 }
 
 impl SessionBulkAction {
@@ -2462,6 +2464,7 @@ impl SessionBulkAction {
             Self::Pin => "pin",
             Self::Unpin => "unpin",
             Self::Delete => "delete",
+            Self::Move => "move",
         }
     }
 }
@@ -2475,6 +2478,8 @@ pub struct SessionBulkInput {
     pub session_ids: Option<Vec<SessionId>>,
     /// Optional project filter for an all-sessions operation.
     pub project_id: Option<ProjectId>,
+    /// Destination project for `move`; `Some(None)` detaches sessions.
+    pub target_project_id: Option<Option<ProjectId>>,
 }
 
 /// Result of a bulk session operation.
@@ -7470,6 +7475,7 @@ impl Backend for PgBackend {
             SessionBulkAction::Pin => sessions::BulkSessionAction::Pin,
             SessionBulkAction::Unpin => sessions::BulkSessionAction::Unpin,
             SessionBulkAction::Delete => sessions::BulkSessionAction::Delete,
+            SessionBulkAction::Move => sessions::BulkSessionAction::Move,
         };
         let affected = sessions::bulk_mutate(
             &mut tx,
@@ -7478,6 +7484,7 @@ impl Backend for PgBackend {
             action,
             input.session_ids.as_deref(),
             input.project_id,
+            input.target_project_id,
         )
         .await?;
         tx.commit().await?;

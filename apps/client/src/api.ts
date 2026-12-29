@@ -2388,12 +2388,14 @@ export type SessionBulkAction =
   | "unarchive"
   | "pin"
   | "unpin"
-  | "delete";
+  | "delete"
+  | "move";
 
 export interface BulkSessionRequest {
   sessionIds?: string[];
   all?: boolean;
   projectId?: string;
+  targetProjectId?: string | null;
   confirm?: string;
 }
 
@@ -2419,6 +2421,9 @@ export function bulkSessions(
       ...(input.all !== undefined ? { all: input.all } : {}),
       ...(input.projectId !== undefined
         ? { project_id: input.projectId }
+        : {}),
+      ...(input.targetProjectId !== undefined
+        ? { target_project_id: input.targetProjectId }
         : {}),
       ...(input.confirm !== undefined ? { confirm: input.confirm } : {}),
     },

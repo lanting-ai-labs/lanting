@@ -7,6 +7,7 @@ import { listMembers } from "../api";
 import type { Member, Project, Session } from "../api";
 
 const ALL_PROJECTS = "__all__";
+const NO_PROJECT = "__none__";
 const projectVisibilityItems: SelectItem[] = [
   { value: "space", title: "空间成员可见" },
   { value: "private", title: "仅协作者可见" },
@@ -40,6 +41,7 @@ export interface SessionSidebarProps {
   onToggleArchive: (session: Session) => Promise<void>;
   onLockSession: (session: Session) => Promise<void>;
   onDeleteSession: (session: Session) => Promise<void>;
+  onMoveSessions: (ids: string[], projectId: string | null) => Promise<boolean>;
   onSearchChange: (query: string) => void;
   onOpenSearch?: () => void;
   onToggleArchived: () => void;
@@ -66,6 +68,13 @@ export interface SessionSidebarProps {
 export function SessionSidebar(props: SessionSidebarProps) {
   const renamingId = signal<string | null>(null);
   const renameDraft = signal("");
+  const batchMode = signal(false);
+  const batchScope = signal("");
+  const selectedBatchIds = signal<string[]>([]);
+  const moveDialogOpen = signal(false);
+  const moveSessionIds = signal<string[]>([]);
+  const moveTargetProjectId = signal<string | null>(null);
+  const moveBusy = signal(false);
 
   const projectDialogOpen = signal(false);
   const editingProjectId = signal<string | null>(null);
@@ -86,11 +95,118 @@ export function SessionSidebar(props: SessionSidebarProps) {
     ...props.projects().map((project) => ({ value: project.id, title: project.name })),
   ];
 
+  const moveProjectItems = (): SelectItem[] => [
+    { value: NO_PROJECT, title: "无项目" },
+    ...props.projects().map((project) => ({ value: project.id, title: project.name })),
+  ];
+
   const activeProjectName = (): string => {
     const id = props.activeProjectId();
     if (!id) return "全部项目";
     const found = props.projects().find((project) => project.id === id);
     return found ? found.name : id;
+  };
+
+  const moveTargetProjectName = (): string => {
+    const id = moveTargetProjectId();
+    if (!id) return "无项目";
+    const found = props.projects().find((project) => project.id === id);
+    return found ? found.name : id;
+  };
+
+  const moveDialogTitle = (): string => {
+    const ids = moveSessionIds();
+    if (ids.length === 1) {
+      const session = props.sessions().find((item) => item.id === ids[0]);
+      return `移动“${session?.title || session?.id || "会话"}”`;
+    }
+    return `移动 ${ids.length} 个会话`;
+  };
+
+  const currentSessionListScope = (): string =>
+    `${props.activeProjectId() ?? ""}\u0000${props.showArchived() ? "1" : "0"}\u0000${props.searchQuery().trim()}`;
+
+  const batchActive = (): boolean =>
+    batchMode() && batchScope() === currentSessionListScope();
+
+  const selectedMovableIds = (): string[] => {
+    if (!batchActive()) return [];
+    const visible = new Set(
+      props
+        .sessions()
+        .filter((session) => !session.temporary)
+        .map((session) => session.id),
+    );
+    return selectedBatchIds().filter((id) => visible.has(id));
+  };
+
+  const clearBatchSelection = (): void => {
+    selectedBatchIds.set([]);
+  };
+
+  const closeBatchMode = (): void => {
+    batchMode.set(false);
+    batchScope.set("");
+    clearBatchSelection();
+  };
+
+  const toggleBatchMode = (): void => {
+    if (batchActive()) {
+      closeBatchMode();
+      return;
+    }
+    cancelRename();
+    clearBatchSelection();
+    batchScope.set(currentSessionListScope());
+    batchMode.set(true);
+  };
+
+  const toggleBatchSelection = (session: Session): void => {
+    if (session.temporary || !batchActive()) return;
+    selectedBatchIds.update((ids) =>
+      ids.includes(session.id)
+        ? ids.filter((id) => id !== session.id)
+        : [...ids, session.id],
+    );
+  };
+
+  const openSingleMove = (session: Session): void => {
+    if (session.temporary) return;
+    moveSessionIds.set([session.id]);
+    moveTargetProjectId.set(session.project_id ?? null);
+    moveDialogOpen.set(true);
+  };
+
+  const openBatchMove = (): void => {
+    const selectedIds = new Set(selectedMovableIds());
+    const selected = props.sessions().filter((session) => selectedIds.has(session.id));
+    if (selected.length === 0) return;
+    const projectIds = selected.map((session) => session.project_id ?? null);
+    const commonProject =
+      projectIds.every((id) => id === projectIds[0]) ? projectIds[0] : null;
+    moveSessionIds.set(selected.map((session) => session.id));
+    moveTargetProjectId.set(commonProject);
+    moveDialogOpen.set(true);
+  };
+
+  const closeMoveDialog = (): void => {
+    if (moveBusy()) return;
+    moveDialogOpen.set(false);
+    moveSessionIds.set([]);
+    moveTargetProjectId.set(null);
+  };
+
+  const submitMove = async (): Promise<void> => {
+    const ids = moveSessionIds();
+    if (ids.length === 0) return;
+    moveBusy.set(true);
+    const ok = await props.onMoveSessions(ids, moveTargetProjectId());
+    moveBusy.set(false);
+    if (!ok) return;
+    moveDialogOpen.set(false);
+    moveSessionIds.set([]);
+    moveTargetProjectId.set(null);
+    closeBatchMode();
   };
 
   const startRename = (session: Session): void => {
@@ -240,7 +356,18 @@ export function SessionSidebar(props: SessionSidebarProps) {
     <View class={props.narrow() ? "flex-1 bg-muted/30" : "w-64 border-r border-border bg-muted/30"}>
       <View class="flex-row items-center justify-between px-3 py-3">
         <Text class="text-base font-semibold text-foreground">会话</Text>
-        <View class="flex-row items-center gap-1">
+        <View class="flex-1 flex-row flex-wrap items-center justify-end gap-1">
+          <Button
+            testID="session-batch-toggle"
+            onPress={toggleBatchMode}
+            class={
+              batchActive()
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
+                : "rounded-(--radius) border border-border bg-background px-2 py-1.5 active:bg-muted"
+            }
+          >
+            <Text class="text-xs text-foreground">{batchActive() ? "完成" : "批量"}</Text>
+          </Button>
           <If when={Boolean(props.onOpenSpace)}>
             <Button
               testID="open-space"
@@ -289,9 +416,12 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID="project-select"
             items={projectItems()}
             value={props.activeProjectId() ?? ALL_PROJECTS}
-            onChange={({ value }) =>
-              props.onSelectProject(value === ALL_PROJECTS || value === null ? null : value)
-            }
+            onChange={({ value }) => {
+              closeBatchMode();
+              props.onSelectProject(
+                value === ALL_PROJECTS || value === null ? null : value,
+              );
+            }}
             accessibilityLabel="项目"
             popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
             backdropClass="bg-black/30"
@@ -331,7 +461,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         <Input
           testID="session-search"
           value={props.searchQuery()}
-          onChange={({ value }) => props.onSearchChange(value)}
+          onChange={({ value }) => {
+            closeBatchMode();
+            props.onSearchChange(value);
+          }}
           placeholder="搜索会话"
           autoCapitalize="none"
           autoCorrect={false}
@@ -356,7 +489,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
         </Button>
         <Button
           testID="archived-toggle"
-          onPress={props.onToggleArchived}
+          onPress={() => {
+            closeBatchMode();
+            props.onToggleArchived();
+          }}
           class={
             props.showArchived()
               ? "rounded-(--radius) bg-primary/10 px-2 py-1.5 active:bg-primary/20"
@@ -366,6 +502,32 @@ export function SessionSidebar(props: SessionSidebarProps) {
           <Text class="text-xs text-foreground">{props.showArchived() ? "返回" : "归档箱"}</Text>
         </Button>
       </View>
+
+      <If when={batchActive()}>
+        <View
+          testID="session-batch-toolbar"
+          class="flex-row flex-wrap items-center gap-2 border-y border-border bg-background px-2 py-1.5"
+        >
+          <Text testID="session-batch-count" class="flex-1 text-xs text-muted-foreground">
+            已选 {selectedMovableIds().length}
+          </Text>
+          <Button
+            testID="session-batch-cancel"
+            onPress={closeBatchMode}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">取消</Text>
+          </Button>
+          <Button
+            testID="session-batch-move"
+            disabled={selectedMovableIds().length === 0}
+            onPress={openBatchMove}
+            class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-xs text-primary-foreground">移动所选</Text>
+          </Button>
+        </View>
+      </If>
 
       <List
         testID="session-list"
@@ -390,110 +552,140 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 : "gap-1 px-2 py-1.5"
             }
           >
-            <If
-              when={renamingId() === session().id}
-              else={
-                <View
-                  testID={`session-title-${session().id}`}
-                  onPress={() => props.onSelectSession(session().id)}
-                  class="px-1 py-1 active:bg-muted"
-                >
-                  <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
-                    {session().temporary ? "临时 · " : ""}
-                    {session().title || session().id}
-                  </Text>
-                </View>
-              }
-            >
-              <View class="flex-row items-center gap-1">
-                <Input
-                  testID="rename-input"
-                  value={renameDraft()}
-                  onChange={({ value }) => renameDraft.set(value)}
-                  onSubmit={() => {
-                    void commitRename();
-                  }}
-                  returnKeyType="done"
-                  submitBehavior="submit"
-                  style={{
-                    flex: 1,
-                    paddingHorizontal: 8,
-                    paddingVertical: 5,
-                    borderWidth: 1,
-                    borderColor: "#d0d7de",
-                    borderRadius: 6,
-                  }}
+            <View class="flex-row items-center gap-2">
+              <If when={batchActive()}>
+                <Checkbox
+                  testID={`session-batch-checkbox-${session().id}`}
+                  checked={selectedMovableIds().includes(session().id)}
+                  disabled={session().temporary}
+                  onChange={() => toggleBatchSelection(session())}
+                  class={session().temporary ? "opacity-40" : ""}
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
                 />
-                <Button
-                  testID="rename-save"
-                  onPress={() => {
-                    void commitRename();
-                  }}
-                  class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+              </If>
+              <View class="flex-1">
+                <If
+                  when={renamingId() === session().id}
+                  else={
+                    <View
+                      testID={`session-title-${session().id}`}
+                      onPress={() =>
+                        batchActive()
+                          ? toggleBatchSelection(session())
+                          : props.onSelectSession(session().id)
+                      }
+                      class="px-1 py-1 active:bg-muted"
+                    >
+                      <Text class="text-sm text-foreground" style={{ numberOfLines: 1 }}>
+                        {session().temporary ? "临时 · " : ""}
+                        {session().title || session().id}
+                      </Text>
+                    </View>
+                  }
                 >
-                  <Text class="text-xs text-primary-foreground">保存</Text>
-                </Button>
-                <Button
-                  testID="rename-cancel"
-                  onPress={cancelRename}
-                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-                >
-                  <Text class="text-xs text-foreground">取消</Text>
-                </Button>
+                  <View class="flex-row items-center gap-1">
+                    <Input
+                      testID="rename-input"
+                      value={renameDraft()}
+                      onChange={({ value }) => renameDraft.set(value)}
+                      onSubmit={() => {
+                        void commitRename();
+                      }}
+                      returnKeyType="done"
+                      submitBehavior="submit"
+                      style={{
+                        flex: 1,
+                        paddingHorizontal: 8,
+                        paddingVertical: 5,
+                        borderWidth: 1,
+                        borderColor: "#d0d7de",
+                        borderRadius: 6,
+                      }}
+                    />
+                    <Button
+                      testID="rename-save"
+                      onPress={() => {
+                        void commitRename();
+                      }}
+                      class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+                    >
+                      <Text class="text-xs text-primary-foreground">保存</Text>
+                    </Button>
+                    <Button
+                      testID="rename-cancel"
+                      onPress={cancelRename}
+                      class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                    >
+                      <Text class="text-xs text-foreground">取消</Text>
+                    </Button>
+                  </View>
+                </If>
               </View>
-            </If>
+            </View>
 
-            <View class="flex-row flex-wrap items-center gap-1 px-1">
-              <Button
-                testID={`session-rename-${session().id}`}
-                onPress={() => startRename(session())}
-                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
-              >
-                <Text class="text-xs text-muted-foreground">重命名</Text>
-              </Button>
-              <Button
-                testID={`session-pin-${session().id}`}
-                onPress={() => {
-                  void props.onTogglePin(session());
-                }}
-                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
-              >
-                <Text class="text-xs text-muted-foreground">
-                  {session().pinned ? "取消置顶" : "置顶"}
-                </Text>
-              </Button>
-              <Button
-                testID={`session-archive-${session().id}`}
-                onPress={() => {
-                  void props.onToggleArchive(session());
-                }}
-                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
-              >
-                <Text class="text-xs text-muted-foreground">
-                  {session().archived ? "取消归档" : "归档"}
-                </Text>
-              </Button>
-              <If when={!session().group_chat && !session().temporary}>
+            <If when={!batchActive()}>
+              <View class="flex-row flex-wrap items-center gap-1 px-1">
                 <Button
-                  testID={`session-lock-${session().id}`}
+                  testID={`session-rename-${session().id}`}
+                  onPress={() => startRename(session())}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-xs text-muted-foreground">重命名</Text>
+                </Button>
+                <Button
+                  testID={`session-pin-${session().id}`}
                   onPress={() => {
-                    void props.onLockSession(session());
+                    void props.onTogglePin(session());
                   }}
                   class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
                 >
-                  <Text class="text-xs text-muted-foreground">锁定</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {session().pinned ? "取消置顶" : "置顶"}
+                  </Text>
                 </Button>
-              </If>
-              <Button
-                testID={`session-delete-${session().id}`}
-                onPress={() => {
-                  void props.onDeleteSession(session());
-                }}
-                class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
-              >
-                <Text class="text-xs text-destructive">删除</Text>
-              </Button>
-            </View>
+                <Button
+                  testID={`session-archive-${session().id}`}
+                  onPress={() => {
+                    void props.onToggleArchive(session());
+                  }}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    {session().archived ? "取消归档" : "归档"}
+                  </Text>
+                </Button>
+                <If when={!session().temporary}>
+                  <Button
+                    testID={`session-move-${session().id}`}
+                    onPress={() => openSingleMove(session())}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-xs text-muted-foreground">项目</Text>
+                  </Button>
+                </If>
+                <If when={!session().group_chat && !session().temporary}>
+                  <Button
+                    testID={`session-lock-${session().id}`}
+                    onPress={() => {
+                      void props.onLockSession(session());
+                    }}
+                    class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                  >
+                    <Text class="text-xs text-muted-foreground">锁定</Text>
+                  </Button>
+                </If>
+                <Button
+                  testID={`session-delete-${session().id}`}
+                  onPress={() => {
+                    void props.onDeleteSession(session());
+                  }}
+                  class="rounded-(--radius) px-1.5 py-0.5 active:bg-muted"
+                >
+                  <Text class="text-xs text-destructive">删除</Text>
+                </Button>
+              </View>
+            </If>
           </View>
         )}
       </List>
@@ -733,6 +925,76 @@ export function SessionSidebar(props: SessionSidebarProps) {
             >
               <Text class="text-sm text-primary-foreground">
                 {importBusy() ? "导入中…" : "导入"}
+              </Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={moveDialogOpen()}>
+        <Dialog
+          testID="session-move-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) closeMoveDialog();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="移动会话"
+          class="m-auto gap-3 rounded-(--radius) bg-background p-4"
+          style={{ width: props.narrow() ? 272 : 320 }}
+        >
+          <Text
+            class="text-base font-semibold text-foreground"
+            style={{ numberOfLines: 1 }}
+          >
+            {moveDialogTitle()}
+          </Text>
+          <Select
+            testID="session-move-project-select"
+            items={moveProjectItems()}
+            value={moveTargetProjectId() ?? NO_PROJECT}
+            onChange={({ value }) =>
+              moveTargetProjectId.set(value === NO_PROJECT || value === null ? null : value)
+            }
+            accessibilityLabel="目标项目"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="session-move-project-trigger"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+              >
+                <Text
+                  class="flex-1 text-sm text-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  {moveTargetProjectName()}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="session-move-cancel"
+              onPress={closeMoveDialog}
+              disabled={moveBusy()}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="session-move-confirm"
+              onPress={() => {
+                void submitMove();
+              }}
+              disabled={moveBusy()}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {moveBusy() ? "移动中…" : "移动"}
               </Text>
             </Button>
           </View>

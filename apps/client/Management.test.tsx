@@ -457,6 +457,170 @@ test("归档后会话从默认列表消失", async () => {
   expect(JSON.parse(patch?.body ?? "{}")).toEqual({ archived: true });
 });
 
+test("单会话可移入项目并更新本地项目状态", async () => {
+  const app = await openDesktop({
+    [`POST ${BASE}/sessions/bulk`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { action?: string };
+      return { body: { action: body.action ?? "move", affected: 1 } };
+    },
+  });
+  await app.waitFor(`id:session-move-${SESSION_ALPHA_ID}`);
+  await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
+  await app.waitFor("id:session-move-dialog");
+  expect(app.texts()).toContain("移动“已有会话”");
+
+  await app.press("id:session-move-project-trigger");
+  await app.press("text:研究项目");
+  await app.press("id:session-move-confirm");
+  await app.waitFor("id:session-move-dialog", { state: "gone" });
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+      ),
+  );
+
+  const move = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+    );
+  expect(JSON.parse(move?.body ?? "{}")).toEqual({
+    action: "move",
+    session_ids: [SESSION_ALPHA_ID],
+    target_project_id: PROJECT_ID,
+  });
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PATCH" &&
+          request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}`,
+      ),
+  ).toBe(false);
+
+  await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
+  await app.waitFor("id:session-move-dialog");
+  expect(app.texts()).toContain("研究项目");
+  await app.press("id:session-move-cancel");
+});
+
+test("移出项目发送空目标并从当前项目视图移除", async () => {
+  const alphaInProject = { ...SESSION_ALPHA, project_id: PROJECT_ID };
+  const sessions = [alphaInProject, SESSION_BETA];
+  const app = await openDesktop({
+    [SESSIONS_URL]: { body: sessions },
+    [`GET ${BASE}/sessions?project_id=${PROJECT_ID}`]: { body: sessions },
+    [`POST ${BASE}/sessions/bulk`]: { body: { action: "move", affected: 1 } },
+  });
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  await app.press("id:project-trigger");
+  await app.press("text:研究项目");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.url === `${BASE}/sessions?project_id=${PROJECT_ID}`),
+  );
+
+  await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
+  await app.waitFor("id:session-move-dialog");
+  expect(app.texts()).toContain("研究项目");
+  await app.press("id:session-move-project-trigger");
+  await app.press("text:无项目");
+  await app.press("id:session-move-confirm");
+  await app.waitFor("id:session-move-dialog", { state: "gone" });
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+      ),
+  );
+
+  const move = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+    );
+  expect(JSON.parse(move?.body ?? "{}")).toEqual({
+    action: "move",
+    session_ids: [SESSION_ALPHA_ID],
+    target_project_id: null,
+  });
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`, { state: "gone" });
+  expect(app.shows(`id:session-row-${SESSION_BETA_ID}`)).toBe(true);
+  expect(app.shows(`id:session-title-${SESSION_BETA_ID}`)).toBe(true);
+});
+
+test("批量选择会话移动并排除临时会话", async () => {
+  const temporary = {
+    id: "00000000-0000-0000-0000-0000000000b9",
+    title: "临时会话",
+    temporary: true,
+    project_id: null,
+    created_at: "2023-11-14T22:13:20Z",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  const app = await openDesktop({
+    [SESSIONS_URL]: { body: [SESSION_ALPHA, SESSION_BETA, temporary] },
+    [`POST ${BASE}/sessions/bulk`]: { body: { action: "move", affected: 2 } },
+  });
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  expect(app.shows(`id:session-move-${temporary.id}`)).toBe(false);
+
+  await app.press("id:session-batch-toggle");
+  await app.waitFor("id:session-batch-toolbar");
+  expect(app.texts()).toContain("已选 0");
+  await app.press(`id:session-batch-checkbox-${SESSION_ALPHA_ID}`);
+  await app.press(`id:session-batch-checkbox-${SESSION_BETA_ID}`);
+  await app.waitFor("text:已选 2");
+  await app.press("id:session-batch-move");
+  await app.waitFor("id:session-move-dialog");
+  expect(app.texts()).toContain("移动 2 个会话");
+
+  await app.press("id:session-move-project-trigger");
+  await app.press("text:研究项目");
+  await app.press("id:session-move-confirm");
+  await app.waitFor("id:session-move-dialog", { state: "gone" });
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+      ),
+  );
+
+  const move = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+    );
+  expect(JSON.parse(move?.body ?? "{}")).toEqual({
+    action: "move",
+    session_ids: [SESSION_ALPHA_ID, SESSION_BETA_ID],
+    target_project_id: PROJECT_ID,
+  });
+  expect(
+    app
+      .requests()
+      .some((request) => request.method === "PATCH" && request.url.includes("/sessions/")),
+  ).toBe(false);
+  await app.waitFor("id:session-batch-toolbar", { state: "gone" });
+
+  await app.press(`id:session-move-${SESSION_ALPHA_ID}`);
+  await app.waitFor("id:session-move-dialog");
+  expect(app.texts()).toContain("研究项目");
+  await app.press("id:session-move-cancel");
+});
+
 test("搜索输入调用 /sessions/search 并替换列表", async () => {
   const app = await openDesktop({
     [SEARCH_URL]: (request) => {

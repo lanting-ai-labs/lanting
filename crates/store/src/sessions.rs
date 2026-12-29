@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::error::{Result, StoreError};
 use crate::locked_chat;
 use crate::models::SessionRow;
-use crate::projects;
 use crate::tx::TenantTx;
 
 /// The maximum number of sessions a single [`list`] or [`search`] call
@@ -322,21 +321,51 @@ pub async fn update(
     let tenant_id = tx.tenant_id();
 
     let session = get(tx, id).await?;
-    if let Some(Some(project_id)) = patch.project_id {
-        ensure_project_in_space(tx, project_id, session.space_id).await?;
+    if let Some(target_project_id) = patch.project_id {
+        if let Some(project_id) = target_project_id {
+            ensure_project_in_space(tx, project_id, session.space_id).await?;
+        }
+        let root_id = session.parent_session_id.unwrap_or(session.id);
+        let family = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*)::bigint,
+                    count(*) FILTER (WHERE app_session_write_access(id))::bigint
+               FROM sessions
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND (id = $3 OR parent_session_id = $3)",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(session.space_id.into_inner())
+        .bind(root_id.into_inner())
+        .fetch_one(tx.conn())
+        .await?;
+        if family.0 == 0 || family.0 != family.1 {
+            return Err(StoreError::not_found("session", id));
+        }
+        let moved = sqlx::query(
+            "UPDATE sessions
+                SET project_id = $4, updated_at = now()
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND (id = $3 OR parent_session_id = $3)",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(session.space_id.into_inner())
+        .bind(root_id.into_inner())
+        .bind(target_project_id.map(ProjectId::into_inner))
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+        if moved < family.0 as u64 {
+            return Err(StoreError::not_found("session", id));
+        }
     }
-
-    let (set_project, project_id) = match patch.project_id {
-        Some(value) => (true, value),
-        None => (false, None),
-    };
 
     let row = sqlx::query_as::<_, SessionRow>(
         "UPDATE sessions
             SET title = COALESCE($3, title),
                 pinned = COALESCE($4, pinned),
                 archived = COALESCE($5, archived),
-                project_id = CASE WHEN $6 THEN $7 ELSE project_id END,
                 updated_at = now()
           WHERE tenant_id = $1 AND id = $2
          RETURNING *",
@@ -346,8 +375,6 @@ pub async fn update(
     .bind(patch.title)
     .bind(patch.pinned)
     .bind(patch.archived)
-    .bind(set_project)
-    .bind(project_id.map(ProjectId::into_inner))
     .fetch_optional(tx.conn())
     .await?;
 
@@ -389,6 +416,8 @@ pub enum BulkSessionAction {
     Unpin,
     /// Permanently delete matching sessions and their dependent data.
     Delete,
+    /// Move matching root sessions and their branch families to a project.
+    Move,
 }
 
 /// Applies a bulk action atomically.
@@ -397,7 +426,9 @@ pub enum BulkSessionAction {
 /// writable under project ACLs; otherwise the whole call fails and the
 /// transaction rolls back. `None` scopes the action to caller-owned,
 /// non-temporary, non-group root conversations in the space, optionally
-/// filtered to one project.
+/// filtered to one project. `target_project_id` is required for [`BulkSessionAction::Move`]
+/// and forbidden for every other action; `Some(None)` detaches matching sessions
+/// from their project.
 pub async fn bulk_mutate(
     tx: &mut TenantTx<'_>,
     space_id: SpaceId,
@@ -405,8 +436,28 @@ pub async fn bulk_mutate(
     action: BulkSessionAction,
     session_ids: Option<&[SessionId]>,
     project_id: Option<ProjectId>,
+    target_project_id: Option<Option<ProjectId>>,
 ) -> Result<u64> {
     let tenant_id = tx.tenant_id();
+    let target_project_id = match (action, target_project_id) {
+        (BulkSessionAction::Move, Some(target_project_id)) => {
+            if let Some(project_id) = target_project_id {
+                ensure_project_in_space(tx, project_id, space_id).await?;
+            }
+            Some(target_project_id)
+        }
+        (BulkSessionAction::Move, None) => {
+            return Err(StoreError::Conflict(
+                "target_project_id is required for move".to_owned(),
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(StoreError::Conflict(
+                "target_project_id is only valid for move".to_owned(),
+            ));
+        }
+        (_, None) => None,
+    };
     if let Some(session_ids) = session_ids {
         let ids: Vec<Uuid> = session_ids
             .iter()
@@ -416,6 +467,29 @@ pub async fn bulk_mutate(
             .collect();
         if ids.is_empty() {
             return Ok(0);
+        }
+        ensure_sessions_writable(tx, space_id, &ids).await?;
+        if action == BulkSessionAction::Move {
+            let roots = sqlx::query_scalar::<_, Uuid>(
+                "SELECT DISTINCT COALESCE(parent_session_id, id)
+                   FROM sessions
+                  WHERE tenant_id = $1
+                    AND space_id = $2
+                    AND id = ANY($3::uuid[])",
+            )
+            .bind(tenant_id.into_inner())
+            .bind(space_id.into_inner())
+            .bind(&ids)
+            .fetch_all(tx.conn())
+            .await?;
+            move_session_families(
+                tx,
+                space_id,
+                &roots,
+                target_project_id.expect("move target validated above"),
+            )
+            .await?;
+            return Ok(ids.len() as u64);
         }
         let sql = match action {
             BulkSessionAction::Archive => {
@@ -442,6 +516,7 @@ pub async fn bulk_mutate(
                 "DELETE FROM sessions
                   WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
             }
+            BulkSessionAction::Move => unreachable!("move is handled above"),
         };
         let affected = sqlx::query(sql)
             .bind(tenant_id.into_inner())
@@ -454,6 +529,36 @@ pub async fn bulk_mutate(
             return Err(StoreError::not_found("session", "selection"));
         }
         return Ok(affected);
+    }
+
+    if action == BulkSessionAction::Move {
+        let roots = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id
+               FROM sessions
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)
+                AND app_session_write_access(id)",
+        )
+        .bind(tenant_id.into_inner())
+        .bind(space_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(project_id.map(ProjectId::into_inner))
+        .fetch_all(tx.conn())
+        .await?;
+        move_session_families(
+            tx,
+            space_id,
+            &roots,
+            target_project_id.expect("move target validated above"),
+        )
+        .await?;
+        return Ok(roots.len() as u64);
     }
 
     let sql = match action {
@@ -516,6 +621,7 @@ pub async fn bulk_mutate(
                 AND NOT locked
                 AND ($4::uuid IS NULL OR project_id = $4)"
         }
+        BulkSessionAction::Move => unreachable!("move is handled above"),
     };
     let affected = sqlx::query(sql)
         .bind(tenant_id.into_inner())
@@ -526,6 +632,81 @@ pub async fn bulk_mutate(
         .await?
         .rows_affected();
     Ok(affected)
+}
+
+/// Ensures every explicitly selected session is visible and writable.
+async fn ensure_sessions_writable(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[Uuid],
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let writable = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*)::bigint
+           FROM sessions
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = ANY($3::uuid[])
+            AND app_session_write_access(id)",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(ids)
+    .fetch_one(tx.conn())
+    .await?;
+    if writable != ids.len() as i64 {
+        return Err(StoreError::not_found("session", "selection"));
+    }
+    Ok(())
+}
+
+/// Moves every root and branch in the supplied root families.
+async fn move_session_families(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    roots: &[Uuid],
+    target_project_id: Option<ProjectId>,
+) -> Result<u64> {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let tenant_id = tx.tenant_id();
+    let (family_size, writable, cross_space) = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT count(*) FILTER (WHERE space_id = $2)::bigint,
+                count(*) FILTER (
+                    WHERE space_id = $2 AND app_session_write_access(id)
+                )::bigint,
+                count(*) FILTER (WHERE space_id <> $2)::bigint
+           FROM sessions
+          WHERE tenant_id = $1
+            AND (id = ANY($3::uuid[]) OR parent_session_id = ANY($3::uuid[]))",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(roots)
+    .fetch_one(tx.conn())
+    .await?;
+    if cross_space != 0 || family_size != writable {
+        return Err(StoreError::not_found("session", "selection"));
+    }
+    let moved = sqlx::query(
+        "UPDATE sessions
+            SET project_id = $4, updated_at = now()
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND (id = ANY($3::uuid[]) OR parent_session_id = ANY($3::uuid[]))",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(roots)
+    .bind(target_project_id.map(ProjectId::into_inner))
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if moved < family_size as u64 {
+        return Err(StoreError::not_found("session", "selection"));
+    }
+    Ok(moved)
 }
 
 /// Deletes temporary sessions that have not been updated since `before`.
@@ -829,8 +1010,22 @@ async fn ensure_project_in_space(
     project_id: ProjectId,
     space_id: SpaceId,
 ) -> Result<()> {
-    let project = projects::get(tx, project_id).await?;
-    if project.space_id != space_id {
+    let tenant_id = tx.tenant_id();
+    let writable = sqlx::query_scalar::<_, bool>(
+        "SELECT app_project_write_access(
+                    p.id, p.visibility, p.created_by_user_id
+                )
+           FROM projects AS p
+          WHERE p.tenant_id = $1
+            AND p.id = $2
+            AND p.space_id = $3",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(project_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    if !writable.unwrap_or(false) {
         return Err(StoreError::not_found("project", project_id));
     }
 

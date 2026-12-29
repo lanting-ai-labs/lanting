@@ -2235,6 +2235,7 @@ async fn bulk_session_mutations_are_tenant_scoped() {
             sessions::BulkSessionAction::Archive,
             None,
             None,
+            None,
         )
         .await
         .expect("archive tenant a sessions"),
@@ -2253,6 +2254,7 @@ async fn bulk_session_mutations_are_tenant_scoped() {
         sessions::BulkSessionAction::Delete,
         Some(&[session.id]),
         None,
+        None,
     )
     .await
     .expect_err("foreign session is hidden");
@@ -2270,6 +2272,531 @@ async fn bulk_session_mutations_are_tenant_scoped() {
             .archived
     );
     tx.commit().await.expect("commit tenant a verification");
+}
+
+#[tokio::test]
+async fn session_moves_preserve_branch_families_and_project_acl_transactions() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    if !rls_enforced(db.probe_pool()).await {
+        println!("skipping: session move ACL assertions require a role subject to RLS");
+        return;
+    }
+
+    let seeded = seed_tenant(&db).await;
+    let other_tenant = seed_tenant(&db).await;
+    let suffix = Uuid::new_v4();
+    let mut foreign_tx = db
+        .store
+        .begin_tenant(other_tenant.tenant)
+        .await
+        .expect("begin foreign tenant");
+    let foreign_project = projects::create(
+        &mut foreign_tx,
+        projects::NewProject {
+            space_id: other_tenant.space,
+            name: "Foreign",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: None,
+        },
+    )
+    .await
+    .expect("create foreign project");
+    foreign_tx.commit().await.expect("commit foreign project");
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("move-owner-{suffix}@example.invalid"),
+        "Owner",
+    )
+    .await
+    .expect("create owner");
+    let editor = users::upsert_by_email(
+        &mut tx,
+        &format!("move-editor-{suffix}@example.invalid"),
+        "Editor",
+    )
+    .await
+    .expect("create editor");
+    let viewer = users::upsert_by_email(
+        &mut tx,
+        &format!("move-viewer-{suffix}@example.invalid"),
+        "Viewer",
+    )
+    .await
+    .expect("create viewer");
+    let outsider = users::upsert_by_email(
+        &mut tx,
+        &format!("move-outsider-{suffix}@example.invalid"),
+        "Outsider",
+    )
+    .await
+    .expect("create outsider");
+    memberships::upsert(&mut tx, seeded.space, owner.id, AuthzRole::Owner)
+        .await
+        .expect("grant owner");
+    for user_id in [editor.id, viewer.id, outsider.id] {
+        memberships::upsert(&mut tx, seeded.space, user_id, AuthzRole::Member)
+            .await
+            .expect("grant member");
+    }
+    let source = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: seeded.space,
+            name: "Source",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create source project");
+    let target = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: seeded.space,
+            name: "Target",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create target project");
+    let second_target = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: seeded.space,
+            name: "Second target",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create second target project");
+    let private_project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: seeded.space,
+            name: "Private",
+            instructions: "",
+            default_model: None,
+            visibility: "private",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private project");
+    project_members::set_role(
+        &mut tx,
+        seeded.space,
+        private_project.id,
+        viewer.id,
+        "viewer",
+    )
+    .await
+    .expect("add private viewer");
+    let other_space = spaces::create(&mut tx, "Other space")
+        .await
+        .expect("create other space");
+    let other_space_project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: other_space.id,
+            name: "Other space project",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create other space project");
+
+    let root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create root");
+    let branch = sessions::create_branch(
+        &mut tx,
+        sessions::NewBranchSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+            parent_session_id: root.id,
+            branch_point_message_id: None,
+            branch_point_index: Some(0),
+        },
+    )
+    .await
+    .expect("create branch");
+    let filtered_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Filtered root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create filtered root");
+    let filtered_branch = sessions::create_branch(
+        &mut tx,
+        sessions::NewBranchSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Filtered root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+            parent_session_id: filtered_root.id,
+            branch_point_message_id: None,
+            branch_point_index: Some(0),
+        },
+    )
+    .await
+    .expect("create filtered branch");
+    let other_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(second_target.id),
+            title: "Other root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create other root");
+    let temporary = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Temporary",
+            temporary: true,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create temporary session");
+    let group = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Group",
+            temporary: false,
+            group_chat: true,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create group session");
+    let locked = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Locked",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create locked session");
+    sqlx::query("UPDATE sessions SET locked = true WHERE tenant_id = $1 AND id = $2")
+        .bind(seeded.tenant.into_inner())
+        .bind(locked.id.into_inner())
+        .execute(tx.connection())
+        .await
+        .expect("lock session");
+    let other_user_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(source.id),
+            title: "Other user",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(editor.id),
+        },
+    )
+    .await
+    .expect("create other user session");
+    let private_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(private_project.id),
+            title: "Private session",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private session");
+    tx.commit().await.expect("commit setup");
+
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, owner.id, AuthzRole::Owner)
+        .await
+        .expect("begin owner");
+    let patched = sessions::update(
+        &mut tx,
+        branch.id,
+        sessions::SessionUpdate {
+            title: Some("Branch title"),
+            pinned: Some(true),
+            archived: Some(true),
+            project_id: Some(Some(target.id)),
+        },
+    )
+    .await
+    .expect("patch branch project");
+    assert_eq!(patched.project_id, Some(target.id));
+    assert_eq!(patched.title, "Branch title");
+    let family = sessions::family(&mut tx, root.id)
+        .await
+        .expect("read patched family");
+    assert_eq!(family.len(), 2);
+    assert!(
+        family
+            .iter()
+            .all(|session| session.project_id == Some(target.id))
+    );
+    assert_eq!(family[0].title, "Root");
+    assert!(!family[0].pinned);
+    assert!(!family[0].archived);
+
+    sessions::update(
+        &mut tx,
+        root.id,
+        sessions::SessionUpdate {
+            project_id: Some(None),
+            ..sessions::SessionUpdate::default()
+        },
+    )
+    .await
+    .expect("detach family");
+    assert!(
+        sessions::family(&mut tx, branch.id)
+            .await
+            .expect("read detached family")
+            .iter()
+            .all(|session| session.project_id.is_none())
+    );
+
+    sessions::update(
+        &mut tx,
+        root.id,
+        sessions::SessionUpdate {
+            project_id: Some(Some(source.id)),
+            ..sessions::SessionUpdate::default()
+        },
+    )
+    .await
+    .expect("restore family to source");
+    let affected = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        owner.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[branch.id, branch.id]),
+        None,
+        Some(Some(target.id)),
+    )
+    .await
+    .expect("explicitly move branch family");
+    assert_eq!(affected, 1, "duplicates must not inflate affected");
+    assert!(
+        sessions::family(&mut tx, root.id)
+            .await
+            .expect("read explicitly moved family")
+            .iter()
+            .all(|session| session.project_id == Some(target.id))
+    );
+    let affected = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        owner.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[root.id]),
+        None,
+        Some(Some(second_target.id)),
+    )
+    .await
+    .expect("move root family to second target");
+    assert_eq!(affected, 1, "following branches must not be counted");
+
+    let affected = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        owner.id,
+        sessions::BulkSessionAction::Move,
+        None,
+        Some(source.id),
+        Some(Some(target.id)),
+    )
+    .await
+    .expect("move all matching source roots");
+    assert_eq!(affected, 1);
+    let filtered_family = sessions::family(&mut tx, filtered_root.id)
+        .await
+        .expect("read filtered family");
+    assert_eq!(filtered_family.len(), 2);
+    assert!(
+        filtered_family
+            .iter()
+            .all(|session| session.project_id == Some(target.id))
+    );
+    assert_eq!(
+        sessions::get(&mut tx, other_root.id)
+            .await
+            .expect("read other project root")
+            .project_id,
+        Some(second_target.id)
+    );
+    for session_id in [temporary.id, group.id, other_user_root.id] {
+        assert_eq!(
+            sessions::get(&mut tx, session_id)
+                .await
+                .expect("read excluded root")
+                .project_id,
+            Some(source.id),
+            "all=true move must leave excluded sessions in place"
+        );
+    }
+
+    let cross_space = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        owner.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[filtered_root.id]),
+        None,
+        Some(Some(other_space_project.id)),
+    )
+    .await
+    .expect_err("cross-space targets must be hidden");
+    assert!(cross_space.is_not_found());
+    let cross_tenant = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        owner.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[filtered_root.id]),
+        None,
+        Some(Some(foreign_project.id)),
+    )
+    .await
+    .expect_err("cross-tenant targets must be hidden");
+    assert!(cross_tenant.is_not_found());
+    tx.commit().await.expect("commit owner operations");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, viewer.id, AuthzRole::Member)
+        .await
+        .expect("begin viewer");
+    let viewer_move = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        viewer.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[other_root.id, private_session.id]),
+        None,
+        Some(Some(target.id)),
+    )
+    .await
+    .expect_err("a visible but unwritable session must reject the batch");
+    assert!(viewer_move.is_not_found());
+    tx.rollback().await.expect("rollback viewer attempt");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, outsider.id, AuthzRole::Member)
+        .await
+        .expect("begin outsider");
+    let outsider_move = sessions::bulk_mutate(
+        &mut tx,
+        seeded.space,
+        outsider.id,
+        sessions::BulkSessionAction::Move,
+        Some(&[other_root.id, private_session.id]),
+        None,
+        Some(Some(target.id)),
+    )
+    .await
+    .expect_err("an invisible session must reject the batch");
+    assert!(outsider_move.is_not_found());
+    tx.rollback().await.expect("rollback outsider attempt");
+
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("verify tenant");
+    assert_eq!(
+        sessions::get(&mut tx, other_root.id)
+            .await
+            .expect("read rolled back root")
+            .project_id,
+        Some(second_target.id),
+        "a failed explicit move must not partially update earlier ids"
+    );
+    assert_eq!(
+        sessions::get(&mut tx, filtered_root.id)
+            .await
+            .expect("read moved root")
+            .project_id,
+        Some(target.id)
+    );
+    assert_eq!(
+        sessions::get(&mut tx, filtered_branch.id)
+            .await
+            .expect("read moved branch")
+            .project_id,
+        Some(target.id)
+    );
+    assert_eq!(
+        sessions::get(&mut tx, locked.id)
+            .await
+            .expect("read excluded locked root")
+            .project_id,
+        Some(source.id)
+    );
+    tx.commit().await.expect("commit verification");
 }
 
 #[tokio::test]

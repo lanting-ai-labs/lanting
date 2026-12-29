@@ -1162,6 +1162,29 @@ impl Backend for MockBackend {
         _user_id: UserId,
         input: SessionBulkInput,
     ) -> Result<SessionBulkResultView, StoreError> {
+        match (input.action, input.target_project_id) {
+            (SessionBulkAction::Move, Some(target_project_id)) => {
+                if let Some(project_id) = target_project_id {
+                    let Some((_, role)) = self.project_role(project_id) else {
+                        return Err(StoreError::not_found("project", project_id));
+                    };
+                    if role == "viewer" {
+                        return Err(StoreError::not_found("project", project_id));
+                    }
+                }
+            }
+            (SessionBulkAction::Move, None) => {
+                return Err(StoreError::Conflict(
+                    "target_project_id is required for move".to_owned(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(StoreError::Conflict(
+                    "target_project_id is only valid for move".to_owned(),
+                ));
+            }
+            (_, None) => {}
+        }
         if input.action == SessionBulkAction::Delete {
             self.ensure_deletions_allowed()?;
         }
@@ -1176,6 +1199,7 @@ impl Backend for MockBackend {
             return Err(StoreError::not_found("session", "selection"));
         }
         let mut sessions = self.sessions.lock().unwrap();
+        let locked = self.locked_sessions.lock().unwrap().clone();
         if let Some(ids) = &requested
             && !ids.is_empty()
             && !ids
@@ -1194,6 +1218,22 @@ impl Backend for MockBackend {
                     affected: (before - sessions.len()) as u64,
                 });
             }
+            if input.action == SessionBulkAction::Move {
+                let target_project_id = input.target_project_id.unwrap();
+                let mut affected = 0_u64;
+                for session in sessions
+                    .iter_mut()
+                    .filter(|session| ids.contains(&session.id))
+                {
+                    session.project_id = target_project_id;
+                    session.updated_at = timestamp();
+                    affected += 1;
+                }
+                return Ok(SessionBulkResultView {
+                    action: input.action,
+                    affected,
+                });
+            }
             let mut affected = 0_u64;
             for session in sessions
                 .iter_mut()
@@ -1205,6 +1245,7 @@ impl Backend for MockBackend {
                     SessionBulkAction::Pin => session.pinned = true,
                     SessionBulkAction::Unpin => session.pinned = false,
                     SessionBulkAction::Delete => {}
+                    SessionBulkAction::Move => unreachable!("move is handled above"),
                 }
                 session.updated_at = timestamp();
                 affected += 1;
@@ -1231,6 +1272,26 @@ impl Backend for MockBackend {
                 affected: (before - sessions.len()) as u64,
             });
         }
+        if input.action == SessionBulkAction::Move {
+            let target_project_id = input.target_project_id.unwrap();
+            let mut affected = 0_u64;
+            for session in sessions.iter_mut().filter(|session| {
+                !session.temporary
+                    && !session.group_chat
+                    && !locked.contains(&session.id)
+                    && input
+                        .project_id
+                        .is_none_or(|project_id| session.project_id == Some(project_id))
+            }) {
+                session.project_id = target_project_id;
+                session.updated_at = timestamp();
+                affected += 1;
+            }
+            return Ok(SessionBulkResultView {
+                action: input.action,
+                affected,
+            });
+        }
         let mut affected = 0_u64;
         for session in sessions.iter_mut().filter(|session| {
             !session.temporary
@@ -1245,6 +1306,7 @@ impl Backend for MockBackend {
                 SessionBulkAction::Pin => session.pinned = true,
                 SessionBulkAction::Unpin => session.pinned = false,
                 SessionBulkAction::Delete => {}
+                SessionBulkAction::Move => unreachable!("move is handled above"),
             }
             session.updated_at = timestamp();
             affected += 1;
@@ -10830,6 +10892,12 @@ async fn bulk_session_actions_validate_scope_and_update_or_delete_chats() {
         json!({"action": "archive"}),
         json!({"action": "pin", "all": true}),
         json!({"action": "delete", "all": true}),
+        json!({"action": "move", "session_ids": [session_id()]}),
+        json!({
+            "action": "archive",
+            "session_ids": [session_id()],
+            "target_project_id": null
+        }),
     ] {
         let response = app
             .clone()
@@ -10908,6 +10976,194 @@ async fn bulk_session_actions_validate_scope_and_update_or_delete_chats() {
         .await
         .unwrap();
     assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bulk_move_moves_detaches_and_filters_by_source_project() {
+    let source_project = ProjectId::new(Uuid::from_u128(0x301));
+    let other_project = ProjectId::new(Uuid::from_u128(0x302));
+    let target_project = project_id();
+    let other_session_id = SessionId::new(Uuid::from_u128(0x311));
+    let backend = MockBackend::default()
+        .with_session_view(SessionView {
+            id: session_id(),
+            title: "source".to_owned(),
+            pinned: false,
+            archived: false,
+            temporary: false,
+            group_chat: false,
+            project_id: Some(source_project),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        })
+        .with_session_view(SessionView {
+            id: other_session_id,
+            title: "other".to_owned(),
+            pinned: false,
+            archived: false,
+            temporary: false,
+            group_chat: false,
+            project_id: Some(other_project),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        })
+        .with_project(source_project, "Source")
+        .with_project(other_project, "Other")
+        .with_project(target_project, "Target");
+    let app = router(Role::Member, backend);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "session_ids": [session_id(), session_id()],
+                "target_project_id": target_project
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = body_json(response).await;
+    assert_eq!(result["action"], json!("move"));
+    assert_eq!(result["affected"], json!(1));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    assert_eq!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == json!(session_id().to_string()))
+            .unwrap()["project_id"],
+        json!(target_project.to_string())
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "session_ids": [session_id()],
+                "target_project_id": null
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sessions = body_json(
+        app.clone()
+            .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == json!(session_id().to_string()))
+            .unwrap()["project_id"],
+        Value::Null
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "session_ids": [session_id()],
+                "target_project_id": source_project
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "all": true,
+                "project_id": source_project,
+                "target_project_id": target_project
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["affected"], json!(1));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let sessions = body_json(response).await;
+    let moved = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["id"] == json!(session_id().to_string()))
+        .unwrap();
+    assert_eq!(moved["project_id"], json!(target_project.to_string()));
+    let untouched = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["id"] == json!(other_session_id.to_string()))
+        .unwrap();
+    assert_eq!(untouched["project_id"], json!(other_project.to_string()));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "session_ids": [session_id()],
+                "target_project_id": Uuid::from_u128(0x399)
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "move",
+                "session_ids": [Uuid::from_u128(0x398)],
+                "target_project_id": target_project
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

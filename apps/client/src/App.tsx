@@ -19,6 +19,7 @@ import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "ns
 
 import {
   cancelRun,
+  bulkSessions,
   createArtifact,
   createArtifactComment,
   createArtifactExport,
@@ -3827,6 +3828,55 @@ export function App() {
     }
   };
 
+  const moveSessionsAction = async (
+    ids: string[],
+    projectId: string | null,
+  ): Promise<boolean> => {
+    if (ids.length === 0) return false;
+    errorText.set(null);
+    try {
+      const result = await bulkSessions("move", {
+        sessionIds: ids,
+        targetProjectId: projectId,
+      });
+      if (result.affected === 0) return true;
+      if (result.affected < ids.length) {
+        await loadSessions();
+        return true;
+      }
+      const moved = new Set(ids);
+      const filter = activeProjectId();
+      const leavesView = filter !== null && projectId !== filter;
+      const updated = sortSessions(
+        sessions().map((session) =>
+          moved.has(session.id) ? { ...session, project_id: projectId } : session,
+        ),
+      );
+      const visible = leavesView
+        ? updated.filter((session) => !moved.has(session.id))
+        : updated;
+      sessions.set(visible);
+      const active = activeSessionId();
+      const root = activeRootId();
+      if (
+        leavesView &&
+        ((active !== null && moved.has(active)) ||
+          (root !== null && moved.has(root)))
+      ) {
+        const next = visible.length > 0 ? visible[0].id : null;
+        activeSessionId.set(next);
+        branchRootId.set(next);
+        branchFamily.set([]);
+        clearMessages();
+        void loadSessionMessages(next);
+      }
+      return true;
+    } catch (error) {
+      errorText.set(describeError(error));
+      return false;
+    }
+  };
+
   const confirmDeleteSession = async (session: Session): Promise<void> => {
     const result = await AlertDialog.show({
       title: "删除会话？",
@@ -4310,6 +4360,7 @@ export function App() {
             onToggleArchive={toggleArchive}
             onLockSession={lockSessionAction}
             onDeleteSession={confirmDeleteSession}
+            onMoveSessions={moveSessionsAction}
             onSearchChange={handleSearchChange}
             onOpenSearch={() => searchOpen.set(true)}
             onToggleArchived={toggleArchived}

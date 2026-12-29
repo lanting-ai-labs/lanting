@@ -6,10 +6,10 @@
 | 能力 | ChatGPT | Lanting | 状态 |
 |---|---|---|---|
 | 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
-| 会话历史、自动标题、置顶、归档、项目、分页 | 支持 | 新会话首轮由模型调用 `set_chat_title` 生成简洁主题标题，未调用时自动截取规范化用户输入兜底；已有标题永不覆盖，run 完成后侧栏自动刷新；`sessions` 全量字段、项目、归档箱、游标分页 | 本轮补齐 |
+| 会话历史、自动标题、置顶、归档、项目、分页 | 支持 | 新会话首轮由模型调用 `set_chat_title` 生成简洁主题标题，未调用时自动截取规范化用户输入兜底；已有标题永不覆盖，run 完成后侧栏自动刷新；`sessions` 全量字段、项目、归档箱、游标分页；侧栏会话行可将已有会话移入项目或移出到“无项目”，批量模式支持多选移动，单会话与批量操作都会同步迁移隐藏分支家族 | 本轮补齐 |
 | 长会话消息分页 | 向上加载更早消息 | `GET /sessions/{id}/messages?limit=&before=<message_id>` 使用 `(created_at, id)` 稳定排序只返回锚点之前的消息页，越权、跨会话或不存在锚点返回 404；客户端首次加载最近 200 条，列表满页时显示“加载更早消息”，按最旧已加载消息 id 继续向前翻页并保留群聊轮询/run 完成刷新前的历史页，滚动位置由列表维持 | 本轮补齐 |
 | 模型感知的上下文压缩 | 长对话自动压缩并保留关键上下文 | `session_summaries.covered_messages` 记录已摘要消息数，执行器只加载该计数之后的消息，避免摘要与旧历史重复送入模型；worker 每次只摘要下一批最多 24 条消息并按实际摘要数量推进覆盖游标。每次 provider 调用前按模型 `max_context_tokens`、预留 `max_output_tokens`、system、tools 与消息内容做保守估算，从最新消息向前保留可容纳的完整后缀，工具调用与连续工具结果不可拆分；发生省略时写入 `context.compacted` 运行事件并显示省略数与估算 token，客户端展示压缩提示。最新消息组本身超过窗口时以 `context_length_exceeded` 明确失败，不发起无效上游请求 | 本轮补齐 |
-| 批量会话管理 | Archive all chats / delete all chats | `POST /sessions/bulk` 支持 `archive` / `unarchive` / `pin` / `unpin` / `delete`；显式 `session_ids` 最多 200 个并去重，必须全部可见且可写，否则整笔事务回滚。`all=true` 只作用于当前空间内调用者创建的普通根会话，排除临时会话、群聊、分支与锁定会话，可附 `project_id` 过滤；全量删除必须提交 `confirm:"DELETE_ALL"` 并继续受 Legal Hold 与项目 ACL 约束。设置 → 个人的数据控制提供归档全部、取消归档全部和二次确认永久删除全部，并刷新会话列表与当前会话 | 本轮补齐 |
+| 批量会话管理 | Archive all chats / delete all chats / Move chats | `POST /sessions/bulk` 支持 `archive` / `unarchive` / `pin` / `unpin` / `delete` / `move`；显式 `session_ids` 最多 200 个并去重，必须全部可见且可写，否则整笔事务回滚。`move` 必须提供 `target_project_id`（UUID 移入项目，`null` 移出项目），目标项目须在当前空间且对调用者可写，根会话移动会原子同步全部分支。`all=true` 只作用于当前空间内调用者创建的普通根会话，排除临时会话、群聊、分支与锁定会话，可附 `project_id` 过滤来源；全量删除必须提交 `confirm:"DELETE_ALL"` 并继续受 Legal Hold 与项目 ACL 约束。设置 → 个人的数据控制提供归档全部、取消归档全部和二次确认永久删除全部；侧栏提供单会话与多选批量移动，并刷新会话列表与当前会话 | 本轮补齐 |
 | 草稿持久化与生成中队列 | 输入草稿自动保存；生成中可继续排队消息 | `session_drafts` 按会话与用户隔离并受项目 ACL 约束，输入后 650ms 防抖保存、切换会话立即落盘，重新打开自动恢复；生成中可按普通、搜索、学习、代码、购物、生图、改图或视频模式排队最多 20 条消息，队列可逐条移除，当前回复自然完成后自动发送下一条，手动停止后保留队列并可“继续发送”；草稿不包含附件二进制，会随个人数据导出和会话/账号删除清理 | 本轮补齐 |
 | 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；`POST /sessions/{id}/messages` 只持久化普通人类讨论，仅正文显式包含 `@ChatGPT`（大小写不敏感且按词边界匹配）时才创建 run；`session_read_cursors` 与 `GET/POST /sessions/{id}/reads` 保存单调已读游标。侧栏“群聊”对话框选择成员创建，会话头部显示人数与最近消息已读人数，用户消息显示作者名，普通消息不进入运行态，群聊每 4 秒刷新消息、作者与已读状态；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
@@ -103,8 +103,7 @@
 
 当前矩阵列出的能力已有实现，但 2026-12 的并行产品/代码审计仍确认以下端到端差异，继续保持目标为未完成：
 
-1. **已有会话移入/移出项目（P1）**：`PATCH /sessions/{id}` 已支持 `project_id`，但侧栏与批量操作尚未暴露移动入口。
-2. **Composer 统一 `@` 上下文选择器（P2）**：Agent、文件、知识库与 MCP 账号仍分散在多个控件，尚未统一为输入框内的类型化引用与上下文芯片。
+1. **Composer 统一 `@` 上下文选择器（P2）**：Agent、文件、知识库与 MCP 账号仍分散在多个控件，尚未统一为输入框内的类型化引用与上下文芯片。
 
 后续继续跟踪 ChatGPT 新发布能力并补充到矩阵；完成上述差异并逐项验证后，才可把整体目标标记为完成。
 
@@ -137,6 +136,11 @@
   最大 65,536 字符并拒绝 NUL；响应为 `{session_id, text, updated_at}`。草稿按
   `(session_id, user_id)` 隔离，`session_drafts` 同时受租户 RLS 与会话所属项目的限制性 ACL 约束；
   `GET /me/export` 会导出当前用户的草稿文本与更新时间。
+- `POST /sessions/bulk` 新增 `action:"move"` 与 `target_project_id`：UUID 将所选会话移入项目，
+  `null` 移出项目；非 move 动作携带目标或 move 缺少目标返回 400。显式选择最多 200 个且必须全部
+  可见可写，`all=true` 只移动调用者拥有的普通根会话并可按 `project_id` 过滤来源；根会话移动时
+  隐藏分支同步迁移，`affected` 按选择或匹配的根会话计数。`PATCH /sessions/{id}` 的项目变更同样
+  保持分支家族一致。
 - `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
   `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；
   `GET /sessions/{id}/message-authors` 返回消息作者映射。

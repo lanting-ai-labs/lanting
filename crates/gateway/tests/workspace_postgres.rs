@@ -24,9 +24,9 @@ use lanting_gateway::{
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, audit_webhooks, chunks, collections,
     computers, crypto::Cipher, documents, environment_secrets, github_connections, hooks,
-    identities, integrations, memberships, memories, messages, notifications, projects, prompts,
-    runs, schedule, service_accounts, sessions, spaces, task_webhooks, tasks, tenants, user_files,
-    users, workspace_domains,
+    identities, integrations, locked_chat, memberships, memories, messages, notifications,
+    project_members, projects, prompts, runs, schedule, service_accounts, sessions, spaces,
+    task_webhooks, tasks, tenants, user_files, users, workspace_domains,
 };
 use lanting_types::{Part, RunStatus, SessionId, TenantId, UserId};
 use serde_json::json;
@@ -658,6 +658,7 @@ async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
                 action: SessionBulkAction::Archive,
                 session_ids: None,
                 project_id: None,
+                target_project_id: None,
             },
         )
         .await
@@ -694,6 +695,7 @@ async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
                 action: SessionBulkAction::Unarchive,
                 session_ids: None,
                 project_id: None,
+                target_project_id: None,
             },
         )
         .await
@@ -710,6 +712,7 @@ async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
                 action: SessionBulkAction::Archive,
                 session_ids: Some(vec![first.id, missing]),
                 project_id: None,
+                target_project_id: None,
             },
         )
         .await
@@ -749,6 +752,7 @@ async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
                 action: SessionBulkAction::Delete,
                 session_ids: None,
                 project_id: None,
+                target_project_id: None,
             },
         )
         .await
@@ -780,6 +784,7 @@ async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
                 action: SessionBulkAction::Delete,
                 session_ids: None,
                 project_id: None,
+                target_project_id: None,
             },
         )
         .await
@@ -3916,6 +3921,495 @@ async fn private_projects_enforce_collaborator_rls() {
     .await
     .expect("list after removal");
     assert!(removed.is_empty());
+}
+
+#[tokio::test]
+async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let Some(app_url) = std::env::var(TEST_APP_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_APP_DATABASE_URL_ENV} to run enforced RLS move tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let backend = Arc::new(PgBackend::new(
+        Store::connect(&app_url)
+            .await
+            .expect("connect application test database"),
+    ));
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("move-{tenant}"), "Move Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create other space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("move-owner-{suffix}@example.invalid"),
+        "Owner",
+    )
+    .await
+    .expect("create owner");
+    let editor = users::upsert_by_email(
+        &mut tx,
+        &format!("move-editor-{suffix}@example.invalid"),
+        "Editor",
+    )
+    .await
+    .expect("create editor");
+    let viewer = users::upsert_by_email(
+        &mut tx,
+        &format!("move-viewer-{suffix}@example.invalid"),
+        "Viewer",
+    )
+    .await
+    .expect("create viewer");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, editor.id, Role::Member)
+        .await
+        .expect("editor membership");
+    memberships::upsert(&mut tx, space.id, viewer.id, Role::Member)
+        .await
+        .expect("viewer membership");
+    let source = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Source",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create source project");
+    let target = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Target",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create target project");
+    let second_target = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Second target",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create second target project");
+    let private_project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: space.id,
+            name: "Private",
+            instructions: "",
+            default_model: None,
+            visibility: "private",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private project");
+    project_members::set_role(&mut tx, space.id, private_project.id, viewer.id, "viewer")
+        .await
+        .expect("add project viewer");
+    let other_space_project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: other_space.id,
+            name: "Other space",
+            instructions: "",
+            default_model: None,
+            visibility: "space",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create other space project");
+
+    let root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create root");
+    let branch = sessions::create_branch(
+        &mut tx,
+        sessions::NewBranchSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Root",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+            parent_session_id: root.id,
+            branch_point_message_id: None,
+            branch_point_index: Some(0),
+        },
+    )
+    .await
+    .expect("create branch");
+    let filtered_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Filtered",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create filtered root");
+    let filtered_branch = sessions::create_branch(
+        &mut tx,
+        sessions::NewBranchSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Filtered",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+            parent_session_id: filtered_root.id,
+            branch_point_message_id: None,
+            branch_point_index: Some(0),
+        },
+    )
+    .await
+    .expect("create filtered branch");
+    let other_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(second_target.id),
+            title: "Other",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create other root");
+    let temporary = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Temporary",
+            temporary: true,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create temporary session");
+    let group = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Group",
+            temporary: false,
+            group_chat: true,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create group session");
+    let locked = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Locked",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create locked session");
+    let pin_hash = locked_chat::hash_pin("1234").expect("hash locked-chat pin");
+    locked_chat::set_pin(&mut tx, owner.id, &pin_hash)
+        .await
+        .expect("set locked-chat pin");
+    sessions::set_family_locked(&mut tx, space.id, owner.id, locked.id, true)
+        .await
+        .expect("lock session");
+    let other_user_root = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(source.id),
+            title: "Other user",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(editor.id),
+        },
+    )
+    .await
+    .expect("create other user session");
+    let private_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: Some(private_project.id),
+            title: "Private",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private session");
+    tx.commit().await.expect("commit fixture");
+
+    let owner_token = "postgres-session-move-owner";
+    let owner_app = build_router(AppState::new(
+        backend.clone(),
+        AuthState::new(AuthConfig {
+            token: owner_token.to_owned(),
+            tenant_id: tenant,
+            space_id: space.id,
+            user_id: owner.id,
+            role: Role::Owner,
+            generated: Default::default(),
+            oidc: None,
+            saml: None,
+        }),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            "/sessions/bulk",
+            Some(owner_token),
+            Some(json!({
+                "action": "move",
+                "session_ids": [root.id, root.id],
+                "target_project_id": target.id
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["action"], json!("move"));
+    assert_eq!(body["affected"], json!(1));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "PATCH",
+            &format!("/sessions/{}", branch.id),
+            Some(owner_token),
+            Some(json!({
+                "title": "Branch title",
+                "pinned": true,
+                "project_id": second_target.id
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["project_id"], json!(second_target.id.to_string()));
+    assert_eq!(body["title"], json!("Branch title"));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            "/sessions/bulk",
+            Some(owner_token),
+            Some(json!({
+                "action": "move",
+                "all": true,
+                "project_id": source.id,
+                "target_project_id": target.id
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["affected"], json!(1));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            "/sessions/bulk",
+            Some(owner_token),
+            Some(json!({
+                "action": "move",
+                "session_ids": [filtered_root.id],
+                "target_project_id": other_space_project.id
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["code"], json!("not_found"));
+
+    let response = owner_app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            "/sessions/bulk",
+            Some(owner_token),
+            Some(json!({
+                "action": "move",
+                "session_ids": [filtered_root.id]
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let viewer_token = "postgres-session-move-viewer";
+    let viewer_app = build_router(AppState::new(
+        backend,
+        AuthState::new(AuthConfig {
+            token: viewer_token.to_owned(),
+            tenant_id: tenant,
+            space_id: space.id,
+            user_id: viewer.id,
+            role: Role::Member,
+            generated: Default::default(),
+            oidc: None,
+            saml: None,
+        }),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+    let response = viewer_app
+        .oneshot(gateway_request(
+            "POST",
+            "/sessions/bulk",
+            Some(viewer_token),
+            Some(json!({
+                "action": "move",
+                "session_ids": [other_root.id, private_session.id],
+                "target_project_id": target.id
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let mut tx = store.begin_tenant(tenant).await.expect("verify tenant");
+    let root = sessions::get(&mut tx, root.id)
+        .await
+        .expect("read moved root");
+    let branch = sessions::get(&mut tx, branch.id)
+        .await
+        .expect("read moved branch");
+    assert_eq!(root.project_id, Some(second_target.id));
+    assert_eq!(branch.project_id, Some(second_target.id));
+    assert_eq!(root.title, "Root");
+    assert!(!root.pinned);
+    assert_eq!(branch.title, "Branch title");
+    assert!(branch.pinned);
+    let filtered = sessions::family(&mut tx, filtered_root.id)
+        .await
+        .expect("read filtered family");
+    assert!(
+        filtered
+            .iter()
+            .all(|session| session.project_id == Some(target.id))
+    );
+    assert_eq!(
+        sessions::get(&mut tx, filtered_branch.id)
+            .await
+            .expect("read filtered branch")
+            .project_id,
+        Some(target.id)
+    );
+    for session_id in [temporary.id, group.id, locked.id, other_user_root.id] {
+        assert_eq!(
+            sessions::get(&mut tx, session_id)
+                .await
+                .expect("read excluded root")
+                .project_id,
+            Some(source.id)
+        );
+    }
+    assert_eq!(
+        sessions::get(&mut tx, other_root.id)
+            .await
+            .expect("read rolled back root")
+            .project_id,
+        Some(second_target.id)
+    );
+    tx.commit().await.expect("commit verification");
 }
 
 #[tokio::test]

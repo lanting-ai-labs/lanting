@@ -150,7 +150,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `POST /sessions/{id}/messages` → 群聊普通消息（返回 `{message, run}`；仅正文包含 `@ChatGPT` 时创建 run）
   - `GET/POST /sessions/{id}/reads` → 群聊参与者已读游标与当前用户推进已读位置
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
-  - `POST /sessions/bulk` → 原子归档、取消归档、置顶、取消置顶或删除选定会话；`all=true` 只覆盖当前用户普通根会话
+  - `POST /sessions/bulk` → 原子归档、取消归档、置顶、取消置顶、删除或移动（`action: "move"`，`target_project_id` 可为 `null`）选定会话；`all=true` 只覆盖当前用户普通根会话
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
   - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
@@ -183,6 +183,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 会话列表默认请求 `GET /sessions`（不带 query，服务端默认一页 50 条）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。列表满一页时底部显示“加载更多会话”，用 `limit=50&offset=` 追加下一页。搜索框输入即调用 `GET /sessions/search?q=&project_id=`，结果替换列表并同样支持分页。
 - 侧栏搜索框右侧“全局”按钮打开统一搜索面板：输入关键词后按会话、项目、页面、文件与知识库分组展示结果，可一键打开会话/项目/Canvas，或跳到文件库与知识库。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
+- 普通会话行提供“项目”入口，可移入任一项目或移出到“无项目”；侧栏“批量”进入多选模式，选择多个会话后通过同一对话框移动，临时会话不提供移动入口。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
 - 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。
 - 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴会话分享链接或 token，将公开文本复制到当前空间的新会话并继续对话；粘贴 `/project-shares/` 项目链接时则把项目指令与默认模型导入为当前空间的新项目。

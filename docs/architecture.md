@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接、图片块与 `_meta.ui.resourceUri` MCP App HTML；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、MCP App 资源、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、已验证工作区域名与自动加入、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/环境 profile/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者/消息作者归属/纯人类讨论与 `@ChatGPT` 触发/单调已读游标、Pulse 摘要、通知中心、账号数据导出/删除、其他 Agent setup 预览与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、已验证工作区域名与自动加入、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/环境 profile/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者/消息作者归属/纯人类讨论与 `@ChatGPT` 触发/单调已读游标、会话项目迁移与批量会话管理、Pulse 摘要、通知中心、账号数据导出/删除、其他 Agent setup 预览与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑三个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；run 结束后按 `covered_messages` 之后的下一批最多 24 条消息更新滚动摘要，并按实际摘要数量推进覆盖游标；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；③ 审计外送循环——领取 `audit_webhook_deliveries`，解密工作区签名密钥并 HMAC 签名投递，失败指数退避最多 8 次；另每 10 分钟清理临时会话、保留策略会话和 30 天前完成的审计投递；Ctrl-C 等当前 run、文档和投递收尾再退出 | 已实现：多租户轮询、上下文摘要推进、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 审计外送循环 + 保留策略清理 |
 
@@ -509,10 +509,10 @@ sequenceDiagram
 | `DELETE` | `/project-shares/{id}` | — | 已撤销分享记录 | `WriteProject` |
 | `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
 | `POST` | `/sessions` | `{title?, project_id?, temporary?, group_chat?, participant_user_ids?}` | `Session`（201） | `CreateSession` |
-| `POST` | `/sessions/bulk` | `{action, session_ids? \| all?, project_id?, confirm?}` | `{action, affected}` | `WriteSession` |
+| `POST` | `/sessions/bulk` | `{action, session_ids? \| all?, project_id?, target_project_id?, confirm?}` | `{action, affected}`；`move` 用 `target_project_id` UUID/`null` 移入或移出项目 | `WriteSession` |
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |
 | `GET` | `/search` | `?q=&limit=` | `{query, sessions, projects, artifacts, files, documents, knowledge}` | `ReadSession` |
-| `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
+| `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session`；项目变更同步根会话与全部分支 | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/draft` | — | 当前用户私有草稿 `{session_id, text, updated_at}` | `ReadSession` |
 | `PUT` | `/sessions/{id}/draft` | `{text}`（空字符串清空，≤65,536 字符） | 更新后的私有草稿 | `WriteSession` |
