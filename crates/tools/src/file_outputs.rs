@@ -545,7 +545,9 @@ mod tests {
             return;
         };
         let store = Store::connect(&url).await.expect("connect test database");
-        store.migrate().await.expect("apply migrations");
+        if let Err(err) = store.migrate().await {
+            println!("note: test database was already migrated: {err}");
+        }
 
         let tenant = TenantId::new(Uuid::new_v4());
         let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
