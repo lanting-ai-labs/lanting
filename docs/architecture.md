@@ -65,7 +65,7 @@ flowchart LR
 | `lanting-types` | lib | 共享领域类型：ID newtype、`Message`、`Part`、`RunEvent` / `RunEventKind` / `RunStatus`、`EventSeq`；跨 crate 契约，serde 用 `snake_case` + 内部 `type` 标签 | 已实现，带单测 |
 | `lanting-config` | lib | 环境变量驱动的配置（`LANTING_*`），全部字段有非密钥默认值；默认库连接指向应用角色 `lanting_app`；`Debug` 对 `s3_secret_key` 与连接串内嵌的口令一律打码 | 已实现，带单测；只覆盖基础连接配置，M1 新增的变量由各 crate 自己读（见 §2.2） |
 | `lanting-store` | lib | 持久化层：SQL 迁移（`crates/store/migrations/`：`0001_init.sql` 11 张表 + 索引 + RLS 策略，`0002_projects_usage_credentials.sql` 新增 `usage_records` 与 `provider_credentials`，`0003_knowledge.sql` 新增 `collections` / `documents` / `chunks`，`0004_computers.sql` 新增 `computers`（同样 `ENABLE` + `FORCE ROW LEVEL SECURITY` + 策略，索引 `(tenant_id, space_id, state)` 与 `(tenant_id, owner_user_id)`））、角色引导（`crates/store/sql/bootstrap_roles.sql`）与授权（`crates/store/sql/99-grants.sql`）、仓储模块（`tenants` / `spaces` / `projects` / `sessions` / `messages` / `runs` / `run_steps` / `events` / `usage` / `credentials` / `collections` / `documents` / `chunks` / `computers`）、BYOK 信封加密 `crypto`（ChaCha20-Poly1305，密钥来自 `LANTING_MASTER_KEY`）；租户上下文 `TenantTx` 是唯一入口 | 已实现：迁移 + RLS + 仓储 + crypto；静态 SQL 测试无库可跑，集成测试无库自跳过 |
-| `lanting-auth` | lib | 认证：dev bearer token、OIDC resource server 与环境配置 SAML 2.0 SP。OIDC 校验 JWT 签名、`exp`/`iss`/`aud`/`sub` 并缓存 JWKS；SAML 使用纯 Rust `samael` 校验签名断言、条件、受众与请求关联，签发 8 小时 Lanting 会话令牌；空间和角色仍由数据库 membership resolver 解析 | 已实现，带 dev token、OIDC、SAML 验签/换票、空间选择与 JWKS 缓存测试 |
+| `lanting-auth` | lib | 认证：dev bearer token、OIDC resource server、环境配置 SAML 2.0 SP 与 `lanting_sa_` opaque service-account token resolver。OIDC 校验 JWT 签名、`exp`/`iss`/`aud`/`sub` 并缓存 JWKS；SAML 使用纯 Rust `samael` 校验签名断言、条件、受众与请求关联，签发 8 小时 Lanting 会话令牌；空间和角色仍由数据库 membership resolver 解析 | 已实现，带 dev token、OIDC、SAML 验签/换票、service token、空间选择与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；在首个模型请求前通过 `ProjectDocProvider` 注入仓库级 `AGENTS.md` 指令；在 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop 生命周期点执行 Hook 并合并附加上下文/拒绝/改写/继续指令；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；注入昵称、职业、更多关于你、自定义指令与回复风格；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用；将 `agent_id` 传入 ToolContext 以选择 Agent Actions | 已实现，带 provider 解析、工具循环、审批、仓库指令、Hook 与记忆引用测试 |
@@ -75,7 +75,7 @@ flowchart LR
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接、图片块与 `_meta.ui.resourceUri` MCP App HTML；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、MCP App 资源、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，在首个模型请求前读取根级 `AGENTS.md` 仓库指令，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
@@ -149,6 +149,7 @@ flowchart LR
 | `0062_github_connections.sql` | `github_connections`：按 tenant/space/user 保存 GitHub 登录名、显示名、头像及主密钥密封的 access token；复合主键、强制 RLS，只允许当前用户查询和替换自己的连接 |
 | `0063_agent_hooks.sql` | `agent_hooks`：按 tenant/space 保存受信任的 Managed MCP Hook 名称、事件、正则 matcher、MCP server/tool、JSON 参数模板、超时、启停与创建者，带 RLS 和事件查询索引 |
 | `0064_agent_command_hooks.sql` | 为 `agent_hooks` 增加 `handler_type`（`mcp_tool` / `command`）与 `command`；允许 Command handler 不填 server/tool，并约束两种 handler 的目标字段与命令长度 |
+| `0065_service_accounts.sql` | `users.is_service_account`；RLS 保护的 `service_accounts` 保存名称、角色、启用状态与 shadow user；全局 `service_account_tokens` 只保存 token SHA-256、scopes、到期/撤销时间与创建者，供认证前按 hash 查找 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -597,6 +598,10 @@ sequenceDiagram
 | `GET` | `/api-keys` | — | `Pat[]`（无明文） | `ReadCredential` |
 | `POST` | `/api-keys` | `{name, scopes?}` | `Pat`（明文 token 仅此一次） | `WriteCredential` |
 | `DELETE` | `/api-keys/{id}` | — | 204 | `WriteCredential` |
+| `GET` / `POST` | `/service-accounts` | — / `{name, role?}` | 服务账号列表 / 新账号（201） | `ReadCredential` / `WriteCredential` |
+| `GET` / `PATCH` / `DELETE` | `/service-accounts/{id}` | `{enabled}` | 服务账号 / 更新后账号 / 204 | `ReadCredential` / `WriteCredential` |
+| `GET` / `POST` | `/service-accounts/{id}/tokens` | `{name, scopes?, ttl?}`（scopes 必须含 `codex`） | token 元数据列表 / 新 token（201，明文仅一次） | `ReadCredential` / `WriteCredential` |
+| `DELETE` | `/service-accounts/{id}/tokens/{token_id}` | — | 已撤销 token 元数据 | `WriteCredential` |
 | `GET` | `/computers` | — | `Computer[]` = `{id, name, state, image, cpu_limit, memory_mb, expires_at, created_at}` | `ReadComputer` |
 | `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?}` | `Computer`（201）／`409 computer_quota_exceeded` | `WriteComputer` |
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
@@ -669,7 +674,7 @@ Ingress，生产步骤见 `docs/deployment.md`。当前实现补充：
 - `images/computer-selkies` 固定 Selkies 2.3.1 + Xvfb + GTK4 cairo；网关提供
   `/computers/{id}/desktop` 播放页，Web 直接使用，桌面/Mobile 通过 `WebView` 嵌入，
   页面按能力选择 WebCodecs 或 JPEG 回退；
-- `mcp_servers`、`github_connections`、`agent_hooks`、`skills`、`space_settings`、`session_summaries` 持久化并通过 RLS，
+- `mcp_servers`、`github_connections`、`agent_hooks`、`service_accounts`、`skills`、`space_settings`、`session_summaries` 持久化并通过 RLS，
   管理 API 与设置 UI 已接入；
 - `runs` 绑定 `agent_id`，执行器读取 Agent 提示/工具/Skill 集合并硬约束预算；父 run
   等待子 run 回传结果，worker 至少两个并发槽位，`/runs/{id}/tree` 提供树视图；

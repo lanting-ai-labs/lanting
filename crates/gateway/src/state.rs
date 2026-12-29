@@ -19,7 +19,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use lanting_agent::{CancelRegistry, Quota};
-use lanting_auth::{AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver};
+use lanting_auth::{
+    AccessTokenResolver, AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver,
+    SERVICE_ACCOUNT_TOKEN_PREFIX,
+};
 use lanting_computer::{
     ComputerError, ComputerManager, ComputerState, CreateComputer, PgComputerStore,
     max_computers_per_space_from_env, runtime_from_env,
@@ -47,8 +50,9 @@ use lanting_store::{
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
     github_connections, hooks, identities, integrations, invitations, locked_chat, media,
     memberships, memories, messages, notifications, pats, project_members, project_shares,
-    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, session_drafts,
-    sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
+    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts,
+    session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage,
+    user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -1882,6 +1886,33 @@ pub struct PatView {
     pub id: Uuid,
     pub name: String,
     pub scopes: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// One service account; plaintext tokens are never included here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServiceAccountView {
+    pub id: Uuid,
+    pub name: String,
+    pub role: lanting_authz::Role,
+    pub enabled: bool,
+    pub created_by_user_id: Option<UserId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One service-account token; plaintext is returned only when created.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServiceAccountTokenView {
+    pub id: Uuid,
+    pub service_account_id: Uuid,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_by_user_id: Option<UserId>,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3994,6 +4025,72 @@ pub trait Backend: Send + Sync {
     /// Revokes one PAT.
     async fn revoke_pat(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError>;
 
+    /// Lists non-human service accounts in a space.
+    async fn list_service_accounts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ServiceAccountView>, StoreError>;
+
+    /// Loads one service account by id.
+    async fn get_service_account(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<ServiceAccountView, StoreError>;
+
+    /// Creates one service account with an explicit workspace role.
+    async fn create_service_account(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        name: &str,
+        role: lanting_authz::Role,
+    ) -> Result<ServiceAccountView, StoreError>;
+
+    /// Enables or disables a service account, revoking tokens when disabled.
+    async fn set_service_account_enabled(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        enabled: bool,
+    ) -> Result<ServiceAccountView, StoreError>;
+
+    /// Deletes a service account and revokes all of its tokens.
+    async fn delete_service_account(&self, tenant_id: TenantId, id: Uuid)
+    -> Result<(), StoreError>;
+
+    /// Lists token metadata for one service account.
+    async fn list_service_account_tokens(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        service_account_id: Uuid,
+    ) -> Result<Vec<ServiceAccountTokenView>, StoreError>;
+
+    /// Creates one expiring service-account token and returns its plaintext once.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_service_account_token(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        service_account_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ServiceAccountTokenView, StoreError>;
+
+    /// Permanently revokes one service-account token.
+    async fn revoke_service_account_token(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        service_account_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<ServiceAccountTokenView, StoreError>;
+
     /// Authenticates a plaintext PAT.
     async fn authenticate_pat(
         &self,
@@ -4731,6 +4828,43 @@ impl PrincipalResolver for PgPrincipalResolver {
             user_id: user.id,
             role: membership.role,
         })
+    }
+}
+
+/// Database-backed resolver for opaque service-account access tokens.
+#[derive(Clone)]
+pub struct PgAccessTokenResolver {
+    store: Store,
+}
+
+impl PgAccessTokenResolver {
+    /// Creates a resolver over the shared database store.
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl AccessTokenResolver for PgAccessTokenResolver {
+    async fn resolve(
+        &self,
+        token: &str,
+        requested_space: Option<SpaceId>,
+    ) -> Result<Option<Principal>, AuthError> {
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let account = self
+            .store
+            .lookup_service_account_token(&hash)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        Ok(account
+            .filter(|account| requested_space.is_none_or(|requested| requested == account.space_id))
+            .map(|account| Principal {
+                tenant_id: account.tenant_id,
+                space_id: account.space_id,
+                user_id: account.user_id,
+                role: account.role,
+            }))
     }
 }
 
@@ -5687,6 +5821,34 @@ fn agent_hook_view(row: lanting_store::AgentHookRow) -> AgentHookView {
         created_by_user_id: row.created_by_user_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
+    }
+}
+
+fn service_account_view(row: lanting_store::ServiceAccountRow) -> ServiceAccountView {
+    ServiceAccountView {
+        id: row.id,
+        name: row.name,
+        role: row.role,
+        enabled: row.enabled,
+        created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn service_account_token_view(
+    row: lanting_store::ServiceAccountTokenRow,
+) -> ServiceAccountTokenView {
+    ServiceAccountTokenView {
+        id: row.id,
+        service_account_id: row.service_account_id,
+        name: row.name,
+        scopes: row.scopes,
+        expires_at: row.expires_at,
+        created_by_user_id: row.created_by_user_id,
+        created_at: row.created_at,
+        revoked_at: row.revoked_at,
+        token: None,
     }
 }
 
@@ -11104,6 +11266,136 @@ impl Backend for PgBackend {
 
     async fn revoke_pat(&self, tenant_id: TenantId, id: Uuid) -> Result<(), StoreError> {
         self.store.revoke_pat(tenant_id, id).await
+    }
+
+    async fn list_service_accounts(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<ServiceAccountView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = service_accounts::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(service_account_view).collect())
+    }
+
+    async fn get_service_account(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<ServiceAccountView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = service_accounts::get(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(service_account_view(row))
+    }
+
+    async fn create_service_account(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        name: &str,
+        role: lanting_authz::Role,
+    ) -> Result<ServiceAccountView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = service_accounts::create(
+            &mut tx,
+            service_accounts::NewServiceAccount {
+                space_id,
+                name,
+                role,
+                created_by_user_id,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(service_account_view(row))
+    }
+
+    async fn set_service_account_enabled(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        enabled: bool,
+    ) -> Result<ServiceAccountView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = service_accounts::set_enabled(&mut tx, id, enabled).await?;
+        tx.commit().await?;
+        Ok(service_account_view(row))
+    }
+
+    async fn delete_service_account(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        service_accounts::delete(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_service_account_tokens(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        service_account_id: Uuid,
+    ) -> Result<Vec<ServiceAccountTokenView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = service_accounts::list_tokens(&mut tx, space_id, service_account_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(service_account_token_view).collect())
+    }
+
+    async fn create_service_account_token(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        service_account_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ServiceAccountTokenView, StoreError> {
+        let token = format!(
+            "{SERVICE_ACCOUNT_TOKEN_PREFIX}{}_{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let mut tx = self.begin(tenant_id).await?;
+        let row = service_accounts::create_token(
+            &mut tx,
+            service_accounts::NewServiceAccountToken {
+                space_id,
+                service_account_id,
+                name,
+                token_hash: &hash,
+                scopes: &scopes,
+                expires_at,
+                created_by_user_id,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        let mut view = service_account_token_view(row);
+        view.token = Some(token);
+        Ok(view)
+    }
+
+    async fn revoke_service_account_token(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        service_account_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<ServiceAccountTokenView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row =
+            service_accounts::revoke_token(&mut tx, space_id, service_account_id, token_id).await?;
+        tx.commit().await?;
+        Ok(service_account_token_view(row))
     }
 
     async fn authenticate_pat(

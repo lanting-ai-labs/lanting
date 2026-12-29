@@ -66,18 +66,18 @@ pub use state::{
     MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
     MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
     NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, PgBackend, PgPrincipalResolver, ProjectMemberView,
-    ProjectPatch, ProjectShareView, ProjectView, PromptView, PublicAgentShareView,
-    PublicArtifactShareView, PublicProfileSiteView, PublicProfileView, PublicProjectShareView,
-    PublicSessionShareView, PublicShareMessage, PublicSiteView, PublicTaskShareView,
-    PublishSiteInput, PulseDigestView, PulseItemView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow, SamlLoginCompletion,
-    ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView, SearchHitView,
-    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
-    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
-    UsageBreakdownView, UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView,
-    WorkspaceSearchView,
+    NewUserFileInput, NotificationView, PatView, PgAccessTokenResolver, PgBackend,
+    PgPrincipalResolver, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileSiteView,
+    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
+    PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView,
+    RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
+    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
+    ScimUserView, SearchHitView, ServiceAccountTokenView, ServiceAccountView, SessionBranchView,
+    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
+    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
+    SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -673,7 +673,25 @@ pub fn build_router(state: AppState) -> Router {
             "/api-keys",
             get(routes::list_api_keys).post(routes::create_api_key),
         )
-        .route("/api-keys/{id}", delete(routes::delete_api_key));
+        .route("/api-keys/{id}", delete(routes::delete_api_key))
+        .route(
+            "/service-accounts",
+            get(routes::list_service_accounts).post(routes::create_service_account),
+        )
+        .route(
+            "/service-accounts/{id}",
+            get(routes::get_service_account)
+                .patch(routes::set_service_account_enabled)
+                .delete(routes::delete_service_account),
+        )
+        .route(
+            "/service-accounts/{id}/tokens",
+            get(routes::list_service_account_tokens).post(routes::create_service_account_token),
+        )
+        .route(
+            "/service-accounts/{id}/tokens/{token_id}",
+            delete(routes::revoke_service_account_token),
+        );
 
     if routes::experimental_features_enabled() {
         router = router

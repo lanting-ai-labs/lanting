@@ -45,6 +45,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
 - `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
+- `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
@@ -156,6 +157,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /members`、`PATCH/DELETE /members/{user_id}`
   - `GET/POST /invitations`、`DELETE /invitations/{id}`、`POST /invitations/{token}/accept`
   - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）；外部 MCP/API 或 SCIM 2.0 目录同步令牌在此创建，SCIM 需填写 `scim` scope
+  - `GET/POST /service-accounts`、`GET/PATCH/DELETE /service-accounts/{id}` → 非人类工作区身份与启停生命周期
+  - `GET/POST /service-accounts/{id}/tokens`、`DELETE /service-accounts/{id}/tokens/{token_id}` → 1–365 天 access token（必须含 `codex` scope）、明文仅创建时返回、撤销与停用自动吊销
   - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
   - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
@@ -237,6 +240,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
 - 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，支持按 action 过滤、切换 JSON/CSV 并导出复制；member/viewer 不显示入口且 API 返回 403。
 - 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
+- 设置 → API 密钥页签同时展示 Service Accounts：可创建 `owner` / `admin` / `member` / `viewer` 身份、启停或删除，并为选中账号创建带 scopes 和 1–365 天有效期的 `lanting_sa_...` token；停用账号前二次确认并撤销全部令牌。
 - 设置 → 个人页签编辑显示名称、默认模型和“启动时默认打开归档箱”；保存后 `PATCH /me` 写回 `users.preferences`，客户端立即刷新工作区。
 - OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。
 

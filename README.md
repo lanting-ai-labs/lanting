@@ -373,6 +373,14 @@ Agents 页可直接复制或打开公开链接。
 PAT：`/api-keys` 可创建一次性返回明文、后续仅显示元数据的 space 级机器令牌，客户端
 “设置 → API 密钥”支持创建与撤销；`/mcp` 同时接受 OIDC/dev bearer 和未撤销 PAT。
 
+Service Accounts：owner/admin 可在“设置 → API 密钥”创建独立非人类身份并分配
+`owner` / `admin` / `member` / `viewer` 角色。每个账号可创建 1–365 天有效期的
+`lanting_sa_...` access token（明文仅返回一次），必须包含 `codex` scope，可附加其他 scopes；
+支持单独撤销、停用与删除；
+停用会立即撤销全部 live token，重新启用后必须创建新 token，删除会级联清理 shadow user、
+membership 与 token。token 可用于普通 REST、SSE 与 `/mcp` 调用，run、usage 和 audit 归属于
+该服务账号；成员列表与最后 owner 保护不把服务账号计作人类成员。
+
 产品补齐：`PATCH /me` 支持显示名称与 `preferences`（默认模型、启动时打开归档箱），
 `GET /sessions?limit=&offset=` 支持分页，`GET /sessions/{id}/export?format=markdown|json`
 导出完整会话；知识库集合支持重命名，Agent 支持编辑描述、开场白、专属知识集合、提示、模型、

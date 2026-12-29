@@ -26,7 +26,7 @@ pub async fn list(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<Member
            FROM memberships AS m
            JOIN spaces AS s ON s.tenant_id = m.tenant_id AND s.id = m.space_id
            JOIN users AS u ON u.id = m.user_id
-          WHERE m.tenant_id = $1 AND m.space_id = $2
+          WHERE m.tenant_id = $1 AND m.space_id = $2 AND NOT u.is_service_account
           ORDER BY m.created_at, m.user_id"
     ))
     .bind(tenant_id.into_inner())
@@ -153,8 +153,12 @@ pub async fn owner_count(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<i64
     let tenant_id = tx.tenant_id();
     let count = sqlx::query_scalar(
         "SELECT count(*)
-           FROM memberships
-          WHERE tenant_id = $1 AND space_id = $2 AND role = 'owner'",
+           FROM memberships AS m
+           JOIN users AS u ON u.id = m.user_id
+          WHERE m.tenant_id = $1
+            AND m.space_id = $2
+            AND m.role = 'owner'
+            AND NOT u.is_service_account",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())

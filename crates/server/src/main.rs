@@ -10,7 +10,9 @@ use std::sync::Arc;
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{AuthConfig, AuthState};
 use lanting_config::Config;
-use lanting_gateway::{AppState, PgBackend, PgPrincipalResolver, build_router};
+use lanting_gateway::{
+    AppState, PgAccessTokenResolver, PgBackend, PgPrincipalResolver, build_router,
+};
 use lanting_store::{Store, provisioning};
 use tracing_subscriber::EnvFilter;
 
@@ -66,6 +68,7 @@ async fn main() -> ExitCode {
     let redis = open_redis(&config.redis_url).await;
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let resolver = Arc::new(PgPrincipalResolver::new(store.clone()));
+    let access_tokens = Arc::new(PgAccessTokenResolver::new(store.clone()));
     let backend = Arc::new(PgBackend::new(store).with_model(default_model()));
     let quota = Quota::from_env();
     tracing::info!(
@@ -74,7 +77,9 @@ async fn main() -> ExitCode {
     );
     let state = AppState::new(
         backend,
-        AuthState::new(auth_config).with_principal_resolver(resolver),
+        AuthState::new(auth_config)
+            .with_principal_resolver(resolver)
+            .with_access_token_resolver(access_tokens),
         redis,
         cancel,
     )

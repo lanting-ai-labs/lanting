@@ -122,11 +122,11 @@ use crate::state::{
     PublicAgentShareView, PublicArtifactShareView, PublicProfileView, PublicProjectShareView,
     PublicSessionShareView, PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView,
     RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput, SamlLoginCompletion,
-    ScheduledTaskView, SearchHitView, SessionBranchView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionShareView,
-    SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch,
-    TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView, UserFileView,
-    WorkspaceSearchView,
+    ScheduledTaskView, SearchHitView, ServiceAccountTokenView, ServiceAccountView,
+    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
+    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
+    UsageBreakdownView, UsageView, UserFileView, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -11562,6 +11562,273 @@ pub async fn delete_api_key(
     authorize(&state, principal, Action::WriteCredential)?;
     state.backend.revoke_pat(principal.tenant_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /service-accounts` — lists non-human workspace identities.
+pub async fn list_service_accounts(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ServiceAccountView>>, ApiError> {
+    authorize(&state, principal, Action::ReadCredential)?;
+    Ok(Json(
+        state
+            .backend
+            .list_service_accounts(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /service-accounts`.
+#[derive(Debug, Deserialize)]
+pub struct CreateServiceAccountRequest {
+    pub name: String,
+    #[serde(default = "default_service_account_role")]
+    pub role: String,
+}
+
+fn default_service_account_role() -> String {
+    "member".to_owned()
+}
+
+/// `POST /service-accounts` — creates one service account.
+pub async fn create_service_account(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateServiceAccountRequest>,
+) -> Result<(StatusCode, Json<ServiceAccountView>), ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "invalid_service_account_name",
+            "service account name must be between 1 and 120 characters",
+        ));
+    }
+    let role = body.role.trim().parse::<Role>().map_err(|_| {
+        ApiError::bad_request(
+            "invalid_service_account_role",
+            "service account role must be owner, admin, member or viewer",
+        )
+    })?;
+    let account = state
+        .backend
+        .create_service_account(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            name,
+            role,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "service_account.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(account)))
+}
+
+/// `GET /service-accounts/{id}` — loads one service account.
+pub async fn get_service_account(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ServiceAccountView>, ApiError> {
+    authorize(&state, principal, Action::ReadCredential)?;
+    Ok(Json(
+        state
+            .backend
+            .get_service_account(principal.tenant_id, id)
+            .await?,
+    ))
+}
+
+/// Request body of `PATCH /service-accounts/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct SetServiceAccountEnabledRequest {
+    pub enabled: bool,
+}
+
+/// `PATCH /service-accounts/{id}` — enables or disables one service account.
+pub async fn set_service_account_enabled(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SetServiceAccountEnabledRequest>,
+) -> Result<Json<ServiceAccountView>, ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let account = state
+        .backend
+        .set_service_account_enabled(principal.tenant_id, id, body.enabled)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            if body.enabled {
+                "service_account.enable"
+            } else {
+                "service_account.disable"
+            },
+        )
+        .await;
+    Ok(Json(account))
+}
+
+/// `DELETE /service-accounts/{id}` — deletes one service account.
+pub async fn delete_service_account(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    state
+        .backend
+        .delete_service_account(principal.tenant_id, id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "service_account.delete",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /service-accounts/{id}/tokens` — lists token metadata.
+pub async fn list_service_account_tokens(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<ServiceAccountTokenView>>, ApiError> {
+    authorize(&state, principal, Action::ReadCredential)?;
+    Ok(Json(
+        state
+            .backend
+            .list_service_account_tokens(principal.tenant_id, principal.space_id, id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /service-accounts/{id}/tokens`.
+#[derive(Debug, Deserialize)]
+pub struct CreateServiceAccountTokenRequest {
+    pub name: String,
+    #[serde(default = "default_service_account_scopes")]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_service_account_ttl")]
+    pub ttl: i64,
+}
+
+fn default_service_account_scopes() -> Vec<String> {
+    vec!["codex".to_owned()]
+}
+
+fn default_service_account_ttl() -> i64 {
+    30 * 24 * 60 * 60
+}
+
+/// `POST /service-accounts/{id}/tokens` — creates one expiring token.
+pub async fn create_service_account_token(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CreateServiceAccountTokenRequest>,
+) -> Result<(StatusCode, Json<ServiceAccountTokenView>), ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "invalid_service_account_token_name",
+            "service account token name must be between 1 and 120 characters",
+        ));
+    }
+    if !(1..=31_536_000).contains(&body.ttl) {
+        return Err(ApiError::bad_request(
+            "invalid_service_account_token_ttl",
+            "ttl must be between 1 second and 365 days",
+        ));
+    }
+    let mut scopes = Vec::new();
+    for scope in body.scopes {
+        let scope = scope.trim();
+        if scope.is_empty() || scope.chars().count() > 120 {
+            return Err(ApiError::bad_request(
+                "invalid_service_account_scopes",
+                "service account token scopes must be between 1 and 120 characters",
+            ));
+        }
+        if !scopes.iter().any(|existing| existing == scope) {
+            scopes.push(scope.to_owned());
+        }
+    }
+    if scopes.is_empty() || scopes.len() > 16 {
+        return Err(ApiError::bad_request(
+            "invalid_service_account_scopes",
+            "service account tokens require between 1 and 16 scopes",
+        ));
+    }
+    if !scopes.iter().any(|scope| scope == "codex") {
+        return Err(ApiError::bad_request(
+            "invalid_service_account_scopes",
+            "service account tokens must include the codex scope",
+        ));
+    }
+    let expires_at = Utc::now() + Duration::seconds(body.ttl);
+    let token = state
+        .backend
+        .create_service_account_token(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            id,
+            name,
+            scopes,
+            expires_at,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "service_account.token.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(token)))
+}
+
+/// `DELETE /service-accounts/{id}/tokens/{token_id}` — revokes one token.
+pub async fn revoke_service_account_token(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path((id, token_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<ServiceAccountTokenView>, ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let token = state
+        .backend
+        .revoke_service_account_token(principal.tenant_id, principal.space_id, id, token_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "service_account.token.revoke",
+        )
+        .await;
+    Ok(Json(token))
 }
 
 // ---------------------------------------------------------------------------

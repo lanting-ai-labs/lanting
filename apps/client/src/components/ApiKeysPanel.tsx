@@ -4,6 +4,7 @@ import { AlertDialog, Button, Input } from "nsh/base";
 import { createApiKey, deleteApiKey, listApiKeys } from "../api";
 import type { Pat } from "../api";
 import { describeError } from "../format";
+import { ServiceAccountsPanel } from "./ServiceAccountsPanel";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -162,6 +163,8 @@ export function ApiKeysPanel() {
           )}
         </Each>
       </View>
+
+      <ServiceAccountsPanel />
     </Scroll>
   );
 }

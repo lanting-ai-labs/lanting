@@ -395,6 +395,30 @@ export interface Pat {
   token?: string;
 }
 
+export type ServiceAccountRole = "owner" | "admin" | "member" | "viewer";
+
+export interface ServiceAccount {
+  id: string;
+  name: string;
+  role: ServiceAccountRole;
+  enabled: boolean;
+  created_by_user_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ServiceAccountToken {
+  id: string;
+  service_account_id: string;
+  name: string;
+  scopes: string[];
+  expires_at: string;
+  created_by_user_id?: string | null;
+  created_at?: string;
+  revoked_at?: string | null;
+  token?: string;
+}
+
 export interface Run {
   id: string;
   session_id?: string;
@@ -2491,6 +2515,87 @@ export function deleteApiKey(id: string, options: ApiOptions = {}): Promise<void
   return request<void>(
     "DELETE",
     `/api-keys/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List service accounts in the current space. */
+export function listServiceAccounts(options: ApiOptions = {}): Promise<ServiceAccount[]> {
+  return request<ServiceAccount[]>("GET", "/service-accounts", undefined, options);
+}
+
+/** Create one service account. */
+export function createServiceAccount(
+  name: string,
+  role: ServiceAccountRole,
+  options: ApiOptions = {},
+): Promise<ServiceAccount> {
+  return request<ServiceAccount>("POST", "/service-accounts", { name, role }, options);
+}
+
+/** Enable or disable one service account. */
+export function setServiceAccountEnabled(
+  id: string,
+  enabled: boolean,
+  options: ApiOptions = {},
+): Promise<ServiceAccount> {
+  return request<ServiceAccount>(
+    "PATCH",
+    `/service-accounts/${encodeURIComponent(id)}`,
+    { enabled },
+    options,
+  );
+}
+
+/** Delete one service account and revoke its tokens. */
+export function deleteServiceAccount(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/service-accounts/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List token metadata for one service account. */
+export function listServiceAccountTokens(
+  id: string,
+  options: ApiOptions = {},
+): Promise<ServiceAccountToken[]> {
+  return request<ServiceAccountToken[]>(
+    "GET",
+    `/service-accounts/${encodeURIComponent(id)}/tokens`,
+    undefined,
+    options,
+  );
+}
+
+/** Create one expiring service-account token; plaintext is returned once. */
+export function createServiceAccountToken(
+  id: string,
+  name: string,
+  scopes: string[],
+  ttl: number,
+  options: ApiOptions = {},
+): Promise<ServiceAccountToken> {
+  return request<ServiceAccountToken>(
+    "POST",
+    `/service-accounts/${encodeURIComponent(id)}/tokens`,
+    { name, scopes, ttl },
+    options,
+  );
+}
+
+/** Permanently revoke one service-account token. */
+export function revokeServiceAccountToken(
+  accountId: string,
+  tokenId: string,
+  options: ApiOptions = {},
+): Promise<ServiceAccountToken> {
+  return request<ServiceAccountToken>(
+    "DELETE",
+    `/service-accounts/${encodeURIComponent(accountId)}/tokens/${encodeURIComponent(tokenId)}`,
     undefined,
     options,
   );

@@ -7,12 +7,21 @@ import {
   SESSION_ALPHA,
   USAGE_SUMMARY,
 } from "./src/api-fixtures";
-import type { AuditEvent, AuthConfig, Me, Pat } from "./src/api";
+import type {
+  AuditEvent,
+  AuthConfig,
+  Me,
+  Pat,
+  ServiceAccount,
+  ServiceAccountToken,
+} from "./src/api";
 
 const BASE = "https://api.lanting.example";
 const SPACE_ID = "00000000-0000-0000-0000-0000000000d1";
 const USER_ID = "00000000-0000-0000-0000-0000000000d2";
 const API_KEY_ID = "00000000-0000-0000-0000-0000000000e1";
+const SERVICE_ACCOUNT_ID = "00000000-0000-0000-0000-0000000000e2";
+const SERVICE_ACCOUNT_TOKEN_ID = "00000000-0000-0000-0000-0000000000e3";
 
 type Routes = Record<
   string,
@@ -69,6 +78,7 @@ function openApp(role: "owner" | "member", overrides: Routes = {}) {
       [`GET ${BASE}/credentials`]: { body: [] },
       [`GET ${BASE}/members`]: { body: [] },
       [`GET ${BASE}/invitations`]: { body: [] },
+      [`GET ${BASE}/service-accounts`]: { body: [] },
       ...overrides,
     },
   });
@@ -205,6 +215,114 @@ test("owner 可以创建并撤销 API 密钥", async () => {
       ),
   );
   await app.waitFor("text:/已撤销/");
+});
+
+test("owner 可以管理 Service Account、令牌、启停与删除", async () => {
+  let accounts: ServiceAccount[] = [];
+  let tokens: ServiceAccountToken[] = [];
+  const app = await openApp("owner", {
+    [`GET ${BASE}/service-accounts`]: () => ({ body: accounts }),
+    [`POST ${BASE}/service-accounts`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name: string;
+        role: ServiceAccount["role"];
+      };
+      expect(body).toEqual({ name: "release-automation", role: "admin" });
+      const created: ServiceAccount = {
+        id: SERVICE_ACCOUNT_ID,
+        name: body.name,
+        role: body.role,
+        enabled: true,
+        created_by_user_id: USER_ID,
+        created_at: "2023-11-14T22:13:20Z",
+        updated_at: "2023-11-14T22:13:20Z",
+      };
+      accounts = [created];
+      return { status: 201, body: created };
+    },
+    [`GET ${BASE}/service-accounts/${SERVICE_ACCOUNT_ID}/tokens`]: () => ({
+      body: tokens,
+    }),
+    [`POST ${BASE}/service-accounts/${SERVICE_ACCOUNT_ID}/tokens`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        name: string;
+        scopes: string[];
+        ttl: number;
+      };
+      expect(body).toEqual({
+        name: "production-runner",
+        scopes: ["codex"],
+        ttl: 30 * 24 * 60 * 60,
+      });
+      const created: ServiceAccountToken = {
+        id: SERVICE_ACCOUNT_TOKEN_ID,
+        service_account_id: SERVICE_ACCOUNT_ID,
+        name: body.name,
+        scopes: body.scopes,
+        expires_at: "2023-12-14T22:13:20Z",
+        created_by_user_id: USER_ID,
+        created_at: "2023-11-14T22:13:20Z",
+        token: "lanting_sa_test_token_once",
+      };
+      tokens = [{ ...created, token: undefined }];
+      return { status: 201, body: created };
+    },
+    [`DELETE ${BASE}/service-accounts/${SERVICE_ACCOUNT_ID}/tokens/${SERVICE_ACCOUNT_TOKEN_ID}`]:
+      () => {
+        tokens = tokens.map((token) => ({
+          ...token,
+          revoked_at: "2023-11-14T22:14:20Z",
+        }));
+        return { body: tokens[0] };
+      },
+    [`PATCH ${BASE}/service-accounts/${SERVICE_ACCOUNT_ID}`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { enabled: boolean };
+      expect(body.enabled).toBe(false);
+      accounts = accounts.map((account) => ({
+        ...account,
+        enabled: false,
+        updated_at: "2023-11-14T22:15:20Z",
+      }));
+      tokens = tokens.map((token) => ({
+        ...token,
+        revoked_at: token.revoked_at ?? "2023-11-14T22:15:20Z",
+      }));
+      return { body: accounts[0] };
+    },
+    [`DELETE ${BASE}/service-accounts/${SERVICE_ACCOUNT_ID}`]: () => {
+      accounts = [];
+      tokens = [];
+      return { status: 204 };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-api-keys");
+  await app.press("id:settings-tab-api-keys");
+  await app.waitFor("id:service-account-name-input");
+  await app.type("id:service-account-name-input", "release-automation");
+  await app.press("id:service-account-role-admin");
+  await app.press("id:service-account-create");
+  await app.waitFor(`id:service-account-row-${SERVICE_ACCOUNT_ID}`);
+
+  await app.press(`id:service-account-tokens-${SERVICE_ACCOUNT_ID}`);
+  await app.waitFor("id:service-account-token-name-input");
+  await app.type("id:service-account-token-name-input", "production-runner");
+  await app.press("id:service-account-token-create");
+  await app.waitFor("id:service-account-created-token");
+  expect(app.texts()).toContain("lanting_sa_test_token_once");
+
+  app.onDialog(() => "撤销");
+  await app.press(`id:service-account-token-revoke-${SERVICE_ACCOUNT_TOKEN_ID}`);
+  await app.waitFor("text:/已撤销/");
+
+  app.onDialog(() => "停用");
+  await app.press(`id:service-account-toggle-${SERVICE_ACCOUNT_ID}`);
+  await app.waitUntil(() => app.texts().some((text) => text.includes("已停用")));
+
+  app.onDialog(() => "删除");
+  await app.press(`id:service-account-delete-${SERVICE_ACCOUNT_ID}`);
+  await app.waitUntil(() => !app.shows(`id:service-account-row-${SERVICE_ACCOUNT_ID}`));
 });
 
 test("owner 可以重命名并二次确认删除当前空间", async () => {

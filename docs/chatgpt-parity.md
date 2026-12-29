@@ -82,6 +82,7 @@
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
 | SAML 2.0 SSO | Enterprise SSO | 部署可通过环境变量接入 SAML IdP；`samael` 校验响应/断言签名、条件、受众、Recipient、Destination 与 `InResponseTo`，要求断言签名并校验证书有效期；一次性 RelayState 请求与断言 ID 重放缓存落库，ACS 成功后创建或复用邮箱用户并绑定 `saml:<IdP entityID>` 身份，再签发 60 秒一次性授权码换取 8 小时 Lanting 会话令牌；客户端设置页自动显示企业 SSO 登录入口，Web/桌面 loopback/移动自定义 scheme 均复用 `/auth/callback` 完成换票 | 本轮补齐 |
 | SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
+| Service Accounts | 非人类工作区身份与 headless access token | owner/admin 可创建带 `owner` / `admin` / `member` / `viewer` 角色的独立服务账号，并创建 1–365 天有效、最多 16 个 scopes 且必须包含 `codex` 的 `lanting_sa_...` access token；明文只在创建时返回，数据库仅存 SHA-256。token 通过 opaque resolver 认证普通 REST、SSE 与 `/mcp`，run、usage、audit 归属于服务账号的 shadow user；成员列表和最后 owner 保护排除服务账号。支持单 token 撤销、启停和删除：停用立即撤销全部 live token，重新启用必须创建新 token；删除级联清理 shadow user、membership 与 token。完整生命周期与跨租户 RLS 均有真实 PostgreSQL 测试 | 本轮补齐 |
 | 合规保全与 eDiscovery | Legal hold / Compliance API | `space_settings.legal_hold_enabled` 支持带原因的保全开关；保全期间禁止删除会话、项目、知识文档、画布、记忆、提示词、Agent、定时任务、空间或账号，并暂停临时会话与保留期清理；`GET /compliance/conversations` 支持关键词、时间、成员、会话过滤，`GET /compliance/export` 导出完整会话为 JSON、JSONL 或防止公式注入的 CSV；仅 owner/admin 可访问并记录 `compliance.export` 审计 | 本轮补齐 |
 
 当前矩阵没有“未实现”项；Web/Desktop/Mobile 共用同一套网关与 NSH 客户端能力。
@@ -163,6 +164,15 @@
 - `GET /compliance/export?format=json|jsonl|csv&q=&from=&to=&user_id=&session_id=&limit=`：
   导出匹配会话。JSONL 每行一个会话，CSV 每个消息一行并包含完整 parts JSON；对以 `= + - @`
   开头的单元格加前缀防止电子表格公式注入，导出动作写入审计日志。
+- Service Accounts：`GET/POST /service-accounts` 创建和列出非人类身份，
+  `GET/PATCH/DELETE /service-accounts/{id}` 查询、启停或删除；角色为
+  `owner` / `admin` / `member` / `viewer`，仅 owner/admin 可管理。
+  `GET/POST /service-accounts/{id}/tokens` 列出或创建 token，`DELETE
+  /service-accounts/{id}/tokens/{token_id}` 永久撤销。token 使用 `lanting_sa_` 前缀，
+  默认 30 天、允许 1–365 天，必须包含 `codex` scope，明文只在创建响应出现；`service_accounts` 受 RLS 保护，
+  `service_account_tokens` 按 hash 全局查找后回到租户事务验证账号启用状态与 membership。
+  停用或删除账号会立即撤销全部 token；账号以 shadow user 参与 run、usage 与审计，但不进入
+  人类成员列表，也不计入最后 owner 保护。
 - `PATCH /space/settings` 新增 `legal_hold` 与 `legal_hold_reason`：保全状态变化记录
   `compliance.legal_hold.enable|disable|update` 审计；Legal Hold 会覆盖保留策略并阻止所有内容删除入口。
 - `GET /auth/saml/metadata`：公开 SP metadata；`GET /auth/saml/login?redirect_uri=&state=`

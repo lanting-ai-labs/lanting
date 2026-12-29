@@ -21,8 +21,8 @@ use lanting_authz::Role as AuthzRole;
 use lanting_store::{
     Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
     compliance, credentials, events, github_connections, hooks, identities, integrations,
-    invitations, locked_chat, memberships, memories, messages, runs, scim_users, session_drafts,
-    sessions, spaces, tenants, usage, user_files, users,
+    invitations, locked_chat, memberships, memories, messages, runs, scim_users, service_accounts,
+    session_drafts, sessions, spaces, tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1464,6 +1464,150 @@ async fn managed_hooks_are_isolated_per_space_and_tenant() {
             .is_not_found()
     );
     tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn service_accounts_and_tokens_are_isolated_per_tenant_and_space() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create second space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("service-owner-{}@example.invalid", Uuid::new_v4()),
+        "Service Owner",
+    )
+    .await
+    .expect("create owner");
+    memberships::upsert(&mut tx, a.space, owner.id, AuthzRole::Owner)
+        .await
+        .expect("grant owner");
+    let account = service_accounts::create(
+        &mut tx,
+        service_accounts::NewServiceAccount {
+            space_id: a.space,
+            name: "release-automation",
+            role: AuthzRole::Owner,
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create service account");
+    assert_eq!(
+        memberships::owner_count(&mut tx, a.space)
+            .await
+            .expect("count human owners"),
+        1
+    );
+    assert_eq!(
+        memberships::list(&mut tx, a.space)
+            .await
+            .expect("list visible members")
+            .len(),
+        1
+    );
+    assert!(
+        service_accounts::list(&mut tx, other_space.id)
+            .await
+            .expect("list other space service accounts")
+            .is_empty()
+    );
+    let token_hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token = service_accounts::create_token(
+        &mut tx,
+        service_accounts::NewServiceAccountToken {
+            space_id: a.space,
+            service_account_id: account.id,
+            name: "runner",
+            token_hash: &token_hash,
+            scopes: &["codex".to_owned()],
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create token");
+    tx.commit().await.expect("commit tenant a");
+
+    let principal = db
+        .store
+        .lookup_service_account_token(&token_hash)
+        .await
+        .expect("lookup service account token")
+        .expect("live service account token");
+    assert_eq!(principal.tenant_id, a.tenant);
+    assert_eq!(principal.space_id, a.space);
+    assert_eq!(principal.service_account_id, account.id);
+    assert_eq!(principal.role, AuthzRole::Owner);
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        service_accounts::list(&mut tx, a.space)
+            .await
+            .expect("list foreign service accounts")
+            .is_empty()
+    );
+    assert!(
+        service_accounts::get(&mut tx, account.id)
+            .await
+            .expect_err("foreign service account lookup")
+            .is_not_found()
+    );
+    assert!(
+        service_accounts::list_tokens(&mut tx, a.space, account.id)
+            .await
+            .expect_err("foreign service account token list")
+            .is_not_found()
+    );
+    assert!(
+        service_accounts::set_enabled(&mut tx, account.id, false)
+            .await
+            .expect_err("foreign service account disable")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit tenant b");
+
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a disable");
+    service_accounts::set_enabled(&mut tx, account.id, false)
+        .await
+        .expect("disable service account");
+    tx.commit().await.expect("commit disable");
+    assert!(
+        db.store
+            .lookup_service_account_token(&token_hash)
+            .await
+            .expect("lookup disabled token")
+            .is_none()
+    );
+    assert!(token.revoked_at.is_none());
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin token read");
+    let tokens = service_accounts::list_tokens(&mut tx, a.space, account.id)
+        .await
+        .expect("list disabled tokens");
+    assert_eq!(tokens.len(), 1);
+    assert!(tokens[0].revoked_at.is_some());
+    tx.commit().await.expect("commit token read");
 }
 
 #[tokio::test]

@@ -1,23 +1,24 @@
 //! PostgreSQL-backed tests for the OIDC team and invitation lifecycle.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use lanting_auth::{AuthenticatedIdentity, PrincipalResolver};
+use lanting_auth::{AuthConfig, AuthState, AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
     AgentHookInput, AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend,
     ComplianceSearchFilter, CreateSessionInput, NewArtifactInput, NewMcpServerInput,
-    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, PgBackend, PgPrincipalResolver,
-    PublishSiteInput, RunOptions, SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate,
-    SessionFilter, SkillPatchInput,
+    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, PgAccessTokenResolver,
+    PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions, SamlLoginCompletion,
+    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
 };
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
     documents, github_connections, identities, integrations, memberships, memories, messages,
-    notifications, projects, runs, schedule, sessions, spaces, task_webhooks, tasks, tenants,
-    user_files, users,
+    notifications, projects, runs, schedule, service_accounts, sessions, spaces, task_webhooks,
+    tasks, tenants, user_files, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -3064,4 +3065,175 @@ async fn site_publishes_updates_remixes_and_unpublishes_an_artifact() {
             .expect("load artifact site after unpublish")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn service_accounts_authenticate_and_revoke_tokens_in_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("service-{tenant}"), "Service Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner =
+        users::upsert_by_email(&mut tx, &format!("owner-{tenant}@example.invalid"), "Owner")
+            .await
+            .expect("create owner");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("grant owner");
+    tx.commit().await.expect("commit seed");
+
+    let backend = PgBackend::new(store.clone());
+    let account = backend
+        .create_service_account(
+            tenant,
+            space.id,
+            owner.id,
+            "release-automation",
+            Role::Admin,
+        )
+        .await
+        .expect("create service account");
+    assert_eq!(account.name, "release-automation");
+    assert_eq!(account.role, Role::Admin);
+    assert!(account.enabled);
+
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin account read");
+    let stored = service_accounts::get(&mut tx, account.id)
+        .await
+        .expect("load stored service account");
+    tx.commit().await.expect("commit account read");
+    assert_ne!(stored.user_id, owner.id);
+
+    let created_token = backend
+        .create_service_account_token(
+            tenant,
+            space.id,
+            owner.id,
+            account.id,
+            "production-runner",
+            vec!["codex".to_owned()],
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create service account token");
+    let token = created_token.token.clone().expect("plaintext token");
+    assert!(token.starts_with("lanting_sa_"));
+
+    let auth = AuthState::new(AuthConfig::from_env())
+        .with_access_token_resolver(Arc::new(PgAccessTokenResolver::new(store.clone())));
+    let principal = auth
+        .authenticate(Some(&format!("Bearer {token}")))
+        .await
+        .expect("authenticate service account token");
+    assert_eq!(principal.tenant_id, tenant);
+    assert_eq!(principal.space_id, space.id);
+    assert_eq!(principal.user_id, stored.user_id);
+    assert_eq!(principal.role, Role::Admin);
+
+    let listed = backend
+        .list_service_account_tokens(tenant, space.id, account.id)
+        .await
+        .expect("list service account tokens");
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].token.is_none());
+
+    backend
+        .revoke_service_account_token(tenant, space.id, account.id, created_token.id)
+        .await
+        .expect("revoke service account token");
+    assert_eq!(
+        auth.authenticate(Some(&format!("Bearer {token}")))
+            .await
+            .unwrap_err(),
+        lanting_auth::AuthError::InvalidToken
+    );
+
+    let second = backend
+        .create_service_account_token(
+            tenant,
+            space.id,
+            owner.id,
+            account.id,
+            "rotated-runner",
+            vec!["codex".to_owned()],
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create second token")
+        .token
+        .expect("second plaintext token");
+    backend
+        .set_service_account_enabled(tenant, account.id, false)
+        .await
+        .expect("disable service account");
+    assert_eq!(
+        auth.authenticate(Some(&format!("Bearer {second}")))
+            .await
+            .unwrap_err(),
+        lanting_auth::AuthError::InvalidToken
+    );
+    let tokens = backend
+        .list_service_account_tokens(tenant, space.id, account.id)
+        .await
+        .expect("list revoked tokens");
+    assert_eq!(tokens.len(), 2);
+    assert!(tokens.iter().all(|token| token.revoked_at.is_some()));
+
+    backend
+        .set_service_account_enabled(tenant, account.id, true)
+        .await
+        .expect("enable service account");
+    let third = backend
+        .create_service_account_token(
+            tenant,
+            space.id,
+            owner.id,
+            account.id,
+            "final-runner",
+            vec!["codex".to_owned()],
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .expect("create third token")
+        .token
+        .expect("third plaintext token");
+    backend
+        .delete_service_account(tenant, account.id)
+        .await
+        .expect("delete service account");
+    assert_eq!(
+        auth.authenticate(Some(&format!("Bearer {third}")))
+            .await
+            .unwrap_err(),
+        lanting_auth::AuthError::InvalidToken
+    );
+    let mut tx = store.begin_tenant(tenant).await.expect("begin delete read");
+    assert!(
+        service_accounts::get(&mut tx, account.id)
+            .await
+            .expect_err("deleted service account")
+            .is_not_found()
+    );
+    assert!(
+        users::get(&mut tx, stored.user_id)
+            .await
+            .expect_err("deleted shadow user")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit delete read");
 }

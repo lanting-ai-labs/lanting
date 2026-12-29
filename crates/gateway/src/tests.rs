@@ -13,7 +13,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use lanting_agent::{CancelRegistry, Quota};
-use lanting_auth::{AuthConfig, AuthState, GeneratedIds, Principal, PrincipalResolver, SamlConfig};
+use lanting_auth::{
+    AccessTokenResolver, AuthConfig, AuthState, GeneratedIds, Principal, PrincipalResolver,
+    SamlConfig,
+};
 use lanting_authz::Role;
 use lanting_computer::{ComputerError, ComputerState, CreateComputer};
 use lanting_knowledge::S3Store;
@@ -245,6 +248,8 @@ pub(crate) struct MockBackend {
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
     pats: Mutex<Vec<(PatView, String)>>,
+    service_accounts: Mutex<Vec<ServiceAccountView>>,
+    service_account_tokens: Mutex<HashMap<Uuid, Vec<(ServiceAccountTokenView, String)>>>,
     scim_users: Mutex<Vec<ScimUserView>>,
     spaces: Mutex<Vec<MembershipView>>,
     members: Mutex<Vec<MemberView>>,
@@ -410,6 +415,8 @@ impl Default for MockBackend {
                 updated_at: timestamp(),
             }),
             pats: Mutex::new(Vec::new()),
+            service_accounts: Mutex::new(Vec::new()),
+            service_account_tokens: Mutex::new(HashMap::new()),
             scim_users: Mutex::new(Vec::new()),
             spaces: Mutex::new(vec![MembershipView {
                 space_id: space_id(),
@@ -6265,6 +6272,191 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn list_service_accounts(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<ServiceAccountView>, StoreError> {
+        Ok(self.service_accounts.lock().unwrap().clone())
+    }
+
+    async fn get_service_account(
+        &self,
+        _tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<ServiceAccountView, StoreError> {
+        self.service_accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|account| account.id == id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("service_account", id))
+    }
+
+    async fn create_service_account(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        created_by_user_id: UserId,
+        name: &str,
+        role: lanting_authz::Role,
+    ) -> Result<ServiceAccountView, StoreError> {
+        let mut accounts = self.service_accounts.lock().unwrap();
+        if accounts
+            .iter()
+            .any(|account| account.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StoreError::Conflict(format!(
+                "duplicate service account {name}"
+            )));
+        }
+        let view = ServiceAccountView {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            role,
+            enabled: true,
+            created_by_user_id: Some(created_by_user_id),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        accounts.push(view.clone());
+        Ok(view)
+    }
+
+    async fn set_service_account_enabled(
+        &self,
+        _tenant_id: TenantId,
+        id: Uuid,
+        enabled: bool,
+    ) -> Result<ServiceAccountView, StoreError> {
+        let mut accounts = self.service_accounts.lock().unwrap();
+        let account = accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| StoreError::not_found("service_account", id))?;
+        account.enabled = enabled;
+        account.updated_at = timestamp();
+        let view = account.clone();
+        if !enabled {
+            let mut tokens = self.service_account_tokens.lock().unwrap();
+            if let Some(tokens) = tokens.get_mut(&id) {
+                for (token, _) in tokens {
+                    token.revoked_at.get_or_insert(timestamp());
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    async fn delete_service_account(
+        &self,
+        _tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut accounts = self.service_accounts.lock().unwrap();
+        let position = accounts
+            .iter()
+            .position(|account| account.id == id)
+            .ok_or_else(|| StoreError::not_found("service_account", id))?;
+        accounts.remove(position);
+        self.service_account_tokens.lock().unwrap().remove(&id);
+        Ok(())
+    }
+
+    async fn list_service_account_tokens(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        service_account_id: Uuid,
+    ) -> Result<Vec<ServiceAccountTokenView>, StoreError> {
+        if !self
+            .service_accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|account| account.id == service_account_id)
+        {
+            return Err(StoreError::not_found("service_account", service_account_id));
+        }
+        Ok(self
+            .service_account_tokens
+            .lock()
+            .unwrap()
+            .get(&service_account_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(mut view, _)| {
+                view.token = None;
+                view
+            })
+            .collect())
+    }
+
+    async fn create_service_account_token(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        created_by_user_id: UserId,
+        service_account_id: Uuid,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<ServiceAccountTokenView, StoreError> {
+        let accounts = self.service_accounts.lock().unwrap();
+        let account = accounts
+            .iter()
+            .find(|account| account.id == service_account_id)
+            .ok_or_else(|| StoreError::not_found("service_account", service_account_id))?;
+        if !account.enabled {
+            return Err(StoreError::Conflict(
+                "service account is disabled".to_owned(),
+            ));
+        }
+        let token = format!(
+            "{}{}",
+            lanting_auth::SERVICE_ACCOUNT_TOKEN_PREFIX,
+            Uuid::new_v4().simple()
+        );
+        let view = ServiceAccountTokenView {
+            id: Uuid::new_v4(),
+            service_account_id,
+            name: name.to_owned(),
+            scopes,
+            expires_at,
+            created_by_user_id: Some(created_by_user_id),
+            created_at: timestamp(),
+            revoked_at: None,
+            token: Some(token.clone()),
+        };
+        self.service_account_tokens
+            .lock()
+            .unwrap()
+            .entry(service_account_id)
+            .or_default()
+            .push((view.clone(), token));
+        Ok(view)
+    }
+
+    async fn revoke_service_account_token(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        service_account_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<ServiceAccountTokenView, StoreError> {
+        let mut tokens = self.service_account_tokens.lock().unwrap();
+        let Some((view, _)) = tokens
+            .get_mut(&service_account_id)
+            .and_then(|tokens| tokens.iter_mut().find(|(view, _)| view.id == token_id))
+        else {
+            return Err(StoreError::not_found("service_account_token", token_id));
+        };
+        view.revoked_at = Some(view.revoked_at.unwrap_or_else(timestamp));
+        Ok(view.clone())
+    }
+
     async fn authenticate_pat(
         &self,
         token: &str,
@@ -6983,6 +7175,25 @@ impl PrincipalResolver for SamlTestResolver {
     }
 }
 
+struct ServiceAccountTestResolver;
+
+#[async_trait]
+impl AccessTokenResolver for ServiceAccountTestResolver {
+    async fn resolve(
+        &self,
+        token: &str,
+        _requested_space: Option<SpaceId>,
+    ) -> Result<Option<Principal>, lanting_auth::AuthError> {
+        if token != "lanting_sa_test-token" {
+            return Ok(None);
+        }
+        Ok(Some(principal_for(
+            UserId::new(Uuid::from_u128(0x99)),
+            Role::Member,
+        )))
+    }
+}
+
 fn state_with_quota(role: Role, backend: MockBackend, quota: Quota) -> AppState {
     state(role, backend).0.with_quota(quota)
 }
@@ -7237,6 +7448,213 @@ async fn personal_access_tokens_authenticate_mcp_and_can_be_revoked() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn service_accounts_manage_roles_tokens_and_enabled_state() {
+    let app = router(Role::Owner, MockBackend::default());
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/service-accounts",
+            Some(TOKEN),
+            Some(json!({"name": "release", "role": "superuser"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_service_account_role")
+    );
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/service-accounts",
+            Some(TOKEN),
+            Some(json!({"name": "release-automation", "role": "member"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let account_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["name"], json!("release-automation"));
+    assert_eq!(created["role"], json!("member"));
+    assert_eq!(created["enabled"], json!(true));
+
+    let disabled = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/service-accounts/{account_id}"),
+            Some(TOKEN),
+            Some(json!({"enabled": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+    assert_eq!(body_json(disabled).await["enabled"], json!(false));
+
+    let rejected_token = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/service-accounts/{account_id}/tokens"),
+            Some(TOKEN),
+            Some(json!({"name": "runner", "ttl": 3600})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected_token.status(), StatusCode::CONFLICT);
+
+    app.clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/service-accounts/{account_id}"),
+            Some(TOKEN),
+            Some(json!({"enabled": true})),
+        ))
+        .await
+        .unwrap();
+
+    let invalid_scopes = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/service-accounts/{account_id}/tokens"),
+            Some(TOKEN),
+            Some(json!({"name": "runner", "scopes": ["other"], "ttl": 3600})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_scopes.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_scopes).await["code"],
+        json!("invalid_service_account_scopes")
+    );
+
+    let created_token = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/service-accounts/{account_id}/tokens"),
+            Some(TOKEN),
+            Some(json!({
+                "name": "production-runner",
+                "scopes": ["codex", "codex"],
+                "ttl": 3600
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created_token.status(), StatusCode::CREATED);
+    let created_token = body_json(created_token).await;
+    let token_id = created_token["id"].as_str().unwrap().to_owned();
+    assert!(
+        created_token["token"]
+            .as_str()
+            .is_some_and(|token| token.starts_with("lanting_sa_"))
+    );
+    assert_eq!(created_token["scopes"], json!(["codex"]));
+    assert_eq!(created_token["revoked_at"], Value::Null);
+
+    let listed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/service-accounts/{account_id}/tokens"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    let listed = body_json(listed).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(listed[0].get("token").is_none());
+
+    let revoked = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/service-accounts/{account_id}/tokens/{token_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(body_json(revoked).await["revoked_at"].is_string());
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/service-accounts/{account_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let listed = app
+        .oneshot(request("GET", "/service-accounts", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(listed).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn service_account_tokens_authenticate_regular_gateway_requests() {
+    let auth =
+        auth_state(Role::Owner).with_access_token_resolver(Arc::new(ServiceAccountTestResolver));
+    let app = build_router(AppState::new(
+        Arc::new(MockBackend::default()),
+        auth,
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let accepted = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/sessions",
+            Some("lanting_sa_test-token"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    let rejected = app
+        .oneshot(request(
+            "GET",
+            "/sessions",
+            Some("lanting_sa_unknown-token"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn members_cannot_create_service_accounts() {
+    let app = router(Role::Member, MockBackend::default());
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/service-accounts",
+            Some(TOKEN),
+            Some(json!({"name": "release-automation"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

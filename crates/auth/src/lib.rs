@@ -169,6 +169,20 @@ pub trait PrincipalResolver: Send + Sync {
     ) -> Result<Principal, AuthError>;
 }
 
+/// Prefix reserved for opaque service-account access tokens.
+pub const SERVICE_ACCOUNT_TOKEN_PREFIX: &str = "lanting_sa_";
+
+/// Resolves an opaque service-account token into a workspace principal.
+#[async_trait]
+pub trait AccessTokenResolver: Send + Sync {
+    /// Returns `None` when the token is unknown, expired, revoked or disabled.
+    async fn resolve(
+        &self,
+        token: &str,
+        requested_space: Option<SpaceId>,
+    ) -> Result<Option<Principal>, AuthError>;
+}
+
 /// Records which dev identifiers were derived instead of read from the
 /// environment, so the startup log can say so.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -558,6 +572,7 @@ pub struct AuthState {
     http: reqwest::Client,
     jwks: Arc<Mutex<Option<CachedJwks>>>,
     resolver: Option<Arc<dyn PrincipalResolver>>,
+    access_tokens: Option<Arc<dyn AccessTokenResolver>>,
     saml: Option<SamlRuntime>,
     saml_error: Option<String>,
 }
@@ -604,6 +619,7 @@ impl AuthState {
             http: reqwest::Client::new(),
             jwks: Arc::new(Mutex::new(None)),
             resolver: None,
+            access_tokens: None,
             saml,
             saml_error,
         }
@@ -612,6 +628,12 @@ impl AuthState {
     /// Installs the database-backed membership resolver.
     pub fn with_principal_resolver(mut self, resolver: Arc<dyn PrincipalResolver>) -> Self {
         self.resolver = Some(resolver);
+        self
+    }
+
+    /// Installs the database-backed opaque access-token resolver.
+    pub fn with_access_token_resolver(mut self, resolver: Arc<dyn AccessTokenResolver>) -> Self {
+        self.access_tokens = Some(resolver);
         self
     }
 
@@ -661,6 +683,15 @@ impl AuthState {
         authorization: Option<&str>,
         requested_space: Option<SpaceId>,
     ) -> Result<Principal, AuthError> {
+        let header = authorization.ok_or(AuthError::MissingToken)?;
+        let token = bearer_token(header).ok_or(AuthError::MissingToken)?;
+        if token.starts_with(SERVICE_ACCOUNT_TOKEN_PREFIX) {
+            let resolver = self.access_tokens.as_ref().ok_or(AuthError::InvalidToken)?;
+            return resolver
+                .resolve(token, requested_space)
+                .await?
+                .ok_or(AuthError::InvalidToken);
+        }
         let identity = self.identity(authorization).await?;
         if identity.is_dev {
             return Ok(self.principal());
@@ -1121,6 +1152,53 @@ mod tests {
 
     struct TestResolver {
         space_id: SpaceId,
+    }
+
+    struct TestAccessTokenResolver {
+        requested_space: SpaceId,
+    }
+
+    #[async_trait]
+    impl AccessTokenResolver for TestAccessTokenResolver {
+        async fn resolve(
+            &self,
+            token: &str,
+            requested_space: Option<SpaceId>,
+        ) -> Result<Option<Principal>, AuthError> {
+            if token != "lanting_sa_test-token" {
+                return Ok(None);
+            }
+            Ok(Some(Principal {
+                tenant_id: TenantId::new(Uuid::from_u128(0xa1)),
+                space_id: requested_space.unwrap_or(self.requested_space),
+                user_id: UserId::new(Uuid::from_u128(0xc3)),
+                role: Role::Member,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn service_account_tokens_use_the_opaque_resolver_and_requested_space() {
+        let fallback = SpaceId::new(Uuid::from_u128(0xb2));
+        let requested = SpaceId::new(Uuid::from_u128(0xb3));
+        let state = AuthState::new(AuthConfig::from_lookup(|_| None)).with_access_token_resolver(
+            Arc::new(TestAccessTokenResolver {
+                requested_space: fallback,
+            }),
+        );
+        let principal = state
+            .authenticate_with_space(Some("Bearer lanting_sa_test-token"), Some(requested))
+            .await
+            .expect("service account token");
+        assert_eq!(principal.space_id, requested);
+        assert_eq!(principal.role, Role::Member);
+        assert_eq!(
+            state
+                .authenticate(Some("Bearer lanting_sa_unknown"))
+                .await
+                .unwrap_err(),
+            AuthError::InvalidToken
+        );
     }
 
     #[async_trait]

@@ -251,6 +251,12 @@ fn membership_role_from_db(value: &str) -> Result<MembershipRole, sqlx::Error> {
     MembershipRole::from_db(value).ok_or_else(|| decode_error("memberships.role", value))
 }
 
+fn membership_role_from_row(row: &sqlx::postgres::PgRow) -> Result<MembershipRole, sqlx::Error> {
+    use sqlx::Row as _;
+    let value: String = row.try_get("role")?;
+    membership_role_from_db(&value)
+}
+
 /// Maps a [`RunStatus`] to the value stored in `runs.status`.
 pub(crate) fn run_status_to_db(status: RunStatus) -> &'static str {
     match status {
@@ -777,6 +783,66 @@ pg_row!(GitHubConnectionRow, |row| {
     avatar_url: row.try_get("avatar_url")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
+});
+
+/// One non-human workspace identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceAccountRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub user_id: UserId,
+    pub name: String,
+    pub role: MembershipRole,
+    pub enabled: bool,
+    pub created_by_user_id: Option<UserId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(ServiceAccountRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    name: row.try_get("name")?,
+    role: membership_role_from_row(row)?,
+    enabled: row.try_get("enabled")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// One service-account access token without plaintext material.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceAccountTokenRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub service_account_id: Uuid,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_by_user_id: Option<UserId>,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+pg_row!(ServiceAccountTokenRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    service_account_id: row.try_get("service_account_id")?,
+    name: row.try_get("name")?,
+    scopes: row.try_get("scopes")?,
+    expires_at: row.try_get("expires_at")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    revoked_at: row.try_get("revoked_at")?,
 });
 
 /// One managed lifecycle hook.
