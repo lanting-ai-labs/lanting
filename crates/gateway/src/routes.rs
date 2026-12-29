@@ -479,6 +479,31 @@ fn validate_personalization_preferences(preferences: &serde_json::Value) -> Resu
             }
         }
     }
+    match preferences.get("speech_language") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(value))
+            if matches!(
+                value.as_str(),
+                "zh-CN"
+                    | "zh-TW"
+                    | "en-US"
+                    | "ja-JP"
+                    | "ko-KR"
+                    | "es-ES"
+                    | "fr-FR"
+                    | "de-DE"
+                    | "pt-BR"
+                    | "it-IT"
+                    | "hi-IN"
+                    | "ar-SA"
+            ) => {}
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "invalid_preferences",
+                "preferences.speech_language must be a supported BCP 47 language tag",
+            ));
+        }
+    }
     Ok(())
 }
 

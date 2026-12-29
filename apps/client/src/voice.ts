@@ -5,7 +5,12 @@ import type { SpeechSession } from "nsh-extra";
 import { synthesizeSpeech } from "./api";
 import { drainSpeechChunks, speakableText, voiceErrorMessage } from "./voice-text";
 
-export { drainSpeechChunks, speakableText, voiceErrorMessage } from "./voice-text";
+export {
+  drainSpeechChunks,
+  mergeDictation,
+  speakableText,
+  voiceErrorMessage,
+} from "./voice-text";
 
 /** Whether on-device speech recognition is available on this platform. */
 export async function speechAvailable(): Promise<boolean> {
@@ -34,8 +39,14 @@ export interface Dictation {
   dispose: () => void;
 }
 
-/** Starts on-device dictation through NSH's `nsh-extra` speech module. */
-export function startDictation(handlers: DictationHandlers, lang = "zh-CN"): Dictation {
+/**
+ * Starts on-device dictation through NSH's `nsh-extra` speech module.
+ * `null` asks the platform to use the user's configured language.
+ */
+export function startDictation(
+  handlers: DictationHandlers,
+  lang: string | null = null,
+): Dictation {
   let session: SpeechSession | null = null;
   let finished = false;
   const finish = (text: string, error: string | null): void => {

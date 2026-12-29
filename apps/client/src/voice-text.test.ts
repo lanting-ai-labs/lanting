@@ -1,6 +1,11 @@
 import { expect, test } from "nsh/test";
 
-import { drainSpeechChunks, speakableText, voiceErrorMessage } from "./voice-text";
+import {
+  drainSpeechChunks,
+  mergeDictation,
+  speakableText,
+  voiceErrorMessage,
+} from "./voice-text";
 
 test("语音错误码映射为可读提示", () => {
   expect(voiceErrorMessage("not-allowed")).toContain("权限");
@@ -29,6 +34,15 @@ test("流式朗读按句切分并保留未完成的尾句", () => {
   const second = drainSpeechChunks(`${first.rest}完了。`);
   expect(second.chunks).toEqual(["还在说完了。"]);
   expect(second.rest).toBe("");
+});
+
+test("实时听写会保留已有草稿并按语言选择分隔方式", () => {
+  expect(mergeDictation("", "hello")).toBe("hello");
+  expect(mergeDictation("Draft:", "hello")).toBe("Draft: hello");
+  expect(mergeDictation("你好", "世界")).toBe("你好世界");
+  expect(mergeDictation("hello", "，world")).toBe("hello，world");
+  expect(mergeDictation("keep  ", "next")).toBe("keep next");
+  expect(mergeDictation("keep", "   ")).toBe("keep");
 });
 
 test("流式朗读会等待代码块闭合且收尾时清理未闭合代码块", () => {

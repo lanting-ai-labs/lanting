@@ -141,6 +141,7 @@ import type { ChatAttachment, ChatMessage } from "./format";
 import { audioMime, documentMime, isDocumentMime, videoMime } from "./file-types";
 import { storedMessagesToChat } from "./messages";
 import {
+  mergeDictation,
   speakableText,
   speechAvailable,
   SpeechPlayer,
@@ -150,8 +151,12 @@ import {
 import type { Dictation } from "./voice";
 import { DeltaBuffer, subscribeRun } from "./sse";
 import type { RunEvent, RunSubscription } from "./sse";
-import { parseTtsVoice } from "./personalization";
-import type { TtsVoice } from "./personalization";
+import {
+  parseSpeechLanguage,
+  parseTtsVoice,
+  speechLocale,
+} from "./personalization";
+import type { SpeechLanguage, TtsVoice } from "./personalization";
 import {
   getActiveAccountId,
   loadAccounts,
@@ -435,6 +440,11 @@ export function App() {
   const voiceAutoSpeak = signal(true);
   const voiceContinuous = signal(false);
   const speechVoice = signal<TtsVoice>("alloy");
+  const speechLanguage = signal<SpeechLanguage>("auto");
+  const composerDictationActive = signal(false);
+  const composerDictationStarting = signal(false);
+  const composerDictationStopping = signal(false);
+  const composerDictationError = signal<string | null>(null);
   const speaking = signal(false);
   const prompts = signal<PromptTemplate[]>([]);
   const promptOpen = signal(false);
@@ -470,6 +480,11 @@ export function App() {
   let deltaBuffer: DeltaBuffer | null = null;
   let activeAssistantId: string | null = null;
   let dictation: Dictation | null = null;
+  let inlineDictation: Dictation | null = null;
+  let inlineDictationGeneration = 0;
+  let inlineDictationBase = "";
+  let inlineDictationLastText = "";
+  let inlineDictationSessionId: string | null = null;
   let speechPlayer: SpeechPlayer | null = null;
   let speechStream: SpeechStream | null = null;
   let speechMutedForRun = false;
@@ -600,6 +615,114 @@ export function App() {
     else scheduleDraftSave(sessionId, value);
   };
 
+  const resetInlineDictation = (): void => {
+    inlineDictationGeneration += 1;
+    const active = inlineDictation;
+    inlineDictation = null;
+    inlineDictationBase = "";
+    inlineDictationLastText = "";
+    inlineDictationSessionId = null;
+    composerDictationActive.set(false);
+    composerDictationStarting.set(false);
+    composerDictationStopping.set(false);
+    try {
+      active?.abort();
+    } catch {
+      // The speech session may already have ended on its own.
+    }
+  };
+
+  const cancelInlineDictation = (revert = false): void => {
+    const sessionId = inlineDictationSessionId;
+    const base = inlineDictationBase;
+    resetInlineDictation();
+    if (revert && sessionId === activeSessionId()) {
+      updateDraft(base, true, true);
+    }
+  };
+
+  const stopInlineDictation = (): void => {
+    if (!composerDictationActive() || composerDictationStopping()) return;
+    composerDictationStopping.set(true);
+    inlineDictation?.stop();
+  };
+
+  const toggleInlineDictation = async (): Promise<void> => {
+    if (composerDictationActive()) {
+      stopInlineDictation();
+      return;
+    }
+    if (composerDictationStarting()) return;
+    composerDictationError.set(null);
+    if (voiceOpen()) closeVoice();
+    const seq = ++inlineDictationGeneration;
+    inlineDictationSessionId = activeSessionId();
+    inlineDictationBase = draft();
+    inlineDictationLastText = "";
+    composerDictationStarting.set(true);
+    const available = await speechAvailable();
+    if (seq !== inlineDictationGeneration) return;
+    composerDictationStarting.set(false);
+    if (!available) {
+      inlineDictationSessionId = null;
+      inlineDictationBase = "";
+      composerDictationError.set("当前平台不支持语音听写");
+      return;
+    }
+    composerDictationActive.set(true);
+    const handle = startDictation(
+      {
+        onStart: () => {
+          if (seq !== inlineDictationGeneration) return;
+          composerDictationStarting.set(false);
+          composerDictationActive.set(true);
+        },
+        onTranscript: (text) => {
+          if (seq !== inlineDictationGeneration) return;
+          inlineDictationLastText = text;
+          updateDraft(mergeDictation(inlineDictationBase, text));
+        },
+        onEnd: (text, error) => {
+          if (seq !== inlineDictationGeneration) return;
+          inlineDictation = null;
+          composerDictationActive.set(false);
+          composerDictationStarting.set(false);
+          composerDictationStopping.set(false);
+          const finalText = (text || inlineDictationLastText).trim();
+          if (finalText) {
+            updateDraft(mergeDictation(inlineDictationBase, finalText));
+          }
+          if (error) {
+            composerDictationError.set(error);
+          } else if (!finalText) {
+            composerDictationError.set("没有听到说话内容");
+          }
+          inlineDictationBase = "";
+          inlineDictationLastText = "";
+          inlineDictationSessionId = null;
+        },
+      },
+      speechLocale(speechLanguage()),
+    );
+    if (seq === inlineDictationGeneration && composerDictationActive()) {
+      inlineDictation = handle;
+    }
+  };
+
+  const updateComposerDraft = (value: string): void => {
+    composerDictationError.set(null);
+    if (composerDictationActive() || composerDictationStarting()) {
+      cancelInlineDictation(false);
+    }
+    updateDraft(value);
+  };
+
+  const commitInlineDictationForAction = (): void => {
+    if (composerDictationActive() || composerDictationStarting()) {
+      cancelInlineDictation(false);
+    }
+  };
+
   const discardSessionDraft = (sessionId: string): void => {
     const timer = sessionDraftTimers.get(sessionId);
     if (timer !== undefined) {
@@ -613,6 +736,8 @@ export function App() {
   };
 
   const resetDraftState = (): void => {
+    cancelInlineDictation(false);
+    composerDictationError.set(null);
     for (const timer of sessionDraftTimers.values()) clearTimeout(timer);
     sessionDraftTimers.clear();
     sessionDrafts.clear();
@@ -676,6 +801,13 @@ export function App() {
   effect(() => {
     const next = activeSessionId();
     if (next === activeDraftSessionId) return;
+    composerDictationError.set(null);
+    if (
+      (composerDictationActive() || composerDictationStarting()) &&
+      inlineDictationSessionId !== next
+    ) {
+      cancelInlineDictation(false);
+    }
     const previous = activeDraftSessionId;
     if (previous) {
       const value = untracked(draft);
@@ -1094,6 +1226,7 @@ export function App() {
   const speakText = async (text: string): Promise<void> => {
     const spoken = speakableText(text);
     if (!spoken) return;
+    cancelInlineDictation(false);
     const canPlay = await AudioPlayer.available().catch(() => false);
     if (!canPlay) {
       voiceStatus.set("当前平台无法播放语音");
@@ -1140,6 +1273,8 @@ export function App() {
   };
 
   const openVoice = async (): Promise<void> => {
+    cancelInlineDictation(false);
+    composerDictationError.set(null);
     voiceOpen.set(true);
     voiceError.set(null);
     voiceStatus.set(null);
@@ -1163,6 +1298,7 @@ export function App() {
 
   const startVoiceListening = (): void => {
     if (voiceListening()) return;
+    cancelInlineDictation(false);
     dictationBargeIn = false;
     voiceError.set(null);
     voiceTranscript.set("");
@@ -1173,56 +1309,59 @@ export function App() {
     );
     dictation?.dispose();
     voiceListening.set(true);
-    dictation = startDictation({
-      onStart: () => {
-        voiceListening.set(true);
-        voiceStatus.set(
-          voiceContinuous() && (running() || speaking())
-            ? "正在聆听（可随时打断）"
-            : "正在聆听…",
-        );
+    dictation = startDictation(
+      {
+        onStart: () => {
+          voiceListening.set(true);
+          voiceStatus.set(
+            voiceContinuous() && (running() || speaking())
+              ? "正在聆听（可随时打断）"
+              : "正在聆听…",
+          );
+        },
+        onTranscript: (text) => {
+          voiceTranscript.set(text);
+          if (
+            voiceContinuous() &&
+            text.trim() &&
+            (speaking() || running()) &&
+            !dictationBargeIn
+          ) {
+            interruptVoiceTurn();
+          }
+        },
+        onEnd: (text, error) => {
+          voiceListening.set(false);
+          dictation = null;
+          const finalText = (text || voiceTranscript()).trim();
+          if (error) {
+            voiceError.set(error);
+            voiceStatus.set(null);
+            return;
+          }
+          if (!finalText) {
+            voiceStatus.set("没有听到说话内容");
+            return;
+          }
+          if (voiceContinuous() && (speaking() || running()) && !dictationBargeIn) {
+            interruptVoiceTurn();
+          }
+          voiceTranscript.set(finalText);
+          updateDraft(finalText);
+          if (!voiceContinuous() && running()) {
+            voiceStatus.set("回复生成中，可稍后发送");
+            return;
+          }
+          voiceStatus.set("已识别，正在发送…");
+          const sending = send("chat").then(() => {
+            if (running()) voiceStatus.set("正在生成回复…");
+          });
+          if (voiceContinuous()) startVoiceListening();
+          void sending;
+        },
       },
-      onTranscript: (text) => {
-        voiceTranscript.set(text);
-        if (
-          voiceContinuous() &&
-          text.trim() &&
-          (speaking() || running()) &&
-          !dictationBargeIn
-        ) {
-          interruptVoiceTurn();
-        }
-      },
-      onEnd: (text, error) => {
-        voiceListening.set(false);
-        dictation = null;
-        const finalText = (text || voiceTranscript()).trim();
-        if (error) {
-          voiceError.set(error);
-          voiceStatus.set(null);
-          return;
-        }
-        if (!finalText) {
-          voiceStatus.set("没有听到说话内容");
-          return;
-        }
-        if (voiceContinuous() && (speaking() || running()) && !dictationBargeIn) {
-          interruptVoiceTurn();
-        }
-        voiceTranscript.set(finalText);
-        updateDraft(finalText);
-        if (!voiceContinuous() && running()) {
-          voiceStatus.set("回复生成中，可稍后发送");
-          return;
-        }
-        voiceStatus.set("已识别，正在发送…");
-        const sending = send("chat").then(() => {
-          if (running()) voiceStatus.set("正在生成回复…");
-        });
-        if (voiceContinuous()) startVoiceListening();
-        void sending;
-      },
-    });
+      speechLocale(speechLanguage()),
+    );
   };
 
   const stopVoiceListening = (): void => {
@@ -1623,6 +1762,7 @@ export function App() {
   };
 
   const send = async (mode: ChatSendMode = "chat"): Promise<void> => {
+    commitInlineDictationForAction();
     const text = draft().trim();
     const attachments = pendingAttachments();
     if (!text && attachments.length === 0) return;
@@ -3131,6 +3271,7 @@ export function App() {
       const preferences = current.preferences ?? {};
       showArchived.set(Boolean(preferences.show_archived));
       speechVoice.set(parseTtsVoice(preferences.tts_voice));
+      speechLanguage.set(parseSpeechLanguage(preferences.speech_language));
       if (
         !selectedModel() &&
         typeof preferences.default_model === "string" &&
@@ -3798,6 +3939,7 @@ export function App() {
     subscription = null;
     dictation?.dispose();
     dictation = null;
+    resetInlineDictation();
     speechStream?.dispose();
     speechStream = null;
     speechPlayer?.dispose();
@@ -3944,7 +4086,7 @@ export function App() {
               onLoadMoreMessages={() => {
                 void loadOlderMessages();
               }}
-              onDraftChange={(value) => updateDraft(value)}
+              onDraftChange={updateComposerDraft}
               onAcceptPrediction={acceptPrediction}
               onRemoveQueued={removeQueuedMessage}
               onResumeQueue={() => {
@@ -4013,6 +4155,14 @@ export function App() {
               }}
               onSpeakMessage={speakMessage}
               onToggleVoice={toggleVoice}
+              dictationActive={composerDictationActive}
+              dictationStarting={composerDictationStarting}
+              dictationStopping={composerDictationStopping}
+              dictationError={composerDictationError}
+              onToggleDictation={() => {
+                void toggleInlineDictation();
+              }}
+              onCancelDictation={() => cancelInlineDictation(true)}
               onOpenPrompts={openPromptLibrary}
             />
           </View>

@@ -193,6 +193,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 输入框“视频”按钮会明确要求模型调用 `generate_video` 工具；生成的视频作为 assistant `Part::Video` 持久化，客户端把 `/media/{token}` 解析到网关地址并用 `Video` 播放器内联播放。
 - 生成视频的上游任务标识会随媒体入库；在同一会话中可让模型调用 `remix_video` 重混最新视频（或指定 `video_id`），也可用 `video_storyboard` 按顺序生成 2–4 个分镜片段。
 - 会话标题栏“语音”打开语音模式：通过 `nsh-extra` 的 `Speech` 模块实时识别说话内容（macOS/iOS/Android/Windows/Web），结束时自动发送；回复按句流式切分后由 `POST /audio/speech` 合成并交给 `AudioPlayer` 排队朗读。开启“连续对话”后朗读期间保持监听，用户开口立即打断播放并发送新语音；可关闭自动朗读或逐条点击“朗读”。
+- 输入框“听写”使用 `Speech` 把增量结果直接写入当前草稿并保留已有文本：英文自动补空格、中文紧凑衔接；继续手动输入会结束识别并保留编辑，“停止”提交最终结果，“取消”恢复听写前文本，发送或切换会话时自动收尾。设置 → 个人可选择跟随系统或 12 种听写语言，语音模式与输入框听写共用该偏好。
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
 - 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
 - 顶部账号选择器与设置 → 团队“已保存账号”列表支持在多个账号间切换；账号令牌按用户隔离保存在 vault（桌面端使用 Keychain 分账号条目），切换后自动刷新工作区数据，登出只移除当前账号。

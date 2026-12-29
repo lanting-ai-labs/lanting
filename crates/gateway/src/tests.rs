@@ -10233,7 +10233,8 @@ async fn profile_display_name_and_preferences_can_be_updated() {
                     "nickname": "Ada",
                     "occupation": "Researcher",
                     "about_user": "Builds developer tools",
-                    "custom_instructions": "Prefer concrete examples"
+                    "custom_instructions": "Prefer concrete examples",
+                    "speech_language": "en-US"
                 }
             })),
         ))
@@ -10253,6 +10254,7 @@ async fn profile_display_name_and_preferences_can_be_updated() {
         updated["preferences"]["custom_instructions"],
         json!("Prefer concrete examples")
     );
+    assert_eq!(updated["preferences"]["speech_language"], json!("en-US"));
 
     let response = app
         .clone()
@@ -10289,6 +10291,22 @@ async fn profile_display_name_and_preferences_can_be_updated() {
             "/me",
             Some(TOKEN),
             Some(json!({"preferences": {"nickname": 42}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_preferences")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/me",
+            Some(TOKEN),
+            Some(json!({"preferences": {"speech_language": "xx-XX"}})),
         ))
         .await
         .unwrap();

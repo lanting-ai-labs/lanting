@@ -101,6 +101,12 @@ export interface ChatPanelProps {
   onSaveArtifact?: (message: ChatMessage) => void;
   onSpeakMessage?: (message: ChatMessage) => void;
   onToggleVoice?: () => void;
+  dictationActive?: Accessor<boolean>;
+  dictationStarting?: Accessor<boolean>;
+  dictationStopping?: Accessor<boolean>;
+  dictationError?: Accessor<string | null>;
+  onToggleDictation?: () => void;
+  onCancelDictation?: () => void;
   onOpenPrompts?: () => void;
 }
 
@@ -559,6 +565,32 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
+      <If
+        when={
+          Boolean(props.dictationActive?.()) ||
+          Boolean(props.dictationStarting?.()) ||
+          Boolean(props.dictationError?.())
+        }
+      >
+        <View class="border-t border-border bg-muted/20 px-3 py-1.5">
+          <Text
+            testID="composer-dictation-status"
+            class={
+              props.dictationError?.()
+                ? "text-xs text-destructive"
+                : "text-xs text-muted-foreground"
+            }
+          >
+            {props.dictationError?.() ||
+              (props.dictationStarting?.()
+                ? "正在启动听写…"
+                : props.dictationStopping?.()
+                  ? "正在完成听写…"
+                  : "正在听写…")}
+          </Text>
+        </View>
+      </If>
+
       <View class="flex-row flex-wrap items-end gap-2 border-t border-border p-3">
         <Button
           testID="attach-file"
@@ -688,6 +720,52 @@ export function ChatPanel(props: ChatPanelProps) {
             borderRadius: 8,
           }}
         />
+        <If when={Boolean(props.onToggleDictation)}>
+          <Button
+            testID="composer-dictation"
+            onPress={() => props.onToggleDictation?.()}
+            disabled={
+              (props.dictationStarting?.() ?? false) ||
+              (props.dictationStopping?.() ?? false)
+            }
+            class={
+              props.dictationActive?.()
+                ? "rounded-(--radius) bg-destructive px-2.5 py-2.5 active:bg-destructive/90 disabled:opacity-50"
+                : "rounded-(--radius) border border-border px-2.5 py-2.5 active:bg-muted disabled:opacity-50"
+            }
+          >
+            <Text
+              class={
+                props.dictationActive?.()
+                  ? "text-xs text-primary-foreground"
+                  : "text-xs text-foreground"
+              }
+            >
+              {props.dictationStarting?.()
+                ? "准备中"
+                : props.dictationStopping?.()
+                  ? "完成中"
+                  : props.dictationActive?.()
+                    ? "停止"
+                    : "听写"}
+            </Text>
+          </Button>
+        </If>
+        <If
+          when={
+            (Boolean(props.dictationActive?.()) ||
+              Boolean(props.dictationStarting?.())) &&
+            Boolean(props.onCancelDictation)
+          }
+        >
+          <Button
+            testID="composer-dictation-cancel"
+            onPress={() => props.onCancelDictation?.()}
+            class="rounded-(--radius) border border-border px-2.5 py-2.5 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">取消</Text>
+          </Button>
+        </If>
         <If
           when={props.running()}
           else={

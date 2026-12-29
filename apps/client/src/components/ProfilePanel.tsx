@@ -14,12 +14,18 @@ import {
 import type { BuilderProfile } from "../api";
 import { describeError } from "../format";
 import {
+  parseSpeechLanguage,
   parseResponseStyle,
   parseTtsVoice,
   RESPONSE_STYLES,
+  SPEECH_LANGUAGES,
   TTS_VOICES,
 } from "../personalization";
-import type { ResponseStyle, TtsVoice } from "../personalization";
+import type {
+  ResponseStyle,
+  SpeechLanguage,
+  TtsVoice,
+} from "../personalization";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -47,6 +53,27 @@ const ttsVoiceItems: SelectItem[] = TTS_VOICES.map((value) => ({
   title: value.charAt(0).toUpperCase() + value.slice(1),
 }));
 
+const speechLanguageLabels: Record<SpeechLanguage, string> = {
+  auto: "自动（跟随系统）",
+  "zh-CN": "简体中文",
+  "zh-TW": "繁體中文",
+  "en-US": "English (US)",
+  "ja-JP": "日本語",
+  "ko-KR": "한국어",
+  "es-ES": "Español",
+  "fr-FR": "Français",
+  "de-DE": "Deutsch",
+  "pt-BR": "Português (Brasil)",
+  "it-IT": "Italiano",
+  "hi-IN": "हिन्दी",
+  "ar-SA": "العربية",
+};
+
+const speechLanguageItems: SelectItem[] = SPEECH_LANGUAGES.map((value) => ({
+  value,
+  title: speechLanguageLabels[value],
+}));
+
 export interface ProfilePanelProps {
   onUpdated?: () => void;
   onAccountDeleted?: () => void;
@@ -62,6 +89,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const customInstructions = signal("");
   const responseStyle = signal<ResponseStyle>("default");
   const ttsVoice = signal<TtsVoice>("alloy");
+  const speechLanguage = signal<SpeechLanguage>("auto");
   const showArchived = signal(false);
   const saveMemories = signal(true);
   const referenceSavedMemories = signal(true);
@@ -118,6 +146,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       );
       responseStyle.set(parseResponseStyle(preferences.response_style));
       ttsVoice.set(parseTtsVoice(preferences.tts_voice));
+      speechLanguage.set(parseSpeechLanguage(preferences.speech_language));
       showArchived.set(Boolean(preferences.show_archived));
       saveMemories.set(preferences.save_memories !== false);
       referenceSavedMemories.set(preferences.reference_saved_memories !== false);
@@ -182,6 +211,11 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         delete preferences.tts_voice;
       } else {
         preferences.tts_voice = ttsVoice();
+      }
+      if (speechLanguage() === "auto") {
+        delete preferences.speech_language;
+      } else {
+        preferences.speech_language = speechLanguage();
       }
       preferences.show_archived = showArchived();
       preferences.save_memories = saveMemories();
@@ -425,6 +459,31 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
               >
                 <Text class="text-sm text-foreground">
                   {ttsVoice().charAt(0).toUpperCase() + ttsVoice().slice(1)}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">听写语言</Text>
+          <Select
+            items={speechLanguageItems}
+            value={speechLanguage()}
+            onChange={({ value }) =>
+              speechLanguage.set(parseSpeechLanguage(value))
+            }
+            accessibilityLabel="听写语言"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="profile-speech-language"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {speechLanguageLabels[speechLanguage()]}
                 </Text>
                 <Text class="text-xs text-muted-foreground">▾</Text>
               </View>

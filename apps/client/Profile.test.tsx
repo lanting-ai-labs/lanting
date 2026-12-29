@@ -97,6 +97,9 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
   await app.press("id:profile-tts-voice");
   await app.waitFor("text:Coral");
   await app.press("text:Coral");
+  await app.press("id:profile-speech-language");
+  await app.waitFor("text:English (US)");
+  await app.press("text:English (US)");
   await app.press("id:profile-show-archived");
   await app.press("id:profile-save-memories");
   await app.press("id:profile-reference-memories");
@@ -118,6 +121,7 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
       custom_instructions: "Use tables",
       response_style: "efficient",
       tts_voice: "coral",
+      speech_language: "en-US",
       show_archived: true,
       save_memories: false,
       reference_saved_memories: false,

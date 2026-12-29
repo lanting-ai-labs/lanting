@@ -40,7 +40,7 @@
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
-| 个人资料、回复风格与朗读声音 | Personalization | 用户偏好支持 `nickname`（希望如何称呼）、`occupation`、`about_user` 与 `custom_instructions`，按长度校验后注入 system prompt；未设置昵称时回退账号显示名称；`response_style` 支持默认/友好/直接/高效/犀利；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读；设置 → 个人可持久化编辑 | 本轮补齐 |
+| 个人资料、回复风格与朗读声音 | Personalization | 用户偏好支持 `nickname`（希望如何称呼）、`occupation`、`about_user` 与 `custom_instructions`，按长度校验后注入 system prompt；未设置昵称时回退账号显示名称；`response_style` 支持默认/友好/直接/高效/犀利；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读；`speech_language` 支持跟随系统或 12 种 BCP 47 听写语言；设置 → 个人可持久化编辑 | 本轮补齐 |
 | 多账号切换 | Account switching | 客户端 vault 保存多个账号的元数据与独立访问/刷新令牌（桌面端仍使用系统 Keychain 分账号保存）；TopBar 账号选择器与设置 → 团队账号列表可在已保存账号间切换，切换后自动刷新工作区数据并恢复该账号的空间选择；登出仅移除当前账号并保留其他账号；OIDC 刷新后同步对应账号令牌 | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；Agent Builder 支持输入自然语言用途，调用所选模型生成名称、描述、系统提示与最多 6 条开场白草稿并回填表单继续编辑，`mock-model` 提供离线确定性草稿；支持专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
 | GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；创建者可维护公开名称、网站与 DNS TXT 验证域名，Store 列表显示已验证发布者；每个上架 Agent 拥有免登录 HTML/JSON 公开页、SEO/Open Graph 元数据和客户端复制/打开入口；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
@@ -57,6 +57,7 @@
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
 | 实时语音模式 | 语音输入/输出、连续对话、可打断 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 排队朗读；回复按句流式切分，边生成边合成播放；连续对话模式在朗读期间保持监听，用户开口立即停止播放、取消当前 run 并发送新语音，支持自动朗读开关与逐条消息“朗读” | 本轮补齐 |
+| 输入框实时听写 | Live Dictation | Composer 提供“听写”按钮，使用 NSH `Speech` 在输入框内边说边写；保留已有草稿并按中英文自动处理分隔，继续手动输入会结束识别并保留编辑结果，“停止”提交最终结果、“取消”恢复听写前文本，发送时自动收尾且不会误触发消息；账号偏好 `speech_language` 由网关校验并持久化，实时语音与输入框听写共用 | 本轮补齐 |
 | 图像生成 | DALL·E / GPT Image | OpenAI Images 适配器、BYOK 解析、`generate_image` 工具、客户端“生图”入口；结果以助手图片气泡持久化 | 本轮补齐 |
 | 图片编辑与变体 | 改图 / 局部编辑 / 遮罩 | Agent 工具 `edit_image`：默认编辑会话中最新图片（或传入 data URL），支持 `mask`、`size`、`quality`、`count`；OpenAI `/images/edits` multipart 适配；客户端“改图”入口 | 本轮补齐 |
 | 视频生成 | Sora / 视频模型 | OpenAI Videos 适配器（创建任务、轮询状态、下载 MP4）、`generate_video` 工具、客户端“视频”入口与 `Video` 播放器；字节存入 `generated_media` 并记录 provider/provider_id/model，消息只保存 `/media/{token}` 引用；`remix_video` 可基于会话内最新视频（或指定 video_id）重混，`video_storyboard` 按顺序生成 2–4 个分镜片段 | 本轮补齐 |
@@ -166,9 +167,11 @@
   限制性 RLS 策略统一执行，公开分享解析与 worker 使用显式系统绕过。
 - `GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`：当前用户在当前空间的提示词库 CRUD。
 - `PATCH /me` 的 `preferences` 支持 `save_memories`、`reference_saved_memories` 与
-  `reference_chat_history`（默认均为 `true`），以及 `response_style` 与 `tts_voice`：
+  `reference_chat_history`（默认均为 `true`），以及 `response_style`、`tts_voice` 与
+  `speech_language`：
   `response_style` 可设为 `friendly` / `candid` / `efficient` / `cynical`，注入对应回复风格；
-  `tts_voice` 选择 `POST /audio/speech` 的声音；关闭自动保存后模型不再获得 `save_memory`；
+  `tts_voice` 选择 `POST /audio/speech` 的声音；`speech_language` 选择系统听写语言并用于实时语音
+  与输入框听写；关闭自动保存后模型不再获得 `save_memory`；
   关闭记忆引用后 run 不再召回记忆；关闭历史引用后不再注入其他会话片段；历史检索只查同空间其他
   非临时会话，按关键词匹配最近 5 条文本消息。
 - `PATCH /me` 的 `preferences` 支持结构化个性化字段 `nickname`（≤80）、`occupation`（≤120）、
@@ -281,6 +284,11 @@
   设置 → 工具页可直接打开编辑器保存。
 - 客户端连续语音模式：`SpeechStream` 将流式回复按句切分并交给 `SpeechPlayer` 排队合成，
   朗读期间识别器持续监听；检测到用户开口时立即清空播放队列、打断当前 run 并发送新一轮语音。
+- 客户端输入框实时听写：`mergeDictation` 将增量识别结果追加到已有草稿并处理中英文分隔；
+  听写期间继续手动编辑会立即收尾，停止会保留最终文本，取消会恢复听写前草稿；切换会话、
+  打开语音模式或发送消息时自动结束当前听写。`preferences.speech_language` 只接受
+  `zh-CN` / `zh-TW` / `en-US` / `ja-JP` / `ko-KR` / `es-ES` / `fr-FR` / `de-DE` /
+  `pt-BR` / `it-IT` / `hi-IN` / `ar-SA` 或空值（跟随系统）。
 - MCP OAuth：`POST /mcp-servers/{id}/oauth/start` 返回授权地址（自动发现 protected-resource
   与 authorization-server 元数据，必要时动态注册客户端）；`GET /mcp-servers/oauth/callback`
   为公开回调，按一次性 state hash、PKCE verifier 与发起用户换票并加密保存到

@@ -139,6 +139,83 @@ test("语音模式识别说话、自动发送并朗读回复", async () => {
   ).toBe(true);
 });
 
+test("输入框听写会实时追加草稿且不会自动发送", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace(
+      {
+        [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+        [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+        [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+      },
+      { speech_language: "en-US" },
+    ),
+  });
+
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  await app.type("id:message-input", "Draft:");
+  await app.press("id:composer-dictation");
+  await app.waitFor("id:composer-dictation-status");
+
+  await app.fake("nsh-extra/speech", "hear", ["hello"]);
+  await app.waitUntil(() => app.value("id:message-input") === "Draft: hello");
+  await app.fake("nsh-extra/speech", "hear", ["hello world"]);
+  await app.waitUntil(
+    () => app.value("id:message-input") === "Draft: hello world",
+  );
+  await app.fake("nsh-extra/speech", "end", []);
+  await app.waitUntil(() => !app.shows("id:composer-dictation-status"));
+  expect(app.value("id:message-input")).toBe("Draft: hello world");
+  expect(
+    app
+      .requests()
+      .some((request) => request.url === `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`),
+  ).toBe(false);
+});
+
+test("听写中手动编辑会收尾，取消会恢复原有草稿", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/sessions`]: { body: [SESSION_ALPHA] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/messages?limit=200`]: { body: [] },
+      [`GET ${BASE}/sessions/${SESSION_ALPHA_ID}/feedback`]: { body: [] },
+    }),
+  });
+
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  await app.type("id:message-input", "Base");
+  await app.press("id:composer-dictation");
+  await app.fake("nsh-extra/speech", "hear", ["spoken"]);
+  await app.waitUntil(() => app.value("id:message-input") === "Base spoken");
+
+  await app.clear("id:message-input");
+  await app.type("id:message-input", "Edited manually");
+  await app.waitUntil(() => !app.shows("id:composer-dictation-status"));
+  expect(app.value("id:message-input")).toBe("Edited manually");
+
+  await app.press("id:composer-dictation");
+  await app.fake("nsh-extra/speech", "hear", ["discard me"]);
+  await app.waitUntil(
+    () => app.value("id:message-input") === "Edited manually discard me",
+  );
+  await app.press("id:composer-dictation-cancel");
+  await app.waitUntil(() => !app.shows("id:composer-dictation-status"));
+  expect(app.value("id:message-input")).toBe("Edited manually");
+});
+
 test("助手消息的朗读按钮会调用语音合成", async () => {
   const app = await open("./App.tsx", {
     width: 1280,

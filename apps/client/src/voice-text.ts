@@ -18,6 +18,33 @@ export function voiceErrorMessage(code: string | null | undefined): string {
   }
 }
 
+const CJK_CHARACTER =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+
+/**
+ * Appends a live dictation result to an existing composer draft.
+ *
+ * Latin text gets one separating space, while CJK-to-CJK and punctuation
+ * boundaries stay compact. The existing draft is preserved verbatim otherwise.
+ */
+export function mergeDictation(base: string, transcript: string): string {
+  const spoken = transcript.trim();
+  if (!spoken) return base;
+  if (!base.trim()) return spoken;
+  const left = base.replace(/\s+$/, "");
+  const right = spoken.replace(/^\s+/, "");
+  if (!right) return left;
+  const last = left.slice(-1);
+  const first = right.slice(0, 1);
+  if (/^[,.;:!?，。；：！？、）)\]】》」』]/u.test(first)) {
+    return `${left}${right}`;
+  }
+  if (CJK_CHARACTER.test(last) || CJK_CHARACTER.test(first)) {
+    return `${left}${right}`;
+  }
+  return `${left} ${right}`;
+}
+
 /** Turns an assistant markdown reply into plain text suitable for TTS. */
 export function speakableText(markdown: string, max = 4000): string {
   let text = markdown
