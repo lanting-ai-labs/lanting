@@ -1,4 +1,4 @@
--- Timezone-aware schedules for ChatGPT-style Tasks.
+-- Timezone-aware schedules for recurring tasks.
 
 ALTER TABLE scheduled_tasks
     DROP CONSTRAINT IF EXISTS scheduled_tasks_interval_minutes_check;

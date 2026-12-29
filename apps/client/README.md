@@ -9,14 +9,14 @@ OIDC PKCE 登录和签名扩展更新。
 在仓库根目录执行（只使用相对路径）：
 
 ```sh
-mise x nsh@0.10.0 -- nsh run apps/client --target macos
-mise x nsh@0.10.0 -- nsh run apps/client --target web
-mise x nsh@0.10.0 -- nsh check apps/client
-mise x nsh@0.10.0 -- nsh test apps/client
-mise x nsh@0.10.0 -- nsh build apps/client
+mise x nsh@0.10.1 -- nsh run apps/client --target macos
+mise x nsh@0.10.1 -- nsh run apps/client --target web
+mise x nsh@0.10.1 -- nsh check apps/client
+mise x nsh@0.10.1 -- nsh test apps/client
+mise x nsh@0.10.1 -- nsh build apps/client
 ```
 
-`nsh` 需通过 `mise x nsh@0.10.0 --` 调用；直接运行 `nsh` 会报 shim 未设版本。
+`nsh` 需通过 `mise x nsh@0.10.1 --` 调用；直接运行 `nsh` 会报 shim 未设版本。
 
 ## 目录说明
 

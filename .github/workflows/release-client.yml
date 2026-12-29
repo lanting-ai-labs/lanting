@@ -101,7 +101,7 @@ jobs:
       - name: Install wasm-bindgen CLI
         run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
       - uses: jdx/mise-action@v2
-      - run: mise install nsh@0.10.0
+      - run: mise install nsh@0.10.1
       - name: Build web
         run: scripts/build-client-release.sh web
       - uses: actions/upload-artifact@v4
@@ -161,7 +161,7 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/jdx/mise/releases/download/v2026.12.19/mise-v2026.12.19-windows-x64.exe" -OutFile $mise
           & $mise --version
           Write-Output $env:RUNNER_TEMP | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - run: mise install nsh@0.10.0
+      - run: mise install nsh@0.10.1
       - name: Package desktop target
         shell: bash
         env:
@@ -223,7 +223,7 @@ jobs:
             echo "LANTING_KEYCHAIN=$RUNNER_TEMP/build.keychain-db" >>"$GITHUB_ENV"
           fi
       - uses: jdx/mise-action@v2
-      - run: mise install nsh@0.10.0
+      - run: mise install nsh@0.10.1
       - name: Package macOS desktop target
         shell: bash
         env:
@@ -295,7 +295,7 @@ jobs:
             echo "LANTING_ANDROID_KEYSTORE=$RUNNER_TEMP/release.keystore" >>"$GITHUB_ENV"
           fi
       - uses: jdx/mise-action@v2
-      - run: mise install nsh@0.10.0
+      - run: mise install nsh@0.10.1
       - name: Package mobile target
         shell: bash
         env:
@@ -321,7 +321,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
-      - run: mise install nsh@0.10.0
+      - run: mise install nsh@0.10.1
       - uses: actions/download-artifact@v4
         with:
           path: dist/downloads

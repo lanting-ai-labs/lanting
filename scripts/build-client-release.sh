@@ -23,7 +23,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${LANTING_RELEASE_OUT_DIR:-$ROOT_DIR/dist/client}"
-NSH_VERSION="${LANTING_NSH_VERSION:-0.10.0}"
+NSH_VERSION="${LANTING_NSH_VERSION:-0.10.1}"
 APP_ID="com.lanting.client"
 DISPLAY_NAME="${LANTING_CLIENT_DISPLAY_NAME:-Lanting}"
 export CARGO_TARGET_DIR="${LANTING_RELEASE_CARGO_TARGET_DIR:-$ROOT_DIR/target/nsh-release}"
@@ -41,11 +41,11 @@ run_nsh() {
   if [[ -n "${NSH_BIN:-}" ]]; then
     "$NSH_BIN" "$@"
   elif [[ -n "${MISE_BIN:-}" ]]; then
-    "$MISE_BIN" x "nsh@${NSH_VERSION}" -- nsh "$@"
+    "$("$MISE_BIN" where "nsh@${NSH_VERSION}")/bin/nsh" "$@"
   elif command -v mise >/dev/null 2>&1; then
-    mise x "nsh@${NSH_VERSION}" -- nsh "$@"
+    "$(mise where "nsh@${NSH_VERSION}")/bin/nsh" "$@"
   elif [[ -x "$HOME/.local/bin/mise" ]]; then
-    "$HOME/.local/bin/mise" x "nsh@${NSH_VERSION}" -- nsh "$@"
+    "$("$HOME/.local/bin/mise" where "nsh@${NSH_VERSION}")/bin/nsh" "$@"
   elif command -v nsh >/dev/null 2>&1; then
     nsh "$@"
   else

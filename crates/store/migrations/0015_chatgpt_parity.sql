@@ -1,4 +1,4 @@
--- ChatGPT parity primitives: temporary chats, read-only share links and
+-- Conversation primitives: temporary chats, read-only share links and
 -- per-message feedback.
 
 ALTER TABLE sessions

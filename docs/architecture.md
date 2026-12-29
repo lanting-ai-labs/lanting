@@ -1,8 +1,8 @@
-# lanting 系统架构
+# Lanting 系统架构
 
-类 ChatGPT 的开源平台：**C/S 结构**，Rust 服务端持有全部状态，NSH 一份 TSX
-代码产出桌面 / Web / Mobile 三端。多租户隔离用 Postgres RLS，自 M0 启用。
-决策依据见 `docs/adr/`。
+Lanting（兰亭）是一个面向团队的开源 AI 工作空间：**C/S 结构**，Rust 服务端持有全部状态，
+NSH 一份 TSX 代码产出桌面 / Web / Mobile 三端。多租户隔离用 PostgreSQL RLS，自基础架构起启用。
+名称来源与设计原则见 [`brand.md`](brand.md)，决策依据见 `docs/adr/`。
 
 ## 1. 组件总览
 
