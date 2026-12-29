@@ -26,7 +26,8 @@
 | Web 搜索与网页阅读 | 内置联网搜索 | `web_search` 接 SearXNG JSON；`web_fetch` 仅访问 `LANTING_WEB_FETCH_HOSTS` 白名单，限制 512 KB/20k 字符；`web_search`/`deep_research` 工具结果解析为可点击来源卡片（标题 + 摘要，点击用系统浏览器打开） | 本轮补齐 |
 | 搜索模式 | ChatGPT Search | 输入框“搜索”按钮以 `mode: "search"` 创建 run；网关写入 `runs.budget.mode`，Agent 注入搜索模式系统提示，要求先调用 `web_search`、必要时用 `web_fetch` 深读、综合多来源并以 `[n]` 引用结果顺序；工具结果在消息中渲染为可点击来源卡片 | 本轮补齐 |
 | 学习模式 | Study mode | 输入框“学习”按钮以 `mode: "study"` 创建 run；Agent 注入苏格拉底式辅导提示，先诊断理解、分步讲解、一次只问一个聚焦问题、使用主动回忆与间隔练习，不提前给出最终答案，并可生成小测验/闪卡与保存学习计划画布；内置 Study Coach 模板 | 本轮补齐 |
-| 编码 Agent | Codex / Coding agent | 输入框“代码”按钮以 `mode: "code"` 创建 run；Agent 注入编码模式提示，要求先检查工作区与既有约定、做最小完整修改、运行聚焦测试并禁止编造命令输出，最后汇总变更文件与验证结果；内置 Coding Agent 模板，配备云电脑、浏览器、画布、知识库与子 Agent 工具 | 本轮补齐 |
+| 编码 Agent | Codex / Coding agent | 输入框“代码”按钮以 `mode: "code"` 创建 run；Agent 注入编码模式提示，要求先检查工作区、GitHub 仓库与既有约定、做最小完整修改、运行聚焦测试并禁止编造命令输出，最后汇总变更文件、分支/PR 与验证结果；内置 Coding Agent 模板，配备云电脑、浏览器、GitHub 读写、画布、知识库与子 Agent 工具 | 本轮补齐 |
+| GitHub 仓库与 PR 工作流 | Codex cloud tasks / GitHub integration | 设置 → 工具可连接 GitHub Personal Access Token；网关通过 `GET /user` 验证账号，使用主密钥加密后按 tenant/space/user 存入 `github_connections` 并强制 RLS，API 只返回登录名、显示名、头像与时间，不返回令牌；worker 仅按 run 发起者解密连接并注册 `github_read` / `github_write`。`github_read` 可搜索/分页列出仓库、分支、Issue、PR，读取 Issue/PR 详情、评论、变更文件与仓库文件；`github_write` 经人工审批后创建分支、通过 Git Data API 原子提交最多 50 个文件、创建或更新单文件（自动解析已有 SHA）、非强制更新分支、创建 PR、评论 Issue/PR。`LANTING_GITHUB_API_URL` 可切换 GitHub Enterprise 或测试端点 | 本轮补齐 |
 | 购物研究 | Shopping research | 输入框“购物”按钮以 `mode: "shopping"` 创建 run；Agent 注入购物研究提示，要求先明确需求/预算/地区，使用 `web_search`、`web_fetch` 与浏览器比较价格、规格、运费、退货与卖家可信度，标注币种/抓取时间与不确定价格，引用来源，未经确认不得下单或填写支付信息；内置 Shopping Researcher 模板 | 本轮补齐 |
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 文件库 / Library | 跨会话复用上传文件 | 个人文件库按 tenant/space/user 隔离并强制 RLS，支持文本、图片、PDF/Office、音频和视频；文件经网关上传到 S3，列表/详情只返回元数据，内容通过鉴权网关代理读取；会话附件可发送 `{type:"file", file_id}`，服务端按类型提取文本、转写音频、抽帧理解视频或转成图片输入；设置 → 文件库与输入框“文件库”支持上传、查看、复用和删除 | 本轮补齐 |
@@ -35,7 +36,7 @@
 | 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
 | 私有项目与协作者 | Projects collaboration | 项目支持 `space` / `private` 可见范围；私有项目仅创建者、空间管理员和显式协作者可见，协作者可设为 `editor` 或 `viewer`。PostgreSQL 限制性 RLS 把项目权限传播到会话、消息、运行、事件、用量、项目集合/文档/分块、项目记忆、画布和定时任务，viewer 不能写入或创建分享链接；设置项目时可添加、改权、移除协作者，创建者可管理可见范围 | 本轮补齐 |
 | 长期记忆 | 自动记忆、来源追溯、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；自动记忆记录 `source_session_id` / `source_message_id`，来源删除后自动清空链接，设置 → 记忆可一键打开来源会话；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
-| 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、私有草稿、记忆、提示词、用户定时任务、画布、Pulse、通知与文件库元数据，不包含凭据、PAT、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
+| 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、私有草稿、记忆、提示词、用户定时任务、画布、Pulse、通知、文件库元数据及 GitHub 登录名/显示名/连接时间，不包含凭据、PAT、GitHub Token、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
@@ -333,6 +334,15 @@
 - MCP 资源与提示词：worker 连接服务器时同时预热 tools、resources/templates 与 prompts 清单；
   Agent 可用 `mcp:<server>:resources` 执行 `list` / `read`，用 `mcp:<server>:prompts` 执行
   `list` / `get`。分页游标最多跟随 20 页，`-32601` 视为服务器未实现该可选能力，不阻断工具发现。
+- GitHub 连接与编码工作流：`GET /github/connection` 返回当前用户的脱敏连接状态，
+  `PUT /github/connection` 接收 `{token}`，网关调用 GitHub `/user` 验证后使用
+  `LANTING_MASTER_KEY` 密封令牌并写入 `github_connections`，`DELETE /github/connection`
+  立即移除。worker 按 run 发起者和当前 space 加载令牌，注册 `github_read`（自动执行）与
+  `github_write`（审批后执行）。读取工具覆盖仓库搜索、Issue、PR、分支与文件；写入工具覆盖
+  创建分支、原子多文件提交（Git Data API blob/tree/commit 后非强制更新 ref）、单文件创建/
+  更新、创建 PR 与评论，所有仓库标识、路径和分支名均做边界校验，
+  不把令牌写入工具结果或日志。Coding Agent 模板默认启用这两个工具，并明确禁止未经确认的
+  force-push、merge 或历史重写。
 - 浏览器操作：云电脑 `POST /browser` 接受 `{action, url?, ref?, selector?, text?, key?, amount?, full_page?}`，
   懒启动无头 Chromium 并通过 CDP 执行动作；Agent 工具 `browser` 返回当前 URL、标题、正文、
   带 `ref` 的可交互元素列表，截图作为 assistant 图片持久化；内置 `browser-agent`
@@ -341,6 +351,8 @@
 ## 配置
 
 - `LANTING_SEARXNG_URL`：启用 `web_search` 的 SearXNG 实例地址。
+- `LANTING_GITHUB_API_URL`：GitHub REST API 基址，缺省 `https://api.github.com`；可指向
+  GitHub Enterprise 或测试服务。
 - `LANTING_WEB_FETCH_HOSTS`：逗号分隔的 `web_fetch` 主机白名单，支持子域。
 - 配置 SearXNG 后同时注册 `deep_research`；抓取页面沿用 `LANTING_WEB_FETCH_HOSTS` 白名单。
 - `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`：TTS 与音频转写的部署级回退凭据；

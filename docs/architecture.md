@@ -70,14 +70,14 @@ flowchart LR
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
 | `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、审批等待、取消/预算、用量落库；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；注入昵称、职业、更多关于你、自定义指令与回复风格；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用；将 `agent_id` 传入 ToolContext 以选择 Agent Actions | 已实现，带 provider 解析、工具循环、审批与记忆引用测试 |
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
-| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、`schedule_task` / `list_tasks` / `manage_task`（六种调度、时区与项目继承、所有权校验、人工审批）、Agent HTTP `action:*`（URL 模板、path/query/header、JSON body、Bearer/API Key、禁重定向与 DNS/字面量私网拦截）、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
+| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、GitHub `github_read`（仓库搜索/Issue/PR/分支/文件）与审批门控的 `github_write`（分支、原子多文件提交、单文件更新、PR/评论）、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、`schedule_task` / `list_tasks` / `manage_task`（六种调度、时区与项目继承、所有权校验、人工审批）、Agent HTTP `action:*`（URL 模板、path/query/header、JSON body、Bearer/API Key、禁重定向与 DNS/字面量私网拦截）、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、Skill 与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接、图片块与 `_meta.ui.resourceUri` MCP App HTML；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、MCP App 资源、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌并隔离工具缓存，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，并按 run 发起者解密 GitHub Token 注册仓库工具，执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
 
 上表与 `Cargo.toml` 的 workspace 成员一一对应。
 
@@ -146,6 +146,7 @@ flowchart LR
 | `0059_locked_chats.sql` | `sessions.locked` / `locked_at`；全局 `locked_chat_pins` 保存 Argon2 PIN 哈希与失败节流状态，`locked_chat_unlocks` 仅存 15 分钟解锁令牌的 SHA-256 摘要；限制性 RLS 将会话锁定传播到消息、运行、事件、用量、画布、评论和草稿 |
 | `0060_mcp_multi_account_oauth.sql` | `mcp_user_oauth_accounts`：按 tenant/space/server/user 保存多个命名 OAuth 账号、非敏感提示与默认标记，带 RLS、标签唯一和单默认部分唯一索引；旧 `mcp_user_oauth` 记录迁移为默认账号，`mcp_oauth_states` 增加连接 ID、标签与账号提示 |
 | `0061_locked_chat_mutation.sql` | 更新 `app_locked_chat_access`：允许仓库层在事务内以 `app.locked_chat_mutation=on` 完成所有者锁会话写入，普通读取仍需有效解锁令牌，worker 继续使用受控 bypass |
+| `0062_github_connections.sql` | `github_connections`：按 tenant/space/user 保存 GitHub 登录名、显示名、头像及主密钥密封的 access token；复合主键、强制 RLS，只允许当前用户查询和替换自己的连接 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -193,6 +194,7 @@ flowchart LR
 | `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机调试回退当前目录 |
 | `LANTING_SKILLS_DIR` | `lanting-worker` | 导入 `SKILL.md` 的本地仓库目录 |
 | `LANTING_MCP_SERVERS` | `lanting-worker` | HTTP MCP server JSON 数组，元素为 `{name,url,bearer?}` |
+| `LANTING_GITHUB_API_URL` | `lanting-gateway`、`lanting-worker` | GitHub REST API 基址，缺省 `https://api.github.com`；用于 GitHub Enterprise 或测试端点 |
 | `LANTING_STREAM_URL` | `lanting-gateway` | 可选 Selkies 串流 sidecar WebSocket 地址，缺省 `ws://127.0.0.1:8082/stream` |
 | `LANTING_TEST_DATABASE_URL` / `LANTING_TEST_APP_DATABASE_URL` | `lanting-store` 集成测试 | 仅测试用；未设置时 RLS 探针自跳过 |
 
@@ -556,6 +558,9 @@ sequenceDiagram
 | `PUT` | `/mcp-servers/{id}/oauth/{connection_id}/default` | — | 将指定账号设为默认并返回 Server | `WriteTooling` |
 | `DELETE` | `/mcp-servers/{id}/oauth/{connection_id}` | — | 断开指定账号，必要时自动提升默认账号 | `WriteTooling` |
 | `DELETE` | `/mcp-servers/{id}/oauth` | — | 断开当前用户全部 OAuth 账号 | `WriteTooling` |
+| `GET` | `/github/connection` | — | 当前用户的 GitHub 登录名、显示名、头像与连接时间（不含 token） | `ReadTooling` |
+| `PUT` | `/github/connection` | `{token}` | 验证 GitHub Token、加密保存并返回脱敏连接状态 | `WriteTooling` |
+| `DELETE` | `/github/connection` | — | 删除当前用户保存的 GitHub Token | `WriteTooling` |
 | `GET` | `/memories` | — | `Memory[]` | `ReadMemory` |
 | `POST` | `/memories` | `{scope, content, pinned?, project_id?}` | `Memory`（201） | `WriteMemory` |
 | `PATCH` | `/memories/{id}` | `{content?, pinned?}` | `Memory` | `WriteMemory` |
@@ -658,7 +663,7 @@ Ingress，生产步骤见 `docs/deployment.md`。当前实现补充：
 - `images/computer-selkies` 固定 Selkies 2.3.1 + Xvfb + GTK4 cairo；网关提供
   `/computers/{id}/desktop` 播放页，Web 直接使用，桌面/Mobile 通过 `WebView` 嵌入，
   页面按能力选择 WebCodecs 或 JPEG 回退；
-- `mcp_servers`、`skills`、`space_settings`、`session_summaries` 持久化并通过 RLS，
+- `mcp_servers`、`github_connections`、`skills`、`space_settings`、`session_summaries` 持久化并通过 RLS，
   管理 API 与设置 UI 已接入；
 - `runs` 绑定 `agent_id`，执行器读取 Agent 提示/工具/Skill 集合并硬约束预算；父 run
   等待子 run 回传结果，worker 至少两个并发槽位，`/runs/{id}/tree` 提供树视图；

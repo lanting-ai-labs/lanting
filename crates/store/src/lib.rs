@@ -92,6 +92,7 @@ pub mod documents;
 pub mod error;
 pub mod events;
 pub mod feedback;
+pub mod github_connections;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
@@ -137,11 +138,11 @@ pub use models::{
     ArtifactExportTokenRow, ArtifactRow, ArtifactShareRow, ArtifactVersionRow, AuditEventRow,
     BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
     ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
-    EventRow, GeneratedMediaRow, InvitationRow, LockedChatPinRow, McpServerId, McpServerRow,
-    McpUserOAuthAccountRow, MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow,
-    MessageRow, NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
-    PromptTemplateRow, PublicProfileRow, PublicProfileSiteRow, PulseDigestRow, RunRow,
-    SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
+    EventRow, GeneratedMediaRow, GitHubConnectionRow, InvitationRow, LockedChatPinRow, McpServerId,
+    McpServerRow, McpUserOAuthAccountRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
+    MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow,
+    ProjectShareRow, PromptTemplateRow, PublicProfileRow, PublicProfileSiteRow, PulseDigestRow,
+    RunRow, SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
     SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
     SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
     UsageRecordRow, UserFileId, UserFileRow, UserRow,

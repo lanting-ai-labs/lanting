@@ -230,6 +230,7 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_COMPUTER_RUNTIME` | `crates/computer` | `docker`（默认）或 `microvm` / `firecracker` |
 | `LANTING_FIRECRACKER_*` | `crates/computer` | Firecracker 二进制、kernel、rootfs 与 VM 工作目录 |
 | `LANTING_MCP_SERVERS` | worker | 兼容旧部署的环境变量 MCP 列表；持久化注册优先从 `mcp_servers` 加载 |
+| `LANTING_GITHUB_API_URL` | gateway / worker | GitHub REST API 基址，缺省 `https://api.github.com`；可指向 GitHub Enterprise 或测试端点 |
 | `LANTING_SKILLS_DIR` | worker | 额外本地 Skill 仓库；持久化 Skill 也会自动加载 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
 | `LANTING_DOH_URL` | `crates/gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点，默认 `https://cloudflare-dns.com/dns-query` |
@@ -310,6 +311,12 @@ Server 连接多个命名账号、设置默认账号并单独断开；对话页�
 MCP 连接器同时发现 resources、resource templates 与 prompts，模型可通过
 `mcp:<server>:resources` / `mcp:<server>:prompts` 列出并读取服务端公开内容；未实现这些可选能力的服务器仍可正常使用工具。
 
+GitHub / Codex 工作流：设置 → 工具可连接 GitHub Personal Access Token；网关通过 GitHub
+`/user` 验证账号，令牌用主密钥加密并按用户/空间隔离。worker 为 run 发起者注册
+`github_read`（仓库搜索、分支、Issue、PR、变更文件与源码读取）和需审批的 `github_write`
+（创建分支、原子多文件提交、创建/更新单文件、创建 PR、评论），Coding Agent 模板默认启用这两个工具，
+支持从仓库理解、改代码到提交 PR 的完整工作流。
+
 M5 长期记忆：`/memories` 支持用户/空间/项目范围记忆的查看、创建、置顶、编辑和删除；
 个人记忆仅对所属用户可见，空间/项目记忆对空间成员可见。run 上下文按置顶优先并用
 pgvector 相似度召回；模型可在用户透露长期偏好时调用 `save_memory` 自动保存，用户消息含
@@ -369,7 +376,8 @@ ChatGPT 对标补齐：会话搜索同时匹配标题与消息正文；侧栏“
 SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`，输入框“搜索”入口以
 `mode: "search"` 创建 run 并强制 Agent 先检索、再以 `[n]` 引用来源；“学习”入口以
 `mode: "study"` 启用苏格拉底式辅导、主动回忆与小测验；“代码”入口以 `mode: "code"`
-启用工作区检查、最小修改、测试与验证提示；“购物”入口以 `mode: "shopping"` 启用
+启用工作区检查、最小修改、测试与验证提示，连接 GitHub 后可读取仓库与 Issue/PR、创建分支、
+提交文件并创建 Pull Request；“购物”入口以 `mode: "shopping"` 启用
 多来源商品比较、价格/规格/运费/退货与引用提示；个人设置支持昵称、职业、更多关于你、
 全局 `custom_instructions`、回复风格（友好/直接/高效/犀利）、朗读声音、听写语言、账号数据导出（不含密钥/令牌）与二次确认删除账号；
 输入框可直接挂载

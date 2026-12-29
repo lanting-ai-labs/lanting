@@ -247,6 +247,50 @@ test("MCP 可以连接多个账号、切换默认账号并单独断开", async (
   });
 });
 
+test("可以连接、替换并断开 GitHub Token", async () => {
+  let connection = {
+    connected: false,
+    login: null as string | null,
+    display_name: null as string | null,
+  };
+  const app = await openIntegrations({
+    [`GET ${BASE}/github/connection`]: () => ({ body: connection }),
+    [`PUT ${BASE}/github/connection`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.token).toBe("placeholder-github-token");
+      connection = {
+        connected: true,
+        login: "octo-test",
+        display_name: "Octo Test",
+      };
+      return { body: connection };
+    },
+    [`DELETE ${BASE}/github/connection`]: () => {
+      connection = { connected: false, login: null, display_name: null };
+      return { body: connection };
+    },
+  });
+
+  await app.waitFor("id:github-token-input");
+  await app.type("id:github-token-input", "placeholder-github-token");
+  await app.press("id:github-connect");
+  await app.waitFor("id:github-connected-account");
+  expect(app.texts()).toContain("@octo-test");
+
+  app.onDialog(() => "断开");
+  await app.press("id:github-disconnect");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/github/connection`,
+      ),
+  );
+  await app.waitFor("id:github-token-input");
+});
+
 test("导入 SKILL.md 后出现在列表", async () => {
   const app = await openIntegrations({
     [`POST ${BASE}/skills/import`]: {

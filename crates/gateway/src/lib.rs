@@ -16,6 +16,7 @@ pub mod builder_profile;
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
+pub mod github;
 pub mod mcp_app;
 pub mod mcp_oauth;
 pub mod predictions;
@@ -40,6 +41,9 @@ pub use computer_ops::{
     HttpComputerOps,
 };
 pub use error::ApiError;
+pub use github::{
+    DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubConnectionError, GitHubConnectionView,
+};
 pub use mcp_app::McpAppCallError;
 pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
 pub use predictions::{PredictionError, PredictionView};
@@ -159,6 +163,9 @@ async fn scope_request_actor(
 /// GET    /sessions/locked
 /// POST   /sessions/{id}/lock
 /// POST   /sessions/{id}/unlock
+/// GET    /github/connection
+/// PUT    /github/connection
+/// DELETE /github/connection
 /// GET    /me/public-profile
 /// PUT    /me/public-profile
 /// PUT    /me/public-profile/sites/{site_id}
@@ -633,6 +640,12 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/mcp-servers/{id}/oauth/{connection_id}/default",
             put(routes::set_default_mcp_oauth_account),
+        )
+        .route(
+            "/github/connection",
+            get(routes::get_github_connection)
+                .put(routes::connect_github_connection)
+                .delete(routes::disconnect_github_connection),
         )
         .route("/skills", get(routes::list_skills))
         .route("/skills/import", post(routes::import_skills))

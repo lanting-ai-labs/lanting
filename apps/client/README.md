@@ -33,7 +33,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
 - `src/components/McpAccountPanel.tsx`：对话页“连接器”选择器，按 OAuth MCP Server 列出当前用户已连接账号，可为下一次及后续消息选择指定账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
@@ -44,7 +44,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
-- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：MCP、Skill、扩展、模型策略与数据保留策略管理面；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
+- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
@@ -115,6 +115,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `DELETE /agents/{id}` → 204
   - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
   - `POST /mcp-servers/{id}/oauth/start` `{label?, account_hint?}`、`GET /mcp-servers/oauth/callback`、`PUT /mcp-servers/{id}/oauth/{connection_id}/default`、`DELETE /mcp-servers/{id}/oauth/{connection_id}`、`DELETE /mcp-servers/{id}/oauth` → 多账号 OAuth 连接管理
+  - `GET/PUT/DELETE /github/connection` → 查询、验证并加密保存或断开当前用户的 GitHub Token
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
   - `GET/PATCH /space/settings`
   - `GET /agent-templates`、`POST /agent-templates/{id}/install`
@@ -181,6 +182,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 定时任务可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间。
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
 - 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。对话页“连接器”面板可临时选择单次 run 使用的账号或跟随默认。
+- 设置 → 工具：GitHub 卡片支持填写 Personal Access Token，网关验证后加密保存并显示 `@login` 与显示名称，可随时替换或断开；连接令牌只供当前用户发起的 run 使用，Coding Agent 可通过 `github_read` 搜索仓库并检查 Issue/PR/源码，并通过需审批的 `github_write` 创建分支、原子提交多文件、创建 PR 或评论。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
 - TopBar “Pulse” 打开每日摘要面板：列出最近会话、长期记忆与待办任务卡片，支持“生成今日 Pulse”和“标记已读”。
 - TopBar “通知”显示未读数量并打开通知面板：群聊新消息与定时任务运行提醒支持单条已读、全部已读和跳转对应会话。

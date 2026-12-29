@@ -45,10 +45,10 @@ use lanting_store::{
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     builder_profiles, collections, compliance, credentials, documents, events, feedback,
-    identities, integrations, invitations, locked_chat, media, memberships, memories, messages,
-    notifications, pats, project_members, project_shares, projects, prompts, public_profiles,
-    pulse, runs, saml, schedule, scim_users, session_drafts, sessions, shares, sites, spaces,
-    task_shares, task_webhooks, tasks, usage, user_files, users,
+    github_connections, identities, integrations, invitations, locked_chat, media, memberships,
+    memories, messages, notifications, pats, project_members, project_shares, projects, prompts,
+    public_profiles, pulse, runs, saml, schedule, scim_users, session_drafts, sessions, shares,
+    sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -72,6 +72,9 @@ use crate::builder_profile::{
 };
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
+use crate::github::{
+    GitHubConnectionError, GitHubConnectionView, fetch_github_profile, github_api_url_from_env,
+};
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
 use crate::predictions::{
@@ -3797,6 +3800,31 @@ pub trait Backend: Send + Sync {
         connection_id: Uuid,
     ) -> Result<McpServerView, StoreError>;
 
+    /// Returns the caller's GitHub connection state in the current space.
+    async fn get_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitHubConnectionView, StoreError>;
+
+    /// Validates and stores the caller's GitHub access token.
+    async fn connect_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<GitHubConnectionView, GitHubConnectionError>;
+
+    /// Removes the caller's GitHub access token.
+    async fn disconnect_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitHubConnectionView, StoreError>;
+
     /// Lists imported skills.
     async fn list_skills(
         &self,
@@ -4159,6 +4187,7 @@ pub struct PgBackend {
     embedder: Option<Arc<dyn ModelProvider>>,
     embedding_model: String,
     computers: Arc<ComputerManager>,
+    github_api_url: String,
 }
 
 impl PgBackend {
@@ -4250,6 +4279,7 @@ impl PgBackend {
             embedder,
             embedding_model: lanting_knowledge::embedding_model(),
             computers,
+            github_api_url: github_api_url_from_env(),
         }
     }
 
@@ -4269,6 +4299,12 @@ impl PgBackend {
     /// Replaces the embedding provider used by `GET /knowledge/search`.
     pub fn with_embedder(mut self, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
         self.embedder = embedder;
+        self
+    }
+
+    /// Replaces the GitHub REST API base URL.
+    pub fn with_github_api_url(mut self, api_base_url: impl Into<String>) -> Self {
+        self.github_api_url = api_base_url.into().trim_end_matches('/').to_owned();
         self
     }
 
@@ -10621,6 +10657,67 @@ impl Backend for PgBackend {
         Ok(mcp_server_view(row, &accounts))
     }
 
+    async fn get_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitHubConnectionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = github_connections::get(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(row
+            .map(GitHubConnectionView::from_row)
+            .unwrap_or_else(GitHubConnectionView::disconnected))
+    }
+
+    async fn connect_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<GitHubConnectionView, GitHubConnectionError> {
+        let token = token.trim();
+        let profile = fetch_github_profile(&self.github_api_url, token).await?;
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            GitHubConnectionError::Config(
+                "LANTING_MASTER_KEY is required to store GitHub tokens".to_owned(),
+            )
+        })?;
+        let (ciphertext, nonce) = cipher
+            .encrypt(token.as_bytes())
+            .map_err(|err| GitHubConnectionError::Config(err.to_string()))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let row = github_connections::upsert(
+            &mut tx,
+            github_connections::NewGitHubConnection {
+                space_id,
+                user_id,
+                login: &profile.login,
+                display_name: &profile.display_name,
+                avatar_url: &profile.avatar_url,
+                ciphertext: &ciphertext,
+                nonce: &nonce,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(GitHubConnectionView::from_row(row))
+    }
+
+    async fn disconnect_github_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitHubConnectionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        github_connections::delete(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(GitHubConnectionView::disconnected())
+    }
+
     async fn list_skills(
         &self,
         tenant_id: TenantId,
@@ -11269,6 +11366,10 @@ impl Backend for PgBackend {
         .map(user_file_view)
         .collect::<Vec<_>>();
         let public_profile = load_my_public_profile(&mut tx, user_id).await?;
+        let github_connection = github_connections::get(&mut tx, space_id, user_id)
+            .await?
+            .map(GitHubConnectionView::from_row)
+            .unwrap_or_else(GitHubConnectionView::disconnected);
         tx.commit().await?;
         Ok(serde_json::json!({
             "exported_at": Utc::now(),
@@ -11291,6 +11392,7 @@ impl Backend for PgBackend {
             "notifications": notifications,
             "files": files,
             "public_profile": public_profile,
+            "github_connection": github_connection,
         }))
     }
 

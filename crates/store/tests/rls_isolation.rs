@@ -20,9 +20,9 @@ use chrono::{Duration, Utc};
 use lanting_authz::Role as AuthzRole;
 use lanting_store::{
     Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
-    compliance, credentials, events, identities, integrations, invitations, locked_chat,
-    memberships, memories, messages, runs, scim_users, session_drafts, sessions, spaces, tenants,
-    usage, user_files, users,
+    compliance, credentials, events, github_connections, identities, integrations, invitations,
+    locked_chat, memberships, memories, messages, runs, scim_users, session_drafts, sessions,
+    spaces, tenants, usage, user_files, users,
 };
 use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
 use serde_json::json;
@@ -1207,6 +1207,157 @@ async fn mcp_oauth_credentials_are_isolated_per_user_and_tenant() {
             .expect_err("foreign OAuth delete")
             .is_not_found(),
         "a tenant must not delete another tenant's MCP account"
+    );
+    tx.commit().await.expect("commit tenant b");
+}
+
+#[tokio::test]
+async fn github_connections_are_isolated_per_user_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let mut tx = db
+        .store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let suffix = Uuid::new_v4();
+    let alice = users::upsert_by_email(&mut tx, &format!("github-alice-{suffix}"), "Alice")
+        .await
+        .expect("create Alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("github-bob-{suffix}"), "Bob")
+        .await
+        .expect("create Bob");
+    let alice_nonce = [0x11; 12];
+    let bob_nonce = [0x22; 12];
+    github_connections::upsert(
+        &mut tx,
+        github_connections::NewGitHubConnection {
+            space_id: a.space,
+            user_id: alice.id,
+            login: "alice-github",
+            display_name: "Alice on GitHub",
+            avatar_url: "https://avatars.example.invalid/alice",
+            ciphertext: b"alice-token-ciphertext",
+            nonce: &alice_nonce,
+        },
+    )
+    .await
+    .expect("store Alice GitHub connection");
+    github_connections::upsert(
+        &mut tx,
+        github_connections::NewGitHubConnection {
+            space_id: a.space,
+            user_id: bob.id,
+            login: "bob-github",
+            display_name: "",
+            avatar_url: "",
+            ciphertext: b"bob-token-ciphertext",
+            nonce: &bob_nonce,
+        },
+    )
+    .await
+    .expect("store Bob GitHub connection");
+
+    assert_eq!(
+        github_connections::get(&mut tx, a.space, alice.id)
+            .await
+            .expect("load Alice GitHub metadata")
+            .map(|row| row.login),
+        Some("alice-github".to_owned())
+    );
+    assert_eq!(
+        github_connections::get_secret(&mut tx, a.space, alice.id)
+            .await
+            .expect("load Alice GitHub secret"),
+        Some(github_connections::GitHubConnectionSecret {
+            login: "alice-github".to_owned(),
+            ciphertext: b"alice-token-ciphertext".to_vec(),
+            nonce: alice_nonce.to_vec(),
+        })
+    );
+    github_connections::upsert(
+        &mut tx,
+        github_connections::NewGitHubConnection {
+            space_id: a.space,
+            user_id: alice.id,
+            login: "alice-updated",
+            display_name: "Updated",
+            avatar_url: "",
+            ciphertext: b"alice-new-ciphertext",
+            nonce: &[0x33; 12],
+        },
+    )
+    .await
+    .expect("replace Alice GitHub connection");
+    assert_eq!(
+        github_connections::get_secret(&mut tx, a.space, alice.id)
+            .await
+            .expect("reload Alice GitHub secret")
+            .map(|secret| (secret.login, secret.ciphertext)),
+        Some(("alice-updated".to_owned(), b"alice-new-ciphertext".to_vec()))
+    );
+    assert!(
+        github_connections::delete(&mut tx, a.space, alice.id)
+            .await
+            .expect("disconnect Alice GitHub")
+    );
+    assert_eq!(
+        github_connections::get(&mut tx, a.space, alice.id)
+            .await
+            .expect("reload deleted Alice GitHub connection"),
+        None
+    );
+    assert_eq!(
+        github_connections::get(&mut tx, a.space, bob.id)
+            .await
+            .expect("reload Bob GitHub connection")
+            .map(|row| row.login),
+        Some("bob-github".to_owned())
+    );
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert_eq!(
+        github_connections::get(&mut tx, a.space, bob.id)
+            .await
+            .expect("foreign GitHub lookup"),
+        None
+    );
+    assert_eq!(
+        github_connections::get_secret(&mut tx, a.space, bob.id)
+            .await
+            .expect("foreign GitHub secret lookup"),
+        None
+    );
+    assert!(
+        github_connections::upsert(
+            &mut tx,
+            github_connections::NewGitHubConnection {
+                space_id: a.space,
+                user_id: bob.id,
+                login: "foreign",
+                display_name: "",
+                avatar_url: "",
+                ciphertext: b"foreign-ciphertext",
+                nonce: &[0x44; 12],
+            },
+        )
+        .await
+        .expect_err("foreign GitHub write")
+        .is_not_found()
+    );
+    assert!(
+        !github_connections::delete(&mut tx, a.space, bob.id)
+            .await
+            .expect("foreign GitHub delete")
     );
     tx.commit().await.expect("commit tenant b");
 }

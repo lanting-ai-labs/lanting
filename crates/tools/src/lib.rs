@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
 
+mod github;
+pub use github::{DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubReadTool, GitHubWriteTool};
+
 /// Environment variable containing a SearXNG base URL for `web_search`.
 pub const ENV_SEARXNG_URL: &str = "LANTING_SEARXNG_URL";
 /// Comma-separated host allowlist enabling `web_fetch`.
@@ -192,6 +195,18 @@ impl ToolRegistry {
         self = self.register(Arc::new(ComputerExecTool::new(template.clone())));
         self = self.register(Arc::new(ComputerFsTool::new(template.clone())));
         self = self.register(Arc::new(BrowserTool::new(template)));
+        self
+    }
+
+    /// Registers GitHub repository read and approval-gated write tools.
+    pub fn with_github_tools(
+        mut self,
+        token: impl Into<String>,
+        api_base_url: impl Into<String>,
+    ) -> Self {
+        let api = github::GitHubApi::new(token, api_base_url);
+        self = self.register(Arc::new(GitHubReadTool::new(api.clone())));
+        self = self.register(Arc::new(GitHubWriteTool::new(api)));
         self
     }
 

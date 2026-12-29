@@ -663,6 +663,15 @@ export interface McpOAuthConnection {
   connected_at?: string | null;
 }
 
+export interface GitHubConnection {
+  connected: boolean;
+  login?: string | null;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export interface CreateMcpServerInput {
   name: string;
   transport: "http" | "stdio";
@@ -3838,6 +3847,38 @@ export function disconnectMcpOAuthAccount(
   return request<McpServer>(
     "DELETE",
     `/mcp-servers/${encodeURIComponent(id)}/oauth/${encodeURIComponent(connectionId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Load the current user's GitHub connection in the active space. */
+export function getGitHubConnection(
+  options: ApiOptions = {},
+): Promise<GitHubConnection> {
+  return request<GitHubConnection>("GET", "/github/connection", undefined, options);
+}
+
+/** Validate and encrypt a GitHub personal access token. */
+export function connectGitHub(
+  token: string,
+  options: ApiOptions = {},
+): Promise<GitHubConnection> {
+  return request<GitHubConnection>(
+    "PUT",
+    "/github/connection",
+    { token },
+    options,
+  );
+}
+
+/** Remove the current user's stored GitHub token. */
+export function disconnectGitHub(
+  options: ApiOptions = {},
+): Promise<GitHubConnection> {
+  return request<GitHubConnection>(
+    "DELETE",
+    "/github/connection",
     undefined,
     options,
   );

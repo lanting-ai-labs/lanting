@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::agent_builder::AgentDraftError;
 use crate::agent_oauth::AgentActionOAuthError;
+use crate::github::GitHubConnectionError;
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::predictions::PredictionError;
@@ -194,6 +195,23 @@ impl From<McpOAuthError> for ApiError {
                 "mcp_oauth_invalid_state",
                 err.to_string(),
             ),
+        }
+    }
+}
+
+impl From<GitHubConnectionError> for ApiError {
+    fn from(err: GitHubConnectionError) -> Self {
+        match err {
+            GitHubConnectionError::Store(store_err) => Self::from(store_err),
+            GitHubConnectionError::Config(message) => {
+                Self::new(StatusCode::CONFLICT, "github_unavailable", message)
+            }
+            GitHubConnectionError::Unauthorized(message) => {
+                Self::bad_request("github_token_rejected", message)
+            }
+            GitHubConnectionError::Protocol(message) => {
+                Self::new(StatusCode::BAD_GATEWAY, "github_unavailable", message)
+            }
         }
     }
 }

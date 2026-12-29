@@ -14,8 +14,9 @@ use lanting_gateway::{
 };
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
-    documents, identities, integrations, memberships, memories, messages, notifications, projects,
-    runs, schedule, sessions, spaces, task_webhooks, tasks, tenants, user_files, users,
+    documents, github_connections, identities, integrations, memberships, memories, messages,
+    notifications, projects, runs, schedule, sessions, spaces, task_webhooks, tasks, tenants,
+    user_files, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -555,6 +556,100 @@ async fn mcp_multi_account_state_roundtrips_and_validates_run_selection() {
         .expect("disconnect selected account");
     assert_eq!(remaining.oauth_connections.len(), 1);
     assert_eq!(remaining.oauth_default_connection_id, Some(personal_id));
+}
+
+#[tokio::test]
+async fn github_connection_validates_and_encrypts_the_access_token() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("github-{tenant}"), "GitHub Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("github-{}@example.invalid", Uuid::new_v4()),
+        "GitHub User",
+    )
+    .await
+    .expect("create user");
+    tx.commit().await.expect("commit tenant");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind GitHub test server");
+    let address = listener.local_addr().expect("GitHub test server address");
+    let app = axum::Router::new().route(
+        "/user",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(
+                headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer placeholder-github-token")
+            );
+            axum::Json(json!({
+                "login": "octo-test",
+                "name": "Octo Test",
+                "avatar_url": "https://avatars.example.invalid/octo-test"
+            }))
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cipher = Cipher::from_bytes(&[0x55; 32]).expect("test cipher");
+    let backend = PgBackend::new(store.clone())
+        .with_cipher(Some(cipher.clone()))
+        .with_github_api_url(format!("http://{address}"));
+    let connected = backend
+        .connect_github_connection(tenant, space.id, user.id, "placeholder-github-token")
+        .await
+        .expect("connect GitHub");
+    assert!(connected.connected);
+    assert_eq!(connected.login.as_deref(), Some("octo-test"));
+    assert_eq!(connected.display_name.as_deref(), Some("Octo Test"));
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin secret read");
+    let secret = github_connections::get_secret(&mut tx, space.id, user.id)
+        .await
+        .expect("load GitHub secret")
+        .expect("GitHub secret exists");
+    let token = cipher
+        .decrypt(&secret.ciphertext, &secret.nonce)
+        .expect("decrypt GitHub token");
+    assert_eq!(token, b"placeholder-github-token");
+    tx.commit().await.expect("commit secret read");
+
+    let loaded = backend
+        .get_github_connection(tenant, space.id, user.id)
+        .await
+        .expect("load GitHub connection");
+    assert_eq!(loaded.login.as_deref(), Some("octo-test"));
+    let disconnected = backend
+        .disconnect_github_connection(tenant, space.id, user.id)
+        .await
+        .expect("disconnect GitHub");
+    assert!(!disconnected.connected);
+    let mut tx = store.begin_tenant(tenant).await.expect("begin delete read");
+    assert_eq!(
+        github_connections::get_secret(&mut tx, space.id, user.id)
+            .await
+            .expect("reload GitHub secret"),
+        None
+    );
+    tx.commit().await.expect("commit delete read");
 }
 
 #[tokio::test]

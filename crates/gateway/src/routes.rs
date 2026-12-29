@@ -99,6 +99,7 @@ use uuid::Uuid;
 use crate::agent_builder::AgentDraftView;
 use crate::builder_profile::normalize_builder_website;
 use crate::error::ApiError;
+use crate::github::GitHubConnectionView;
 use crate::mcp_oauth::McpOAuthStartInput;
 use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
@@ -9800,6 +9801,77 @@ pub async fn disconnect_mcp_oauth_account(
     ))
 }
 
+/// `GET /github/connection` — returns the caller's GitHub connection state.
+pub async fn get_github_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<GitHubConnectionView>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .get_github_connection(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /github/connection`.
+#[derive(Debug, Deserialize)]
+pub struct ConnectGitHubRequest {
+    /// GitHub personal access token or OAuth token.
+    pub token: String,
+}
+
+/// `PUT /github/connection` — validates and stores the caller's GitHub token.
+pub async fn connect_github_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ConnectGitHubRequest>,
+) -> Result<Json<GitHubConnectionView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let connection = state
+        .backend
+        .connect_github_connection(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &body.token,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "github.connect",
+        )
+        .await;
+    Ok(Json(connection))
+}
+
+/// `DELETE /github/connection` — removes the caller's stored GitHub token.
+pub async fn disconnect_github_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<GitHubConnectionView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let connection = state
+        .backend
+        .disconnect_github_connection(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "github.disconnect",
+        )
+        .await;
+    Ok(Json(connection))
+}
+
 /// `POST /agents/{id}/actions/{name}/oauth/start` — starts an Agent Action
 /// authorization-code flow for the current user.
 pub async fn start_agent_action_oauth(
@@ -10489,16 +10561,18 @@ fn agent_templates() -> Vec<AgentTemplateView> {
         AgentTemplateView {
             id: "coding-agent",
             name: "Coding Agent",
-            description: "Inspects the cloud workspace, makes scoped code changes, runs tests and reports verification.",
+            description: "Inspects local or connected GitHub repositories, makes scoped code changes, runs tests, prepares branches and pull requests, and reports verification.",
             agents: vec![TemplateAgentView {
                 name: "Coding Agent",
                 role: "expert",
                 model: "gpt-5",
-                system_prompt: "You are a careful coding agent. Inspect the workspace and existing conventions before editing, make the smallest complete change, run focused tests and checks, and never fabricate command output. Summarize changed files and verification results, and save large design notes or patches as canvas artifacts when useful.",
+                system_prompt: "You are a careful coding agent. Inspect the workspace, connected GitHub repositories, issues and existing conventions before editing; make the smallest complete change, run focused tests and checks, and never fabricate command output. Use github_read to understand repository state, github_write to create a feature branch, commit coherent changes (prefer commit_files for multi-file changes) and open a pull request after verification. Never force-push, merge or rewrite shared history without explicit confirmation. Summarize changed files, branch/PR links and verification results, and save large design notes or patches as canvas artifacts when useful.",
                 tools: vec![
                     "computer_exec",
                     "computer_fs",
                     "browser",
+                    "github_read",
+                    "github_write",
                     "artifact",
                     "search_knowledge",
                     "spawn_agent",

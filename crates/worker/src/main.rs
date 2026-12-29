@@ -38,8 +38,8 @@ use lanting_store::crypto::Cipher;
 use lanting_store::{
     AgentId, ComputerId, ComputerState, DocumentWithContent, McpServerId, RunRow, Store,
     agent_actions::{self, StoredAgentAction},
-    agents, computers, credentials, documents, integrations, media, messages, notifications,
-    projects, provisioning, runs, sessions, tasks,
+    agents, computers, credentials, documents, github_connections, integrations, media, messages,
+    notifications, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
@@ -1563,6 +1563,10 @@ async fn build_space_tool_executor(
         run_id,
     } = scope;
     let mcp_accounts = load_run_mcp_accounts(store, tenant_id, run_id).await;
+    let github_token = match user_id {
+        Some(user_id) => load_github_token(store, tenant_id, space_id, user_id).await,
+        None => None,
+    };
     let mut skills = load_persisted_skills(store, tenant_id, space_id).await;
     let mut local = ToolRegistry::new()
         .with_computer_tools(computerd_url)
@@ -1590,6 +1594,14 @@ async fn build_space_tool_executor(
             provider_resolver,
             store.clone(),
         )));
+    if let Some(token) = github_token {
+        let api_base_url = std::env::var(lanting_tools::ENV_GITHUB_API_URL)
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| lanting_tools::DEFAULT_GITHUB_API_URL.to_owned());
+        local = local.with_github_tools(token, api_base_url);
+    }
     if let Some(agent_id) = agent_id {
         let loaded = match store.begin_tenant(tenant_id).await {
             Ok(mut tx) => {
@@ -1724,6 +1736,56 @@ async fn build_space_tool_executor(
         &mcp_accounts,
     )
     .await
+}
+
+async fn load_github_token(
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Option<String> {
+    let mut tx = match store.begin_tenant(tenant_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load GitHub connection");
+            return None;
+        }
+    };
+    let secret = match github_connections::get_secret(&mut tx, space_id, user_id).await {
+        Ok(secret) => secret,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load GitHub connection secret");
+            return None;
+        }
+    };
+    let _ = tx.commit().await;
+    let secret = secret?;
+    let cipher = match Cipher::from_env() {
+        Ok(cipher) => cipher,
+        Err(err) => {
+            tracing::warn!(error = %err, "GitHub connection cannot be decrypted");
+            return None;
+        }
+    };
+    let plaintext = match cipher.decrypt(&secret.ciphertext, &secret.nonce) {
+        Ok(plaintext) => plaintext,
+        Err(err) => {
+            tracing::warn!(
+                login = %secret.login,
+                error = %err,
+                "could not decrypt GitHub token"
+            );
+            return None;
+        }
+    };
+    match String::from_utf8(plaintext) {
+        Ok(token) if !token.trim().is_empty() => Some(token),
+        Ok(_) => None,
+        Err(_) => {
+            tracing::warn!(login = %secret.login, "GitHub token is not valid UTF-8");
+            None
+        }
+    }
 }
 
 fn decrypt_agent_action_secret(

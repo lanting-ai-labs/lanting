@@ -2,11 +2,14 @@ import { openUrl, Scroll, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Dialog, Input } from "nsh/base";
 
 import {
+  connectGitHub,
   createMcpServer,
   deleteMcpServer,
   deleteSkill,
+  disconnectGitHub,
   disconnectMcpOAuth,
   disconnectMcpOAuthAccount,
+  getGitHubConnection,
   importSkills,
   listMcpServers,
   listSkills,
@@ -15,7 +18,7 @@ import {
   updateMcpServer,
   updateSkill,
 } from "../api";
-import type { McpServer, Skill } from "../api";
+import type { GitHubConnection, McpServer, Skill } from "../api";
 import { describeError } from "../format";
 import {
   listInstalledExtensions,
@@ -75,14 +78,68 @@ export function IntegrationsPanel() {
   const extensions = signal<Array<ExtensionInfo & { installed: boolean }>>([]);
   const extensionFeed = signal("");
   const extensionMessage = signal<string | null>(null);
+  const githubConnection = signal<GitHubConnection>({ connected: false });
+  const githubToken = signal("");
+  const githubMessage = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
+    void loadGitHub();
     try {
       const [serverList, skillList] = await Promise.all([listMcpServers(), listSkills()]);
       servers.set(serverList);
       skills.set(skillList);
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const loadGitHub = async (): Promise<void> => {
+    try {
+      githubConnection.set(await getGitHubConnection());
+    } catch {
+      githubConnection.set({ connected: false });
+    }
+  };
+
+  const saveGitHub = async (): Promise<void> => {
+    const token = githubToken().trim();
+    if (!token) {
+      githubMessage.set("请填写 GitHub Token");
+      return;
+    }
+    githubMessage.set(null);
+    busy.set(true);
+    try {
+      const connection = await connectGitHub(token);
+      githubConnection.set(connection);
+      githubToken.set("");
+      githubMessage.set(`已连接 @${connection.login ?? "github"}`);
+    } catch (error) {
+      githubMessage.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const removeGitHub = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "断开 GitHub？",
+      description: githubConnection().login ?? "",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "断开", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    githubMessage.set(null);
+    busy.set(true);
+    try {
+      githubConnection.set(await disconnectGitHub());
+      githubMessage.set("已断开 GitHub");
+    } catch (error) {
+      githubMessage.set(describeError(error));
+    } finally {
+      busy.set(false);
     }
   };
 
@@ -367,6 +424,78 @@ export function IntegrationsPanel() {
           </Text>
         )}
       </If>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <View class="flex-row items-center justify-between">
+          <Text class="text-sm font-medium text-foreground">GitHub</Text>
+          <Button
+            testID="github-refresh"
+            onPress={() => {
+              void loadGitHub();
+            }}
+            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+          >
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
+        <If
+          when={githubConnection().connected}
+          else={
+            <View class="gap-2">
+              <Input
+                testID="github-token-input"
+                value={githubToken()}
+                onChange={({ value }) => githubToken.set(value)}
+                placeholder="GitHub Personal Access Token"
+                masked
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={fieldStyle}
+              />
+              <Button
+                testID="github-connect"
+                disabled={busy() || !githubToken().trim()}
+                onPress={() => {
+                  void saveGitHub();
+                }}
+                class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">连接 GitHub</Text>
+              </Button>
+            </View>
+          }
+        >
+          <View class="flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/40 px-2 py-1.5">
+            <View class="flex-1">
+              <Text testID="github-connected-account" class="text-xs text-foreground">
+                @{githubConnection().login}
+              </Text>
+              <If when={Boolean(githubConnection().display_name)}>
+                <Text class="text-[11px] text-muted-foreground">
+                  {githubConnection().display_name}
+                </Text>
+              </If>
+            </View>
+            <Button
+              testID="github-disconnect"
+              disabled={busy()}
+              onPress={() => {
+                void removeGitHub();
+              }}
+              class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-xs text-destructive">断开</Text>
+            </Button>
+          </View>
+        </If>
+        <If when={githubMessage()}>
+          {(text) => (
+            <Text testID="github-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
+        </If>
+      </View>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">Skill UI 扩展</Text>
