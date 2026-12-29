@@ -6,11 +6,13 @@ export type UiIconName =
   | "arrow-up"
   | "audio-lines"
   | "bell"
+  | "bot"
   | "chevron-down"
   | "clapperboard"
   | "clock"
   | "code"
   | "download"
+  | "file-text"
   | "folder"
   | "folder-input"
   | "folder-plus"
@@ -20,8 +22,10 @@ export type UiIconName =
   | "import"
   | "library"
   | "lock"
+  | "key-round"
   | "message-square"
   | "mic"
+  | "monitor"
   | "more"
   | "music"
   | "panel-left"
@@ -29,15 +33,18 @@ export type UiIconName =
   | "paperclip"
   | "pencil"
   | "pin"
+  | "plug"
   | "plus"
   | "search"
   | "settings"
   | "share"
+  | "shield"
   | "shopping-bag"
   | "sparkles"
   | "square"
   | "square-pen"
   | "trash"
+  | "user"
   | "users"
   | "video"
   | "wand-sparkles"
@@ -54,6 +61,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/>',
   bell:
     '<path d="M10.3 21a2 2 0 0 0 3.4 0M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/>',
+  bot:
+    '<rect width="18" height="12" x="3" y="8" rx="2"/><path d="M12 4V2M8 14h.01M16 14h.01M9 20h6"/><circle cx="12" cy="4" r="1"/>',
   "chevron-down":
     '<path d="m6 9 6 6 6-6"/>',
   clapperboard:
@@ -64,6 +73,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="m16 18 6-6-6-6M8 6l-6 6 6 6M14.5 4l-5 16"/>',
   download:
     '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  "file-text":
+    '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8M8 17h8M8 9h2"/>',
   folder:
     '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   "folder-input":
@@ -82,10 +93,14 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/>',
   lock:
     '<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  "key-round":
+    '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>',
   "message-square":
     '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>',
   mic:
     '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>',
+  monitor:
+    '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>',
   more:
     '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   music:
@@ -100,6 +115,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M17 3a2.8 2.8 0 0 1 4 4L7.5 20.5 2 22l1.5-5.5ZM15 5l4 4"/>',
   pin:
     '<path d="M12 17v5M9 10.8V4h6v6.8l2 2.2H7Z"/>',
+  plug:
+    '<path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8Z"/>',
   plus:
     '<path d="M5 12h14M12 5v14"/>',
   search:
@@ -108,6 +125,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/>',
   share:
     '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
+  shield:
+    '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>',
   "shopping-bag":
     '<path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4ZM3 6h18M16 10a4 4 0 0 1-8 0"/>',
   sparkles:
@@ -118,6 +137,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a1 1 0 0 1 3 3L12.4 14.6a2 2 0 0 1-.9.5l-2.8.8a.5.5 0 0 1-.6-.6l.8-2.8a2 2 0 0 1 .5-.9Z"/>',
   trash:
     '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/>',
+  user:
+    '<path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="7" r="4"/>',
   users:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
   video:

@@ -4728,10 +4728,14 @@ export function App() {
           animation="fade"
           backdropClass="bg-black/30"
           accessibilityLabel="设置"
-          class="m-auto max-w-[560px] gap-2 rounded-2xl bg-background p-4"
-          style={{ width: narrow() ? windowSize().width - 24 : 560 }}
+          class="m-auto max-w-[920px] overflow-hidden rounded-2xl bg-background"
         >
-          <View style={{ height: 420 }}>
+          <View
+            style={{
+              width: narrow() ? windowSize().width - 24 : 920,
+              height: narrow() ? 620 : 600,
+            }}
+          >
             <SettingsPanel
               initialTab={settingsInitialTab()}
               accounts={accounts}

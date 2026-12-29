@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text, token, View, windowSize } from "nsh";
 import type { Accessor } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
 
@@ -32,6 +32,8 @@ import { TasksPanel } from "./TasksPanel";
 import { UsagePanel } from "./UsagePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 import type { StoredAccount } from "../vault";
+import { UiIcon } from "./UiIcon";
+import type { UiIconName } from "./UiIcon";
 
 export type SettingsTab =
   | "profile"
@@ -70,13 +72,38 @@ export interface SettingsPanelProps {
   onAddAccount?: () => void;
 }
 
-const fieldStyle = {
+interface SettingsTabItem {
+  id: SettingsTab;
+  label: string;
+  icon: UiIconName;
+}
+
+const SETTINGS_TABS: SettingsTabItem[] = [
+  { id: "profile", label: "个人", icon: "user" },
+  { id: "credentials", label: "凭据", icon: "key-round" },
+  { id: "import", label: "导入", icon: "import" },
+  { id: "workspace", label: "团队", icon: "users" },
+  { id: "apiKeys", label: "API 密钥", icon: "shield" },
+  { id: "knowledge", label: "知识库", icon: "library" },
+  { id: "media", label: "媒体库", icon: "images" },
+  { id: "files", label: "文件库", icon: "folder" },
+  { id: "usage", label: "用量", icon: "activity" },
+  { id: "computers", label: "云电脑", icon: "monitor" },
+  { id: "memories", label: "记忆", icon: "sparkles" },
+  { id: "tasks", label: "定时任务", icon: "clock" },
+  { id: "agents", label: "Agents", icon: "bot" },
+  { id: "integrations", label: "工具", icon: "plug" },
+  { id: "policy", label: "策略", icon: "settings" },
+  { id: "audit", label: "审计", icon: "file-text" },
+];
+
+const fieldStyle = () => ({
   paddingHorizontal: 10,
-  paddingVertical: 8,
+  paddingVertical: 10,
   borderWidth: 1,
-  borderColor: "#d0d7de",
-  borderRadius: 8,
-};
+  borderColor: token("input"),
+  borderRadius: 12,
+});
 
 export function SettingsPanel(props: SettingsPanelProps) {
   const credentials = signal<Credential[]>([]);
@@ -199,209 +226,107 @@ export function SettingsPanel(props: SettingsPanelProps) {
   void loadCredentials();
   void loadOidc();
 
-  return (
-    <View style={{ flex: 1 }}>
-      <View class="flex-row items-center justify-between border-b border-border px-3 py-2">
-        <Text class="text-base font-semibold text-foreground">设置</Text>
-        <If when={props.onClose}>
-          <Button
-            testID="settings-close"
-            onPress={() => props.onClose?.()}
-            class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-          >
-            <Text class="text-sm text-foreground">关闭</Text>
-          </Button>
-        </If>
-      </View>
+  const narrow = (): boolean => windowSize().width < 720;
+  const tabTestId = (id: SettingsTab): string =>
+    id === "apiKeys" ? "settings-tab-api-keys" : `settings-tab-${id}`;
+  const visibleTabs = (): SettingsTabItem[] =>
+    SETTINGS_TABS.filter((item) => {
+      if (item.id === "import") return props.canImport ?? true;
+      if (item.id === "apiKeys") return Boolean(props.canManageCredentials);
+      if (item.id === "computers" || item.id === "agents") {
+        return props.experimental ?? true;
+      }
+      if (item.id === "audit") return Boolean(props.canReadAudit);
+      return true;
+    });
+  const activeTabLabel = (): string =>
+    SETTINGS_TABS.find((item) => item.id === tab())?.label ?? "设置";
 
-      <View class="flex-row flex-wrap items-center gap-1 border-b border-border px-3 py-2">
-        <Button
-          testID="settings-tab-profile"
-          onPress={() => tab.set("profile")}
-          class={
-            tab() === "profile"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">个人</Text>
-        </Button>
-        <Button
-          testID="settings-tab-credentials"
-          onPress={() => tab.set("credentials")}
-          class={
-            tab() === "credentials"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">凭据</Text>
-        </Button>
-        <If when={props.canImport ?? true}>
-          <Button
-            testID="settings-tab-import"
-            onPress={() => tab.set("import")}
-            class={
-              tab() === "import"
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-                : "rounded-(--radius) px-2 py-1 active:bg-muted"
-            }
+  return (
+    <View class="flex-1 flex-row overflow-hidden bg-background">
+      <If when={!narrow()}>
+        <View class="w-56 border-r border-sidebar-border bg-sidebar">
+          <View class="h-14 justify-center px-5">
+            <Text class="text-[18px] font-semibold text-sidebar-foreground">设置</Text>
+          </View>
+          <Scroll
+            style={{ flex: 1 }}
+            contentStyle={{ paddingHorizontal: 8, paddingBottom: 12, gap: 2 }}
           >
-            <Text class="text-sm text-foreground">导入</Text>
-          </Button>
+            <Each of={visibleTabs()} key={(item) => item.id}>
+              {(item) => (
+                <Button
+                  testID={tabTestId(item().id)}
+                  onPress={() => tab.set(item().id)}
+                  class={
+                    tab() === item().id
+                      ? "h-10 flex-row items-center gap-3 rounded-[10px] bg-sidebar-accent px-3"
+                      : "h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+                  }
+                >
+                  <UiIcon
+                    name={item().icon}
+                    size={17}
+                    color={
+                      tab() === item().id
+                        ? token("sidebar-accent-foreground")
+                        : token("muted-foreground")
+                    }
+                  />
+                  <Text
+                    class={
+                      tab() === item().id
+                        ? "text-sm font-medium text-sidebar-foreground"
+                        : "text-sm text-sidebar-foreground"
+                    }
+                  >
+                    {item().label}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+        </View>
+      </If>
+
+      <View class="flex-1 bg-background">
+        <View class="h-14 flex-row items-center justify-between border-b border-border px-4">
+          <Text class="text-[17px] font-semibold text-foreground">
+            {activeTabLabel()}
+          </Text>
+          <If when={props.onClose}>
+            <Button
+              testID="settings-close"
+              accessibilityLabel="关闭设置"
+              onPress={() => props.onClose?.()}
+              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+            >
+              <UiIcon name="x" size={19} color={token("foreground")} />
+            </Button>
+          </If>
+        </View>
+
+        <If when={narrow()}>
+          <View class="flex-row flex-wrap items-center gap-1 border-b border-border px-3 py-2">
+            <Each of={visibleTabs()} key={(item) => item.id}>
+              {(item) => (
+                <Button
+                  testID={tabTestId(item().id)}
+                  onPress={() => tab.set(item().id)}
+                  class={
+                    tab() === item().id
+                      ? "rounded-full bg-secondary px-3 py-1.5"
+                      : "rounded-full px-3 py-1.5 active:bg-accent"
+                  }
+                >
+                  <Text class="text-xs text-foreground">{item().label}</Text>
+                </Button>
+              )}
+            </Each>
+          </View>
         </If>
-        <Button
-          testID="settings-tab-workspace"
-          onPress={() => tab.set("workspace")}
-          class={
-            tab() === "workspace"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">团队</Text>
-        </Button>
-        <If when={props.canManageCredentials}>
-          <Button
-            testID="settings-tab-api-keys"
-            onPress={() => tab.set("apiKeys")}
-            class={
-              tab() === "apiKeys"
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-                : "rounded-(--radius) px-2 py-1 active:bg-muted"
-            }
-          >
-            <Text class="text-sm text-foreground">API 密钥</Text>
-          </Button>
-        </If>
-        <Button
-          testID="settings-tab-knowledge"
-          onPress={() => tab.set("knowledge")}
-          class={
-            tab() === "knowledge"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">知识库</Text>
-        </Button>
-        <Button
-          testID="settings-tab-media"
-          onPress={() => tab.set("media")}
-          class={
-            tab() === "media"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">媒体库</Text>
-        </Button>
-        <Button
-          testID="settings-tab-files"
-          onPress={() => tab.set("files")}
-          class={
-            tab() === "files"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">文件库</Text>
-        </Button>
-        <Button
-          testID="settings-tab-usage"
-          onPress={() => tab.set("usage")}
-          class={
-            tab() === "usage"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">用量</Text>
-        </Button>
-        <If when={props.experimental ?? true}>
-          <Button
-            testID="settings-tab-computers"
-            onPress={() => tab.set("computers")}
-            class={
-              tab() === "computers"
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-                : "rounded-(--radius) px-2 py-1 active:bg-muted"
-            }
-          >
-            <Text class="text-sm text-foreground">云电脑</Text>
-          </Button>
-        </If>
-        <Button
-          testID="settings-tab-memories"
-          onPress={() => tab.set("memories")}
-          class={
-            tab() === "memories"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">记忆</Text>
-        </Button>
-        <Button
-          testID="settings-tab-tasks"
-          onPress={() => tab.set("tasks")}
-          class={
-            tab() === "tasks"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">定时任务</Text>
-        </Button>
-        <If when={props.experimental ?? true}>
-          <Button
-            testID="settings-tab-agents"
-            onPress={() => tab.set("agents")}
-            class={
-              tab() === "agents"
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-                : "rounded-(--radius) px-2 py-1 active:bg-muted"
-            }
-          >
-            <Text class="text-sm text-foreground">Agents</Text>
-          </Button>
-        </If>
-        <Button
-          testID="settings-tab-integrations"
-          onPress={() => tab.set("integrations")}
-          class={
-            tab() === "integrations"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">工具</Text>
-        </Button>
-        <Button
-          testID="settings-tab-policy"
-          onPress={() => tab.set("policy")}
-          class={
-            tab() === "policy"
-              ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-              : "rounded-(--radius) px-2 py-1 active:bg-muted"
-          }
-        >
-          <Text class="text-sm text-foreground">策略</Text>
-        </Button>
-        <If when={props.canReadAudit}>
-          <Button
-            testID="settings-tab-audit"
-            onPress={() => tab.set("audit")}
-            class={
-              tab() === "audit"
-                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
-                : "rounded-(--radius) px-2 py-1 active:bg-muted"
-            }
-          >
-            <Text class="text-sm text-foreground">审计</Text>
-          </Button>
-        </If>
-      </View>
+
+        <View class="flex-1">
 
       <If when={tab() === "profile"}>
         <ProfilePanel
@@ -499,7 +424,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               placeholder="issuer"
               autoCapitalize="none"
               autoCorrect={false}
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Input
               testID="oidc-client-id"
@@ -508,7 +433,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               placeholder="client_id"
               autoCapitalize="none"
               autoCorrect={false}
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Input
               testID="oidc-redirect-uri"
@@ -517,7 +442,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               placeholder="http://127.0.0.1/callback"
               autoCapitalize="none"
               autoCorrect={false}
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Button
               testID="oidc-login"
@@ -547,14 +472,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
               placeholder="provider（如 openai）"
               autoCapitalize="none"
               autoCorrect={false}
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Input
               testID="credential-label"
               value={label()}
               onChange={({ value }) => label.set(value)}
               placeholder="标签（可选）"
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Input
               testID="credential-key"
@@ -564,7 +489,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               masked
               autoCapitalize="none"
               autoCorrect={false}
-              style={fieldStyle}
+              style={fieldStyle()}
             />
             <Button
               testID="credential-add"
@@ -612,6 +537,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
           </Text>
         </Scroll>
       </If>
+        </View>
+      </View>
     </View>
   );
 }
