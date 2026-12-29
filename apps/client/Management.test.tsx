@@ -135,6 +135,22 @@ test("可以创建群聊并选择参与者", async () => {
     [`GET ${BASE}/sessions/group-1/message-authors`]: {
       body: [{ message_id: "m1", user_id: "user-2" }],
     },
+    [`GET ${BASE}/sessions/group-1/reads`]: {
+      body: [
+        {
+          user_id: "user-2",
+          last_read_message_id: "m1",
+          read_at: "2026-01-01T00:01:00Z",
+        },
+      ],
+    },
+    [`POST ${BASE}/sessions/group-1/reads`]: {
+      body: {
+        user_id: "user-1",
+        last_read_message_id: "m1",
+        read_at: "2026-01-01T00:02:00Z",
+      },
+    },
   });
 
   await app.press("id:new-group-chat");
@@ -158,6 +174,235 @@ test("可以创建群聊并选择参与者", async () => {
   await app.waitFor("id:group-chat-badge");
   await app.waitFor("id:message-author-m1");
   expect(app.texts()).toContain("Member");
+});
+
+test("群聊普通消息走 messages 接口且不创建 run", async () => {
+  const group = {
+    id: "group-1",
+    title: "学习小组",
+    group_chat: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  const participants = [
+    {
+      user_id: "user-1",
+      email: "owner@example.invalid",
+      display_name: "Owner",
+      role: "owner" as const,
+    },
+    {
+      user_id: "user-2",
+      email: "member@example.invalid",
+      display_name: "Member",
+      role: "member" as const,
+    },
+  ];
+  const readMarks: string[] = [];
+  const app = await openDesktop({
+    [SESSIONS_URL]: { body: [group] },
+    [`GET ${BASE}/sessions/group-1/messages?limit=200`]: {
+      body: [
+        {
+          id: "m1",
+          session_id: "group-1",
+          role: "user",
+          parts: [{ type: "text", text: "大家好" }],
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    },
+    [`GET ${BASE}/sessions/group-1/participants`]: { body: participants },
+    [`GET ${BASE}/sessions/group-1/message-authors`]: {
+      body: [{ message_id: "m1", user_id: "user-2" }],
+    },
+    [`GET ${BASE}/sessions/group-1/reads`]: {
+      body: [
+        {
+          user_id: "user-2",
+          last_read_message_id: "m1",
+          read_at: "2026-01-01T00:01:00Z",
+        },
+      ],
+    },
+    [`POST ${BASE}/sessions/group-1/reads`]: (request) => {
+      const messageId = String(JSON.parse(request.body ?? "{}").message_id ?? "");
+      readMarks.push(messageId);
+      return {
+        body: {
+          user_id: "user-1",
+          last_read_message_id: messageId,
+          read_at: "2026-01-01T00:02:00Z",
+        },
+      };
+    },
+    [`POST ${BASE}/sessions/group-1/messages`]: {
+      status: 201,
+      body: {
+        message: {
+          id: "m2",
+          session_id: "group-1",
+          role: "user",
+          parts: [{ type: "text", text: "大家好呀" }],
+          created_at: "2026-01-01T00:03:00Z",
+        },
+        run: null,
+      },
+    },
+  });
+
+  await app.waitFor("id:group-chat-badge");
+  await app.waitFor("text:已读 2/2");
+  await app.type("id:message-input", "大家好呀");
+  await app.press("id:send-message");
+
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/sessions/group-1/messages`,
+      ),
+  );
+  const sent = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" &&
+        request.url === `${BASE}/sessions/group-1/messages`,
+    );
+  expect(JSON.parse(sent?.body ?? "{}")).toEqual({
+    input: { type: "text", text: "大家好呀" },
+  });
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/sessions/group-1/runs`,
+      ),
+  ).toBe(false);
+
+  await app.waitFor("text:大家好呀");
+  await app.waitUntil(() => readMarks.includes("m2"));
+  expect(readMarks).toContain("m1");
+  await app.waitFor("text:已读 1/2");
+  expect(app.shows("id:stop-run")).toBe(false);
+});
+
+test("群聊 @ChatGPT 消息进入 SSE 运行路径", async () => {
+  const group = {
+    id: "group-1",
+    title: "学习小组",
+    group_chat: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  let eventReads = 0;
+  const app = await openDesktop({
+    [SESSIONS_URL]: { body: [group] },
+    [`GET ${BASE}/sessions/group-1/messages?limit=200`]: { body: [] },
+    [`GET ${BASE}/sessions/group-1/participants`]: {
+      body: [
+        {
+          user_id: "user-1",
+          email: "owner@example.invalid",
+          display_name: "Owner",
+          role: "owner",
+        },
+        {
+          user_id: "user-2",
+          email: "member@example.invalid",
+          display_name: "Member",
+          role: "member",
+        },
+      ],
+    },
+    [`GET ${BASE}/sessions/group-1/message-authors`]: { body: [] },
+    [`GET ${BASE}/sessions/group-1/reads`]: { body: [] },
+    [`POST ${BASE}/sessions/group-1/messages`]: {
+      status: 201,
+      body: {
+        message: null,
+        run: { id: RUN_ID, session_id: "group-1", status: "queued" },
+      },
+    },
+    [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: () => {
+      eventReads += 1;
+      return {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_STARTED_FRAME,
+        ...(eventReads === 1
+          ? { parts: [{ body: RUN_COMPLETED_FRAME, delay: 450 }] }
+          : {}),
+      };
+    },
+  });
+
+  await app.waitFor("id:group-chat-badge");
+  await app.type("id:message-input", "@chatgpt summarize this");
+  await app.press("id:send-message");
+  await app.waitFor("id:stop-run");
+
+  const sent = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" &&
+        request.url === `${BASE}/sessions/group-1/messages`,
+    );
+  expect(JSON.parse(sent?.body ?? "{}")).toEqual({
+    input: { type: "text", text: "@chatgpt summarize this" },
+  });
+  expect(
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" &&
+          request.url === `${BASE}/sessions/group-1/runs`,
+      ),
+  ).toBe(false);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "GET" &&
+          request.url === `${BASE}/runs/${RUN_ID}/events?from_seq=0`,
+      ),
+  );
+  await app.waitFor("id:send-message");
+});
+
+test("群聊普通消息发送失败后恢复草稿", async () => {
+  const group = {
+    id: "group-1",
+    title: "学习小组",
+    group_chat: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  const app = await openDesktop({
+    [SESSIONS_URL]: { body: [group] },
+    [`GET ${BASE}/sessions/group-1/messages?limit=200`]: { body: [] },
+    [`GET ${BASE}/sessions/group-1/participants`]: { body: [] },
+    [`GET ${BASE}/sessions/group-1/message-authors`]: { body: [] },
+    [`GET ${BASE}/sessions/group-1/reads`]: { body: [] },
+    [`POST ${BASE}/sessions/group-1/messages`]: {
+      status: 500,
+      body: { code: "internal_error", message: "send failed" },
+    },
+  });
+
+  await app.waitFor("id:group-chat-badge");
+  await app.type("id:message-input", "保留这段草稿");
+  await app.press("id:send-message");
+  await app.waitFor("id:dismiss-error");
+  await app.waitUntil(() => app.value("id:message-input") === "保留这段草稿");
+  expect(app.shows("id:stop-run")).toBe(false);
 });
 
 test("置顶后会话排到列表最前", async () => {
@@ -547,6 +792,42 @@ test("模型选择器按 provider 分组并记住选择", async () => {
   await app.press("text:Claude Sonnet 4.5");
   await app.waitUntil(() => app.storage()["ui.model"] === "anthropic:claude-sonnet-4-5");
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
+});
+
+test("未显式选择模型时采用工作区默认模型", async () => {
+  const runUrl = `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`;
+  const app = await openDesktop({
+    [CREATE_RUN_URL]: {
+      status: 201,
+      body: { id: "run-workspace-default", status: "queued" },
+    },
+    [`GET ${BASE}/space/settings`]: {
+      body: {
+        allowed_models: [],
+        default_model: "anthropic:claude-sonnet-4-5",
+        workspace_instructions: "",
+      },
+    },
+  });
+  await app.waitFor("id:model-trigger");
+  await app.waitFor("text:Claude Sonnet 4.5");
+  expect(app.storage()["ui.model"]).toBeUndefined();
+  await app.type("id:message-input", "hello");
+  await app.press("id:send-message");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === runUrl,
+      ),
+  );
+  const request = app
+    .requests()
+    .find(
+      (item) => item.method === "POST" && item.url === runUrl,
+    );
+  expect(JSON.parse(request?.body ?? "{}").model).toBeUndefined();
 });
 
 test("创建 run 时发送选中的模型", async () => {

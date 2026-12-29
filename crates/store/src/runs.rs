@@ -203,8 +203,10 @@ pub const CLAIM_NEXT_WITH_QUOTA_SQL: &str = "
 WITH queued AS (
     SELECT r.id,
            r.space_id,
+           r.created_by_user_id,
            r.created_at,
            COALESCE(s.run_quota_per_day::bigint, $4::bigint) AS quota_per_day,
+           COALESCE(s.member_run_quota_per_day::bigint, 0) AS member_quota_per_day,
            (
                SELECT COUNT(DISTINCT u.run_id)::bigint
                  FROM usage_records AS u
@@ -212,7 +214,22 @@ WITH queued AS (
                   AND u.space_id = r.space_id
                   AND u.created_at >= $2
                   AND u.created_at < $3
-           ) AS used_today
+           ) AS used_today,
+           CASE
+               WHEN r.created_by_user_id IS NULL THEN 0
+               ELSE (
+                   SELECT COUNT(DISTINCT u.run_id)::bigint
+                     FROM usage_records AS u
+                     JOIN runs AS member_run
+                       ON member_run.tenant_id = u.tenant_id
+                      AND member_run.id = u.run_id
+                    WHERE u.tenant_id = r.tenant_id
+                      AND u.space_id = r.space_id
+                      AND member_run.created_by_user_id = r.created_by_user_id
+                      AND u.created_at >= $2
+                      AND u.created_at < $3
+               )
+           END AS member_used_today
       FROM runs AS r
       LEFT JOIN space_settings AS s
         ON s.tenant_id = r.tenant_id AND s.space_id = r.space_id
@@ -224,7 +241,12 @@ WITH queued AS (
 eligible AS (
     SELECT id
       FROM queued
-     WHERE quota_per_day = 0 OR used_today < quota_per_day
+     WHERE (quota_per_day = 0 OR used_today < quota_per_day)
+       AND (
+           member_quota_per_day = 0
+           OR created_by_user_id IS NULL
+           OR member_used_today < member_quota_per_day
+       )
      ORDER BY created_at, id
      LIMIT 1
 )
@@ -373,5 +395,7 @@ mod tests {
         assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("FOR UPDATE OF r SKIP LOCKED"));
         assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("used_today < quota_per_day"));
         assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("s.run_quota_per_day"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("s.member_run_quota_per_day"));
+        assert!(CLAIM_NEXT_WITH_QUOTA_SQL.contains("member_used_today < member_quota_per_day"));
     }
 }

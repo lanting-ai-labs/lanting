@@ -45,6 +45,8 @@ pub struct RunRecord {
     pub budget: Value,
     /// Instructions inherited from the session's project.
     pub project_instructions: String,
+    /// Instructions applied to every run in the workspace.
+    pub workspace_instructions: String,
     /// Per-user custom instructions stored in `users.preferences`.
     pub custom_instructions: String,
     /// Preferred name used when addressing the user.
@@ -65,6 +67,8 @@ pub struct RunRecord {
     pub temporary: bool,
     /// Rolling summary of earlier turns in this session.
     pub summary: Option<String>,
+    /// Number of oldest session messages already folded into `summary`.
+    pub summary_covered_messages: usize,
     /// Attached agent definition, when this is a teammate run.
     pub agent: Option<RunAgentRecord>,
     /// Identifier of the attached Agent, when any.
@@ -168,6 +172,7 @@ pub trait RunStorage: Send + Sync {
         &self,
         tenant_id: TenantId,
         session_id: SessionId,
+        offset: usize,
     ) -> Result<Vec<StoredMessage>, StoreError>;
 
     /// Moves the run to `status`, recording `error` when given.
@@ -278,6 +283,9 @@ impl RunStorage for PgRunStorage {
             Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
             None => String::new(),
         };
+        let workspace_instructions = integrations::get_space_settings(&mut tx, row.space_id)
+            .await?
+            .workspace_instructions;
         let run_user_id = row.created_by_user_id.or(session.created_by_user_id);
         let (
             preferred_name,
@@ -320,10 +328,14 @@ impl RunStorage for PgRunStorage {
                 true,
             ),
         };
-        let summary = integrations::get_summary(&mut tx, row.session_id)
+        let summary_row = integrations::get_summary(&mut tx, row.session_id)
             .await?
-            .filter(|_| !session.temporary)
-            .map(|row| row.summary);
+            .filter(|_| !session.temporary);
+        let summary_covered_messages = summary_row
+            .as_ref()
+            .map(|row| usize::try_from(row.covered_messages.max(0)).unwrap_or_default())
+            .unwrap_or_default();
+        let summary = summary_row.map(|row| row.summary);
         let agent = match row.agent_id {
             Some(agent_id) => {
                 let agent = agents::get(&mut tx, agent_id).await?;
@@ -350,6 +362,7 @@ impl RunStorage for PgRunStorage {
             provider: None,
             budget: row.budget,
             project_instructions,
+            workspace_instructions,
             preferred_name,
             occupation,
             about_user,
@@ -360,6 +373,7 @@ impl RunStorage for PgRunStorage {
             reference_chat_history,
             temporary: session.temporary,
             summary,
+            summary_covered_messages,
             agent,
             agent_id: row.agent_id,
         })
@@ -369,10 +383,16 @@ impl RunStorage for PgRunStorage {
         &self,
         tenant_id: TenantId,
         session_id: SessionId,
+        offset: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let rows =
-            messages::list_recent_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await?;
+        let rows = messages::list_after_count_by_session(
+            &mut tx,
+            session_id,
+            i64::try_from(offset).unwrap_or(i64::MAX),
+            messages::MAX_LIST_LIMIT,
+        )
+        .await?;
         tx.commit().await?;
 
         Ok(rows.into_iter().map(StoredMessage::from).collect())

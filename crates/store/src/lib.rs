@@ -81,6 +81,7 @@ pub mod artifact_exports;
 pub mod artifact_shares;
 pub mod artifacts;
 pub mod audit;
+pub mod audit_webhooks;
 pub mod builder_profiles;
 pub mod chunks;
 pub mod collections;
@@ -89,10 +90,14 @@ pub mod computers;
 pub mod credentials;
 pub mod crypto;
 pub mod documents;
+pub mod environment_profiles;
+pub mod environment_secrets;
 pub mod error;
 pub mod events;
 pub mod feedback;
+pub mod file_exports;
 pub mod github_connections;
+pub mod group_chat;
 pub mod hooks;
 pub mod identities;
 pub mod integrations;
@@ -132,22 +137,26 @@ mod tx;
 pub mod usage;
 pub mod user_files;
 pub mod users;
+pub mod workspace_domains;
 
 pub use error::{Result, StoreError};
+pub use file_exports::FileExportTokenRow;
 pub use models::{
     AgentHookRow, AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow,
     AgentShareRow, AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactCommentRow,
     ArtifactExportTokenRow, ArtifactRow, ArtifactShareRow, ArtifactVersionRow, AuditEventRow,
-    BuilderProfileRow, ChunkId, CitationRow, CollectionId, CollectionRow, ComputerId, ComputerRow,
-    ComputerState, CredentialRow, DocumentId, DocumentRow, DocumentStatus, DocumentWithContent,
-    EventRow, GeneratedMediaRow, GitHubConnectionRow, InvitationRow, LockedChatPinRow, McpServerId,
-    McpServerRow, McpUserOAuthAccountRow, MembershipRow, MemoryId, MemoryRow, MemoryScope,
-    MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow,
-    ProjectShareRow, PromptTemplateRow, PublicProfileRow, PublicProfileSiteRow, PulseDigestRow,
-    RunRow, SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
-    ServiceAccountRow, ServiceAccountTokenRow, SessionDraftRow, SessionRow, SessionShareRow,
-    SessionSummaryRow, SiteRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus,
-    TaskShareRow, TaskWebhookRow, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    AuditWebhookDeliveryRow, AuditWebhookRow, BuilderProfileRow, ChunkId, CitationRow,
+    CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId,
+    DocumentRow, DocumentStatus, DocumentWithContent, EnvironmentProfileRow, EnvironmentSecretRow,
+    EnvironmentSecretValue, EventRow, GeneratedMediaRow, GitHubConnectionRow, InvitationRow,
+    LockedChatPinRow, McpServerId, McpServerRow, McpUserOAuthAccountRow, MembershipRow, MemoryId,
+    MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
+    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PublicProfileRow,
+    PublicProfileSiteRow, PulseDigestRow, RunRow, SamlAuthCodeRow, SamlAuthRequestRow,
+    ScheduledTaskRow, ScimUserRow, ScoredChunkRow, ServiceAccountRow, ServiceAccountTokenRow,
+    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
+    SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
+    UsageRecordRow, UserFileId, UserFileRow, UserRow, WorkspaceDomainRow,
 };
 pub use tx::TenantTx;
 

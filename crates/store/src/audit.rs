@@ -18,10 +18,11 @@ pub async fn record(
     metadata: Option<Value>,
 ) -> Result<()> {
     let tenant_id = tx.tenant_id();
-    sqlx::query(
+    let event = sqlx::query_as::<_, AuditEventRow>(
         "INSERT INTO audit_events
              (tenant_id, space_id, user_id, action, resource, metadata)
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6, '{}'::jsonb))",
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, '{}'::jsonb))
+         RETURNING id, tenant_id, space_id, user_id, action, resource, metadata, created_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
@@ -29,8 +30,9 @@ pub async fn record(
     .bind(action)
     .bind(resource)
     .bind(metadata)
-    .execute(tx.conn())
+    .fetch_one(tx.conn())
     .await?;
+    crate::audit_webhooks::enqueue_event(tx, &event).await?;
     Ok(())
 }
 

@@ -73,6 +73,7 @@ once_cell = "1"
 tempfile = "3"
 wiremock = "0.6"
 insta = "1"
+ipnet = "2"
 
 # The dependency set above is pre-declared for the upcoming crates, so most
 # entries are not consumed by a member yet; keep the build output clean until

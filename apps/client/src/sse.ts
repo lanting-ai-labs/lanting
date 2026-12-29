@@ -133,6 +133,9 @@ export interface RunEvent {
   message?: string;
   messageId?: string;
   subrunRunId?: string;
+  droppedMessages?: number;
+  estimatedInputTokens?: number;
+  availableInputTokens?: number;
   [key: string]: unknown;
 }
 
@@ -181,6 +184,21 @@ export function normalizeRunEvent(raw: SseEvent): RunEvent {
   }
   if (event.seq === undefined && raw.id !== undefined && /^\d+$/.test(raw.id)) {
     event.seq = Number(raw.id);
+  }
+  if (event.droppedMessages === undefined && typeof fields.dropped_messages === "number") {
+    event.droppedMessages = fields.dropped_messages;
+  }
+  if (
+    event.estimatedInputTokens === undefined &&
+    typeof fields.estimated_input_tokens === "number"
+  ) {
+    event.estimatedInputTokens = fields.estimated_input_tokens;
+  }
+  if (
+    event.availableInputTokens === undefined &&
+    typeof fields.available_input_tokens === "number"
+  ) {
+    event.availableInputTokens = fields.available_input_tokens;
   }
   return event;
 }

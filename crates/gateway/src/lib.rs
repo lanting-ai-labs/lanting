@@ -19,6 +19,7 @@ pub mod error;
 pub mod github;
 pub mod mcp_app;
 pub mod mcp_oauth;
+pub mod network_policy;
 pub mod predictions;
 pub mod rate_limit;
 pub mod routes;
@@ -55,32 +56,36 @@ pub use state::{
     AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView, AgentStoreSort,
     AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCollabEdit, ArtifactCollabResult,
     ArtifactCommentView, ArtifactExportDownloadView, ArtifactExportInput, ArtifactExportView,
-    ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView, Backend,
-    BuilderProfileView, CitationView, CollectionView, ComplianceConversationView,
-    ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
-    ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
-    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
-    CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportAgent, ImportChat,
-    ImportCounts, ImportHook, ImportMcpServer, ImportMemory, ImportMessage, ImportMessageRole,
-    ImportProject, ImportPrompt, ImportSkill, ImportedArtifactShareView, InvitationView,
-    KnowledgeSearchRequest, LockedChatError, LockedChatPinView, LockedChatUnlockView,
-    McpOAuthConnectionView, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
-    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
-    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
-    NotificationView, PatView, PgAccessTokenResolver, PgBackend, PgPrincipalResolver,
-    ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView, PromptView,
-    PublicAgentShareView, PublicArtifactShareView, PublicProfileSiteView, PublicProfileView,
-    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PublicSiteView,
-    PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView, RunOptions,
-    RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
-    SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
-    SearchHitView, ServiceAccountTokenView, ServiceAccountView, SessionBranchView,
-    SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
-    SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
+    ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView, AuditEventView,
+    AuditWebhookView, Backend, BuilderProfileView, CitationView, CollectionView,
+    ComplianceConversationView, ComplianceExportView, ComplianceFilterView, ComplianceMessageView,
+    ComplianceSearchFilter, ComputerView, CreateSessionInput, CreatedAgentShareView,
+    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
+    CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView, CredentialView,
+    DEFAULT_MODEL, DocumentView, EnvironmentProfileInput, EnvironmentProfileView,
+    EnvironmentSecretView, FileExportDownloadView, FileExportInput, FileExportView, ImportAgent,
+    ImportChat, ImportCounts, ImportHook, ImportMcpServer, ImportMemory, ImportMessage,
+    ImportMessageRole, ImportProject, ImportPrompt, ImportSkill, ImportedArtifactShareView,
+    InvitationView, KnowledgeSearchRequest, LockedChatError, LockedChatPinView,
+    LockedChatUnlockView, McpOAuthConnectionView, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
+    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, PgAccessTokenResolver, PgBackend,
+    PgPrincipalResolver, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileSiteView,
+    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
+    PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView,
+    RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
+    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
+    ScimUserView, SearchHitView, ServiceAccountTokenView, ServiceAccountView, SessionBranchView,
+    SessionBulkAction, SessionBulkInput, SessionBulkResultView, SessionDraftView,
+    SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch,
+    SessionReadCursorView, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
     SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
-    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceImportBundle,
-    WorkspaceImportInput, WorkspaceImportPreview, WorkspaceImportResult, WorkspaceSearchView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceDomainView,
+    WorkspaceImportBundle, WorkspaceImportInput, WorkspaceImportPreview, WorkspaceImportResult,
+    WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -93,11 +98,11 @@ pub use video::{
 
 use axum::Extension;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::HeaderValue;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use lanting_auth::{AuthState, SPACE_HEADER};
 use sha2::{Digest, Sha256};
@@ -131,6 +136,56 @@ async fn scope_request_actor(
         .authenticate_with_space(authorization.as_deref(), requested_space)
         .await
     {
+        let allowed_ip_cidrs = match state
+            .backend
+            .get_space_ip_allowlist(principal.tenant_id, principal.space_id)
+            .await
+        {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::error!(%error, "could not load workspace IP allowlist");
+                return ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "network_policy_unavailable",
+                    "workspace network policy is temporarily unavailable",
+                )
+                .into_response();
+            }
+        };
+        if !allowed_ip_cidrs.is_empty() {
+            let peer = request
+                .extensions()
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|ConnectInfo(address)| address.ip());
+            let forwarded_for: Vec<String> = request
+                .headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .collect();
+            let client_ip =
+                network_policy::resolve_client_ip(peer, &forwarded_for, &state.trusted_proxy_cidrs);
+            if !client_ip.is_some_and(|ip| network_policy::ip_is_allowed(ip, &allowed_ip_cidrs)) {
+                let backend = state.backend.clone();
+                tokio::spawn(async move {
+                    let _ = backend
+                        .record_audit(
+                            principal.tenant_id,
+                            principal.space_id,
+                            principal.user_id,
+                            "network.ip_blocked",
+                        )
+                        .await;
+                });
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "ip_not_allowed",
+                    "the caller IP address is not allowed by this workspace",
+                )
+                .into_response();
+            }
+        }
         let unlock_hash = request
             .headers()
             .get(LOCKED_CHAT_HEADER)
@@ -280,6 +335,10 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(routes::healthz))
         .route("/readyz", get(routes::readyz))
+        .route(
+            "/internal/egress/credentials",
+            post(routes::egress_credentials),
+        )
         .route("/auth/config", get(routes::auth_config))
         .route("/auth/saml/metadata", get(routes::saml_metadata))
         .route("/auth/saml/login", get(routes::saml_login))
@@ -306,6 +365,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/me/public-profile/sites/{site_id}",
             put(routes::add_my_public_profile_site).delete(routes::remove_my_public_profile_site),
+        )
+        .route(
+            "/me/environment-secrets",
+            get(routes::list_environment_secrets),
+        )
+        .route(
+            "/me/environment-secrets/{name}",
+            put(routes::upsert_environment_secret).delete(routes::delete_environment_secret),
         )
         .route("/profiles/{slug}", get(routes::public_profile))
         .route("/profiles/{slug}/json", get(routes::public_profile_json))
@@ -412,6 +479,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/sessions/search", get(routes::search_sessions))
         .route("/sessions/locked", get(routes::list_locked_sessions))
+        .route("/sessions/bulk", post(routes::bulk_sessions))
         .route("/search", get(routes::search_workspace))
         .route(
             "/sessions/{id}",
@@ -423,7 +491,10 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}/draft",
             get(routes::get_session_draft).put(routes::save_session_draft),
         )
-        .route("/sessions/{id}/messages", get(routes::list_messages))
+        .route(
+            "/sessions/{id}/messages",
+            get(routes::list_messages).post(routes::create_session_message),
+        )
         .route(
             "/sessions/{id}/prediction",
             post(routes::predict_session_message),
@@ -439,6 +510,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/sessions/{id}/message-authors",
             get(routes::list_message_authors),
+        )
+        .route(
+            "/sessions/{id}/reads",
+            get(routes::list_session_read_cursors).post(routes::mark_session_read),
         )
         .route("/sessions/{id}/export", get(routes::export_session))
         .route("/sessions/{id}/family", get(routes::session_family))
@@ -611,6 +686,8 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_user_file).delete(routes::delete_user_file),
         )
         .route("/files/{id}/content", get(routes::get_user_file_content))
+        .route("/files/{id}/exports", post(routes::create_file_export))
+        .route("/file-exports/{token}", get(routes::public_file_export))
         .route("/knowledge/search", get(routes::search_knowledge))
         .route("/chunks/{id}", get(routes::get_citation))
         .route(
@@ -675,6 +752,30 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_space_settings).patch(routes::update_space_settings),
         )
         .route(
+            "/space/domains",
+            get(routes::list_workspace_domains).post(routes::create_workspace_domain),
+        )
+        .route(
+            "/space/domains/{id}",
+            delete(routes::delete_workspace_domain),
+        )
+        .route(
+            "/space/domains/{id}/verify",
+            post(routes::verify_workspace_domain),
+        )
+        .route(
+            "/space/audit-webhook",
+            get(routes::get_audit_webhook).put(routes::update_audit_webhook),
+        )
+        .route(
+            "/space/audit-webhook/rotate-secret",
+            post(routes::rotate_audit_webhook_secret),
+        )
+        .route(
+            "/space/audit-webhook/test",
+            post(routes::test_audit_webhook),
+        )
+        .route(
             "/api-keys",
             get(routes::list_api_keys).post(routes::create_api_key),
         )
@@ -725,6 +826,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(routes::get_agent_store_analytics),
             )
             .route("/agent-store", get(routes::list_agent_store))
+            .route("/agent-store/policy", get(routes::get_agent_store_policy))
             .route(
                 "/agent-store/{id}",
                 get(routes::get_agent_store_listing_public),
@@ -779,6 +881,16 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/agent-templates/{id}/install",
                 post(routes::install_agent_template),
+            )
+            .route(
+                "/environments",
+                get(routes::list_environment_profiles).post(routes::create_environment_profile),
+            )
+            .route(
+                "/environments/{id}",
+                get(routes::get_environment_profile)
+                    .patch(routes::update_environment_profile)
+                    .delete(routes::delete_environment_profile),
             )
             .route(
                 "/computers",

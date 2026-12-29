@@ -65,6 +65,7 @@ pub const fn event_name(kind: &RunEventKind) -> &'static str {
         RunEventKind::Usage { .. } => "usage",
         RunEventKind::RunCompleted { .. } => "run.completed",
         RunEventKind::RunError { .. } => "run.error",
+        RunEventKind::ContextCompacted { .. } => "context.compacted",
     }
 }
 
@@ -380,6 +381,11 @@ mod tests {
                 code: "c".to_owned(),
                 message: "m".to_owned(),
             }),
+            event_name(&RunEventKind::ContextCompacted {
+                dropped_messages: 2,
+                estimated_input_tokens: 100,
+                available_input_tokens: 1000,
+            }),
         ];
 
         assert_eq!(
@@ -397,6 +403,7 @@ mod tests {
                 "usage",
                 "run.completed",
                 "run.error",
+                "context.compacted",
             ]
         );
         // The names are exactly the serde tags with `_` replaced by `.`.
@@ -444,6 +451,11 @@ mod tests {
             RunEventKind::RunError {
                 code: "c".to_owned(),
                 message: "m".to_owned(),
+            },
+            RunEventKind::ContextCompacted {
+                dropped_messages: 2,
+                estimated_input_tokens: 100,
+                available_input_tokens: 1000,
             },
         ]) {
             let payload = serde_json::to_value(&kind).unwrap();

@@ -44,7 +44,13 @@ export type RunEventKind =
   | { type: "subrun_finished"; run_id: RunId; status: RunStatus }
   | { type: "usage"; input_tokens: number; output_tokens: number }
   | { type: "run_completed"; message_id: MessageId }
-  | { type: "run_error"; code: string; message: string };
+  | { type: "run_error"; code: string; message: string }
+  | {
+      type: "context_compacted";
+      dropped_messages: number;
+      estimated_input_tokens: number;
+      available_input_tokens: number;
+    };
 
 export interface RunEvent {
   run_id: RunId;

@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use lanting_computerd::browser::{BrowserError, BrowserManager, BrowserRequest, BrowserResponse};
 use lanting_computerd::frame::Frame;
 use lanting_computerd::ops::{
-    ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest, OpsError, Workspace,
+    ExecRequest, ExecResponse, FsBytes, FsContent, FsListing, FsWriteRequest, OpsError, Workspace,
 };
 use lanting_computerd::pty::PtySession;
 use lanting_computerd::shell::select_shell;
@@ -91,6 +91,7 @@ async fn main() -> ExitCode {
         .route("/exec", post(exec))
         .route("/fs", get(fs_list))
         .route("/fs/read", get(fs_read))
+        .route("/fs/read-bytes", get(fs_read_bytes))
         .route("/fs/write", put(fs_write))
         .route("/browser", post(browser))
         .with_state(DaemonState {
@@ -160,6 +161,14 @@ async fn fs_read(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<FsContent>, OpsError> {
     Ok(Json(workspace(&state)?.read(&query.path).await?))
+}
+
+/// `GET /fs/read-bytes` — reads a workspace file as Base64.
+async fn fs_read_bytes(
+    State(state): State<DaemonState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<FsBytes>, OpsError> {
+    Ok(Json(workspace(&state)?.read_bytes(&query.path).await?))
 }
 
 /// `PUT /fs/write` — writes a workspace file.

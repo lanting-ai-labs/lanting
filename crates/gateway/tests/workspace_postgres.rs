@@ -1,31 +1,87 @@
 //! PostgreSQL-backed tests for the OIDC team and invitation lifecycle.
 
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lanting_agent::CancelRegistry;
 use lanting_auth::{AuthConfig, AuthState, AuthenticatedIdentity, PrincipalResolver};
 use lanting_authz::Role;
 use lanting_gateway::{
-    AgentHookInput, AgentPatch, AgentStoreFilter, AgentStoreSort, ArtifactPatch, Backend,
-    ComplianceSearchFilter, CreateSessionInput, NewArtifactInput, NewMcpServerInput,
-    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, PgAccessTokenResolver,
-    PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions, SamlLoginCompletion,
-    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput, WorkspaceImportInput,
+    AgentHookInput, AgentPatch, AgentStoreFilter, AgentStoreSort, AppState, ArtifactPatch, Backend,
+    ComplianceSearchFilter, CreateSessionInput, EnvironmentProfileInput, NewArtifactInput,
+    NewMcpServerInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    PgAccessTokenResolver, PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions,
+    SamlLoginCompletion, ScimTokenAuth, ScimUserUpdate, SessionBulkAction, SessionBulkInput,
+    SessionFilter, SkillPatchInput, WorkspaceImportInput, build_router,
 };
 use lanting_store::{
-    DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
-    documents, github_connections, hooks, identities, integrations, memberships, memories,
-    messages, notifications, projects, prompts, runs, schedule, service_accounts, sessions, spaces,
-    task_webhooks, tasks, tenants, user_files, users,
+    DocumentStatus, Store, agents, artifacts, audit, audit_webhooks, chunks, collections,
+    computers, crypto::Cipher, documents, environment_secrets, github_connections, hooks,
+    identities, integrations, memberships, memories, messages, notifications, projects, prompts,
+    runs, schedule, service_accounts, sessions, spaces, task_webhooks, tasks, tenants, user_files,
+    users, workspace_domains,
 };
-use lanting_types::{Part, RunStatus, TenantId, UserId};
+use lanting_types::{Part, RunStatus, SessionId, TenantId, UserId};
 use serde_json::json;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
 const TEST_APP_DATABASE_URL_ENV: &str = "LANTING_TEST_APP_DATABASE_URL";
+
+fn gateway_request(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+    peer: Option<IpAddr>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let mut request = match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer, 43123)));
+    }
+    request
+}
+
+async fn bind_test_identity(
+    store: &Store,
+    tenant: TenantId,
+    issuer: &str,
+    subject: &str,
+    email: &str,
+) -> UserId {
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin identity bind");
+    let user = users::upsert_by_email(&mut tx, email, "Member")
+        .await
+        .expect("create bound user");
+    identities::upsert(&mut tx, user.id, issuer, subject, Some(email))
+        .await
+        .expect("bind identity");
+    tx.commit().await.expect("commit identity bind");
+    user.id
+}
 
 #[tokio::test]
 async fn saml_login_provisions_identity_and_consumes_code_once() {
@@ -95,6 +151,757 @@ async fn saml_login_provisions_identity_and_consumes_code_once() {
             .is_none(),
         "SAML codes must be one-time"
     );
+}
+
+#[tokio::test]
+async fn verified_workspace_domains_auto_join_without_overwriting_roles() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let member_domain = format!("docs-{suffix}.example.test");
+    let viewer_domain = format!("readonly-{suffix}.example.test");
+    let pending_domain = format!("pending-{suffix}.example.test");
+    let issuer = "https://idp.example.invalid";
+    let existing_subject = format!("existing-{}", Uuid::new_v4());
+    let existing_email = format!("admin@{member_domain}");
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("domain-{tenant}"), "Domain Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create other space");
+    let owner =
+        users::upsert_by_email(&mut tx, &format!("owner-{suffix}@example.invalid"), "Owner")
+            .await
+            .expect("create owner");
+    let existing = users::upsert_by_email(&mut tx, &existing_email, "Existing Admin")
+        .await
+        .expect("create existing member");
+    identities::upsert(
+        &mut tx,
+        existing.id,
+        issuer,
+        &existing_subject,
+        Some(&existing_email),
+    )
+    .await
+    .expect("bind existing admin");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, existing.id, Role::Admin)
+        .await
+        .expect("existing admin membership");
+
+    let member_policy = workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: space.id,
+            domain: &member_domain,
+            auto_join_role: Role::Member,
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create member domain");
+    workspace_domains::mark_verified(
+        &mut tx,
+        space.id,
+        member_policy.id,
+        member_policy.verification_token.as_deref().unwrap(),
+    )
+    .await
+    .expect("verify member domain");
+    let viewer_policy = workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: space.id,
+            domain: &viewer_domain,
+            auto_join_role: Role::Viewer,
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create viewer domain");
+    workspace_domains::mark_verified(
+        &mut tx,
+        space.id,
+        viewer_policy.id,
+        viewer_policy.verification_token.as_deref().unwrap(),
+    )
+    .await
+    .expect("verify viewer domain");
+    workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: space.id,
+            domain: &pending_domain,
+            auto_join_role: Role::Member,
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create pending domain");
+    tx.commit().await.expect("commit domain fixture");
+
+    let new_subject = format!("new-{}", Uuid::new_v4());
+    let new_email = format!("new@{member_domain}");
+    bind_test_identity(&store, tenant, issuer, &new_subject, &new_email).await;
+    let viewer_subject = format!("viewer-{}", Uuid::new_v4());
+    let viewer_email = format!("viewer@{viewer_domain}");
+    bind_test_identity(&store, tenant, issuer, &viewer_subject, &viewer_email).await;
+    let pending_subject = format!("pending-{}", Uuid::new_v4());
+    let pending_email = format!("pending@{pending_domain}");
+    bind_test_identity(&store, tenant, issuer, &pending_subject, &pending_email).await;
+    let unverified_subject = format!("unverified-{}", Uuid::new_v4());
+    let unverified_email = format!("unverified@{member_domain}");
+    bind_test_identity(
+        &store,
+        tenant,
+        issuer,
+        &unverified_subject,
+        &unverified_email,
+    )
+    .await;
+
+    let resolver = PgPrincipalResolver::new(store.clone());
+    let identity = |subject: &str, email: &str, verified: bool| AuthenticatedIdentity {
+        tenant_id: tenant,
+        user_id: UserId::new(Uuid::new_v4()),
+        issuer: issuer.to_owned(),
+        subject: subject.to_owned(),
+        email: Some(email.to_owned()),
+        email_verified: verified,
+        display_name: Some("Member".to_owned()),
+        is_dev: false,
+    };
+
+    let principal = resolver
+        .resolve(&identity(&new_subject, &new_email, true), None)
+        .await
+        .expect("auto-join member");
+    assert_eq!(principal.space_id, space.id);
+    assert_eq!(principal.role, Role::Member);
+
+    let viewer = resolver
+        .resolve(&identity(&viewer_subject, &viewer_email, true), None)
+        .await
+        .expect("auto-join viewer");
+    assert_eq!(viewer.space_id, space.id);
+    assert_eq!(viewer.role, Role::Viewer);
+
+    let admin = resolver
+        .resolve(&identity(&existing_subject, &existing_email, true), None)
+        .await
+        .expect("keep existing admin");
+    assert_eq!(admin.user_id, existing.id);
+    assert_eq!(admin.role, Role::Admin);
+
+    let wrong_space = resolver
+        .resolve(
+            &identity(&existing_subject, &existing_email, true),
+            Some(other_space.id),
+        )
+        .await
+        .expect_err("cannot join an unrelated requested space");
+    assert!(matches!(wrong_space, lanting_auth::AuthError::Forbidden));
+
+    let pending = resolver
+        .resolve(&identity(&pending_subject, &pending_email, true), None)
+        .await
+        .expect_err("unverified domains must not auto-join");
+    assert!(matches!(
+        pending,
+        lanting_auth::AuthError::MembershipRequired
+    ));
+
+    let unverified_email = resolver
+        .resolve(
+            &identity(&unverified_subject, &unverified_email, false),
+            None,
+        )
+        .await
+        .expect_err("unverified email claims must not auto-join");
+    assert!(matches!(
+        unverified_email,
+        lanting_auth::AuthError::MembershipRequired
+    ));
+
+    let backend = PgBackend::new(store.clone());
+    let saml_subject = format!("saml-{}", Uuid::new_v4());
+    let saml_email = format!("saml@{member_domain}");
+    backend
+        .complete_saml_login(SamlLoginCompletion {
+            tenant_id: tenant,
+            issuer: "saml:https://idp.example.invalid".to_owned(),
+            subject: saml_subject.clone(),
+            email: saml_email.clone(),
+            display_name: "SAML Member".to_owned(),
+            assertion_id: format!("assertion-{}", Uuid::new_v4()),
+            replay_until: chrono::Utc::now() + chrono::Duration::minutes(5),
+            code_hash: Uuid::new_v4().simple().to_string().repeat(2),
+            redirect_uri: "lanting://auth/callback".to_owned(),
+            client_state: "client-state-domain".to_owned(),
+            code_expires_at: chrono::Utc::now() + chrono::Duration::minutes(1),
+        })
+        .await
+        .expect("complete SAML login")
+        .expect("fresh SAML assertion");
+    let saml = resolver
+        .resolve(
+            &AuthenticatedIdentity {
+                tenant_id: tenant,
+                user_id: UserId::new(Uuid::new_v4()),
+                issuer: "saml:https://idp.example.invalid".to_owned(),
+                subject: saml_subject,
+                email: Some(saml_email),
+                email_verified: true,
+                display_name: Some("SAML Member".to_owned()),
+                is_dev: false,
+            },
+            None,
+        )
+        .await
+        .expect("SAML identity auto-joins on the next authenticated request");
+    assert_eq!(saml.space_id, space.id);
+    assert_eq!(saml.role, Role::Member);
+
+    let mut audit_tx = store.begin_tenant(tenant).await.expect("begin audit read");
+    let events = audit::list(&mut audit_tx, space.id, 50)
+        .await
+        .expect("list auto-join audit");
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.action == "membership.auto_join")
+            .count()
+            >= 3
+    );
+}
+
+#[tokio::test]
+async fn workspace_ip_allowlist_is_enforced_by_gateway_middleware_with_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("ip-{tenant}"), "IP Allowlist Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("ip-owner-{suffix}@example.invalid"),
+        "IP Owner",
+    )
+    .await
+    .expect("create owner");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("grant owner");
+    tx.commit().await.expect("commit fixture");
+
+    let backend = Arc::new(PgBackend::new(store));
+    let auth = AuthState::new(AuthConfig {
+        token: "postgres-ip-token".to_owned(),
+        tenant_id: tenant,
+        space_id: space.id,
+        user_id: owner.id,
+        role: Role::Owner,
+        generated: Default::default(),
+        oidc: None,
+        saml: None,
+    });
+    let app = build_router(
+        AppState::new(backend, auth, None, Arc::new(CancelRegistry::memory()))
+            .with_trusted_proxy_cidrs(Vec::new()),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(gateway_request(
+            "PATCH",
+            "/space/settings",
+            Some("postgres-ip-token"),
+            Some(json!({"allowed_ip_cidrs": ["203.0.113.0/24"]})),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let blocked = app
+        .clone()
+        .oneshot(gateway_request(
+            "GET",
+            "/space/settings",
+            Some("postgres-ip-token"),
+            None,
+            Some("198.51.100.10".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        axum::body::to_bytes(blocked.into_body(), usize::MAX)
+            .await
+            .map(|body| serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+            .unwrap()["code"],
+        json!("ip_not_allowed")
+    );
+
+    let allowed = app
+        .oneshot(gateway_request(
+            "GET",
+            "/space/settings",
+            Some("postgres-ip-token"),
+            None,
+            Some("203.0.113.42".parse().unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(allowed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settings["allowed_ip_cidrs"], json!(["203.0.113.0/24"]));
+}
+
+#[tokio::test]
+async fn audit_webhook_configuration_encrypts_secret_and_queues_events() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("audit-{tenant}"), "Audit Stream Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("audit-owner-{suffix}@example.invalid"),
+        "Audit Owner",
+    )
+    .await
+    .expect("create owner");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("grant owner");
+    tx.commit().await.expect("commit fixture");
+
+    let cipher = Cipher::from_bytes(&[0x55; 32]).expect("test cipher");
+    let backend = PgBackend::new(store.clone()).with_cipher(Some(cipher.clone()));
+    let created = backend
+        .update_audit_webhook(
+            tenant,
+            space.id,
+            owner.id,
+            true,
+            "https://siem.example.invalid/audit",
+        )
+        .await
+        .expect("configure audit webhook");
+    let secret = created.secret.clone().expect("secret returned once");
+    assert!(secret.starts_with("lanting_whsec_"));
+    assert!(created.secret_configured);
+
+    let loaded = backend
+        .get_audit_webhook(tenant, space.id)
+        .await
+        .expect("load audit webhook");
+    assert!(loaded.configured);
+    assert!(loaded.enabled);
+    assert!(loaded.secret.is_none());
+
+    backend
+        .record_audit(tenant, space.id, owner.id, "audit.stream.test")
+        .await
+        .expect("record streamed audit");
+    let mut tx = store.begin_tenant(tenant).await.expect("claim delivery");
+    let delivery = audit_webhooks::claim_due(&mut tx, chrono::Utc::now())
+        .await
+        .expect("claim queued event")
+        .expect("delivery row");
+    assert_eq!(delivery.action, "audit.stream.test");
+    assert_eq!(delivery.endpoint, "https://siem.example.invalid/audit");
+    let opened = cipher
+        .decrypt(&delivery.secret_ciphertext, &delivery.secret_nonce)
+        .expect("decrypt webhook secret");
+    assert_eq!(String::from_utf8(opened).unwrap(), secret);
+    tx.commit().await.expect("commit delivery claim");
+
+    let rotated = backend
+        .rotate_audit_webhook_secret(tenant, space.id)
+        .await
+        .expect("rotate audit secret");
+    assert_ne!(rotated.secret.as_deref(), Some(secret.as_str()));
+
+    let disabled = backend
+        .update_audit_webhook(
+            tenant,
+            space.id,
+            owner.id,
+            false,
+            "https://siem.example.invalid/audit",
+        )
+        .await
+        .expect("disable audit webhook");
+    assert!(!disabled.enabled);
+    assert!(disabled.secret.is_none());
+}
+
+#[tokio::test]
+async fn bulk_session_actions_scope_owned_root_chats_and_respect_legal_hold() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("bulk-{tenant}"), "Bulk Session Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("bulk-owner-{suffix}@example.invalid"),
+        "Bulk Owner",
+    )
+    .await
+    .expect("create owner");
+    let other = users::upsert_by_email(
+        &mut tx,
+        &format!("bulk-other-{suffix}@example.invalid"),
+        "Bulk Other",
+    )
+    .await
+    .expect("create other user");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, other.id, Role::Member)
+        .await
+        .expect("other membership");
+    tx.commit().await.expect("commit fixture");
+
+    let backend = PgBackend::new(store.clone());
+    let create = |title: &'static str, temporary: bool, group_chat: bool, created_by| {
+        let backend = &backend;
+        async move {
+            backend
+                .create_session(
+                    tenant,
+                    space.id,
+                    CreateSessionInput {
+                        title,
+                        project_id: None,
+                        temporary,
+                        group_chat,
+                        participant_user_ids: &[],
+                        created_by_user_id: created_by,
+                    },
+                )
+                .await
+                .expect("create session")
+        }
+    };
+    let first = create("First", false, false, owner.id).await;
+    let second = create("Second", false, false, owner.id).await;
+    let temporary = create("Temporary", true, false, owner.id).await;
+    let group = create("Group", false, true, owner.id).await;
+    let other_session = create("Other user", false, false, other.id).await;
+
+    let archived = backend
+        .bulk_sessions(
+            tenant,
+            space.id,
+            owner.id,
+            SessionBulkInput {
+                action: SessionBulkAction::Archive,
+                session_ids: None,
+                project_id: None,
+            },
+        )
+        .await
+        .expect("archive all owned root chats");
+    assert_eq!(archived.affected, 2);
+
+    let mut tx = store.begin_tenant(tenant).await.expect("read archived");
+    let archived_rows = sessions::list(
+        &mut tx,
+        sessions::SessionFilter {
+            space_id: Some(space.id),
+            project_id: None,
+            archived: Some(true),
+            limit: 200,
+            offset: 0,
+        },
+    )
+    .await
+    .expect("list archived");
+    assert_eq!(archived_rows.len(), 2);
+    assert!(
+        archived_rows
+            .iter()
+            .all(|session| session.created_by_user_id == Some(owner.id))
+    );
+    tx.commit().await.expect("commit archived read");
+
+    let restored = backend
+        .bulk_sessions(
+            tenant,
+            space.id,
+            owner.id,
+            SessionBulkInput {
+                action: SessionBulkAction::Unarchive,
+                session_ids: None,
+                project_id: None,
+            },
+        )
+        .await
+        .expect("unarchive all owned root chats");
+    assert_eq!(restored.affected, 2);
+
+    let missing = SessionId::new(Uuid::new_v4());
+    let rejected = backend
+        .bulk_sessions(
+            tenant,
+            space.id,
+            owner.id,
+            SessionBulkInput {
+                action: SessionBulkAction::Archive,
+                session_ids: Some(vec![first.id, missing]),
+                project_id: None,
+            },
+        )
+        .await
+        .expect_err("explicit selection is atomic");
+    assert!(rejected.is_not_found());
+    let mut tx = store.begin_tenant(tenant).await.expect("read rollback");
+    assert!(
+        !sessions::get(&mut tx, first.id)
+            .await
+            .expect("load first")
+            .archived
+    );
+    tx.commit().await.expect("commit rollback read");
+
+    backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            Some("Case bulk"),
+            None,
+            None,
+        )
+        .await
+        .expect("enable legal hold");
+    let held = backend
+        .bulk_sessions(
+            tenant,
+            space.id,
+            owner.id,
+            SessionBulkInput {
+                action: SessionBulkAction::Delete,
+                session_ids: None,
+                project_id: None,
+            },
+        )
+        .await
+        .expect_err("legal hold blocks bulk delete");
+    assert!(held.is_conflict());
+    backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("disable legal hold");
+
+    let deleted = backend
+        .bulk_sessions(
+            tenant,
+            space.id,
+            owner.id,
+            SessionBulkInput {
+                action: SessionBulkAction::Delete,
+                session_ids: None,
+                project_id: None,
+            },
+        )
+        .await
+        .expect("delete all owned root chats");
+    assert_eq!(deleted.affected, 2);
+    let mut tx = store.begin_tenant(tenant).await.expect("read remaining");
+    assert!(sessions::get(&mut tx, first.id).await.is_err());
+    assert!(sessions::get(&mut tx, second.id).await.is_err());
+    assert!(sessions::get(&mut tx, temporary.id).await.is_ok());
+    assert!(sessions::get(&mut tx, group.id).await.is_ok());
+    assert!(sessions::get(&mut tx, other_session.id).await.is_ok());
+    tx.commit().await.expect("commit remaining read");
+}
+
+#[tokio::test]
+async fn disabling_agent_store_publishing_unpublishes_workspace_listings() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("store-policy-{tenant}"), "Store Policy")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("store-owner-{suffix}@example.invalid"),
+        "Store Owner",
+    )
+    .await
+    .expect("create owner");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("grant owner");
+    let empty: Vec<String> = Vec::new();
+    let agent = agents::create(
+        &mut tx,
+        agents::NewAgent {
+            space_id: space.id,
+            name: "researcher",
+            description: "Research helper",
+            system_prompt: "Be concise",
+            model: "mock-model",
+            tools: &empty,
+            skills: &empty,
+            budget: None,
+            conversation_starters: &empty,
+            knowledge_collection_ids: &[],
+            actions: &json!([]),
+            created_by_user_id: owner.id,
+        },
+    )
+    .await
+    .expect("create agent");
+    tx.commit().await.expect("commit fixture");
+
+    let backend = PgBackend::new(store.clone());
+    let listing = backend
+        .publish_agent_store_listing(
+            tenant,
+            space.id,
+            owner.id,
+            agent.id,
+            "research",
+            &["papers".to_owned()],
+        )
+        .await
+        .expect("publish listing");
+    assert!(listing.published);
+
+    let disabled = backend
+        .update_agent_store_policy(tenant, space.id, Some(false), Some(false))
+        .await
+        .expect("disable Agent Store");
+    assert!(!disabled.agent_store_browsing_enabled);
+    assert!(!disabled.agent_store_publishing_enabled);
+    let listing = backend
+        .get_agent_store_listing(tenant, space.id, agent.id)
+        .await
+        .expect("load listing")
+        .expect("listing row");
+    assert!(!listing.published);
+    assert!(
+        backend
+            .list_agent_store(
+                tenant,
+                space.id,
+                owner.id,
+                AgentStoreFilter {
+                    query: String::new(),
+                    category: None,
+                    sort: AgentStoreSort::Newest,
+                    limit: 20,
+                    offset: 0,
+                    favorites_only: false,
+                },
+            )
+            .await
+            .expect("list store")
+            .is_empty()
+    );
+
+    let partial = backend
+        .update_agent_store_policy(tenant, space.id, Some(true), None)
+        .await
+        .expect("re-enable browsing only");
+    assert!(partial.agent_store_browsing_enabled);
+    assert!(!partial.agent_store_publishing_enabled);
+    let republished = backend
+        .update_agent_store_policy(tenant, space.id, None, Some(true))
+        .await
+        .expect("re-enable publishing");
+    assert!(republished.agent_store_publishing_enabled);
 }
 
 #[tokio::test]
@@ -655,6 +1462,203 @@ async fn github_connection_validates_and_encrypts_the_access_token() {
 }
 
 #[tokio::test]
+async fn group_chat_human_messages_and_read_cursors_roundtrip_with_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4();
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("group-{tenant}"), "Group Chat Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("group-owner-{suffix}@example.invalid"),
+        "Group Owner",
+    )
+    .await
+    .expect("create owner");
+    let member = users::upsert_by_email(
+        &mut tx,
+        &format!("group-member-{suffix}@example.invalid"),
+        "Group Member",
+    )
+    .await
+    .expect("create member");
+    memberships::upsert(&mut tx, space.id, owner.id, Role::Owner)
+        .await
+        .expect("owner membership");
+    memberships::upsert(&mut tx, space.id, member.id, Role::Member)
+        .await
+        .expect("member membership");
+    tx.commit().await.expect("commit fixture");
+
+    let backend = Arc::new(PgBackend::new(store.clone()));
+    let group = backend
+        .create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Team",
+                project_id: None,
+                temporary: false,
+                group_chat: true,
+                participant_user_ids: &[member.id],
+                created_by_user_id: owner.id,
+            },
+        )
+        .await
+        .expect("create group session");
+    let token = "postgres-group-token";
+    let auth = AuthState::new(AuthConfig {
+        token: token.to_owned(),
+        tenant_id: tenant,
+        space_id: space.id,
+        user_id: owner.id,
+        role: Role::Owner,
+        generated: Default::default(),
+        oidc: None,
+        saml: None,
+    });
+    let app = build_router(AppState::new(
+        backend.clone(),
+        auth,
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let response = app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/messages", group.id),
+            Some(token),
+            Some(json!({"input": {"type": "text", "text": "hello team"}})),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["run"], json!(null));
+    let message_id: lanting_types::MessageId =
+        serde_json::from_value(body["message"]["id"].clone()).unwrap();
+
+    let rows = backend
+        .list_messages(tenant, space.id, group.id, 200)
+        .await
+        .expect("list group messages");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, message_id);
+    assert!(rows[0].run_id.is_none());
+
+    let mut tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin notification read");
+    let notifications = notifications::list_for_user(&mut tx, space.id, member.id, 10)
+        .await
+        .expect("list member notifications");
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.kind == "group_message")
+    );
+    tx.commit().await.expect("commit notification read");
+
+    let response = app
+        .clone()
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/reads", group.id),
+            Some(token),
+            Some(json!({"message_id": message_id})),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<lanting_types::MessageId>(body["last_read_message_id"].clone())
+            .unwrap(),
+        message_id
+    );
+
+    let response = app
+        .clone()
+        .oneshot(gateway_request(
+            "GET",
+            &format!("/sessions/{}/reads", group.id),
+            Some(token),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body.as_array().unwrap().len(), 1);
+
+    let response = app
+        .oneshot(gateway_request(
+            "POST",
+            &format!("/sessions/{}/messages", group.id),
+            Some(token),
+            Some(json!({
+                "input": {"type": "text", "text": "@ChatGPT summarize the thread"}
+            })),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["message"], json!(null));
+    let run_id: lanting_types::RunId = serde_json::from_value(body["run"]["id"].clone()).unwrap();
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin run read");
+    let run = runs::get(&mut tx, run_id).await.expect("load mention run");
+    assert_eq!(run.session_id, group.id);
+    tx.commit().await.expect("commit run read");
+    let rows = backend
+        .list_messages(tenant, space.id, group.id, 200)
+        .await
+        .expect("list messages after mention");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].run_id, Some(run_id));
+}
+
+#[tokio::test]
 async fn workspace_import_restores_supported_setup_without_overwriting() {
     let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
         .ok()
@@ -848,6 +1852,314 @@ async fn workspace_import_restores_supported_setup_without_overwriting() {
     assert_eq!(second.skipped.mcp_servers, 1);
     assert_eq!(second.skipped.hooks, 1);
     assert_eq!(second.skipped.agents, 1);
+}
+
+#[tokio::test]
+async fn environment_profiles_roundtrip_and_follow_visibility_in_postgres() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("env-{tenant}"), "Environment Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let other_space = spaces::create(&mut tx, "Other")
+        .await
+        .expect("create other space");
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("env-alice-{tenant}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create alice");
+    let bob = users::upsert_by_email(&mut tx, &format!("env-bob-{tenant}@example.invalid"), "Bob")
+        .await
+        .expect("create bob");
+    memberships::upsert(&mut tx, space.id, alice.id, Role::Member)
+        .await
+        .expect("grant alice");
+    memberships::upsert(&mut tx, space.id, bob.id, Role::Member)
+        .await
+        .expect("grant bob");
+    tx.commit().await.expect("commit seed");
+
+    let backend =
+        PgBackend::new(store.clone()).with_cipher(Some(Cipher::from_bytes(&[0x33; 32]).unwrap()));
+    let secret = backend
+        .upsert_environment_secret(tenant, space.id, alice.id, "API_KEY", "placeholder-secret")
+        .await
+        .expect("store environment secret");
+    assert_eq!(secret.name, "API_KEY");
+    backend
+        .upsert_environment_secret(
+            tenant,
+            space.id,
+            alice.id,
+            "WIREGUARD_CONFIG",
+            "[Interface]\nPrivateKey = test-only\n",
+        )
+        .await
+        .expect("store VPN secret");
+    let mut tx = store.begin_tenant(tenant).await.expect("inspect secret");
+    let stored =
+        environment_secrets::find_values(&mut tx, space.id, alice.id, &["API_KEY".to_owned()])
+            .await
+            .expect("load sealed secret");
+    tx.commit().await.expect("commit secret inspection");
+    let ciphertext = &stored[0].ciphertext;
+    assert!(
+        !ciphertext
+            .windows(b"placeholder-secret".len())
+            .any(|window| window == b"placeholder-secret"),
+        "secret plaintext must never be stored in the database"
+    );
+    assert_eq!(
+        backend
+            .list_environment_secrets(tenant, space.id, alice.id)
+            .await
+            .expect("list alice secrets")
+            .len(),
+        2
+    );
+    assert!(
+        backend
+            .list_environment_secrets(tenant, space.id, bob.id)
+            .await
+            .expect("list bob secrets")
+            .is_empty()
+    );
+    assert_eq!(
+        backend
+            .resolve_environment_secrets(tenant, space.id, alice.id, &["API_KEY".to_owned()])
+            .await
+            .expect("resolve alice secret")
+            .get("API_KEY")
+            .map(String::as_str),
+        Some("placeholder-secret")
+    );
+    assert!(
+        backend
+            .resolve_environment_secrets(tenant, space.id, bob.id, &["API_KEY".to_owned()])
+            .await
+            .expect("resolve bob secret")
+            .is_empty()
+    );
+    let mut tx = store.begin_tenant(tenant).await.expect("create computer");
+    let computer = computers::create(
+        &mut tx,
+        computers::NewComputer {
+            space_id: space.id,
+            owner_user_id: alice.id,
+            name: "network-broker",
+            image: "ubuntu-24.04",
+            cpu_limit: 1,
+            memory_mb: 512,
+            volume_key: "vol-network-broker",
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("store computer");
+    tx.commit().await.expect("commit computer");
+    assert_eq!(
+        backend
+            .resolve_computer_network_secrets(tenant, computer.id, &["API_KEY".to_owned()])
+            .await
+            .expect("resolve computer network secret")
+            .get("API_KEY")
+            .map(String::as_str),
+        Some("placeholder-secret")
+    );
+    let created = backend
+        .create_environment_profile(
+            tenant,
+            space.id,
+            alice.id,
+            EnvironmentProfileInput {
+                name: "rust-dev".to_owned(),
+                description: "Rust development".to_owned(),
+                image: "ubuntu-24.04".to_owned(),
+                cpu_limit: 4,
+                memory_mb: 8192,
+                install_script: "rustup toolchain install stable".to_owned(),
+                start_script: "cargo fetch".to_owned(),
+                env_vars: BTreeMap::from([("RUST_LOG".to_owned(), "debug".to_owned())]),
+                required_secrets: vec!["API_KEY".to_owned(), "WIREGUARD_CONFIG".to_owned()],
+                network_secrets: vec!["API_KEY".to_owned()],
+                vpn_secret: Some("WIREGUARD_CONFIG".to_owned()),
+                allowed_hosts: vec![".github.com".to_owned()],
+                published: false,
+                visibility: "private".to_owned(),
+            },
+        )
+        .await
+        .expect("create environment");
+    assert_eq!(created.name, "rust-dev");
+    assert_eq!(created.space_id, space.id);
+    assert_eq!(created.env_vars["RUST_LOG"], "debug");
+    assert_eq!(
+        created.required_secrets,
+        vec!["API_KEY".to_owned(), "WIREGUARD_CONFIG".to_owned()]
+    );
+    assert_eq!(created.network_secrets, vec!["API_KEY".to_owned()]);
+    assert_eq!(created.vpn_secret.as_deref(), Some("WIREGUARD_CONFIG"));
+    assert_eq!(created.allowed_hosts, vec![".github.com".to_owned()]);
+    assert!(!created.published);
+    assert_eq!(
+        backend
+            .list_environment_profiles(tenant, space.id, alice.id, false)
+            .await
+            .expect("list alice profiles")
+            .len(),
+        1
+    );
+    assert!(
+        backend
+            .list_environment_profiles(tenant, space.id, bob.id, false)
+            .await
+            .expect("list bob profiles")
+            .is_empty()
+    );
+    assert!(
+        backend
+            .list_environment_profiles(tenant, other_space.id, alice.id, false)
+            .await
+            .expect("list other-space profiles")
+            .is_empty()
+    );
+    assert!(
+        backend
+            .get_environment_profile(tenant, other_space.id, created.id)
+            .await
+            .expect_err("cross-space environment lookup")
+            .is_not_found()
+    );
+    assert!(
+        backend
+            .update_environment_profile(
+                tenant,
+                space.id,
+                created.id,
+                EnvironmentProfileInput {
+                    name: "rust-dev".to_owned(),
+                    description: String::new(),
+                    image: "ubuntu-24.04".to_owned(),
+                    cpu_limit: 4,
+                    memory_mb: 8192,
+                    install_script: String::new(),
+                    start_script: String::new(),
+                    env_vars: BTreeMap::new(),
+                    required_secrets: Vec::new(),
+                    network_secrets: Vec::new(),
+                    vpn_secret: None,
+                    allowed_hosts: Vec::new(),
+                    published: true,
+                    visibility: "private".to_owned(),
+                },
+            )
+            .await
+            .expect_err("private profile cannot be published")
+            .is_conflict()
+    );
+
+    let published = backend
+        .update_environment_profile(
+            tenant,
+            space.id,
+            created.id,
+            EnvironmentProfileInput {
+                name: "rust-dev".to_owned(),
+                description: "Rust development".to_owned(),
+                image: "ubuntu-24.04".to_owned(),
+                cpu_limit: 4,
+                memory_mb: 8192,
+                install_script: "rustup toolchain install stable".to_owned(),
+                start_script: "cargo fetch".to_owned(),
+                env_vars: created.env_vars.clone(),
+                required_secrets: created.required_secrets.clone(),
+                network_secrets: created.network_secrets.clone(),
+                vpn_secret: created.vpn_secret.clone(),
+                allowed_hosts: created.allowed_hosts.clone(),
+                published: true,
+                visibility: "space".to_owned(),
+            },
+        )
+        .await
+        .expect("publish environment");
+    assert!(published.published);
+    assert_eq!(published.visibility, "space");
+    assert_eq!(published.env_vars["RUST_LOG"], "debug");
+    assert_eq!(
+        backend
+            .list_environment_profiles(tenant, space.id, bob.id, false)
+            .await
+            .expect("list shared profiles")
+            .len(),
+        1
+    );
+    assert!(
+        backend
+            .create_environment_profile(
+                tenant,
+                space.id,
+                bob.id,
+                EnvironmentProfileInput {
+                    name: "RUST-DEV".to_owned(),
+                    description: String::new(),
+                    image: "ubuntu-24.04".to_owned(),
+                    cpu_limit: 2,
+                    memory_mb: 1024,
+                    install_script: String::new(),
+                    start_script: String::new(),
+                    env_vars: BTreeMap::new(),
+                    required_secrets: Vec::new(),
+                    network_secrets: Vec::new(),
+                    vpn_secret: None,
+                    allowed_hosts: Vec::new(),
+                    published: false,
+                    visibility: "private".to_owned(),
+                },
+            )
+            .await
+            .expect_err("duplicate environment name")
+            .is_conflict()
+    );
+    backend
+        .delete_environment_profile(tenant, space.id, created.id)
+        .await
+        .expect("delete environment");
+    assert!(
+        backend
+            .get_environment_profile(tenant, space.id, created.id)
+            .await
+            .expect_err("deleted environment")
+            .is_not_found()
+    );
+    backend
+        .delete_environment_secret(tenant, space.id, alice.id, "API_KEY")
+        .await
+        .expect("delete environment secret");
+    backend
+        .delete_environment_secret(tenant, space.id, alice.id, "WIREGUARD_CONFIG")
+        .await
+        .expect("delete VPN secret");
+    assert!(
+        backend
+            .list_environment_secrets(tenant, space.id, alice.id)
+            .await
+            .expect("list secrets after delete")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1415,6 +2727,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         issuer: issuer.to_owned(),
         subject: owner_subject,
         email: Some(owner_email),
+        email_verified: true,
         display_name: Some("Owner".to_owned()),
         is_dev: false,
     };
@@ -1446,7 +2759,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(extracted_memory.source_session_id, Some(session.id));
     memory_tx.commit().await.expect("commit sourced memory");
 
-    let backend = PgBackend::new(store);
+    let backend = PgBackend::new(store.clone());
     let me = backend.me(&owner_identity).await.expect("load me");
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
@@ -1467,8 +2780,12 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             None,
             None,
             None,
+            None,
+            None,
             Some(true),
             Some("Case 2026-42"),
+            None,
+            None,
         )
         .await
         .expect("enable legal hold");
@@ -1495,21 +2812,216 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     assert_eq!(compliance.total_results, 1);
     assert_eq!(compliance.conversations[0].messages.len(), 3);
     let released = backend
-        .update_space_settings(tenant, space.id, None, None, None, Some(false), None)
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+        )
         .await
         .expect("release legal hold");
     assert!(!released.legal_hold);
     assert_eq!(released.legal_hold_reason, "");
     let limited = backend
-        .update_space_settings(tenant, space.id, None, None, Some(Some(25)), None, None)
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            Some(Some(25)),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("set per-space run quota");
     assert_eq!(limited.run_quota_per_day, Some(25));
     let inherited = backend
-        .update_space_settings(tenant, space.id, None, None, Some(None), None, None)
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            Some(None),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .expect("clear per-space run quota");
     assert_eq!(inherited.run_quota_per_day, None);
+    let member_limited = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(5)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("set per-member run quota");
+    assert_eq!(member_limited.member_run_quota_per_day, Some(5));
+    let member_unlimited = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("clear per-member run quota");
+    assert_eq!(member_unlimited.member_run_quota_per_day, None);
+    let ip_restricted = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            Some(vec!["203.0.113.0/24".to_owned()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("set workspace IP allowlist");
+    assert_eq!(
+        ip_restricted.allowed_ip_cidrs,
+        vec!["203.0.113.0/24".to_owned()]
+    );
+    assert_eq!(
+        backend
+            .get_space_ip_allowlist(tenant, space.id)
+            .await
+            .expect("load workspace IP allowlist"),
+        vec!["203.0.113.0/24".to_owned()]
+    );
+    let ip_cleared = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            Some(Vec::new()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("clear workspace IP allowlist");
+    assert!(ip_cleared.allowed_ip_cidrs.is_empty());
+    let defaults = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some("openai:gpt-4o".to_owned())),
+            Some("Use approved workspace terminology"),
+        )
+        .await
+        .expect("set workspace defaults");
+    assert_eq!(defaults.default_model.as_deref(), Some("openai:gpt-4o"));
+    assert_eq!(
+        defaults.workspace_instructions,
+        "Use approved workspace terminology"
+    );
+    let defaulted_session = backend
+        .create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "workspace default model",
+                project_id: None,
+                temporary: true,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: owner.id,
+            },
+        )
+        .await
+        .expect("create isolated session for workspace default run");
+    let defaulted_run = backend
+        .create_run(
+            tenant,
+            space.id,
+            defaulted_session.id,
+            &[Part::Text {
+                text: "use the workspace default".to_owned(),
+            }],
+            RunOptions {
+                actor_user_id: Some(owner.id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("create run with workspace default model");
+    let mut run_tx = store
+        .begin_tenant(tenant)
+        .await
+        .expect("begin run read transaction");
+    assert_eq!(
+        runs::get(&mut run_tx, defaulted_run.id)
+            .await
+            .expect("read defaulted run")
+            .model,
+        "openai:gpt-4o"
+    );
+    run_tx.commit().await.expect("commit run read");
+    let cleared_defaults = backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(None),
+            Some(""),
+        )
+        .await
+        .expect("clear workspace defaults");
+    assert_eq!(cleared_defaults.default_model, None);
+    assert_eq!(cleared_defaults.workspace_instructions, "");
 
     let scim_pat = backend
         .create_pat(
@@ -2103,6 +3615,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         issuer: issuer.to_owned(),
         subject: invitee_subject,
         email: Some(invitee_email),
+        email_verified: true,
         display_name: Some("Invitee".to_owned()),
         is_dev: false,
     };
@@ -2630,6 +4143,34 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
     tx.commit().await.expect("commit tenant");
 
     let backend = PgBackend::new(store.clone());
+    let project = backend
+        .create_project(
+            tenant,
+            space.id,
+            NewProjectInput {
+                name: "Webhook project".to_owned(),
+                instructions: String::new(),
+                default_model: Some("project-default-model".to_owned()),
+                visibility: "space".to_owned(),
+            },
+        )
+        .await
+        .expect("create webhook project");
+    let session = backend
+        .create_session(
+            tenant,
+            space.id,
+            CreateSessionInput {
+                title: "Webhook session",
+                project_id: Some(project.id),
+                temporary: false,
+                group_chat: false,
+                participant_user_ids: &[],
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("create webhook session");
     let task = backend
         .create_task(
             tenant,
@@ -2638,9 +4179,9 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
             NewTaskInput {
                 name: "Deploy watcher".to_owned(),
                 prompt: "Summarize the deployment event".to_owned(),
-                model: Some("mock-model".to_owned()),
+                model: None,
                 project_id: None,
-                session_id: None,
+                session_id: Some(session.id),
                 schedule_kind: "webhook".to_owned(),
                 interval_minutes: None,
                 timezone: "UTC".to_owned(),
@@ -2685,7 +4226,7 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
     let run_id = stored_task.last_run_id.expect("task run id");
     let run = runs::get(&mut tx, run_id).await.expect("load run");
     assert_eq!(run.created_by_user_id, Some(user.id));
-    assert_eq!(run.model, "mock-model");
+    assert_eq!(run.model, "project-default-model");
     let messages = messages::list_recent_by_session(&mut tx, run.session_id, 10)
         .await
         .expect("list messages");

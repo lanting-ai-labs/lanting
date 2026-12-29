@@ -95,6 +95,25 @@ test("网关钉死的三帧信封解析成点号事件并映射 message_id", () 
   expect(toolResult.id).toBe("call_1");
   expect(toolResult.content).toBe("boom");
   expect(toolResult.isError).toBe(true);
+
+  const compacted = normalizeRunEvent({
+    id: "4",
+    event: "context.compacted",
+    data: JSON.stringify({
+      run_id: RUN_ID,
+      seq: 4,
+      kind: {
+        type: "context_compacted",
+        dropped_messages: 6,
+        estimated_input_tokens: 1200,
+        available_input_tokens: 8192,
+      },
+    }),
+  });
+  expect(compacted.type).toBe("context.compacted");
+  expect(compacted.droppedMessages).toBe(6);
+  expect(compacted.estimatedInputTokens).toBe(1200);
+  expect(compacted.availableInputTokens).toBe(8192);
 });
 
 test("DeltaBuffer 在一个节流窗口内合并 delta 并只 flush 一次", () => {

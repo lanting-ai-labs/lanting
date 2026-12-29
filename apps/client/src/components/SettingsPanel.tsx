@@ -59,6 +59,7 @@ export interface SettingsPanelProps {
   canImport?: boolean;
   activeProjectId?: string | null;
   onProfileUpdated?: () => void;
+  onWorkspaceDefaultsChanged?: (defaultModel: string | null) => void;
   onLockedChatPinChanged?: () => void;
   onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
@@ -442,7 +443,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <IntegrationsPanel />
       </If>
       <If when={tab() === "policy"}>
-        <PolicyPanel />
+        <PolicyPanel
+          onWorkspaceDefaultsChanged={props.onWorkspaceDefaultsChanged}
+        />
       </If>
       <If when={tab() === "workspace"}>
         <WorkspacePanel

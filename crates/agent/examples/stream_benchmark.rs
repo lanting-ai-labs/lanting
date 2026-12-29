@@ -89,6 +89,7 @@ impl RunStorage for BenchStorage {
             provider: None,
             budget: json!({}),
             project_instructions: String::new(),
+            workspace_instructions: String::new(),
             preferred_name: String::new(),
             occupation: String::new(),
             about_user: String::new(),
@@ -99,6 +100,7 @@ impl RunStorage for BenchStorage {
             reference_chat_history: true,
             temporary: false,
             summary: None,
+            summary_covered_messages: 0,
             agent: None,
             agent_id: None,
         })
@@ -108,6 +110,7 @@ impl RunStorage for BenchStorage {
         &self,
         _tenant: TenantId,
         _session: SessionId,
+        _offset: usize,
     ) -> Result<Vec<lanting_agent::StoredMessage>, StoreError> {
         Ok(vec![lanting_agent::StoredMessage {
             role: Role::User,

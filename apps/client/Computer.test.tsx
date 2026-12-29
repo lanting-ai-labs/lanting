@@ -11,7 +11,7 @@ import {
   COMPUTER_SUSPENDED,
 } from "./src/computer-fixtures";
 import { MODELS, PROJECT_ALPHA, SESSION_ALPHA, USAGE_SUMMARY } from "./src/api-fixtures";
-import type { Computer } from "./src/api";
+import type { Computer, EnvironmentProfile, EnvironmentSecret } from "./src/api";
 
 const BASE = "https://api.lanting.example";
 
@@ -27,6 +27,8 @@ function baseRoutes(overrides: Routes = {}): Routes {
     [`GET ${BASE}/models`]: { body: MODELS },
     [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
     [`GET ${BASE}/computers`]: { body: COMPUTERS },
+    [`GET ${BASE}/environments`]: { body: [] },
+    [`GET ${BASE}/me/environment-secrets`]: { body: [] },
     ...overrides,
   };
 }
@@ -112,6 +114,112 @@ test("创建云电脑后刷新列表", async () => {
     .requests()
     .filter((request) => request.method === "GET" && request.url === `${BASE}/computers`);
   expect(listRequests.length).toBeGreaterThanOrEqual(2);
+});
+
+test("可以创建环境并用环境配置创建云电脑", async () => {
+  const computers: Computer[] = [];
+  let environments: EnvironmentProfile[] = [];
+  let secrets: EnvironmentSecret[] = [];
+  const profile: EnvironmentProfile = {
+    id: "00000000-0000-0000-0000-000000000201",
+    space_id: "00000000-0000-0000-0000-0000000000a1",
+    name: "rust-dev",
+    description: "Rust development",
+    image: "ubuntu-24.04",
+    cpu_limit: 4,
+    memory_mb: 8192,
+    install_script: "rustup toolchain install stable",
+    start_script: "cargo fetch",
+    env_vars: { RUST_LOG: "debug" },
+    required_secrets: ["API_KEY", "WIREGUARD_CONFIG"],
+    network_secrets: ["API_KEY"],
+    vpn_secret: "WIREGUARD_CONFIG",
+    allowed_hosts: [".github.com", "api.openai.com"],
+    published: true,
+    visibility: "space",
+    created_by_user_id: "00000000-0000-0000-0000-0000000000d2",
+    can_edit: true,
+    created_at: "2023-11-14T22:13:20Z",
+    updated_at: "2023-11-14T22:13:20Z",
+  };
+  const app = await openComputers({
+    [`GET ${BASE}/environments`]: () => ({ body: environments }),
+    [`GET ${BASE}/me/environment-secrets`]: () => ({ body: secrets }),
+    [`PUT ${BASE}/me/environment-secrets/API_KEY`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as { value: string };
+      expect(body.value).toBe("placeholder-secret");
+      const secret: EnvironmentSecret = {
+        id: "00000000-0000-0000-0000-000000000301",
+        name: "API_KEY",
+        created_at: "2023-11-14T22:13:20Z",
+        updated_at: "2023-11-14T22:13:20Z",
+      };
+      secrets = [secret];
+      return { body: secret };
+    },
+    [`POST ${BASE}/environments`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body).toMatchObject({
+        name: "rust-dev",
+        description: "Rust development",
+        image: "ubuntu-24.04",
+        cpu_limit: 4,
+        memory_mb: 8192,
+        install_script: "rustup toolchain install stable",
+        start_script: "cargo fetch",
+        env_vars: { RUST_LOG: "debug" },
+        required_secrets: ["API_KEY", "WIREGUARD_CONFIG"],
+        network_secrets: ["API_KEY"],
+        vpn_secret: "WIREGUARD_CONFIG",
+        allowed_hosts: [".github.com", "api.openai.com"],
+        visibility: "space",
+        published: true,
+      });
+      environments = [profile];
+      return { status: 201, body: profile };
+    },
+    [`GET ${BASE}/computers`]: () => ({ body: computers }),
+    [`POST ${BASE}/computers`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body).toEqual({ environment_id: profile.id });
+      const created: Computer = {
+        ...COMPUTER_CREATED,
+        id: COMPUTER_ID_CREATED,
+        name: profile.name,
+        image: profile.image,
+        cpu_limit: profile.cpu_limit,
+        memory_mb: profile.memory_mb,
+      };
+      computers.push(created);
+      return { status: 201, body: created };
+    },
+  });
+  await app.waitFor("id:environment-name-input");
+  await app.type("id:environment-name-input", "rust-dev");
+  await app.type("id:environment-description-input", "Rust development");
+  await app.type("id:environment-image-input", "ubuntu-24.04");
+  await app.type("id:environment-cpu-input", "4");
+  await app.type("id:environment-memory-input", "8192");
+  await app.type("id:environment-install-script", "rustup toolchain install stable");
+  await app.type("id:environment-start-script", "cargo fetch");
+  await app.type("id:environment-variables", "RUST_LOG=debug");
+  await app.type("id:environment-required-secrets", "api_key, wireguard_config");
+  await app.type("id:environment-network-secrets", "api_key");
+  await app.type("id:environment-vpn-secret", "wireguard_config");
+  await app.type("id:environment-allowed-hosts", ".github.com, API.OPENAI.COM");
+  await app.press("id:environment-visibility-space");
+  await app.press("id:environment-published");
+  await app.press("id:environment-save");
+  await app.waitFor(`id:environment-row-${profile.id}`);
+
+  await app.type("id:environment-secret-name", "api_key");
+  await app.type("id:environment-secret-value", "placeholder-secret");
+  await app.press("id:environment-secret-save");
+  await app.waitFor("id:environment-secret-row-API_KEY");
+
+  await app.press(`id:computer-environment-${profile.id}`);
+  await app.press("id:computer-create");
+  await app.waitFor(`id:computer-row-${COMPUTER_ID_CREATED}`);
 });
 
 test("打开终端挂载终端视图并在断开后显示重连提示", async () => {

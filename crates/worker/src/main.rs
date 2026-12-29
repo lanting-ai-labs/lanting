@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use hmac::{Hmac, Mac};
 use lanting_agent::{
     CancelRegistry, EventPublisher, HookContext, HookEvent, HookExecutor, HookResult,
     MemoryPublisher, ModelProviderResolver, ProjectDoc, ProjectDocContext, ProjectDocProvider,
@@ -38,14 +39,15 @@ use lanting_provider::{
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
 use lanting_store::{
-    AgentId, ComputerId, ComputerState, DocumentWithContent, McpServerId, RunRow, Store,
+    AgentId, AuditWebhookDeliveryRow, ComputerId, ComputerState, DocumentWithContent, McpServerId,
+    RunRow, Store,
     agent_actions::{self, StoredAgentAction},
-    agents, computers, credentials, documents, github_connections, hooks, integrations, media,
-    messages, notifications, projects, provisioning, runs, sessions, tasks,
+    agents, audit_webhooks, computers, credentials, documents, github_connections, hooks,
+    integrations, media, messages, notifications, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
-    ApprovalPolicy, HttpActionTool, Tool, ToolApproval, ToolContext, ToolError, ToolExecutor,
-    ToolOutput, ToolRegistry,
+    ApprovalPolicy, FilePublishTool, HttpActionTool, Tool, ToolApproval, ToolContext, ToolError,
+    ToolExecutor, ToolOutput, ToolRegistry,
     command_rules::{CommandRuleDecision, CommandRuleSet},
 };
 use lanting_types::{Role, RunId, SpaceId, TenantId, UserId};
@@ -86,6 +88,9 @@ const TEMPORARY_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const TEMPORARY_CHAT_TTL_HOURS: i64 = 24;
 const TASK_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_BATCH_LIMIT: i64 = 8;
+const AUDIT_DELIVERY_IDLE_BACKOFF: Duration = Duration::from_secs(2);
+const AUDIT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const AUDIT_DELIVERY_RETENTION_DAYS: i64 = 30;
 const MAX_COMMAND_RULE_FILES: usize = 64;
 const MAX_COMMAND_RULE_FILE_BYTES: u64 = 128 * 1024;
 const MAX_COMMAND_RULES_TOTAL_BYTES: usize = 512 * 1024;
@@ -238,6 +243,11 @@ async fn main() -> ExitCode {
         S3Store::from_env(),
         shutdown.clone(),
     ));
+    let audit_delivery = tokio::spawn(audit_delivery_loop(
+        store.clone(),
+        tenant_ids.clone(),
+        shutdown.clone(),
+    ));
 
     let max_concurrent = std::env::var(ENV_MAX_CONCURRENT_RUNS)
         .ok()
@@ -263,6 +273,7 @@ async fn main() -> ExitCode {
         if last_temporary_cleanup.is_none_or(|last| last.elapsed() >= TEMPORARY_CLEANUP_INTERVAL) {
             purge_temporary_sessions(&store, &tenant_ids).await;
             purge_retained_sessions(&store, &tenant_ids).await;
+            purge_audit_webhook_deliveries(&store, &tenant_ids).await;
             match store.purge_expired_artifact_exports().await {
                 Ok(deleted) if deleted > 0 => {
                     tracing::info!(deleted, "purged expired artifact export tickets");
@@ -270,6 +281,15 @@ async fn main() -> ExitCode {
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "artifact export ticket cleanup failed");
+                }
+            }
+            match store.purge_expired_file_exports().await {
+                Ok(deleted) if deleted > 0 => {
+                    tracing::info!(deleted, "purged expired file export tickets");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "file export ticket cleanup failed");
                 }
             }
             match store.purge_expired_saml_state().await {
@@ -346,6 +366,9 @@ async fn main() -> ExitCode {
     if let Err(err) = ingest.await {
         tracing::error!(error = %err, "the ingestion loop panicked");
     }
+    if let Err(err) = audit_delivery.await {
+        tracing::error!(error = %err, "the audit delivery loop panicked");
+    }
     while let Some(result) = tasks.join_next().await {
         if let Err(err) = result {
             tracing::error!(error = %err, "run task panicked during shutdown");
@@ -373,6 +396,28 @@ async fn purge_temporary_sessions(store: &Store, tenant_ids: &[TenantId]) {
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(tenant_id = %tenant_id, error = %err, "temporary chat cleanup failed");
+            }
+        }
+    }
+}
+
+async fn purge_audit_webhook_deliveries(store: &Store, tenant_ids: &[TenantId]) {
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(AUDIT_DELIVERY_RETENTION_DAYS);
+    for tenant_id in tenant_ids {
+        let result = async {
+            let mut tx = store.begin_tenant(*tenant_id).await?;
+            let deleted = audit_webhooks::purge_old(&mut tx, cutoff).await?;
+            tx.commit().await?;
+            Ok::<_, lanting_store::StoreError>(deleted)
+        }
+        .await;
+        match result {
+            Ok(deleted) if deleted > 0 => {
+                tracing::info!(tenant_id = %tenant_id, deleted, "purged audit webhook deliveries");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(tenant_id = %tenant_id, error = %err, "audit delivery cleanup failed");
             }
         }
     }
@@ -413,18 +458,37 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
             let due = tasks::claim_due(&mut tx, now, TASK_BATCH_LIMIT).await?;
             let mut enqueued = 0usize;
             for task in due {
-                let model = match task.model.clone() {
-                    Some(model) if !model.trim().is_empty() => model,
-                    _ => match task.project_id {
-                        Some(project_id) => projects::get(&mut tx, project_id)
+                let existing_session = match task.session_id {
+                    Some(session_id) => {
+                        sessions::get(&mut tx, session_id)
                             .await
                             .ok()
-                            .and_then(|project| project.default_model)
-                            .unwrap_or_else(|| default_model.to_owned()),
-                        None => default_model.to_owned(),
-                    },
+                            .filter(|session| {
+                                session.space_id == task.space_id
+                                    && !session.temporary
+                                    && !session.archived
+                            })
+                    }
+                    None => None,
+                };
+                let effective_project_id = match existing_session.as_ref() {
+                    Some(session) => session.project_id,
+                    None => task.project_id,
                 };
                 let settings = integrations::get_space_settings(&mut tx, task.space_id).await?;
+                let project_model = match effective_project_id {
+                    Some(project_id) => projects::get(&mut tx, project_id)
+                        .await
+                        .ok()
+                        .and_then(|project| project.default_model),
+                    None => None,
+                };
+                let model = scheduled_task_model(
+                    task.model.as_deref(),
+                    project_model.as_deref(),
+                    settings.default_model.as_deref(),
+                    default_model,
+                );
                 if !settings.allowed_models.is_empty()
                     && !settings.allowed_models.iter().any(|allowed| {
                         allowed == &model || lanting_provider::upstream_model_id(allowed) == model
@@ -437,37 +501,14 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                     );
                     continue;
                 }
-                let session_id = match task.session_id {
-                    Some(session_id) => match sessions::get(&mut tx, session_id).await {
-                        Ok(session)
-                            if session.space_id == task.space_id
-                                && !session.temporary
-                                && !session.archived =>
-                        {
-                            session_id
-                        }
-                        _ => {
-                            sessions::create(
-                                &mut tx,
-                                sessions::NewSession {
-                                    space_id: task.space_id,
-                                    project_id: task.project_id,
-                                    title: &task.name,
-                                    temporary: false,
-                                    group_chat: false,
-                                    created_by_user_id: task.user_id,
-                                },
-                            )
-                            .await?
-                            .id
-                        }
-                    },
+                let session_id = match existing_session {
+                    Some(session) => session.id,
                     None => {
                         sessions::create(
                             &mut tx,
                             sessions::NewSession {
                                 space_id: task.space_id,
-                                project_id: task.project_id,
+                                project_id: effective_project_id,
                                 title: &task.name,
                                 temporary: false,
                                 group_chat: false,
@@ -534,6 +575,21 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
             }
         }
     }
+}
+
+fn scheduled_task_model(
+    task_model: Option<&str>,
+    project_model: Option<&str>,
+    workspace_model: Option<&str>,
+    deployment_default: &str,
+) -> String {
+    [task_model, project_model, workspace_model]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or(deployment_default)
+        .to_owned()
 }
 
 struct ImageGenerateTool {
@@ -633,6 +689,7 @@ impl Tool for ImageGenerateTool {
                 is_error: true,
                 image_urls,
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             });
         }
         let content = serde_json::json!({
@@ -647,6 +704,7 @@ impl Tool for ImageGenerateTool {
             is_error: false,
             image_urls,
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -834,6 +892,7 @@ impl Tool for EditImageTool {
                 is_error: true,
                 image_urls,
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             });
         }
         let content = serde_json::json!({
@@ -848,6 +907,7 @@ impl Tool for EditImageTool {
             is_error: false,
             image_urls,
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1018,6 +1078,7 @@ impl Tool for VideoGenerateTool {
                 is_error: true,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             });
         };
         let url = self
@@ -1045,6 +1106,7 @@ impl Tool for VideoGenerateTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: vec![url],
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1176,6 +1238,7 @@ impl Tool for RemixVideoTool {
                 is_error: true,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             });
         };
         let url = self
@@ -1201,6 +1264,7 @@ impl Tool for RemixVideoTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: vec![url],
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1371,6 +1435,7 @@ impl Tool for VideoStoryboardTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls,
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2601,6 +2666,13 @@ async fn build_space_tool_executor(
             .unwrap_or_else(|| lanting_tools::DEFAULT_GITHUB_API_URL.to_owned());
         local = local.with_github_tools(token, api_base_url);
     }
+    if let Some(object_store) = S3Store::from_env() {
+        local = local.register(Arc::new(FilePublishTool::new(
+            store.clone(),
+            object_store,
+            computerd_url.to_owned(),
+        )));
+    }
     if let Some(agent_id) = agent_id {
         let loaded = match store.begin_tenant(tenant_id).await {
             Ok(mut tx) => {
@@ -3360,14 +3432,6 @@ async fn refresh_summary(
             return;
         }
     }
-    let messages =
-        match messages::list_by_session(&mut tx, session_id, messages::MAX_LIST_LIMIT).await {
-            Ok(messages) => messages,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not load messages for session summary");
-                return;
-            }
-        };
     let existing = match integrations::get_summary(&mut tx, session_id).await {
         Ok(summary) => summary,
         Err(err) => {
@@ -3377,19 +3441,32 @@ async fn refresh_summary(
     };
     let covered = existing
         .as_ref()
-        .map(|row| row.covered_messages.max(0) as usize)
+        .map(|row| i64::from(row.covered_messages.max(0)))
         .unwrap_or(0);
-    if messages.len() < 12 || messages.len().saturating_sub(covered) < 8 {
+    let total = match messages::count_by_session(&mut tx, session_id).await {
+        Ok(total) => total,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not count messages for session summary");
+            return;
+        }
+    };
+    if total < 12 || total.saturating_sub(covered) < 8 {
         return;
     }
+    let pending =
+        match messages::list_after_count_by_session(&mut tx, session_id, covered, 24).await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load messages for session summary");
+                return;
+            }
+        };
     let previous = existing
         .map(|row| row.summary)
         .unwrap_or_else(|| "none".to_owned());
     drop(tx);
-    let transcript = messages
+    let transcript = pending
         .iter()
-        .skip(covered)
-        .take(24)
         .map(|message| {
             let text = message
                 .parts
@@ -3462,7 +3539,7 @@ async fn refresh_summary(
         space_id,
         session_id,
         summary.trim(),
-        messages.len() as i32,
+        i32::try_from(covered.saturating_add(pending.len() as i64)).unwrap_or(i32::MAX),
     )
     .await
     {
@@ -3471,6 +3548,214 @@ async fn refresh_summary(
     }
     if let Err(err) = tx.commit().await {
         tracing::warn!(error = %err, "could not commit session summary");
+    }
+}
+
+/// Delivers durable workspace audit events with HMAC signatures and retries.
+async fn audit_delivery_loop(store: Store, tenant_ids: Vec<TenantId>, shutdown: Arc<AtomicBool>) {
+    let cipher = match Cipher::from_env() {
+        Ok(cipher) => cipher,
+        Err(err) => {
+            tracing::warn!(error = %err, "audit webhook delivery disabled: master key unavailable");
+            while !shutdown.load(Ordering::SeqCst) {
+                tokio::time::sleep(AUDIT_DELIVERY_IDLE_BACKOFF).await;
+            }
+            return;
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(AUDIT_DELIVERY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::error!(error = %err, "audit webhook delivery disabled: HTTP client unavailable");
+            while !shutdown.load(Ordering::SeqCst) {
+                tokio::time::sleep(AUDIT_DELIVERY_IDLE_BACKOFF).await;
+            }
+            return;
+        }
+    };
+    let mut next_tenant = 0usize;
+
+    while !shutdown.load(Ordering::SeqCst) {
+        match claim_audit_delivery_round_robin(&store, &tenant_ids, &mut next_tenant).await {
+            Ok(Some(delivery)) => {
+                deliver_audit_webhook(&client, &cipher, &store, &delivery).await;
+            }
+            Ok(None) => tokio::time::sleep(AUDIT_DELIVERY_IDLE_BACKOFF).await,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not claim an audit webhook delivery");
+                tokio::time::sleep(AUDIT_DELIVERY_IDLE_BACKOFF).await;
+            }
+        }
+    }
+}
+
+async fn claim_audit_delivery_round_robin(
+    store: &Store,
+    tenant_ids: &[TenantId],
+    next_tenant: &mut usize,
+) -> Result<Option<AuditWebhookDeliveryRow>, lanting_store::StoreError> {
+    if tenant_ids.is_empty() {
+        return Ok(None);
+    }
+    let start = *next_tenant % tenant_ids.len();
+    for offset in 0..tenant_ids.len() {
+        let index = (start + offset) % tenant_ids.len();
+        let tenant_id = tenant_ids[index];
+        let mut tx = store.begin_tenant(tenant_id).await?;
+        let delivery = audit_webhooks::claim_due(&mut tx, chrono::Utc::now()).await?;
+        tx.commit().await?;
+        if let Some(delivery) = delivery {
+            *next_tenant = (index + 1) % tenant_ids.len();
+            return Ok(Some(delivery));
+        }
+    }
+    *next_tenant = start;
+    Ok(None)
+}
+
+async fn deliver_audit_webhook(
+    client: &reqwest::Client,
+    cipher: &Cipher,
+    store: &Store,
+    delivery: &AuditWebhookDeliveryRow,
+) {
+    let secret = match cipher.decrypt(&delivery.secret_ciphertext, &delivery.secret_nonce) {
+        Ok(secret) => match String::from_utf8(secret) {
+            Ok(secret) => secret,
+            Err(_) => {
+                mark_audit_delivery_failed(
+                    store,
+                    delivery,
+                    None,
+                    "audit webhook signing secret is not valid UTF-8",
+                )
+                .await;
+                return;
+            }
+        },
+        Err(_) => {
+            mark_audit_delivery_failed(
+                store,
+                delivery,
+                None,
+                "could not decrypt the audit webhook signing secret",
+            )
+            .await;
+            return;
+        }
+    };
+    let payload = audit_webhook_payload(delivery);
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) => body,
+        Err(err) => {
+            mark_audit_delivery_failed(
+                store,
+                delivery,
+                None,
+                &format!("could not encode audit webhook payload: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let timestamp = chrono::Utc::now().timestamp();
+    let signature = audit_webhook_signature(&secret, timestamp, &body);
+    let response = client
+        .post(&delivery.endpoint)
+        .header("content-type", "application/json")
+        .header("user-agent", "lanting-audit-webhook/1")
+        .header("x-lanting-delivery", delivery.id.to_string())
+        .header("x-lanting-timestamp", timestamp.to_string())
+        .header("x-lanting-signature", signature)
+        .header("x-lanting-event", &delivery.action)
+        .body(body)
+        .send()
+        .await;
+    match response {
+        Ok(response) if response.status().is_success() => {
+            mark_audit_delivery_delivered(store, delivery, response.status().as_u16() as i32).await;
+        }
+        Ok(response) => {
+            mark_audit_delivery_failed(
+                store,
+                delivery,
+                Some(response.status().as_u16() as i32),
+                &format!("audit webhook returned HTTP {}", response.status()),
+            )
+            .await;
+        }
+        Err(err) => {
+            mark_audit_delivery_failed(
+                store,
+                delivery,
+                None,
+                &format!("audit webhook request failed: {err}"),
+            )
+            .await;
+        }
+    }
+}
+
+fn audit_webhook_payload(delivery: &AuditWebhookDeliveryRow) -> serde_json::Value {
+    serde_json::json!({
+        "type": "audit.event",
+        "id": delivery.audit_event_id,
+        "delivery_id": delivery.id,
+        "tenant_id": delivery.tenant_id,
+        "space_id": delivery.space_id,
+        "user_id": delivery.user_id,
+        "action": delivery.action,
+        "resource": delivery.resource,
+        "metadata": delivery.metadata,
+        "created_at": delivery.event_created_at,
+    })
+}
+
+fn audit_webhook_signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn mark_audit_delivery_delivered(
+    store: &Store,
+    delivery: &AuditWebhookDeliveryRow,
+    status: i32,
+) {
+    let result = async {
+        let mut tx = store.begin_tenant(delivery.tenant_id).await?;
+        audit_webhooks::mark_delivered(&mut tx, delivery, status, chrono::Utc::now()).await?;
+        tx.commit().await?;
+        Ok::<_, lanting_store::StoreError>(())
+    }
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(%err, delivery_id = %delivery.id, "could not mark audit delivery successful");
+    }
+}
+
+async fn mark_audit_delivery_failed(
+    store: &Store,
+    delivery: &AuditWebhookDeliveryRow,
+    status: Option<i32>,
+    error: &str,
+) {
+    let result = async {
+        let mut tx = store.begin_tenant(delivery.tenant_id).await?;
+        audit_webhooks::mark_failed(&mut tx, delivery, status, error, chrono::Utc::now()).await?;
+        tx.commit().await?;
+        Ok::<_, lanting_store::StoreError>(())
+    }
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(%err, delivery_id = %delivery.id, "could not record audit delivery failure");
     }
 }
 
@@ -3952,6 +4237,202 @@ mod tests {
         format!("00000000-0000-0000-0000-{value:012x}")
             .parse()
             .expect("valid test tenant id")
+    }
+
+    #[test]
+    fn audit_webhook_signatures_bind_timestamp_and_body() {
+        let body = br#"{"type":"audit.event"}"#;
+        let first = audit_webhook_signature("lanting_whsec_test", 1_700_000_000, body);
+        let second = audit_webhook_signature("lanting_whsec_test", 1_700_000_001, body);
+        assert!(first.starts_with("sha256="));
+        assert_ne!(first, second);
+        assert_ne!(
+            first,
+            audit_webhook_signature("lanting_whsec_test", 1_700_000_000, br#"{"type":"x"}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_webhook_worker_signs_and_marks_delivery() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!("skipping: set LANTING_TEST_DATABASE_URL to run audit webhook delivery test");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let suffix = uuid::Uuid::new_v4();
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(&mut tx, &format!("audit-{tenant}"), "Audit Worker")
+            .await
+            .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let user = lanting_store::users::upsert_by_email(
+            &mut tx,
+            &format!("audit-worker-{suffix}@example.invalid"),
+            "Audit Worker",
+        )
+        .await
+        .expect("create user");
+        tx.commit().await.expect("commit fixture");
+
+        let captured = Arc::new(std::sync::Mutex::new(
+            None::<(String, String, String, Vec<u8>)>,
+        ));
+        let sink = captured.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind audit sink");
+        let address = listener.local_addr().expect("audit sink address");
+        let app = axum::Router::new()
+            .route(
+                "/audit",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                        let sink = sink.clone();
+                        async move {
+                            *sink.lock().unwrap() = Some((
+                                headers["x-lanting-delivery"].to_str().unwrap().to_owned(),
+                                headers["x-lanting-timestamp"].to_str().unwrap().to_owned(),
+                                headers["x-lanting-signature"].to_str().unwrap().to_owned(),
+                                body.to_vec(),
+                            ));
+                            axum::http::StatusCode::ACCEPTED
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/fail",
+                axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cipher = Cipher::from_bytes(&[0x33; 32]).expect("test cipher");
+        let secret = "lanting_whsec_worker_test";
+        let (ciphertext, nonce) = cipher.encrypt(secret.as_bytes()).unwrap();
+        let mut tx = store.begin_tenant(tenant).await.expect("begin webhook");
+        audit_webhooks::upsert(
+            &mut tx,
+            audit_webhooks::NewAuditWebhook {
+                space_id: space.id,
+                enabled: true,
+                endpoint: &format!("http://{address}/audit"),
+                secret_ciphertext: &ciphertext,
+                secret_nonce: &nonce,
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("create webhook");
+        lanting_store::audit::record(
+            &mut tx,
+            space.id,
+            user.id,
+            "audit_worker.test",
+            "resource-1",
+            Some(serde_json::json!({"source": "worker-test"})),
+        )
+        .await
+        .expect("record audit event");
+        let delivery = audit_webhooks::claim_due(&mut tx, chrono::Utc::now())
+            .await
+            .expect("claim delivery")
+            .expect("delivery row");
+        tx.commit().await.expect("commit webhook");
+
+        let client = reqwest::Client::builder()
+            .timeout(AUDIT_DELIVERY_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build client");
+        deliver_audit_webhook(&client, &cipher, &store, &delivery).await;
+
+        let captured = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("sink received request");
+        assert_eq!(captured.0, delivery.id.to_string());
+        let timestamp = captured.1.parse::<i64>().unwrap();
+        assert_eq!(
+            captured.2,
+            audit_webhook_signature(secret, timestamp, &captured.3)
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&captured.3).unwrap();
+        assert_eq!(payload["action"], serde_json::json!("audit_worker.test"));
+        assert_eq!(payload["resource"], serde_json::json!("resource-1"));
+
+        let mut tx = store.begin_tenant(tenant).await.expect("read delivery");
+        let stored = audit_webhooks::get_delivery(&mut tx, delivery.id)
+            .await
+            .expect("load delivery")
+            .expect("stored delivery");
+        tx.commit().await.expect("commit delivery read");
+        assert!(stored.delivered_at.is_some());
+        assert_eq!(stored.last_http_status, Some(202));
+
+        let mut tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin failing webhook");
+        audit_webhooks::upsert(
+            &mut tx,
+            audit_webhooks::NewAuditWebhook {
+                space_id: space.id,
+                enabled: true,
+                endpoint: &format!("http://{address}/fail"),
+                secret_ciphertext: &ciphertext,
+                secret_nonce: &nonce,
+                created_by_user_id: user.id,
+            },
+        )
+        .await
+        .expect("switch to failing endpoint");
+        lanting_store::audit::record(
+            &mut tx,
+            space.id,
+            user.id,
+            "audit_worker.failure",
+            "resource-2",
+            None,
+        )
+        .await
+        .expect("record failing event");
+        let failed_delivery = audit_webhooks::claim_due(&mut tx, chrono::Utc::now())
+            .await
+            .expect("claim failing delivery")
+            .expect("failing delivery row");
+        tx.commit().await.expect("commit failing delivery");
+        deliver_audit_webhook(&client, &cipher, &store, &failed_delivery).await;
+
+        let mut tx = store.begin_tenant(tenant).await.expect("read failure");
+        let stored = audit_webhooks::get_delivery(&mut tx, failed_delivery.id)
+            .await
+            .expect("load failing delivery")
+            .expect("stored failing delivery");
+        let webhook = audit_webhooks::get(&mut tx, space.id)
+            .await
+            .expect("load webhook health")
+            .expect("webhook row");
+        tx.commit().await.expect("commit failure read");
+        assert!(stored.delivered_at.is_none());
+        assert!(stored.failed_at.is_none());
+        assert_eq!(stored.attempts, 1);
+        assert_eq!(stored.last_http_status, Some(500));
+        assert_eq!(webhook.consecutive_failures, 1);
+        assert!(
+            webhook
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("HTTP 500"))
+        );
     }
 
     #[test]
@@ -4919,5 +5400,249 @@ mod tests {
             .policy,
             ApprovalPolicy::Ask
         );
+    }
+
+    #[test]
+    fn scheduled_tasks_follow_the_workspace_default_model_hierarchy() {
+        assert_eq!(
+            scheduled_task_model(
+                Some("task-model"),
+                Some("project-model"),
+                Some("workspace-model"),
+                "deployment-model",
+            ),
+            "task-model"
+        );
+        assert_eq!(
+            scheduled_task_model(
+                None,
+                Some("project-model"),
+                Some("workspace-model"),
+                "deployment-model",
+            ),
+            "project-model"
+        );
+        assert_eq!(
+            scheduled_task_model(None, None, Some("workspace-model"), "deployment-model"),
+            "workspace-model"
+        );
+        assert_eq!(
+            scheduled_task_model(None, None, None, "deployment-model"),
+            "deployment-model"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_uses_bound_session_project_default() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!(
+                "skipping: set LANTING_TEST_DATABASE_URL to run scheduled task inheritance test"
+            );
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let suffix = uuid::Uuid::new_v4();
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(&mut tx, &format!("task-{tenant}"), "Task Worker")
+            .await
+            .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let user = lanting_store::users::upsert_by_email(
+            &mut tx,
+            &format!("task-worker-{suffix}@example.invalid"),
+            "Task Worker",
+        )
+        .await
+        .expect("create user");
+        let project = projects::create(
+            &mut tx,
+            projects::NewProject {
+                space_id: space.id,
+                name: "Scheduled project",
+                instructions: "",
+                default_model: Some("project-default-model"),
+                visibility: "space",
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create project");
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id: space.id,
+                project_id: Some(project.id),
+                title: "Scheduled session",
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: Some(user.id),
+            },
+        )
+        .await
+        .expect("create session");
+        let task = tasks::create(
+            &mut tx,
+            tasks::NewTask {
+                space_id: space.id,
+                project_id: None,
+                session_id: Some(session.id),
+                user_id: Some(user.id),
+                name: "Project model task",
+                prompt: "Use the bound session project",
+                model: None,
+                schedule: lanting_store::schedule::ScheduleSpec {
+                    kind: lanting_store::schedule::ScheduleKind::Once,
+                    timezone: "UTC".to_owned(),
+                    interval_minutes: None,
+                    run_time: None,
+                    weekdays: Vec::new(),
+                    day_of_month: None,
+                    run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(200)),
+                },
+                enabled: true,
+            },
+        )
+        .await
+        .expect("create task");
+        tx.commit().await.expect("commit fixture");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        enqueue_due_tasks(&store, &[tenant], "deployment-default").await;
+
+        let mut tx = store.begin_tenant(tenant).await.expect("begin inspect");
+        let updated = tasks::get(&mut tx, task.id).await.expect("load task");
+        let run = runs::get(&mut tx, updated.last_run_id.expect("task run"))
+            .await
+            .expect("load task run");
+        assert_eq!(run.session_id, session.id);
+        assert_eq!(run.model, "project-default-model");
+        tx.commit().await.expect("commit inspect");
+    }
+
+    struct SummaryResolver;
+
+    #[async_trait::async_trait]
+    impl ModelProviderResolver for SummaryResolver {
+        async fn resolve(
+            &self,
+            _tenant_id: TenantId,
+            _space_id: SpaceId,
+            _model: &str,
+        ) -> Result<Arc<dyn ModelProvider>, String> {
+            Ok(Arc::new(MockProvider::new(vec![ScriptedTurn::text(
+                "updated rolling summary",
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn rolling_summary_advances_by_the_summarized_message_count() {
+        let Some(url) = std::env::var("LANTING_TEST_DATABASE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            println!("skipping: set LANTING_TEST_DATABASE_URL to run rolling summary test");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let tenant = TenantId::new(uuid::Uuid::new_v4());
+        let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+        lanting_store::tenants::create(&mut tx, &format!("summary-{tenant}"), "Summary Worker")
+            .await
+            .expect("create tenant");
+        let space = lanting_store::spaces::create(&mut tx, "General")
+            .await
+            .expect("create space");
+        let session = sessions::create(
+            &mut tx,
+            sessions::NewSession {
+                space_id: space.id,
+                project_id: None,
+                title: "Summary session",
+                temporary: false,
+                group_chat: false,
+                created_by_user_id: None,
+            },
+        )
+        .await
+        .expect("create session");
+        for index in 0..30 {
+            messages::insert(
+                &mut tx,
+                messages::NewMessage {
+                    session_id: session.id,
+                    role: if index % 2 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    parts: &[lanting_types::Part::Text {
+                        text: format!("message-{index}"),
+                    }],
+                    run_id: None,
+                },
+            )
+            .await
+            .expect("insert message");
+        }
+        tx.commit().await.expect("commit fixture");
+
+        refresh_summary(
+            &store,
+            &SummaryResolver,
+            tenant,
+            space.id,
+            session.id,
+            "mock-model",
+        )
+        .await;
+        let mut tx = store.begin_tenant(tenant).await.expect("begin inspect");
+        let first = integrations::get_summary(&mut tx, session.id)
+            .await
+            .expect("load summary")
+            .expect("stored summary");
+        assert_eq!(first.covered_messages, 24);
+        for index in 30..32 {
+            messages::insert(
+                &mut tx,
+                messages::NewMessage {
+                    session_id: session.id,
+                    role: Role::User,
+                    parts: &[lanting_types::Part::Text {
+                        text: format!("message-{index}"),
+                    }],
+                    run_id: None,
+                },
+            )
+            .await
+            .expect("append message");
+        }
+        tx.commit().await.expect("commit appended messages");
+
+        refresh_summary(
+            &store,
+            &SummaryResolver,
+            tenant,
+            space.id,
+            session.id,
+            "mock-model",
+        )
+        .await;
+        let mut tx = store
+            .begin_tenant(tenant)
+            .await
+            .expect("begin final inspect");
+        let second = integrations::get_summary(&mut tx, session.id)
+            .await
+            .expect("load updated summary")
+            .expect("stored updated summary");
+        assert_eq!(second.covered_messages, 32);
+        tx.commit().await.expect("commit final inspect");
     }
 }

@@ -23,6 +23,7 @@ import type {
   RunTreeNode,
   SearchHit,
   SessionParticipant,
+  SessionReadCursor,
   UserFile,
 } from "../api";
 import { describeError, formatDetail, formatScore, truncateText } from "../format";
@@ -63,6 +64,7 @@ export interface ChatPanelProps {
   narrow: Accessor<boolean>;
   groupChat?: Accessor<boolean>;
   participants?: Accessor<SessionParticipant[]>;
+  readCursors?: Accessor<SessionReadCursor[]>;
   activeProjectId?: string | null;
   agent?: Accessor<Agent | null>;
   branchCount?: number;
@@ -99,6 +101,7 @@ export interface ChatPanelProps {
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
   onSaveArtifact?: (message: ChatMessage) => void;
+  onDownloadFile?: (fileId: string, name: string) => void;
   onSpeakMessage?: (message: ChatMessage) => void;
   onToggleVoice?: () => void;
   onOpenMcpAccounts?: () => void;
@@ -132,12 +135,43 @@ function PredictionShortcut(props: { onAccept: () => void }) {
   return <View style={{ width: 0, height: 0 }} />;
 }
 
+function groupReadReceipt(
+  messages: ChatMessage[],
+  participants: SessionParticipant[],
+  cursors: SessionReadCursor[],
+): string | null {
+  const latest = [...messages]
+    .reverse()
+    .find((message) => message.role === "user" || message.role === "assistant");
+  const latestId = latest?.messageId;
+  const participantIds = new Set(participants.map((participant) => participant.user_id));
+  if (!latestId || participantIds.size === 0 || cursors.length === 0) return null;
+  const readers = new Set(
+    cursors
+      .filter(
+        (cursor) =>
+          participantIds.has(cursor.user_id) &&
+          cursor.last_read_message_id === latestId,
+      )
+      .map((cursor) => cursor.user_id),
+  );
+  return `已读 ${readers.size}/${participantIds.size}`;
+}
+
 export function ChatPanel(props: ChatPanelProps) {
   const hits = signal<SearchHit[]>([]);
   const kbError = signal<string | null>(null);
   const kbSearching = signal(false);
   const kbSearched = signal(false);
   const libraryOpen = signal(false);
+  const readReceipt = (): string | null =>
+    props.groupChat?.()
+      ? groupReadReceipt(
+          props.messages(),
+          props.participants?.() ?? [],
+          props.readCursors?.() ?? [],
+        )
+      : null;
 
   const searchDraft = async (): Promise<void> => {
     const query = props.draft().trim();
@@ -179,6 +213,14 @@ export function ChatPanel(props: ChatPanelProps) {
           >
             群聊 · {props.participants?.().length ?? 0} 人
           </Text>
+          <If when={readReceipt() !== null}>
+            <Text
+              testID="group-chat-read-count"
+              class="rounded-(--radius) bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+            >
+              {readReceipt()}
+            </Text>
+          </If>
         </If>
         <View class="flex-row items-center gap-1">
           <If when={Boolean(props.onOpenPrompts)}>
@@ -334,6 +376,7 @@ export function ChatPanel(props: ChatPanelProps) {
             onRegenerate={props.onRegenerate}
             onFeedback={props.onFeedback}
             onSaveArtifact={props.onSaveArtifact}
+            onDownloadFile={props.onDownloadFile}
             onSpeakMessage={props.onSpeakMessage}
           />
         )}
@@ -866,6 +909,7 @@ function MessageRow(props: {
   onRegenerate?: (message: ChatMessage) => void;
   onFeedback?: (message: ChatMessage, rating: FeedbackRating) => void;
   onSaveArtifact?: (message: ChatMessage) => void;
+  onDownloadFile?: (fileId: string, name: string) => void;
   onSpeakMessage?: (message: ChatMessage) => void;
 }) {
   const currentRating = (): FeedbackRating | undefined => {
@@ -928,6 +972,26 @@ function MessageRow(props: {
                       >
                         {attachment().name}
                       </Text>
+                      <If
+                        when={
+                          (attachment().type === "file" ||
+                            attachment().type === "document") &&
+                          Boolean(attachment().fileId)
+                        }
+                      >
+                        <Button
+                          testID={`download-attachment-${attachment().fileId}`}
+                          onPress={() => {
+                            const fileId = attachment().fileId;
+                            if (fileId) {
+                              props.onDownloadFile?.(fileId, attachment().name);
+                            }
+                          }}
+                          class="mx-2 mb-2 rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                        >
+                          <Text class="text-[11px] text-foreground">下载</Text>
+                        </Button>
+                      </If>
                     </View>
                   )}
                 </Each>

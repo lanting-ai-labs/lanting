@@ -34,12 +34,17 @@ run」。没有上限时，一个泄漏的 dev token 或一个写错的客户端
    当天的 run 数可以短暂超出上限，超出量约为并发在飞的 run 数。要做到严格不超，
    得在 `usage_records` 上做行锁或另加一张配额表，代价是每个 run 一次串行化写；
    对「防误用 / 防泄漏」这个目标并不划算。
+7. **可选成员级配额**：`space_settings.member_run_quota_per_day` 使用同一账本按
+   `runs.created_by_user_id` 过滤后计数；NULL 表示成员不限额。网关返回
+   `429 member_quota_exceeded`，worker claim SQL 在空间配额之外再过滤单个成员，
+   因此某个成员耗尽额度不会阻塞其他成员或空间中的 queued run。
 
 ## 后果
 
 - 正面：口径单一，`/usage` 与配额永远对得上；运维可以直接用 SQL 复核。
 - 正面：默认不限，老部署升级不需要改任何配置；网关的 429 带明确错误码
   `quota_exceeded`，客户端能给出可读提示。
+- 正面：管理员可在空间总配额之外单独限制成员；两个维度同时生效，互不覆盖。
 - 负面：`COUNT(DISTINCT run_id)` 走 `usage_records` 的
   `(tenant_id, space_id, created_at)` 索引，run 多的空间每天一次范围扫描；量级
   上来后需要预聚合或缓存。

@@ -384,6 +384,7 @@ impl SamlRuntime {
             issuer: claims.idp,
             subject: claims.sub,
             email: Some(claims.email.to_ascii_lowercase()),
+            email_verified: true,
             display_name: Some(claims.name),
             is_dev: false,
         })

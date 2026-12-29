@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use lanting_provider::{ChatMessage, ModelProvider, upstream_model_id};
+use lanting_provider::{ChatMessage, ModelProvider, capabilities_for, upstream_model_id};
 use lanting_store::{ApprovalStatus, ComputerId, Store};
 use lanting_tools::{ApprovalPolicy, NoTools, ToolContext, ToolExecutor, ToolOutput};
 use lanting_types::{
@@ -28,6 +28,7 @@ use lanting_types::{
 };
 
 use crate::cancel::CancelCheck;
+use crate::context::plan_context;
 use crate::error::AgentError;
 use crate::hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 use crate::map::{SessionContext, build_chat_request, fold_parts, map_stream_event};
@@ -48,6 +49,8 @@ pub const DEFAULT_BATCH_BYTES: usize = 1_024;
 pub const CODE_CANCELLED: &str = "cancelled";
 /// Stable error code of an upstream failure.
 pub const CODE_PROVIDER_ERROR: &str = "provider_error";
+/// Stable error code when the selected model window cannot fit the request.
+pub const CODE_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 /// Stable error code when the tool loop exhausts its step budget.
 pub const CODE_BUDGET_EXCEEDED: &str = "budget_exceeded";
 /// Maximum model/tool iterations in one run.
@@ -187,7 +190,9 @@ impl RunExecutor {
         let mut run = storage.load_run(tenant_id, run_id).await?;
         let budget = RunBudget::from_value(&run.budget);
         let started_at = Instant::now();
-        let stored = storage.load_messages(tenant_id, run.session_id).await?;
+        let stored = storage
+            .load_messages(tenant_id, run.session_id, run.summary_covered_messages)
+            .await?;
         let (history, input) = split_turn(stored, run_id);
         let input_text = input
             .iter()
@@ -263,6 +268,7 @@ impl RunExecutor {
         };
         run.provider = Some(provider.name().to_owned());
         run.model = upstream_model_id(&run.model).to_owned();
+        let model_capabilities = capabilities_for(provider.name(), &run.model);
 
         let tool_context = self
             .tools
@@ -326,6 +332,7 @@ impl RunExecutor {
         let mut kinds: Vec<RunEventKind> = Vec::new();
         let mut generated_images: Vec<Part> = Vec::new();
         let mut generated_videos: Vec<Part> = Vec::new();
+        let mut generated_files: Vec<Part> = Vec::new();
         let mut messages = history;
         if !input.is_empty() {
             messages.push(ChatMessage::new(Role::User, input));
@@ -367,6 +374,9 @@ impl RunExecutor {
         let mut tool_calls = 0usize;
         let mut memory_tool_called = false;
         let mut stop_hook_active = false;
+        let summary_omitted_messages =
+            u32::try_from(run.summary_covered_messages).unwrap_or(u32::MAX);
+        let mut last_omitted_messages = 0u32;
 
         // A run may have been cancelled while it was still queued; do not spend
         // an upstream call on it.
@@ -406,10 +416,52 @@ impl RunExecutor {
                 .into_iter()
                 .filter(|tool| run_tool_allowed(&run, &tool.name))
                 .collect();
+            let context = match plan_context(
+                &model_capabilities,
+                system.as_deref(),
+                &messages,
+                &advertised_tools,
+            ) {
+                Ok(context) => context,
+                Err(error) => {
+                    return self
+                        .fail(
+                            storage,
+                            tenant_id,
+                            run_id,
+                            &run,
+                            CODE_CONTEXT_LENGTH_EXCEEDED,
+                            error.to_string(),
+                            appended,
+                            usage,
+                        )
+                        .await;
+                }
+            };
+            let planner_dropped_messages =
+                u32::try_from(context.dropped_messages).unwrap_or(u32::MAX);
+            let omitted_messages =
+                summary_omitted_messages.saturating_add(planner_dropped_messages);
+            if omitted_messages > last_omitted_messages {
+                last_omitted_messages = omitted_messages;
+                appended += self
+                    .append_and_publish(
+                        storage,
+                        tenant_id,
+                        run_id,
+                        vec![RunEventKind::ContextCompacted {
+                            dropped_messages: omitted_messages,
+                            estimated_input_tokens: context.estimated_input_tokens,
+                            available_input_tokens: context.available_input_tokens,
+                        }],
+                    )
+                    .await?
+                    .len();
+            }
             let request = build_chat_request(SessionContext {
                 model: run.model.clone(),
                 system: system.clone(),
-                history: messages.clone(),
+                history: context.messages,
                 input: Vec::new(),
                 tools: advertised_tools.clone(),
                 reasoning_effort: run
@@ -587,6 +639,7 @@ impl RunExecutor {
                 let mut parts = fold_parts(&kinds);
                 parts.extend(generated_images);
                 parts.extend(generated_videos);
+                parts.extend(generated_files);
                 let message_id = storage
                     .insert_message(
                         tenant_id,
@@ -793,6 +846,7 @@ impl RunExecutor {
                             is_error: true,
                             image_urls: Vec::new(),
                             video_urls: Vec::new(),
+                            file_outputs: Vec::new(),
                         },
                     }
                 } else {
@@ -801,6 +855,7 @@ impl RunExecutor {
                         is_error: true,
                         image_urls: Vec::new(),
                         video_urls: Vec::new(),
+                        file_outputs: Vec::new(),
                     }
                 };
                 if !output.is_error
@@ -847,6 +902,7 @@ impl RunExecutor {
                                 is_error: true,
                                 image_urls: Vec::new(),
                                 video_urls: Vec::new(),
+                                file_outputs: Vec::new(),
                             };
                             break;
                         }
@@ -864,6 +920,7 @@ impl RunExecutor {
                                     is_error: true,
                                     image_urls: Vec::new(),
                                     video_urls: Vec::new(),
+                                    file_outputs: Vec::new(),
                                 };
                                 break;
                             }
@@ -871,7 +928,7 @@ impl RunExecutor {
                     }
                     if let Some(status) = child_status {
                         let child_message = storage
-                            .load_messages(tenant_id, run.session_id)
+                            .load_messages(tenant_id, run.session_id, 0)
                             .await
                             .ok()
                             .and_then(|messages| child_result_text(&messages, child_id));
@@ -886,6 +943,7 @@ impl RunExecutor {
                             is_error: matches!(status, RunStatus::Failed | RunStatus::Cancelled),
                             image_urls: Vec::new(),
                             video_urls: Vec::new(),
+                            file_outputs: Vec::new(),
                         };
                     }
                 }
@@ -916,6 +974,7 @@ impl RunExecutor {
                         is_error: true,
                         image_urls: Vec::new(),
                         video_urls: Vec::new(),
+                        file_outputs: Vec::new(),
                     };
                 }
                 if name == "save_memory" && !output.is_error {
@@ -926,6 +985,13 @@ impl RunExecutor {
                 }
                 for url in output.video_urls.drain(..) {
                     generated_videos.push(Part::Video { url });
+                }
+                for file in output.file_outputs.drain(..) {
+                    generated_files.push(Part::File {
+                        name: file.name,
+                        url: file.url,
+                        mime: file.mime,
+                    });
                 }
                 let result = RunEventKind::ToolResult {
                     id: call_id.clone(),
@@ -1310,6 +1376,12 @@ fn build_system_prompt(
             agent.system_prompt.trim()
         ));
     }
+    if !run.workspace_instructions.trim().is_empty() {
+        sections.push(format!(
+            "Workspace instructions:\n{}",
+            run.workspace_instructions.trim()
+        ));
+    }
     if !run.project_instructions.trim().is_empty() {
         sections.push(format!(
             "Project instructions:\n{}",
@@ -1665,7 +1737,7 @@ mod tests {
         ScriptedTurn, StreamEvent, ToolSpec,
     };
     use lanting_store::StoreError;
-    use lanting_tools::{ApprovalPolicy, ToolContext, ToolExecutor, ToolOutput};
+    use lanting_tools::{ApprovalPolicy, ToolContext, ToolExecutor, ToolFileOutput, ToolOutput};
     use lanting_types::{SessionId, SpaceId, UserId};
     use serde_json::{Value, json};
     use uuid::Uuid;
@@ -1790,6 +1862,7 @@ mod tests {
                     provider: None,
                     budget: json!({}),
                     project_instructions: String::new(),
+                    workspace_instructions: String::new(),
                     preferred_name: String::new(),
                     occupation: String::new(),
                     about_user: String::new(),
@@ -1800,6 +1873,7 @@ mod tests {
                     reference_chat_history: true,
                     temporary: false,
                     summary: None,
+                    summary_covered_messages: 0,
                     agent: None,
                     agent_id: None,
                 }),
@@ -1902,8 +1976,16 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _session_id: SessionId,
+            offset: usize,
         ) -> Result<Vec<StoredMessage>, StoreError> {
-            Ok(self.messages.lock().unwrap().clone())
+            Ok(self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(offset)
+                .cloned()
+                .collect())
         }
 
         async fn set_status(
@@ -2396,6 +2478,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_current_input_fails_before_calling_the_provider() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, &"x".repeat(50_000));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("a context overflow is reported as a failed run");
+
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::RunError { code, .. } if code == CODE_CONTEXT_LENGTH_EXCEEDED
+        )));
+    }
+
+    #[tokio::test]
     async fn deltas_are_written_in_batches_not_per_token() {
         let run_id = run_id();
         let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hi");
@@ -2520,6 +2627,7 @@ mod tests {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             })
         }
     }
@@ -2626,6 +2734,7 @@ mod tests {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             })
         }
     }
@@ -2655,6 +2764,7 @@ mod tests {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             })
         }
     }
@@ -2686,6 +2796,7 @@ mod tests {
                 is_error: false,
                 image_urls: vec!["data:image/png;base64,QUJD".to_owned()],
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             })
         }
     }
@@ -2722,6 +2833,43 @@ mod tests {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: vec!["/media/video-token".to_owned()],
+                file_outputs: Vec::new(),
+            })
+        }
+    }
+
+    struct FileTool;
+
+    #[async_trait]
+    impl ToolExecutor for FileTool {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "publish_file".to_owned(),
+                description: "publish a generated file".to_owned(),
+                schema: json!({"type": "object"}),
+            }]
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Auto
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            _args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            Ok(ToolOutput {
+                content: "published report.csv".to_owned(),
+                is_error: false,
+                image_urls: Vec::new(),
+                video_urls: Vec::new(),
+                file_outputs: vec![ToolFileOutput {
+                    name: "report.csv".to_owned(),
+                    mime: "text/csv".to_owned(),
+                    url: "/files/00000000-0000-0000-0000-000000000321".to_owned(),
+                }],
             })
         }
     }
@@ -2812,6 +2960,7 @@ mod tests {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             })
         }
     }
@@ -3274,6 +3423,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_covered_messages_are_not_replayed_to_the_model() {
+        let run_id = run_id();
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "current turn");
+        {
+            let mut messages = storage.messages.lock().unwrap();
+            messages.insert(
+                0,
+                StoredMessage {
+                    role: Role::User,
+                    parts: vec![Part::Text {
+                        text: "covered user message".to_owned(),
+                    }],
+                    run_id: None,
+                },
+            );
+            messages.insert(
+                1,
+                StoredMessage {
+                    role: Role::Assistant,
+                    parts: vec![Part::Text {
+                        text: "covered assistant message".to_owned(),
+                    }],
+                    run_id: None,
+                },
+            );
+        }
+        storage.run.lock().unwrap().summary = Some("Earlier decision was recorded.".to_owned());
+        storage.run.lock().unwrap().summary_covered_messages = 2;
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let encoded = serde_json::to_string(&requests[0].messages).unwrap();
+        assert!(!encoded.contains("covered user message"));
+        assert!(!encoded.contains("covered assistant message"));
+        assert!(encoded.contains("current turn"));
+        assert!(
+            requests[0]
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("Earlier decision was recorded."))
+        );
+    }
+
+    #[tokio::test]
+    async fn long_history_is_compacted_before_the_provider_call() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "latest question");
+        {
+            let mut messages = storage.messages.lock().unwrap();
+            for index in 0..30 {
+                messages.insert(
+                    index,
+                    StoredMessage {
+                        role: if index % 2 == 0 {
+                            Role::User
+                        } else {
+                            Role::Assistant
+                        },
+                        parts: vec![Part::Text {
+                            text: format!("older-{index}: {}", "x".repeat(3000)),
+                        }],
+                        run_id: None,
+                    },
+                );
+            }
+        }
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].messages.len() < 31);
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::ContextCompacted {
+                dropped_messages,
+                ..
+            } if *dropped_messages > 0
+        )));
+    }
+
+    #[tokio::test]
     async fn memory_reference_preferences_hide_memories_and_history() {
         let run_id = run_id();
         let storage = MockStorage::new(session_id(), "mock-model")
@@ -3350,6 +3597,8 @@ mod tests {
         let run_id = run_id();
         let storage =
             MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "hello");
+        storage.run.lock().unwrap().workspace_instructions =
+            "Use the approved company terminology".to_owned();
         storage.run.lock().unwrap().custom_instructions =
             "Always answer in bullet points".to_owned();
         storage.run.lock().unwrap().preferred_name = "Ada".to_owned();
@@ -3372,6 +3621,12 @@ mod tests {
                 .system
                 .as_deref()
                 .is_some_and(|system| system.contains("Always answer in bullet points"))
+        );
+        assert!(
+            requests[0]
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains("Use the approved company terminology"))
         );
         assert!(
             requests[0]
@@ -3677,6 +3932,36 @@ mod tests {
                 .iter()
                 .any(|part| matches!(part, Part::Video { url } if url == "/media/video-token"))
         );
+    }
+
+    #[tokio::test]
+    async fn generated_files_are_persisted_in_the_assistant_message() {
+        let run_id = run_id();
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "make a CSV");
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("publish_file", json!({"path": "report.csv"})),
+            ScriptedTurn::text("Done"),
+        ]));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(FileTool));
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        let inserted = storage.inserted_messages();
+        assert!(inserted[0].parts.iter().any(|part| matches!(
+            part,
+            Part::File { name, mime, url }
+                if name == "report.csv"
+                    && mime == "text/csv"
+                    && url == "/files/00000000-0000-0000-0000-000000000321"
+        )));
     }
 
     #[tokio::test]

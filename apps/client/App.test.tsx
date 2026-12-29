@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 import {
+  CONTEXT_COMPACTED_FRAME,
   FAILED_TOOL_RESULT_FRAME,
   MESSAGE_DELTA_FRAME,
   RUN_COMPLETED_FRAME,
@@ -13,6 +14,7 @@ import {
 const SESSIONS_URL = "GET https://api.lanting.example/sessions";
 const CREATE_RUN_URL = `POST https://api.lanting.example/sessions/${SESSION_ID}/runs`;
 const EVENTS_URL = `GET https://api.lanting.example/runs/${RUN_ID}/events?from_seq=0`;
+const MESSAGES_URL = `GET https://api.lanting.example/sessions/${SESSION_ID}/messages?limit=200`;
 
 /** A session in the sidebar and a run the client will subscribe to. */
 function routes(events: { body: string; parts?: { body: string; delay?: number }[] }) {
@@ -96,6 +98,22 @@ test("run 完成后刷新自动生成的会话标题", async () => {
   expect(sessionLoads).toBeGreaterThanOrEqual(2);
 });
 
+test("context.compacted 显示上下文压缩提示", async () => {
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: routes({
+      body: RUN_STARTED_FRAME + CONTEXT_COMPACTED_FRAME + RUN_COMPLETED_FRAME,
+    }),
+  });
+
+  await app.type("id:message-input", "hi");
+  await app.press("id:send-message");
+  await app.waitFor("id:context-compacted-notice");
+  expect(app.texts()).toContain(
+    "上下文已压缩：省略 6 条较早消息（估算 1200 / 8192 tokens）",
+  );
+});
+
 test("tool_result 的 is_error 渲染成失败提示", async () => {
   const app = await open("./App.tsx", {
     storage: { "auth.token": "test-token" },
@@ -150,4 +168,58 @@ test("需要审批的工具调用显示批准与拒绝按钮", async () => {
     .requests()
     .find((request) => request.method === "POST" && request.url.endsWith("/approvals/approval-1"));
   expect(JSON.parse(decision?.body ?? "{}")).toEqual({ decision: "approved" });
+});
+
+test("助手文件卡片可申请短期下载并打开网关附件地址", async () => {
+  const fileId = "00000000-0000-0000-0000-000000000123";
+  const exportPath = "/file-exports/download-token";
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: {
+      ...routes({ body: "" }),
+      [MESSAGES_URL]: {
+        body: [
+          {
+            id: "message-with-file",
+            session_id: SESSION_ID,
+            role: "assistant",
+            parts: [
+              {
+                type: "file",
+                name: "report.pdf",
+                mime: "application/pdf",
+                url: `/files/${fileId}`,
+              },
+            ],
+          },
+        ],
+      },
+      [`POST https://api.lanting.example/files/${fileId}/exports`]: {
+        status: 201,
+        body: {
+          file_id: fileId,
+          filename: "report.pdf",
+          mime: "application/pdf",
+          path: exportPath,
+          expires_at: "2023-11-14T22:18:20Z",
+        },
+      },
+    },
+  });
+
+  await app.waitFor(`id:download-attachment-${fileId}`);
+  await app.press(`id:download-attachment-${fileId}`);
+  await app.waitUntil(() =>
+    app.openedUrls().includes(`https://api.lanting.example${exportPath}`),
+  );
+
+  expect(app.texts()).toContain("已打开下载：report.pdf");
+  expect(
+    app.requests().some(
+      (request) =>
+        request.method === "POST" &&
+        request.url ===
+          `https://api.lanting.example/files/${fileId}/exports`,
+    ),
+  ).toBe(true);
 });

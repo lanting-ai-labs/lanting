@@ -45,21 +45,28 @@ pub fn normalize_builder_website(raw: &str) -> Result<NormalizedBuilderWebsite, 
         .ok_or_else(|| "website_url must include a hostname".to_owned())?
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    validate_domain(&domain)?;
+    validate_domain(&domain, "website_url")?;
     Ok(NormalizedBuilderWebsite {
         url: parsed.to_string(),
         domain,
     })
 }
 
-fn validate_domain(domain: &str) -> Result<(), String> {
+/// Normalizes and validates a public workspace email domain.
+pub fn normalize_domain(raw: &str) -> Result<String, String> {
+    let domain = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    validate_domain(&domain, "domain")?;
+    Ok(domain)
+}
+
+fn validate_domain(domain: &str, field: &str) -> Result<(), String> {
     if domain.is_empty()
         || domain == "localhost"
         || domain.parse::<IpAddr>().is_ok()
         || domain.chars().count() > MAX_DOMAIN_CHARS
         || !domain.contains('.')
     {
-        return Err("website_url must use a public domain name".to_owned());
+        return Err(format!("{field} must use a public domain name"));
     }
     for label in domain.split('.') {
         if label.is_empty()
@@ -70,7 +77,7 @@ fn validate_domain(domain: &str) -> Result<(), String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
-            return Err("website_url contains an invalid domain name".to_owned());
+            return Err(format!("{field} contains an invalid domain name"));
         }
     }
     Ok(())
@@ -211,6 +218,11 @@ mod tests {
             verification_record("docs.example.com"),
             "_lanting.docs.example.com"
         );
+        assert_eq!(
+            normalize_domain(" Docs.Example.COM. ").unwrap(),
+            "docs.example.com"
+        );
+        assert!(normalize_domain("localhost").is_err());
     }
 
     #[tokio::test]

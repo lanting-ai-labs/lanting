@@ -68,16 +68,16 @@ flowchart LR
 | `lanting-auth` | lib | 认证：dev bearer token、OIDC resource server、环境配置 SAML 2.0 SP 与 `lanting_sa_` opaque service-account token resolver。OIDC 校验 JWT 签名、`exp`/`iss`/`aud`/`sub` 并缓存 JWKS；SAML 使用纯 Rust `samael` 校验签名断言、条件、受众与请求关联，签发 8 小时 Lanting 会话令牌；空间和角色仍由数据库 membership resolver 解析 | 已实现，带 dev token、OIDC、SAML 验签/换票、service token、空间选择与 JWKS 缓存测试 |
 | `lanting-authz` | lib | 授权：`Role` × 18 个 `Action` 判定矩阵；M5/M6 新增记忆与 Agent 读写权限，viewer 只读、member 及以上可写 | 已实现，含 4×18 矩阵测试 |
 | `lanting-provider` | lib | 上游模型提供方适配：`ModelProvider` trait、规范 `StreamEvent`、增量 SSE 解析器 `SseParser`、**4 个适配器**（`openai` / `anthropic` / `gemini` / `openai-compat`，解码与传输分离，用 `.sse` fixture 离线测试）、能力矩阵 `capabilities_for` 与模型目录 `known_models`、工厂与缓存 `build_provider` / `ProviderRegistry`、离线 `MockProvider`（见 ADR 0006） | 已实现：4 个适配器 + 能力矩阵 + registry + mock |
-| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；多步工具循环、调用级审批、审批等待、取消/预算、用量落库；在首个模型请求前通过 `ProjectDocProvider` 注入仓库级 `AGENTS.md` 指令；在 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop 生命周期点执行 Hook 并合并附加上下文/拒绝/改写/继续指令；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；注入昵称、职业、更多关于你、自定义指令与回复风格；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用；将 `agent_id` 传入 ToolContext 以选择 Agent Actions | 已实现，带 provider 解析、工具循环、审批、仓库指令、Hook 与记忆引用测试 |
+| `lanting-agent` | lib | run 执行器：按 run 的模型、space 与 BYOK 凭据解析 provider；每次模型调用前按模型上下文与输出预算规划历史，只加载滚动摘要覆盖计数之后的消息并保留完整工具调用组，省略时发出 `context.compacted` 事件；多步工具循环、调用级审批、审批等待、取消/预算、用量落库；在首个模型请求前通过 `ProjectDocProvider` 注入仓库级 `AGENTS.md` 指令，并把工作区统一指令注入 system prompt；在 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop 生命周期点执行 Hook 并合并附加上下文/拒绝/改写/继续指令；新会话通过 `set_chat_title` 生成标题并以首轮输入兜底；注入昵称、职业、更多关于你、自定义指令与回复风格；按置顶优先注入当前用户可见的长期记忆，通过 `save_memory` 和显式 `remember` / “记住”请求保存个人记忆；按 `save_memories` / `reference_saved_memories` / `reference_chat_history` 门控保存与引用；将 `agent_id` 传入 ToolContext 以选择 Agent Actions | 已实现，带 provider 解析、上下文预算、工具循环、审批、仓库指令、Hook 与记忆引用测试 |
 | `lanting-knowledge` | lib | 知识库：S3 SigV4 预签名/下载、PDF/DOCX/PPTX/XLSX/HTML/文本提取、结构感知分块、批量嵌入、pgvector+全文 RRF 检索、摄取流水线与 Recall@K/MRR/p95 评估指标 | 已实现，带提取、预签名、检索与评估测试 |
-| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、GitHub `github_read`（仓库搜索/Issue/PR/分支/文件）与审批门控的 `github_write`（分支、原子多文件提交、单文件更新、PR/评论）、`.rules` `prefix_rule` 安全子集解析与复合命令评估、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、`schedule_task` / `list_tasks` / `manage_task`（六种调度、时区与项目继承、所有权校验、人工审批）、Agent HTTP `action:*`（URL 模板、path/query/header、JSON body、Bearer/API Key、禁重定向与 DNS/字面量私网拦截）、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、命令规则、Skill 与子 run 测试 |
+| `lanting-tools` | lib | 工具规范与审批策略：`computer_exec/fs`、`publish_file`（从云电脑无损读取二进制并发布到个人文件库与对象存储）、`browser`（云电脑无头 Chromium 的打开/快照/点击/输入/按键/滚动/前进后退/截图）、GitHub `github_read`（仓库搜索/Issue/PR/分支/文件）与审批门控的 `github_write`（分支、原子多文件提交、单文件更新、PR/评论）、`.rules` `prefix_rule` 安全子集解析与复合命令评估、`skill_load`、`spawn_agent`、`handoff`、`artifact`、`set_chat_title`、`save_memory`、`schedule_task` / `list_tasks` / `manage_task`（六种调度、时区与项目继承、所有权校验、人工审批）、Agent HTTP `action:*`（URL 模板、path/query/header、JSON body、Bearer/API Key、禁重定向与 DNS/字面量私网拦截）、可配置 `web_search` / `web_fetch` / `deep_research`（多查询扇出 + 白名单页面抓取 + 去重证据摘要）；worker 另注册 `generate_image` / `edit_image` / `generate_video` / `remix_video` / `video_storyboard` 媒体工具；子 run 写入 `runs.parent_run_id`，审批策略持久化等待 | 已实现，带工具注册、命令规则、Skill、文件发布与子 run 测试 |
 | `lanting-skills` | lib | `SKILL.md` frontmatter 解析、仓库目录导入、脚本/资产/UI 包发现与只暴露 name/description 的渐进披露目录；`skill_load` 按需注入正文 | 已实现，带解析与目录测试 |
 | `lanting-mcp` | lib | MCP JSON-RPC stdio/HTTP 客户端、工具/资源/提示词清单 TTL 缓存与三类 `list_changed` 失效、`mcp:<server>:<tool|resources|prompts>` 命名空间和 ToolExecutor 组合；resources/templates 与 prompts 游标分页、`resources/read`、`prompts/get`；解析结构化工具结果、资源链接、图片块与 `_meta.ui.resourceUri` MCP App HTML；OAuth 2.1 元数据发现、动态客户端注册、PKCE S256、授权 URL 构造、授权码换票与 refresh token 续期 | 已实现，带命名空间、结构化结果、MCP App 资源、资源/提示词桥接与 OAuth 协议测试 |
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
-| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者与消息作者归属、Pulse 摘要、通知中心、账号数据导出/删除、其他 Agent setup 预览与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
+| `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、已验证工作区域名与自动加入、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/环境 profile/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者/消息作者归属/纯人类讨论与 `@ChatGPT` 触发/单调已读游标、Pulse 摘要、通知中心、账号数据导出/删除、其他 Agent setup 预览与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑两个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；另每 10 分钟清理临时会话与超过空间保留期的会话；Ctrl-C 等当前 run 与文档收尾再退出 | 已实现：多租户轮询、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 保留策略清理 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑三个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；run 结束后按 `covered_messages` 之后的下一批最多 24 条消息更新滚动摘要，并按实际摘要数量推进覆盖游标；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；③ 审计外送循环——领取 `audit_webhook_deliveries`，解密工作区签名密钥并 HMAC 签名投递，失败指数退避最多 8 次；另每 10 分钟清理临时会话、保留策略会话和 30 天前完成的审计投递；Ctrl-C 等当前 run、文档和投递收尾再退出 | 已实现：多租户轮询、上下文摘要推进、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 审计外送循环 + 保留策略清理 |
 
 上表与 `Cargo.toml` 的 workspace 成员一一对应。
 
@@ -150,6 +150,16 @@ flowchart LR
 | `0063_agent_hooks.sql` | `agent_hooks`：按 tenant/space 保存受信任的 Managed MCP Hook 名称、事件、正则 matcher、MCP server/tool、JSON 参数模板、超时、启停与创建者，带 RLS 和事件查询索引 |
 | `0064_agent_command_hooks.sql` | 为 `agent_hooks` 增加 `handler_type`（`mcp_tool` / `command`）与 `command`；允许 Command handler 不填 server/tool，并约束两种 handler 的目标字段与命令长度 |
 | `0065_service_accounts.sql` | `users.is_service_account`；RLS 保护的 `service_accounts` 保存名称、角色、启用状态与 shadow user；全局 `service_account_tokens` 只保存 token SHA-256、scopes、到期/撤销时间与创建者，供认证前按 hash 查找 |
+| `0066_environment_profiles.sql` | RLS 保护的 `environment_profiles`：按 tenant/space 保存名称、镜像、vCPU、内存、install/start script、最多 64 项非敏感环境变量、最多 32 个 `required_secrets` 名称、作为其子集的 `network_secrets`、可选 `vpn_secret` 名称、最多 64 个 `allowed_hosts` 出站模式、发布状态、private/space 可见范围与创建者；约束禁止 `private` 与 `published` 同时出现，不保存任何密钥值 |
+| `0067_environment_secrets.sql` | 个人环境密钥库 `environment_secrets`：按 tenant/space/user 隔离，名称统一大写，只保存 `LANTING_MASTER_KEY` 加密后的 ciphertext/nonce；受 tenant RLS 保护，列表与响应不读取密文 |
+| `0068_member_run_quota.sql` | `space_settings.member_run_quota_per_day`：可选成员级每日 run 配额（1–1,000,000）；NULL 表示成员不限额，网关与 worker 原子领取路径同时执行空间配额和成员配额 |
+| `0069_workspace_domains.sql` | RLS 保护的 `workspace_domains`：按 tenant/space 保存租户内唯一的规范化邮箱域名、一次性 DNS TXT token、验证时间与 `member` / `viewer` 自动加入角色；认证解析器只消费已验证域名且不覆盖现有 membership |
+| `0070_workspace_ip_allowlist.sql` | `space_settings.allowed_ip_cidrs`：最多 64 个规范化 CIDR，空列表表示不限制；认证中间件按直连对端和可信代理链执行工作区网络准入 |
+| `0071_audit_webhook_streaming.sql` | RLS 保护的 `audit_webhooks` 保存加密签名密钥、端点与投递健康度；`audit_webhook_deliveries` 作为同事务 outbox 保存待投递审计事件、重试计划与终态 |
+| `0072_agent_store_policy.sql` | `space_settings.agent_store_browsing_enabled` / `agent_store_publishing_enabled`：工作区级 Agent Store 浏览与发布控制 |
+| `0073_workspace_defaults.sql` | `space_settings.default_model` / `workspace_instructions`：工作区默认模型与最多 8,000 字符的统一指令；默认模型在请求、Agent、项目之后作为 run 与定时任务的回退值 |
+| `0074_file_exports.sql` | 全局 `file_export_tokens`：个人文件短期下载票据，仅存 token SHA-256，按 tenant/file 建索引并随文件删除级联失效 |
+| `0075_group_chat_reads.sql` | RLS 保护的 `session_read_cursors`：每个群聊参与者一个单调已读位置，按 tenant/session/user 唯一，受会话所属项目限制性 ACL 约束并随消息、会话或用户删除级联清理 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -172,8 +182,13 @@ flowchart LR
 | `LANTING_PUBLIC_URL` | `lanting-gateway` | MCP 与 Agent Action OAuth 回调的公开基址；缺省由请求 `Host` / `X-Forwarded-Proto` 推导 |
 | `LANTING_DOH_URL` | `lanting-gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点；缺省 `https://cloudflare-dns.com/dns-query` |
 | `LANTING_FFMPEG_BIN` / `LANTING_FFPROBE_BIN` | `lanting-gateway` | 视频理解使用的 ffmpeg / ffprobe 可执行文件；缺省从 `PATH` 查找 `ffmpeg` / `ffprobe` |
+| `LANTING_COMPUTER_EGRESS_NETWORK` / `LANTING_COMPUTER_EGRESS_PROXY_URL` | `lanting-computer` | 云电脑连接的内部网络与 egress proxy URL；缺省 proxy 为 `http://lanting-egress:3128`，非空 `allowed_hosts` 必须配置内部网络 |
+| `LANTING_COMPUTER_VPN_IMAGE` | `lanting-computer` | 可选 WireGuard VPN sidecar 镜像；配置 `vpn_secret` 时必须设置，runtime 会为每台云电脑启动并回收独立 sidecar |
+| `LANTING_EGRESS_POLICY_SECRET` | `lanting-computer`、`lanting-gateway` broker 与 egress proxy | 至少 32 字节的共享密钥；用于签发/校验绑定 computer ID 的策略令牌，并作为 proxy-only broker Bearer 密钥 |
+| `LANTING_CREDENTIAL_BROKER_URL` | egress proxy | 网络凭据 broker 地址；缺省 `http://server:8080/internal/egress/credentials`，只接受有效签名策略令牌和 proxy-only Bearer 密钥 |
 | `LANTING_EXPERIMENTAL_FEATURES` | `lanting-gateway` | 控制 `/auth/config.features.experimental`；自托管 Compose 默认关闭云电脑与 Agent 团队入口 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `lanting-gateway` | 每用户令牌桶速率与突发容量，默认 `50` / `100`；超限回 `429 rate_limited` |
+| `LANTING_TRUSTED_PROXY_CIDRS` | `lanting-gateway` | 允许提供 `X-Forwarded-For` 的反向代理 CIDR（逗号分隔）；未配置时始终使用 TCP 直连对端，配置后从右到左剥离可信跳点 |
 | `LANTING_SEARXNG_URL` | `lanting-tools`（worker 构造工具时） | 配置后启用 `web_search`，通过 SearXNG JSON API 返回标题、链接与摘要 |
 | `LANTING_WEB_FETCH_HOSTS` | `lanting-tools`（worker 构造工具时） | 逗号分隔的 `web_fetch` 主机白名单，支持精确主机和子域；响应限制 512 KB / 20k 字符 |
 | `LANTING_S3_ENDPOINT`、`LANTING_S3_REGION`、`LANTING_S3_BUCKET`、`LANTING_S3_ACCESS_KEY`、`LANTING_S3_SECRET_KEY` | `lanting-config` | S3 兼容存储；`s3_secret_key` 不出现在 `Debug` 输出里 |
@@ -184,7 +199,7 @@ flowchart LR
 | `LANTING_MASTER_KEY` | `lanting-store::crypto` | 32 字节（64 位 hex 或 base64）；缺失 / 非法时 **BYOK 禁用**，`POST /credentials` 返回 `503 byok_disabled` |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `lanting-agent::quota`（网关与 worker 都读） | 每 space 每 UTC 日的 run 上限；未设 / `0` 为不限 |
 | `LANTING_DEFAULT_MODEL` | `lanting-server` | 新 run 的模型；缺省 `mock-model` |
-| `LANTING_WORKER_TENANT_IDS` | `lanting-worker` | 逗号分隔的租户 UUID 白名单；一个 worker 按轮询顺序处理这些租户的 run 与文档。未设置时沿用 dev principal 的单个租户 |
+| `LANTING_WORKER_TENANT_IDS` | `lanting-worker` | 逗号分隔的租户 UUID 白名单；一个 worker 按轮询顺序处理这些租户的 run、文档与审计外送。未设置时沿用 dev principal 的单个租户 |
 | `LANTING_DEFAULT_PROVIDER` | `lanting-worker` | 模型不在目录中时使用的 provider；已知模型按模型目录自动选择 |
 | `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（摄取/嵌入与 OpenAI 回退）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 的嵌入用离线 `MockProvider`，网关的 `/knowledge/search` 退化为纯全文检索；聊天 run 优先使用 space BYOK |
 | `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `lanting-worker` | 对应 provider 的部署级默认凭据与可选 base URL；space 没有 BYOK 时回退到这些变量 |
@@ -463,6 +478,14 @@ sequenceDiagram
 | `PATCH` / `DELETE` | `/spaces/{id}` | `{name}` | space / 204 | `WriteWorkspace` |
 | `GET` | `/members` | — | `Member[]` | `ReadMember` |
 | `PATCH` / `DELETE` | `/members/{user_id}` | `{role}` | member / 204 | `WriteMember` |
+| `GET` / `POST` | `/space/domains` | `{domain, auto_join_role:"member"\|"viewer"}` | 域名策略列表 / 待验证策略（201） | `ReadMember` / `WriteMember` |
+| `POST` | `/space/domains/{id}/verify` | — | DNS TXT 验证后的策略 | `WriteMember` |
+| `DELETE` | `/space/domains/{id}` | — | 204 | `WriteMember` |
+| `GET` / `PUT` | `/space/audit-webhook` | `{enabled, url?}` | 当前审计外送配置 / 更新后的配置（首次创建或轮换时一次性返回密钥） | `ReadAudit` / `WriteTooling` |
+| `POST` | `/space/audit-webhook/rotate-secret` | — | 新签名密钥仅返回一次 | `WriteTooling` |
+| `POST` | `/space/audit-webhook/test` | — | 202，排队一个 `audit_webhook.test` 事件 | `WriteTooling` |
+| `GET` | `/agent-store/policy` | — | `{browsing_enabled, publishing_enabled}` | `ReadAgent` |
+| `PUT` | `/agents/{id}/store` | `{category, tags}` | 发布或更新目录条目 | `WriteAgent` + 发布策略 |
 | `GET` / `POST` | `/invitations` | `{email,role}` | invitation list / one-time token | `InviteMember` |
 | `DELETE` | `/invitations/{id}` | — | 204 | `InviteMember` |
 | `POST` | `/invitations/{token}/accept` | — | `Me` | authenticated identity |
@@ -485,14 +508,16 @@ sequenceDiagram
 | `POST` | `/project-shares/{token}/import` | — | 导入后的 `Project`（201） | `WriteProject` |
 | `DELETE` | `/project-shares/{id}` | — | 已撤销分享记录 | `WriteProject` |
 | `GET` | `/sessions` | `?project_id=&archived=&limit=&offset=` | `Session[]`（默认 50 条） | `ReadSession` |
-| `POST` | `/sessions` | `{title?, project_id?, temporary?}` | `Session`（201） | `CreateSession` |
+| `POST` | `/sessions` | `{title?, project_id?, temporary?, group_chat?, participant_user_ids?}` | `Session`（201） | `CreateSession` |
+| `POST` | `/sessions/bulk` | `{action, session_ids? \| all?, project_id?, confirm?}` | `{action, affected}` | `WriteSession` |
 | `GET` | `/sessions/search` | `?q=&project_id=&archived=&limit=&offset=` | `Session[]` | `ReadSession` |
 | `GET` | `/search` | `?q=&limit=` | `{query, sessions, projects, artifacts, files, documents, knowledge}` | `ReadSession` |
 | `PATCH` | `/sessions/{id}` | `{title?, pinned?, archived?, project_id?}` | `Session` | `WriteSession` |
 | `DELETE` | `/sessions/{id}` | — | 204 | `WriteSession` |
 | `GET` | `/sessions/{id}/draft` | — | 当前用户私有草稿 `{session_id, text, updated_at}` | `ReadSession` |
 | `PUT` | `/sessions/{id}/draft` | `{text}`（空字符串清空，≤65,536 字符） | 更新后的私有草稿 | `WriteSession` |
-| `GET` | `/sessions/{id}/messages` | `?limit=&before=<message_id>` | 最近一页或锚点之前的消息 `Message[]`（按时间正序） | `ReadSession` |
+| `GET` / `POST` | `/sessions/{id}/messages` | `GET`：`?limit=&before=<message_id>`；`POST`：与 run 相同的 `input` / `attachments` / 模型与模式字段 | `GET`：最近一页或锚点之前的 `Message[]`；`POST`：`{message, run}`，普通群聊消息只保存，显式 `@ChatGPT` 才创建 run（201） | `ReadSession` / `WriteSession`（触发 run 时另需 `CreateRun`） |
+| `GET` / `POST` | `/sessions/{id}/reads` | `POST`：`{message_id}` | 群聊参与者已读游标列表 / 当前用户推进后的游标 | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
 | `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?}`；attachments 支持 `text` / `image` / `document` / `audio` | `Run`（201）／`429 quota_exceeded` | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?}` | `{session, run}`（201） | `CreateRun` |
@@ -605,7 +630,11 @@ sequenceDiagram
 | `GET` / `POST` | `/service-accounts/{id}/tokens` | `{name, scopes?, ttl?}`（scopes 必须含 `codex`） | token 元数据列表 / 新 token（201，明文仅一次） | `ReadCredential` / `WriteCredential` |
 | `DELETE` | `/service-accounts/{id}/tokens/{token_id}` | — | 已撤销 token 元数据 | `WriteCredential` |
 | `GET` | `/computers` | — | `Computer[]` = `{id, name, state, image, cpu_limit, memory_mb, expires_at, created_at}` | `ReadComputer` |
-| `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?}` | `Computer`（201）／`409 computer_quota_exceeded` | `WriteComputer` |
+| `GET` / `POST` | `/environments` | `{name, description?, image?, cpu_limit?, memory_mb?, install_script?, start_script?, env_vars?, required_secrets?, network_secrets?, vpn_secret?, allowed_hosts?, published?, visibility?}` | 当前可见环境 / 新环境（201） | `ReadComputer` / `WriteComputer` |
+| `GET` / `PATCH` / `DELETE` | `/environments/{id}` | 环境字段子集 | 环境 / 更新后环境 / 204 | `ReadComputer` / `WriteComputer`（创建者或 owner/admin） |
+| `GET` / `PUT` / `DELETE` | `/me/environment-secrets`、`/me/environment-secrets/{name}` | `{value}`（仅 PUT） | 名称/时间元数据，永不回显值 | `ReadComputer` / `WriteComputer` |
+| `POST` | `/computers` | `{name?, image?, cpu_limit?, memory_mb?, environment_id?}` | `Computer`（201）／`409 computer_quota_exceeded`／`409 missing_environment_secrets`／`502 environment_setup_failed` | `WriteComputer` |
+| `POST` | `/internal/egress/credentials` | `{token}`（runtime 签发的策略令牌） | `{values}`，`Cache-Control: no-store` | HMAC 策略令牌 + proxy-only Bearer 密钥（不走用户会话） |
 | `GET` | `/computers/{id}` | — | `Computer` | `ReadComputer` |
 | `DELETE` | `/computers/{id}` | — | 204（幂等，保留卷） | `WriteComputer` |
 | `GET` | `/computers/{id}/terminal` | `?token=`（或 `Authorization: Bearer`） | WebSocket 升级，透传 `computerd` 的 JSON 文本帧 | `WriteComputer` |

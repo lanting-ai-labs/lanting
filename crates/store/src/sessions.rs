@@ -3,6 +3,8 @@
 //! Every statement filters on `tenant_id` as well as relying on row level
 //! security, so a missing tenant context can never widen the result set.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use lanting_types::{MessageId, ProjectId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
@@ -372,6 +374,158 @@ pub async fn delete(tx: &mut TenantTx<'_>, id: SessionId) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Bulk operation applied to selected sessions or all caller-owned root chats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkSessionAction {
+    /// Archive matching sessions.
+    Archive,
+    /// Restore matching sessions from the archive.
+    Unarchive,
+    /// Pin matching sessions.
+    Pin,
+    /// Unpin matching sessions.
+    Unpin,
+    /// Permanently delete matching sessions and their dependent data.
+    Delete,
+}
+
+/// Applies a bulk action atomically.
+///
+/// Explicit `session_ids` must all exist, be visible in the space and be
+/// writable under project ACLs; otherwise the whole call fails and the
+/// transaction rolls back. `None` scopes the action to caller-owned,
+/// non-temporary, non-group root conversations in the space, optionally
+/// filtered to one project.
+pub async fn bulk_mutate(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    action: BulkSessionAction,
+    session_ids: Option<&[SessionId]>,
+    project_id: Option<ProjectId>,
+) -> Result<u64> {
+    let tenant_id = tx.tenant_id();
+    if let Some(session_ids) = session_ids {
+        let ids: Vec<Uuid> = session_ids
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let sql = match action {
+            BulkSessionAction::Archive => {
+                "UPDATE sessions
+                    SET archived = true, updated_at = now()
+                  WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
+            }
+            BulkSessionAction::Unarchive => {
+                "UPDATE sessions
+                    SET archived = false, updated_at = now()
+                  WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
+            }
+            BulkSessionAction::Pin => {
+                "UPDATE sessions
+                    SET pinned = true, updated_at = now()
+                  WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
+            }
+            BulkSessionAction::Unpin => {
+                "UPDATE sessions
+                    SET pinned = false, updated_at = now()
+                  WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
+            }
+            BulkSessionAction::Delete => {
+                "DELETE FROM sessions
+                  WHERE tenant_id = $1 AND space_id = $2 AND id = ANY($3::uuid[])"
+            }
+        };
+        let affected = sqlx::query(sql)
+            .bind(tenant_id.into_inner())
+            .bind(space_id.into_inner())
+            .bind(&ids)
+            .execute(tx.conn())
+            .await?
+            .rows_affected();
+        if affected != ids.len() as u64 {
+            return Err(StoreError::not_found("session", "selection"));
+        }
+        return Ok(affected);
+    }
+
+    let sql = match action {
+        BulkSessionAction::Archive => {
+            "UPDATE sessions
+                SET archived = true, updated_at = now()
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)"
+        }
+        BulkSessionAction::Unarchive => {
+            "UPDATE sessions
+                SET archived = false, updated_at = now()
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)"
+        }
+        BulkSessionAction::Pin => {
+            "UPDATE sessions
+                SET pinned = true, updated_at = now()
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)"
+        }
+        BulkSessionAction::Unpin => {
+            "UPDATE sessions
+                SET pinned = false, updated_at = now()
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)"
+        }
+        BulkSessionAction::Delete => {
+            "DELETE FROM sessions
+              WHERE tenant_id = $1
+                AND space_id = $2
+                AND created_by_user_id = $3
+                AND NOT temporary
+                AND NOT group_chat
+                AND parent_session_id IS NULL
+                AND NOT locked
+                AND ($4::uuid IS NULL OR project_id = $4)"
+        }
+    };
+    let affected = sqlx::query(sql)
+        .bind(tenant_id.into_inner())
+        .bind(space_id.into_inner())
+        .bind(user_id.into_inner())
+        .bind(project_id.map(ProjectId::into_inner))
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    Ok(affected)
 }
 
 /// Deletes temporary sessions that have not been updated since `before`.

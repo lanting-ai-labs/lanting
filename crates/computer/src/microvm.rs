@@ -6,6 +6,8 @@
 //! Host-level networking, kernel/rootfs provisioning and snapshot policy remain
 //! deployment responsibilities.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -133,6 +135,28 @@ impl ComputerRuntime for FirecrackerRuntime {
                 "microVM CPU and memory must be positive".to_owned(),
             ));
         }
+        if !spec.env_vars.is_empty() {
+            return Err(ComputerError::Runtime(
+                "non-secret environment variables are not supported by the microVM runtime"
+                    .to_owned(),
+            ));
+        }
+        if !spec.allowed_hosts.is_empty() {
+            return Err(ComputerError::Runtime(
+                "per-environment egress allowlists are not supported by the microVM runtime"
+                    .to_owned(),
+            ));
+        }
+        if !spec.network_secrets.is_empty() {
+            return Err(ComputerError::Runtime(
+                "network credential brokering is not supported by the microVM runtime".to_owned(),
+            ));
+        }
+        if spec.vpn_config.is_some() {
+            return Err(ComputerError::Runtime(
+                "VPN egress sidecars are not supported by the microVM runtime".to_owned(),
+            ));
+        }
         let directory = self.vm_dir(&spec.id);
         tokio::fs::create_dir_all(&directory)
             .await
@@ -252,12 +276,17 @@ mod tests {
         };
         let json = config
             .config_json(&Spec {
+                tenant_id: lanting_types::TenantId::new(uuid::Uuid::from_u128(1)),
                 id: "computer-1".to_owned(),
                 name: "demo".to_owned(),
                 image: "ignored".to_owned(),
                 cpu_limit: 2,
                 memory_mb: 1024,
                 volume_key: "vol-1".to_owned(),
+                env_vars: BTreeMap::new(),
+                allowed_hosts: Vec::new(),
+                network_secrets: Vec::new(),
+                vpn_config: None,
             })
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();

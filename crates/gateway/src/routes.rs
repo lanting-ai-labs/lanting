@@ -61,6 +61,8 @@
 //! `project_id` added; `id`, `title`, `created_at` and `updated_at` keep their
 //! names and types, so the existing client keeps working unchanged.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
@@ -72,7 +74,9 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
+use hmac::{Hmac, Mac};
 use lanting_agent::Quota;
 use lanting_auth::{
     Auth, AuthError, IdentityAuth, Principal, SamlLoginAction, SamlSessionIdentity,
@@ -90,17 +94,19 @@ use lanting_store::{
     agent_actions::{AgentActionAuthType, AgentActionParameter},
 };
 use lanting_types::{
-    Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId,
+    Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId, TenantId,
+    UserId,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::agent_builder::AgentDraftView;
-use crate::builder_profile::normalize_builder_website;
+use crate::builder_profile::{normalize_builder_website, normalize_domain};
 use crate::error::ApiError;
 use crate::github::GitHubConnectionView;
 use crate::mcp_oauth::McpOAuthStartInput;
+use crate::network_policy::normalize_ip_allowlist;
 use crate::predictions::PredictionView;
 use crate::speech::{AudioTranscriptionInput, SpeechClip, normalize_speech_input};
 use crate::sse::{event_stream, last_event_id, resolve_from_seq};
@@ -109,29 +115,33 @@ use crate::state::{
     AgentPatch, AgentShareView, AgentStoreAnalyticsView, AgentStoreFilter, AgentStoreListingView,
     AgentStoreSort, AgentVersionView, AgentView, AppState, ApprovalView, ArtifactCommentView,
     ArtifactExportView, ArtifactPatch, ArtifactShareView, ArtifactVersionView, ArtifactView,
-    AuditEventView, BuilderProfileView, CitationView, CollectionView, ComplianceExportView,
-    ComplianceSearchFilter, ComputerView, CreatedAgentShareView, CreatedArtifactShareView,
-    CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
-    CreatedTaskWebhookView, CredentialView, DocumentView, ImportedArtifactShareView,
-    InvitationView, KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView,
-    McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView, MembershipView,
-    MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView, MyPublicProfileView,
-    NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput, NewMemoryInput,
-    NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView,
-    ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView, PromptView,
-    PublicAgentShareView, PublicArtifactShareView, PublicProfileView, PublicProjectShareView,
-    PublicSessionShareView, PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView,
-    RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput, SamlLoginCompletion,
-    ScheduledTaskView, SearchHitView, ServiceAccountTokenView, ServiceAccountView,
-    SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
-    SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
-    UsageBreakdownView, UsageView, UserFileView, WorkspaceImportInput, WorkspaceImportPreview,
+    AuditEventView, AuditWebhookView, BuilderProfileView, CitationView, CollectionView,
+    ComplianceExportView, ComplianceSearchFilter, ComputerView, CreatedAgentShareView,
+    CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
+    CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView, CredentialView,
+    DocumentView, EnvironmentProfileInput, EnvironmentProfileView, EnvironmentSecretView,
+    FileExportInput, FileExportView, ImportedArtifactShareView, InvitationView,
+    KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput,
+    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
+    NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch,
+    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
+    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
+    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
+    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView,
+    ServiceAccountTokenView, ServiceAccountView, SessionBranchView, SessionBulkAction,
+    SessionBulkInput, SessionBulkResultView, SessionDraftView, SessionExportData,
+    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionReadCursorView,
+    SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
+    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView,
+    UserFileView, WorkspaceDomainView, WorkspaceImportInput, WorkspaceImportPreview,
     WorkspaceImportResult, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
 pub const MAX_SESSION_DRAFT_CHARS: usize = 65_536;
+const MIN_EGRESS_POLICY_SECRET_BYTES: usize = 32;
 
 /// `GET /healthz` — liveness probe, deliberately unauthenticated.
 pub async fn healthz() -> impl IntoResponse {
@@ -2439,6 +2449,107 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Request body of `POST /sessions/bulk`.
+#[derive(Debug, Deserialize)]
+pub struct BulkSessionsRequest {
+    /// Archive, unarchive, pin, unpin or delete.
+    pub action: SessionBulkAction,
+    /// Explicit visible session ids.
+    #[serde(default)]
+    pub session_ids: Vec<SessionId>,
+    /// Apply to all caller-owned ordinary root chats in the current space.
+    #[serde(default)]
+    pub all: bool,
+    /// Optional project filter when `all` is true.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// Must be `DELETE_ALL` for an all-sessions delete.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// `POST /sessions/bulk` — archives, restores, pins or deletes chats atomically.
+pub async fn bulk_sessions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<BulkSessionsRequest>,
+) -> Result<Json<SessionBulkResultView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    if body.all && !body.session_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_session_bulk_scope",
+            "session_ids and all cannot be combined",
+        ));
+    }
+    if !body.all && body.session_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_session_bulk_scope",
+            "provide session_ids or set all=true",
+        ));
+    }
+    if !body.all && body.project_id.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_session_bulk_scope",
+            "project_id is only valid with all=true",
+        ));
+    }
+    if body.all
+        && matches!(
+            body.action,
+            SessionBulkAction::Pin | SessionBulkAction::Unpin
+        )
+    {
+        return Err(ApiError::bad_request(
+            "invalid_session_bulk_action",
+            "pin and unpin require explicit session_ids",
+        ));
+    }
+    if body.all
+        && body.action == SessionBulkAction::Delete
+        && body.confirm.as_deref() != Some("DELETE_ALL")
+    {
+        return Err(ApiError::bad_request(
+            "bulk_delete_confirmation_required",
+            "confirm must be DELETE_ALL to delete every owned chat",
+        ));
+    }
+    if body.session_ids.len() > 200 {
+        return Err(ApiError::bad_request(
+            "too_many_sessions",
+            "session_ids must contain at most 200 entries",
+        ));
+    }
+    let mut unique_ids = Vec::with_capacity(body.session_ids.len());
+    for id in body.session_ids {
+        if !unique_ids.contains(&id) {
+            unique_ids.push(id);
+        }
+    }
+    let result = state
+        .backend
+        .bulk_sessions(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            SessionBulkInput {
+                action: body.action,
+                session_ids: (!body.all).then_some(unique_ids),
+                project_id: body.project_id,
+            },
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &format!("session.bulk.{}", body.action.as_str()),
+        )
+        .await;
+    Ok(Json(result))
+}
+
 /// Query parameters of `GET /sessions/{id}/messages`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MessageQuery {
@@ -2523,6 +2634,166 @@ pub async fn list_session_participants(
         state
             .backend
             .list_session_participants(principal.tenant_id, session_id)
+            .await?,
+    ))
+}
+
+/// Whether text explicitly addresses the built-in assistant in a group chat.
+fn contains_chatgpt_mention(text: &str) -> bool {
+    const NEEDLE: &str = "@chatgpt";
+
+    let normalized = text.to_ascii_lowercase();
+    normalized.match_indices(NEEDLE).any(|(start, _)| {
+        let before = normalized[..start].chars().next_back();
+        let after = normalized[start + NEEDLE.len()..].chars().next();
+        !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    })
+}
+
+/// Response of `POST /sessions/{id}/messages`.
+#[derive(Debug, Serialize)]
+pub struct CreateSessionMessageResponse {
+    /// Persisted human message when no assistant run was requested.
+    pub message: Option<Message>,
+    /// Run started by an explicit `@ChatGPT` mention.
+    pub run: Option<RunView>,
+}
+
+/// `POST /sessions/{id}/messages` — stores a group message and only starts a
+/// run when the text explicitly mentions `@ChatGPT`.
+pub async fn create_session_message(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<CreateRunRequest>,
+) -> Result<(StatusCode, Json<CreateSessionMessageResponse>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+
+    if body.input.kind != "text" {
+        return Err(ApiError::bad_request(
+            "unsupported_input",
+            format!("unsupported input type {:?}", body.input.kind),
+        ));
+    }
+    let participants = state
+        .backend
+        .list_session_participants(principal.tenant_id, session_id)
+        .await?;
+    if participants.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_group_chat",
+            "messages can only be sent to group chats",
+        ));
+    }
+    if !participants
+        .iter()
+        .any(|participant| participant.user_id == principal.user_id)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_group_participant",
+            "user is not a participant in this group chat",
+        ));
+    }
+
+    let triggers_run = contains_chatgpt_mention(&body.input.text);
+    if triggers_run {
+        authorize(&state, principal, Action::CreateRun)?;
+    }
+    let parts = build_run_parts(&state, principal, &body.input.text, body.attachments).await?;
+
+    if triggers_run {
+        enforce_quota(&state, principal).await?;
+        let budget = parse_run_budget(
+            body.reasoning_effort.as_deref(),
+            body.mode.as_deref(),
+            &body.mcp_accounts,
+        )?;
+        let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
+        let run = state
+            .backend
+            .create_run(
+                principal.tenant_id,
+                principal.space_id,
+                session_id,
+                &parts,
+                RunOptions {
+                    model: selected_model,
+                    agent_id: body.agent_id,
+                    budget,
+                    actor_user_id: Some(principal.user_id),
+                },
+            )
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(CreateSessionMessageResponse {
+                message: None,
+                run: Some(run),
+            }),
+        ));
+    }
+
+    let message = state
+        .backend
+        .append_group_message(
+            principal.tenant_id,
+            principal.space_id,
+            session_id,
+            &parts,
+            principal.user_id,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateSessionMessageResponse {
+            message: Some(message),
+            run: None,
+        }),
+    ))
+}
+
+/// `GET /sessions/{id}/reads` — latest read position of group participants.
+pub async fn list_session_read_cursors(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<SessionReadCursorView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_session_read_cursors(principal.tenant_id, session_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /sessions/{id}/reads`.
+#[derive(Debug, Deserialize)]
+pub struct MarkSessionReadRequest {
+    /// Latest message visible to the caller.
+    pub message_id: MessageId,
+}
+
+/// `POST /sessions/{id}/reads` — advances the caller's group read position.
+pub async fn mark_session_read(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Json(body): Json<MarkSessionReadRequest>,
+) -> Result<Json<SessionReadCursorView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .mark_session_read(
+                principal.tenant_id,
+                session_id,
+                principal.user_id,
+                body.message_id,
+            )
             .await?,
     ))
 }
@@ -5467,7 +5738,7 @@ fn user_file_kind_and_limit(mime: &str) -> Option<(&'static str, usize)> {
         Some(("audio", MAX_USER_AUDIO_FILE_BYTES))
     } else if is_video_mime(mime) {
         Some(("video", MAX_USER_VIDEO_FILE_BYTES))
-    } else if is_extractable_document_mime(mime) {
+    } else if is_extractable_document_mime(mime) || mime == "application/zip" {
         Some(("document", MAX_USER_DOCUMENT_FILE_BYTES))
     } else if is_text_mime(mime) {
         Some(("text", MAX_USER_TEXT_FILE_BYTES))
@@ -5790,6 +6061,14 @@ async fn build_run_parts(
                         parts.push(Part::Image { url });
                     }
                     "text" | "document" => {
+                        if file.kind == "document" && file.mime == "application/zip" {
+                            parts.push(Part::File {
+                                name: file.name,
+                                url: format!("/files/{}", file.id),
+                                mime: file.mime,
+                            });
+                            continue;
+                        }
                         let text = if file.kind == "text" {
                             String::from_utf8_lossy(&bytes).into_owned()
                         } else {
@@ -6223,25 +6502,47 @@ async fn enforce_quota(state: &AppState, principal: Principal) -> Result<(), Api
         .run_quota_per_day
         .map(|limit| Quota::new(u64::try_from(limit).unwrap_or_default()))
         .unwrap_or(state.quota);
-    if quota.is_unlimited() {
-        return Ok(());
-    }
-
     let (from, to) = Quota::day_window(Utc::now());
-    let runs_today = state
-        .backend
-        .count_runs_between(principal.tenant_id, principal.space_id, from, to)
-        .await?;
-
-    if quota.exceeded(runs_today) {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "quota_exceeded",
-            format!(
-                "daily run quota of {} runs reached",
-                quota.max_runs_per_day()
-            ),
-        ));
+    if !quota.is_unlimited() {
+        let runs_today = state
+            .backend
+            .count_runs_between(principal.tenant_id, principal.space_id, from, to)
+            .await?;
+        if quota.exceeded(runs_today) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                format!(
+                    "daily run quota of {} runs reached",
+                    quota.max_runs_per_day()
+                ),
+            ));
+        }
+    }
+    if let Some(limit) = settings.member_run_quota_per_day {
+        let member_quota = Quota::new(u64::try_from(limit).unwrap_or_default());
+        if !member_quota.is_unlimited() {
+            let runs_today = state
+                .backend
+                .count_user_runs_between(
+                    principal.tenant_id,
+                    principal.space_id,
+                    principal.user_id,
+                    from,
+                    to,
+                )
+                .await?;
+            if member_quota.exceeded(runs_today) {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "member_quota_exceeded",
+                    format!(
+                        "daily member run quota of {} runs reached",
+                        member_quota.max_runs_per_day()
+                    ),
+                ));
+            }
+        }
     }
 
     Ok(())
@@ -7543,10 +7844,11 @@ pub async fn list_user_files(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if kind.is_some_and(|value| !matches!(value, "text" | "image" | "document" | "audio")) {
+    if kind.is_some_and(|value| !matches!(value, "text" | "image" | "document" | "audio" | "video"))
+    {
         return Err(ApiError::bad_request(
             "invalid_file_kind",
-            "file kind must be text, image, document or audio",
+            "file kind must be text, image, document, audio or video",
         ));
     }
     let limit = query.limit.unwrap_or(50);
@@ -7662,6 +7964,104 @@ pub async fn delete_user_file(
         let _ = store.delete(&file.object_key).await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body of `POST /files/{id}/exports`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateFileExportRequest {
+    /// Ticket lifetime in seconds, 30..=600.
+    #[serde(default)]
+    pub expires_in_seconds: Option<u32>,
+}
+
+/// `POST /files/{id}/exports` — mints a short-lived personal file download
+/// ticket after confirming the caller owns the file.
+pub async fn create_file_export(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(file_id): Path<UserFileId>,
+    Json(body): Json<CreateFileExportRequest>,
+) -> Result<(StatusCode, Json<FileExportView>), ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let expires_at = artifact_export_expiry(body.expires_in_seconds)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = hash_share_token(&token);
+    let file = state
+        .backend
+        .create_file_export(
+            principal.tenant_id,
+            principal.space_id,
+            FileExportInput {
+                user_id: principal.user_id,
+                file_id,
+                token_hash: &token_hash,
+                expires_at,
+            },
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "file.export.create",
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(FileExportView {
+            file_id,
+            filename: file.name,
+            mime: file.mime,
+            path: format!("/file-exports/{token}"),
+            expires_at,
+        }),
+    ))
+}
+
+/// `GET /file-exports/{token}` — downloads one personal file using a
+/// short-lived bearer ticket.
+pub async fn public_file_export(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    if !valid_share_token(&token) {
+        return Err(ApiError::not_found("File export not found"));
+    }
+    let download = state
+        .backend
+        .public_file_export(&hash_share_token(&token))
+        .await?
+        .ok_or_else(|| ApiError::not_found("File export not found"))?;
+    let Some(store) = &state.object_store else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "s3_disabled",
+            "object storage is not configured",
+        ));
+    };
+    let bytes = store.get(&download.file.object_key).await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "object_store_error",
+            err.to_string(),
+        )
+    })?;
+    let disposition = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_export_filename(&download.file.name),
+        rfc5987_encode(&download.file.name)
+    );
+    Ok((
+        [
+            (CONTENT_TYPE, download.file.mime),
+            (CONTENT_DISPOSITION, disposition),
+            (CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Query string of `GET /knowledge/search`.
@@ -9328,6 +9728,57 @@ pub struct PublishAgentStoreRequest {
     pub tags: Vec<String>,
 }
 
+/// Workspace controls for Agent Store browsing and publishing.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct AgentStorePolicyView {
+    /// Whether members may browse, install and favorite external Agents.
+    pub browsing_enabled: bool,
+    /// Whether members may publish Agents to the public catalog.
+    pub publishing_enabled: bool,
+}
+
+async fn ensure_agent_store_allowed(
+    state: &AppState,
+    principal: Principal,
+    publishing: bool,
+) -> Result<(), ApiError> {
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    if publishing && !settings.agent_store_publishing_enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "agent_store_publishing_disabled",
+            "Agent Store publishing is disabled for this workspace",
+        ));
+    }
+    if !publishing && !settings.agent_store_browsing_enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "agent_store_disabled",
+            "Agent Store browsing is disabled for this workspace",
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /agent-store/policy` — effective Agent Store controls.
+pub async fn get_agent_store_policy(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<AgentStorePolicyView>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    Ok(Json(AgentStorePolicyView {
+        browsing_enabled: settings.agent_store_browsing_enabled,
+        publishing_enabled: settings.agent_store_publishing_enabled,
+    }))
+}
+
 /// `GET /agents/{id}/store` — listing managed by one source Agent.
 pub async fn get_agent_store_listing(
     State(state): State<AppState>,
@@ -9351,6 +9802,7 @@ pub async fn publish_agent_store_listing(
     Json(body): Json<PublishAgentStoreRequest>,
 ) -> Result<Json<AgentStoreListingView>, ApiError> {
     authorize(&state, principal, Action::WriteAgent)?;
+    ensure_agent_store_allowed(&state, principal, true).await?;
     let category = normalize_agent_store_category(&body.category)?;
     let tags = normalize_agent_store_tags(body.tags)?;
     let listing = state
@@ -9423,6 +9875,7 @@ pub async fn list_agent_store(
     Query(query): Query<AgentStoreQuery>,
 ) -> Result<Json<Vec<AgentStoreListingView>>, ApiError> {
     authorize(&state, principal, Action::ReadAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
     let search = query.q.unwrap_or_default().trim().to_owned();
     if search.chars().count() > MAX_AGENT_STORE_QUERY_CHARS {
         return Err(ApiError::bad_request(
@@ -9496,6 +9949,7 @@ pub async fn get_agent_store_listing_public(
     Path(listing_id): Path<AgentListingId>,
 ) -> Result<Json<AgentStoreListingView>, ApiError> {
     authorize(&state, principal, Action::ReadAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
     Ok(Json(
         state
             .backend
@@ -9641,6 +10095,7 @@ pub async fn install_agent_store_listing(
     Path(listing_id): Path<AgentListingId>,
 ) -> Result<(StatusCode, Json<AgentView>), ApiError> {
     authorize(&state, principal, Action::WriteAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
     let agent = state
         .backend
         .install_agent_store_listing(
@@ -9669,6 +10124,7 @@ pub async fn favorite_agent_store_listing(
     Path(listing_id): Path<AgentListingId>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, principal, Action::ReadAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
     state
         .backend
         .set_agent_store_favorite(principal.tenant_id, principal.user_id, listing_id, true)
@@ -9683,6 +10139,7 @@ pub async fn unfavorite_agent_store_listing(
     Path(listing_id): Path<AgentListingId>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     authorize(&state, principal, Action::ReadAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
     state
         .backend
         .set_agent_store_favorite(principal.tenant_id, principal.user_id, listing_id, false)
@@ -10883,12 +11340,30 @@ pub async fn get_space_settings(
 pub struct UpdateSpaceSettingsRequest {
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
+    /// Allowed client IP networks; an empty array removes the restriction.
+    #[serde(default)]
+    pub allowed_ip_cidrs: Option<Vec<String>>,
+    /// Whether members may browse and install from the Agent Store.
+    #[serde(default)]
+    pub agent_store_browsing_enabled: Option<bool>,
+    /// Whether members may publish Agents to the Agent Store.
+    #[serde(default)]
+    pub agent_store_publishing_enabled: Option<bool>,
+    /// Workspace fallback model; `null` clears it, omitting keeps it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub default_model: Option<Option<String>>,
+    /// Instructions injected into every run in the workspace.
+    #[serde(default)]
+    pub workspace_instructions: Option<String>,
     /// Retention days; `null` clears the policy, omitting keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub retention_days: Option<Option<i32>>,
     /// Daily run quota; `null` inherits the deployment default, omitting keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub run_quota_per_day: Option<Option<i32>>,
+    /// Per-member daily run quota; `null` removes the member limit.
+    #[serde(default, deserialize_with = "double_option")]
+    pub member_run_quota_per_day: Option<Option<i32>>,
     /// Enables or disables the legal hold when present.
     #[serde(default)]
     pub legal_hold: Option<bool>,
@@ -10918,6 +11393,45 @@ pub async fn update_space_settings(
             }
         }
     }
+    let default_model = match body.default_model {
+        Some(Some(raw)) => {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                Some(None)
+            } else {
+                let selected = lanting_provider::known_models()
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.id == raw
+                            || format!("{}:{}", candidate.provider, candidate.id) == raw
+                    })
+                    .ok_or_else(|| {
+                        ApiError::bad_request("unknown_model", format!("unknown model {raw}"))
+                    })?;
+                Some(Some(selected.id))
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+    let workspace_instructions = body
+        .workspace_instructions
+        .map(|value| value.trim().to_owned());
+    if workspace_instructions
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 8000 || value.contains('\0'))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_workspace_instructions",
+            "workspace_instructions must be at most 8000 characters and contain no NUL",
+        ));
+    }
+    let allowed_ip_cidrs = body
+        .allowed_ip_cidrs
+        .map(normalize_names)
+        .map(|values| normalize_ip_allowlist(&values))
+        .transpose()
+        .map_err(|message| ApiError::bad_request("invalid_ip_allowlist", message))?;
     if let Some(Some(days)) = body.retention_days
         && !(1..=3650).contains(&days)
     {
@@ -10932,6 +11446,14 @@ pub async fn update_space_settings(
         return Err(ApiError::bad_request(
             "invalid_run_quota_per_day",
             "run_quota_per_day must be between 1 and 1000000, or null",
+        ));
+    }
+    if let Some(Some(limit)) = body.member_run_quota_per_day
+        && !(1..=1_000_000).contains(&limit)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_member_run_quota_per_day",
+            "member_run_quota_per_day must be between 1 and 1000000, or null",
         ));
     }
     let legal_hold_reason = body
@@ -10955,18 +11477,79 @@ pub async fn update_space_settings(
         .backend
         .get_space_settings(principal.tenant_id, principal.space_id)
         .await?;
-    let view = state
+    let effective_allowed = allowed.as_ref().unwrap_or(&previous.allowed_models);
+    let effective_default = default_model
+        .as_ref()
+        .map(|value| value.as_deref())
+        .unwrap_or(previous.default_model.as_deref());
+    if let Some(model) = effective_default
+        && !effective_allowed.is_empty()
+        && !effective_allowed.iter().any(|entry| {
+            entry == model
+                || lanting_provider::upstream_model_id(entry)
+                    == lanting_provider::upstream_model_id(model)
+        })
+    {
+        return Err(ApiError::bad_request(
+            "default_model_not_allowed",
+            format!("default model {model} is not allowed in this space"),
+        ));
+    }
+    let workspace_defaults_changed = default_model
+        .as_ref()
+        .is_some_and(|value| value != &previous.default_model)
+        || workspace_instructions
+            .as_deref()
+            .is_some_and(|value| value != previous.workspace_instructions);
+    let allowed_ip_cidrs_changed = allowed_ip_cidrs
+        .as_ref()
+        .is_some_and(|allowed| allowed != &previous.allowed_ip_cidrs);
+    let mut view = match state
         .backend
         .update_space_settings(
             principal.tenant_id,
             principal.space_id,
             allowed,
+            allowed_ip_cidrs,
             body.retention_days,
             body.run_quota_per_day,
+            body.member_run_quota_per_day,
             body.legal_hold,
             legal_hold_reason,
+            default_model,
+            workspace_instructions.as_deref(),
         )
-        .await?;
+        .await
+    {
+        Ok(view) => view,
+        Err(lanting_store::StoreError::Conflict(message))
+            if message.starts_with("default_model_not_allowed:") =>
+        {
+            return Err(ApiError::bad_request(
+                "default_model_not_allowed",
+                message.trim_start_matches("default_model_not_allowed: "),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let agent_store_policy_changed = body
+        .agent_store_browsing_enabled
+        .is_some_and(|enabled| enabled != previous.agent_store_browsing_enabled)
+        || body
+            .agent_store_publishing_enabled
+            .is_some_and(|enabled| enabled != previous.agent_store_publishing_enabled);
+    if body.agent_store_browsing_enabled.is_some() || body.agent_store_publishing_enabled.is_some()
+    {
+        view = state
+            .backend
+            .update_agent_store_policy(
+                principal.tenant_id,
+                principal.space_id,
+                body.agent_store_browsing_enabled,
+                body.agent_store_publishing_enabled,
+            )
+            .await?;
+    }
     if let Some(enabled) = body.legal_hold {
         let changed = enabled != previous.legal_hold
             || (enabled
@@ -10992,7 +11575,306 @@ pub async fn update_space_settings(
                 .await;
         }
     }
+    if allowed_ip_cidrs_changed {
+        let _ = state
+            .backend
+            .record_audit(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                "space.ip_allowlist.update",
+            )
+            .await;
+    }
+    if workspace_defaults_changed {
+        let _ = state
+            .backend
+            .record_audit(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                "space.defaults.update",
+            )
+            .await;
+    }
+    if agent_store_policy_changed {
+        let _ = state
+            .backend
+            .record_audit(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                "agent_store.policy.update",
+            )
+            .await;
+    }
     Ok(Json(view))
+}
+
+/// `GET /space/domains` — verified email domains of the active space.
+pub async fn list_workspace_domains(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<WorkspaceDomainView>>, ApiError> {
+    authorize(&state, principal, Action::ReadMember)?;
+    Ok(Json(
+        state
+            .backend
+            .list_workspace_domains(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `POST /space/domains`.
+#[derive(Debug, Deserialize)]
+pub struct CreateWorkspaceDomainRequest {
+    /// Public domain name to verify.
+    pub domain: String,
+    /// Role granted to matching verified emails.
+    pub auto_join_role: Role,
+}
+
+/// `POST /space/domains` — starts DNS verification for a workspace domain.
+pub async fn create_workspace_domain(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateWorkspaceDomainRequest>,
+) -> Result<(StatusCode, Json<WorkspaceDomainView>), ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    let domain = normalize_domain(&body.domain)
+        .map_err(|message| ApiError::bad_request("invalid_workspace_domain", message))?;
+    if !matches!(body.auto_join_role, Role::Member | Role::Viewer) {
+        return Err(ApiError::bad_request(
+            "invalid_auto_join_role",
+            "auto_join_role must be member or viewer",
+        ));
+    }
+    let view = state
+        .backend
+        .create_workspace_domain(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &domain,
+            body.auto_join_role,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "workspace_domain.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// `POST /space/domains/{id}/verify` — checks the pending DNS TXT record.
+pub async fn verify_workspace_domain(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkspaceDomainView>, ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    let existing = state
+        .backend
+        .get_workspace_domain(principal.tenant_id, principal.space_id, id)
+        .await?;
+    if existing.verified {
+        return Ok(Json(existing));
+    }
+    let token = existing.verification_token.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_domain_verification_unavailable",
+            "workspace domain has no pending verification token",
+        )
+    })?;
+    let verified = state
+        .builder_verifier
+        .verify(&existing.domain, token)
+        .await
+        .map_err(|message| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "workspace_domain_verification_failed",
+                message,
+            )
+        })?;
+    if !verified {
+        let record = existing
+            .verification_record
+            .as_deref()
+            .unwrap_or("_lanting.<domain>");
+        let value = existing
+            .verification_value
+            .as_deref()
+            .unwrap_or("lanting-verification=<token>");
+        return Err(ApiError::bad_request(
+            "workspace_domain_not_verified",
+            format!("add TXT record {record} with value {value} and retry"),
+        ));
+    }
+    let view = state
+        .backend
+        .mark_workspace_domain_verified(principal.tenant_id, principal.space_id, id, token)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "workspace_domain.verify",
+        )
+        .await;
+    Ok(Json(view))
+}
+
+/// `DELETE /space/domains/{id}` — removes a domain policy.
+pub async fn delete_workspace_domain(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    state
+        .backend
+        .delete_workspace_domain(principal.tenant_id, principal.space_id, id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "workspace_domain.delete",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /space/audit-webhook` — current workspace audit streaming settings.
+pub async fn get_audit_webhook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<AuditWebhookView>, ApiError> {
+    authorize(&state, principal, Action::ReadAudit)?;
+    Ok(Json(
+        state
+            .backend
+            .get_audit_webhook(principal.tenant_id, principal.space_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /space/audit-webhook`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateAuditWebhookRequest {
+    /// Whether new audit events should be streamed.
+    pub enabled: bool,
+    /// Optional destination URL; omitted keeps the configured endpoint.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `PUT /space/audit-webhook` — creates, updates, enables or disables streaming.
+pub async fn update_audit_webhook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<UpdateAuditWebhookRequest>,
+) -> Result<Json<AuditWebhookView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let existing = state
+        .backend
+        .get_audit_webhook(principal.tenant_id, principal.space_id)
+        .await?;
+    let raw_url = body
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(existing.endpoint.as_deref())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_audit_webhook_url",
+                "a webhook URL is required when configuring audit streaming",
+            )
+        })?;
+    let endpoint = normalize_audit_webhook_url(raw_url)?;
+    let view = state
+        .backend
+        .update_audit_webhook(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            body.enabled,
+            &endpoint,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "audit_webhook.update",
+        )
+        .await;
+    Ok(Json(view))
+}
+
+/// `POST /space/audit-webhook/rotate-secret` — replaces the HMAC secret once.
+pub async fn rotate_audit_webhook_secret(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<AuditWebhookView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let view = state
+        .backend
+        .rotate_audit_webhook_secret(principal.tenant_id, principal.space_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "audit_webhook.secret.rotate",
+        )
+        .await;
+    Ok(Json(view))
+}
+
+/// `POST /space/audit-webhook/test` — queues one synthetic audit event.
+pub async fn test_audit_webhook(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let view = state
+        .backend
+        .get_audit_webhook(principal.tenant_id, principal.space_id)
+        .await?;
+    if !view.configured || !view.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "audit_webhook_disabled",
+            "configure and enable audit streaming before sending a test event",
+        ));
+    }
+    state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "audit_webhook.test",
+        )
+        .await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// One built-in team template.
@@ -11065,10 +11947,11 @@ fn agent_templates() -> Vec<AgentTemplateView> {
                 name: "Data Analyst",
                 role: "expert",
                 model: "gpt-4.1",
-                system_prompt: "You are a data analyst. Inspect the attached files first, state assumptions, use Python in the cloud computer for calculations, validate surprising results, and save charts or reports as canvas artifacts when useful.",
+                system_prompt: "You are a data analyst. Inspect the attached files first, state assumptions, use Python in the cloud computer for calculations, validate surprising results, and publish generated CSV, spreadsheets, charts or reports with publish_file when the user needs a downloadable file. Save editable notes as canvas artifacts when useful.",
                 tools: vec![
                     "computer_exec",
                     "computer_fs",
+                    "publish_file",
                     "artifact",
                     "search_knowledge",
                     "skill_load",
@@ -11138,10 +12021,11 @@ fn agent_templates() -> Vec<AgentTemplateView> {
                 name: "Coding Agent",
                 role: "expert",
                 model: "gpt-5",
-                system_prompt: "You are a careful coding agent. Inspect the workspace, connected GitHub repositories, issues and existing conventions before editing; make the smallest complete change, run focused tests and checks, and never fabricate command output. Use github_read to understand repository state, github_write to create a feature branch, commit coherent changes (prefer commit_files for multi-file changes) and open a pull request after verification. Never force-push, merge or rewrite shared history without explicit confirmation. Summarize changed files, branch/PR links and verification results, and save large design notes or patches as canvas artifacts when useful.",
+                system_prompt: "You are a careful coding agent. Inspect the workspace, connected GitHub repositories, issues and existing conventions before editing; make the smallest complete change, run focused tests and checks, and never fabricate command output. Use github_read to understand repository state, github_write to create a feature branch, commit coherent changes (prefer commit_files for multi-file changes) and open a pull request after verification. Never force-push, merge or rewrite shared history without explicit confirmation. Summarize changed files, branch/PR links and verification results; save large design notes or patches as canvas artifacts and publish generated archives or reports with publish_file when useful.",
                 tools: vec![
                     "computer_exec",
                     "computer_fs",
+                    "publish_file",
                     "browser",
                     "github_read",
                     "github_write",
@@ -11306,6 +12190,800 @@ fn normalize_mime(value: &str) -> String {
 // Remote computers
 // ---------------------------------------------------------------------------
 
+/// Request body for creating or updating an environment profile.
+#[derive(Debug, Default, Deserialize)]
+pub struct EnvironmentProfileRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub cpu_limit: Option<i32>,
+    #[serde(default)]
+    pub memory_mb: Option<i32>,
+    #[serde(default)]
+    pub install_script: Option<String>,
+    #[serde(default)]
+    pub start_script: Option<String>,
+    #[serde(default)]
+    pub env_vars: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub required_secrets: Option<Vec<String>>,
+    #[serde(default)]
+    pub network_secrets: Option<Vec<String>>,
+    #[serde(default)]
+    pub vpn_secret: Option<String>,
+    #[serde(default)]
+    pub allowed_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub published: Option<bool>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+fn is_runtime_reserved_env_key(upper: &str) -> bool {
+    upper.starts_with("LANTING_")
+        || matches!(
+            upper,
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "BASH_ENV"
+                | "ENV"
+        )
+}
+
+fn is_valid_environment_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    key.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn normalize_secret_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim().to_ascii_uppercase();
+    if !is_valid_environment_key(&name) {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secret",
+            "environment secret names must match [A-Za-z_][A-Za-z0-9_]* and be at most 128 characters",
+        ));
+    }
+    if is_runtime_reserved_env_key(&name) {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secret",
+            "environment secrets cannot use reserved runtime names",
+        ));
+    }
+    Ok(name)
+}
+
+fn normalize_required_secrets(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    if raw.len() > 32 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secrets",
+            "an environment can require at most 32 secrets",
+        ));
+    }
+    let mut normalized = Vec::with_capacity(raw.len());
+    for value in raw {
+        let name = normalize_secret_name(&value).map_err(|_| {
+            ApiError::bad_request(
+                "invalid_environment_secrets",
+                "required secret names must match [A-Za-z_][A-Za-z0-9_]* and avoid reserved runtime names",
+            )
+        })?;
+        if normalized.contains(&name) {
+            return Err(ApiError::bad_request(
+                "invalid_environment_secrets",
+                "required secret names must be unique",
+            ));
+        }
+        normalized.push(name);
+    }
+    normalized.sort();
+    Ok(normalized)
+}
+
+fn normalize_allowed_hosts(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    if raw.len() > 64 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_hosts",
+            "an environment can allow at most 64 egress host patterns",
+        ));
+    }
+    let mut normalized = Vec::with_capacity(raw.len());
+    for value in raw {
+        let host = value.trim().trim_end_matches('.').to_ascii_lowercase();
+        let domain = host
+            .strip_prefix("*.")
+            .or_else(|| host.strip_prefix('.'))
+            .unwrap_or(&host);
+        let valid_domain = !domain.is_empty()
+            && domain.len() <= 253
+            && domain.parse::<std::net::IpAddr>().is_err()
+            && domain != "localhost"
+            && !domain.ends_with(".localhost")
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '-')
+                    && label
+                        .chars()
+                        .next()
+                        .is_some_and(|character| character.is_ascii_alphanumeric())
+                    && label
+                        .chars()
+                        .last()
+                        .is_some_and(|character| character.is_ascii_alphanumeric())
+            });
+        if !valid_domain {
+            return Err(ApiError::bad_request(
+                "invalid_environment_hosts",
+                "allowed hosts must be lowercase domain names or *.domain/.domain patterns without schemes, ports, paths or literal IPs",
+            ));
+        }
+        if !normalized.contains(&host) {
+            normalized.push(host);
+        }
+    }
+    normalized.sort();
+    Ok(normalized)
+}
+
+fn validate_environment_variables(
+    variables: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    if variables.len() > 64 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_variables",
+            "environment variables must contain at most 64 entries",
+        ));
+    }
+    for (key, value) in &variables {
+        if !is_valid_environment_key(key) {
+            return Err(ApiError::bad_request(
+                "invalid_environment_variables",
+                "environment variable names must match [A-Za-z_][A-Za-z0-9_]* and be at most 128 characters",
+            ));
+        }
+        let upper = key.to_ascii_uppercase();
+        let reserved = is_runtime_reserved_env_key(&upper)
+            || [
+                "SECRET",
+                "TOKEN",
+                "PASSWORD",
+                "PASSWD",
+                "CREDENTIAL",
+                "PRIVATE_KEY",
+                "API_KEY",
+                "ACCESS_KEY",
+                "AUTHORIZATION",
+                "COOKIE",
+                "SESSION",
+            ]
+            .iter()
+            .any(|marker| upper.contains(marker));
+        if reserved {
+            return Err(ApiError::bad_request(
+                "invalid_environment_variables",
+                "environment variables cannot use reserved runtime names or store secrets; use a credential integration instead",
+            ));
+        }
+        if value.len() > 4_096 || value.contains('\0') {
+            return Err(ApiError::bad_request(
+                "invalid_environment_variables",
+                "environment variable values must be at most 4096 bytes and contain no NUL",
+            ));
+        }
+    }
+    Ok(variables)
+}
+
+fn normalize_environment_profile(
+    body: EnvironmentProfileRequest,
+    current: Option<&EnvironmentProfileView>,
+) -> Result<EnvironmentProfileInput, ApiError> {
+    let name = body
+        .name
+        .or_else(|| current.map(|profile| profile.name.clone()))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_environment_name", "environment name is required")
+        })?;
+    if name.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_name",
+            "environment name must be at most 120 characters",
+        ));
+    }
+    let description = body
+        .description
+        .or_else(|| current.map(|profile| profile.description.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if description.chars().count() > 2_000 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_description",
+            "environment description must be at most 2000 characters",
+        ));
+    }
+    let image = body
+        .image
+        .or_else(|| current.map(|profile| profile.image.clone()))
+        .unwrap_or_else(|| DEFAULT_IMAGE.to_owned())
+        .trim()
+        .to_owned();
+    if image.is_empty() || image.chars().count() > 500 {
+        return Err(ApiError::bad_request(
+            "invalid_environment_image",
+            "environment image must be between 1 and 500 characters",
+        ));
+    }
+    let cpu_limit = body
+        .cpu_limit
+        .or_else(|| current.map(|profile| profile.cpu_limit))
+        .unwrap_or(DEFAULT_CPU_LIMIT);
+    let memory_mb = body
+        .memory_mb
+        .or_else(|| current.map(|profile| profile.memory_mb))
+        .unwrap_or(DEFAULT_MEMORY_MB);
+    if !(1..=64).contains(&cpu_limit) || !(256..=262_144).contains(&memory_mb) {
+        return Err(ApiError::bad_request(
+            "invalid_environment_resources",
+            "environment resources must use 1..64 CPUs and 256..262144 MiB memory",
+        ));
+    }
+    let install_script = body
+        .install_script
+        .or_else(|| current.map(|profile| profile.install_script.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let start_script = body
+        .start_script
+        .or_else(|| current.map(|profile| profile.start_script.clone()))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if install_script.chars().count() > 20_000
+        || start_script.chars().count() > 10_000
+        || install_script.contains('\0')
+        || start_script.contains('\0')
+    {
+        return Err(ApiError::bad_request(
+            "invalid_environment_script",
+            "environment scripts exceed their size limit or contain NUL",
+        ));
+    }
+    let env_vars = validate_environment_variables(
+        body.env_vars
+            .or_else(|| current.map(|profile| profile.env_vars.clone()))
+            .unwrap_or_default(),
+    )?;
+    let required_secrets = normalize_required_secrets(
+        body.required_secrets
+            .or_else(|| current.map(|profile| profile.required_secrets.clone()))
+            .unwrap_or_default(),
+    )?;
+    if required_secrets
+        .iter()
+        .any(|secret| env_vars.keys().any(|key| key.eq_ignore_ascii_case(secret)))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secrets",
+            "a name cannot be both a plain environment variable and a required secret",
+        ));
+    }
+    let network_secrets = normalize_required_secrets(
+        body.network_secrets
+            .or_else(|| current.map(|profile| profile.network_secrets.clone()))
+            .unwrap_or_default(),
+    )
+    .map_err(|_| {
+        ApiError::bad_request(
+            "invalid_environment_secrets",
+            "network secret names must match [A-Za-z_][A-Za-z0-9_]* and avoid reserved runtime names",
+        )
+    })?;
+    if network_secrets
+        .iter()
+        .any(|secret| !required_secrets.contains(secret))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secrets",
+            "network secrets must also be listed in required_secrets",
+        ));
+    }
+    let vpn_secret = match body.vpn_secret {
+        Some(raw) => {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(normalize_secret_name(raw)?)
+            }
+        }
+        None => current.and_then(|profile| profile.vpn_secret.clone()),
+    };
+    if let Some(vpn_secret) = &vpn_secret
+        && (!required_secrets.contains(vpn_secret) || network_secrets.contains(vpn_secret))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_environment_vpn",
+            "vpn_secret must be a required secret and cannot be a network_secret",
+        ));
+    }
+    let allowed_hosts = normalize_allowed_hosts(
+        body.allowed_hosts
+            .or_else(|| current.map(|profile| profile.allowed_hosts.clone()))
+            .unwrap_or_default(),
+    )?;
+    if vpn_secret.is_some() && allowed_hosts.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_environment_vpn",
+            "VPN environments must define at least one allowed host",
+        ));
+    }
+    let visibility = body
+        .visibility
+        .or_else(|| current.map(|profile| profile.visibility.clone()))
+        .unwrap_or_else(|| "private".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(visibility.as_str(), "private" | "space") {
+        return Err(ApiError::bad_request(
+            "invalid_environment_visibility",
+            "environment visibility must be private or space",
+        ));
+    }
+    let published = body
+        .published
+        .or_else(|| current.map(|profile| profile.published))
+        .unwrap_or(false);
+    if published && visibility != "space" {
+        return Err(ApiError::bad_request(
+            "invalid_environment_visibility",
+            "published environments must be visible to the space",
+        ));
+    }
+    Ok(EnvironmentProfileInput {
+        name,
+        description,
+        image,
+        cpu_limit,
+        memory_mb,
+        install_script,
+        start_script,
+        env_vars,
+        required_secrets,
+        network_secrets,
+        vpn_secret,
+        allowed_hosts,
+        published,
+        visibility,
+    })
+}
+
+fn can_read_environment_profile(
+    profile: &EnvironmentProfileView,
+    space_id: SpaceId,
+    user_id: UserId,
+    role: Role,
+) -> bool {
+    profile.space_id == space_id
+        && (matches!(role, Role::Owner | Role::Admin)
+            || profile.created_by_user_id == Some(user_id)
+            || (profile.published && profile.visibility == "space"))
+}
+
+fn can_edit_environment_profile(
+    profile: &EnvironmentProfileView,
+    space_id: SpaceId,
+    user_id: UserId,
+    role: Role,
+) -> bool {
+    profile.space_id == space_id
+        && (matches!(role, Role::Owner | Role::Admin)
+            || profile.created_by_user_id == Some(user_id))
+}
+
+/// `GET /environments` — lists environment profiles visible to the caller.
+pub async fn list_environment_profiles(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<EnvironmentProfileView>>, ApiError> {
+    authorize(&state, principal, Action::ReadComputer)?;
+    let mut profiles = state
+        .backend
+        .list_environment_profiles(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            matches!(principal.role, Role::Owner | Role::Admin),
+        )
+        .await?;
+    for profile in &mut profiles {
+        profile.can_edit = can_edit_environment_profile(
+            profile,
+            principal.space_id,
+            principal.user_id,
+            principal.role,
+        );
+    }
+    Ok(Json(profiles))
+}
+
+/// `POST /environments` — creates one reusable environment profile.
+pub async fn create_environment_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<EnvironmentProfileRequest>,
+) -> Result<(StatusCode, Json<EnvironmentProfileView>), ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    let input = normalize_environment_profile(body, None)?;
+    let mut profile = state
+        .backend
+        .create_environment_profile(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            input,
+        )
+        .await?;
+    profile.can_edit = true;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "environment.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(profile)))
+}
+
+/// `GET /environments/{id}` — loads one visible environment profile.
+pub async fn get_environment_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<Json<EnvironmentProfileView>, ApiError> {
+    authorize(&state, principal, Action::ReadComputer)?;
+    let mut profile = state
+        .backend
+        .get_environment_profile(principal.tenant_id, principal.space_id, id)
+        .await?;
+    if !can_read_environment_profile(
+        &profile,
+        principal.space_id,
+        principal.user_id,
+        principal.role,
+    ) {
+        return Err(ApiError::not_found("Environment profile not found"));
+    }
+    profile.can_edit = can_edit_environment_profile(
+        &profile,
+        principal.space_id,
+        principal.user_id,
+        principal.role,
+    );
+    Ok(Json(profile))
+}
+
+/// `PATCH /environments/{id}` — updates one environment profile.
+pub async fn update_environment_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    Json(body): Json<EnvironmentProfileRequest>,
+) -> Result<Json<EnvironmentProfileView>, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    let current = state
+        .backend
+        .get_environment_profile(principal.tenant_id, principal.space_id, id)
+        .await?;
+    if !can_edit_environment_profile(
+        &current,
+        principal.space_id,
+        principal.user_id,
+        principal.role,
+    ) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the creator or a workspace admin can edit this environment",
+        ));
+    }
+    let input = normalize_environment_profile(body, Some(&current))?;
+    let mut profile = state
+        .backend
+        .update_environment_profile(principal.tenant_id, principal.space_id, id, input)
+        .await?;
+    profile.can_edit = true;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            if profile.published != current.published {
+                if profile.published {
+                    "environment.publish"
+                } else {
+                    "environment.unpublish"
+                }
+            } else {
+                "environment.update"
+            },
+        )
+        .await;
+    Ok(Json(profile))
+}
+
+/// `DELETE /environments/{id}` — deletes one environment profile.
+pub async fn delete_environment_profile(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    let current = state
+        .backend
+        .get_environment_profile(principal.tenant_id, principal.space_id, id)
+        .await?;
+    if !can_edit_environment_profile(
+        &current,
+        principal.space_id,
+        principal.user_id,
+        principal.role,
+    ) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the creator or a workspace admin can delete this environment",
+        ));
+    }
+    state
+        .backend
+        .delete_environment_profile(principal.tenant_id, principal.space_id, id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "environment.delete",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for writing one personal environment secret.
+#[derive(Debug, Deserialize)]
+pub struct EnvironmentSecretRequest {
+    pub value: String,
+}
+
+/// `GET /me/environment-secrets` — lists the caller's secret names only.
+pub async fn list_environment_secrets(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<EnvironmentSecretView>>, ApiError> {
+    authorize(&state, principal, Action::ReadComputer)?;
+    Ok(Json(
+        state
+            .backend
+            .list_environment_secrets(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// `PUT /me/environment-secrets/{name}` — seals or replaces one secret.
+pub async fn upsert_environment_secret(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(name): Path<String>,
+    Json(body): Json<EnvironmentSecretRequest>,
+) -> Result<Json<EnvironmentSecretView>, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    if !state.backend.byok_enabled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secret_vault_disabled",
+            "environment secrets are disabled: LANTING_MASTER_KEY is not configured",
+        ));
+    }
+    let name = normalize_secret_name(&name)?;
+    if body.value.is_empty() || body.value.len() > 16_384 || body.value.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_environment_secret",
+            "environment secret values must be 1..16384 bytes and contain no NUL",
+        ));
+    }
+    let secret = state
+        .backend
+        .upsert_environment_secret(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &name,
+            &body.value,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "environment_secret.set",
+        )
+        .await;
+    Ok(Json(secret))
+}
+
+/// `DELETE /me/environment-secrets/{name}` — removes one personal secret.
+pub async fn delete_environment_secret(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    let name = normalize_secret_name(&name)?;
+    state
+        .backend
+        .delete_environment_secret(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &name,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "environment_secret.delete",
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body for resolving brokered network credentials.
+#[derive(Debug, Deserialize)]
+pub struct EgressCredentialBrokerRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EgressCredentialClaims {
+    v: u8,
+    tenant_id: TenantId,
+    computer_id: ComputerId,
+    #[serde(default)]
+    network_secrets: Vec<String>,
+}
+
+/// Plaintext values returned only to the authenticated egress proxy.
+#[derive(Debug, Serialize)]
+pub struct EgressCredentialBrokerView {
+    pub values: BTreeMap<String, String>,
+}
+
+fn verify_egress_policy_token(
+    token: &str,
+    secret: &[u8],
+) -> Result<EgressCredentialClaims, ApiError> {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_egress_policy",
+            "egress policy token is invalid",
+        )
+    };
+    let (payload_text, signature_text) = token.split_once('.').ok_or_else(invalid)?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(payload_text)
+        .map_err(|_| invalid())?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature_text)
+        .map_err(|_| invalid())?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|_| invalid())?;
+    mac.update(&payload);
+    mac.verify_slice(&signature).map_err(|_| invalid())?;
+    let claims: EgressCredentialClaims = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+    if claims.v != 1 || claims.network_secrets.len() > 32 {
+        return Err(invalid());
+    }
+    Ok(claims)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+fn broker_authorized(headers: &HeaderMap, secret: &[u8]) -> bool {
+    let Some(value) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(token.as_bytes(), secret)
+}
+
+/// `POST /internal/egress/credentials` — resolves network-only secrets for a
+/// signed computer policy. The endpoint requires both the proxy-only bearer
+/// secret and the HMAC policy token and is exempt from user authentication.
+pub async fn egress_credentials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressCredentialBrokerRequest>,
+) -> Result<
+    (
+        [(axum::http::HeaderName, &'static str); 1],
+        Json<EgressCredentialBrokerView>,
+    ),
+    ApiError,
+> {
+    let secret = state
+        .egress_policy_secret
+        .as_deref()
+        .filter(|value| value.len() >= MIN_EGRESS_POLICY_SECRET_BYTES)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "egress_broker_disabled",
+                "network credential broker is disabled: LANTING_EGRESS_POLICY_SECRET is not configured",
+            )
+        })?;
+    if !broker_authorized(&headers, secret) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_broker_credentials",
+            "egress broker credentials are invalid",
+        ));
+    }
+    let claims = verify_egress_policy_token(&body.token, secret)?;
+    let values = state
+        .backend
+        .resolve_computer_network_secrets(
+            claims.tenant_id,
+            claims.computer_id,
+            &claims.network_secrets,
+        )
+        .await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(EgressCredentialBrokerView { values }),
+    ))
+}
+
 /// `GET /computers` — the live computers of the caller's space.
 pub async fn list_computers(
     State(state): State<AppState>,
@@ -11336,6 +13014,9 @@ pub struct CreateComputerRequest {
     /// Memory limit in MiB.
     #[serde(default)]
     pub memory_mb: Option<i32>,
+    /// Optional reusable environment profile to apply.
+    #[serde(default)]
+    pub environment_id: Option<Uuid>,
 }
 
 /// `POST /computers` — creates a computer in the caller's space.
@@ -11349,8 +13030,98 @@ pub async fn create_computer(
 ) -> Result<(StatusCode, Json<ComputerView>), ApiError> {
     authorize(&state, principal, Action::WriteComputer)?;
 
-    let name = normalize_optional(body.name).unwrap_or_else(|| DEFAULT_NAME.to_owned());
-    let image = normalize_optional(body.image).unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
+    let profile = match body.environment_id {
+        Some(environment_id) => {
+            let profile = state
+                .backend
+                .get_environment_profile(principal.tenant_id, principal.space_id, environment_id)
+                .await?;
+            if !can_read_environment_profile(
+                &profile,
+                principal.space_id,
+                principal.user_id,
+                principal.role,
+            ) {
+                return Err(ApiError::not_found("Environment profile not found"));
+            }
+            Some(profile)
+        }
+        None => None,
+    };
+    let name = normalize_optional(body.name)
+        .or_else(|| profile.as_ref().map(|profile| profile.name.clone()))
+        .unwrap_or_else(|| DEFAULT_NAME.to_owned());
+    let image = normalize_optional(body.image)
+        .or_else(|| profile.as_ref().map(|profile| profile.image.clone()))
+        .unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
+    let cpu_limit = body
+        .cpu_limit
+        .or_else(|| profile.as_ref().map(|profile| profile.cpu_limit))
+        .unwrap_or(DEFAULT_CPU_LIMIT);
+    let memory_mb = body
+        .memory_mb
+        .or_else(|| profile.as_ref().map(|profile| profile.memory_mb))
+        .unwrap_or(DEFAULT_MEMORY_MB);
+    let mut env_vars = profile
+        .as_ref()
+        .map(|profile| profile.env_vars.clone())
+        .unwrap_or_default();
+    let allowed_hosts = profile
+        .as_ref()
+        .map(|profile| profile.allowed_hosts.clone())
+        .unwrap_or_default();
+    let network_secrets = profile
+        .as_ref()
+        .map(|profile| profile.network_secrets.clone())
+        .unwrap_or_default();
+    let mut vpn_config = None;
+    if let Some(profile) = &profile
+        && !profile.required_secrets.is_empty()
+    {
+        if !state.backend.byok_enabled() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "secret_vault_disabled",
+                "environment secrets are disabled: LANTING_MASTER_KEY is not configured",
+            ));
+        }
+        let resolved = state
+            .backend
+            .resolve_environment_secrets(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                &profile.required_secrets,
+            )
+            .await?;
+        let missing = profile
+            .required_secrets
+            .iter()
+            .filter(|name| !resolved.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "missing_environment_secrets",
+                format!(
+                    "missing personal environment secrets: {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+        vpn_config = profile
+            .vpn_secret
+            .as_ref()
+            .and_then(|name| resolved.get(name).cloned());
+        for (name, value) in resolved {
+            if !network_secrets.contains(&name)
+                && profile.vpn_secret.as_deref() != Some(name.as_str())
+            {
+                env_vars.insert(name, value);
+            }
+        }
+    }
 
     let computer = state
         .backend
@@ -11361,13 +13132,79 @@ pub async fn create_computer(
             CreateComputer {
                 name,
                 image,
-                cpu_limit: body.cpu_limit.unwrap_or(DEFAULT_CPU_LIMIT),
-                memory_mb: body.memory_mb.unwrap_or(DEFAULT_MEMORY_MB),
+                cpu_limit,
+                memory_mb,
+                env_vars,
+                allowed_hosts,
+                network_secrets,
+                vpn_config,
             },
         )
         .await?;
 
+    if let Some(profile) = profile
+        && let Err(detail) = run_environment_setup(
+            &state,
+            principal,
+            computer.id,
+            &profile.install_script,
+            &profile.start_script,
+        )
+        .await
+    {
+        let _ = state
+            .backend
+            .delete_computer(principal.tenant_id, computer.id)
+            .await;
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "environment_setup_failed",
+            detail,
+        ));
+    }
+
     Ok((StatusCode::CREATED, Json(computer)))
+}
+
+async fn run_environment_setup(
+    state: &AppState,
+    principal: Principal,
+    computer_id: ComputerId,
+    install_script: &str,
+    start_script: &str,
+) -> Result<(), String> {
+    ensure_live_computer(state, principal, computer_id)
+        .await
+        .map_err(|error| error.message)?;
+    for (label, script) in [
+        ("install", install_script.trim()),
+        ("start", start_script.trim()),
+    ] {
+        if script.is_empty() {
+            continue;
+        }
+        let result = state
+            .computer_ops
+            .exec(
+                computer_id,
+                ExecRequest {
+                    command: script.to_owned(),
+                    cwd: None,
+                    timeout_ms: Some(600_000),
+                    stdin: None,
+                },
+            )
+            .await
+            .map_err(|error| format!("{label} script failed to start: {error}"))?;
+        if result.exit_code != Some(0) {
+            let stderr = result.stderr.trim().chars().take(500).collect::<String>();
+            return Err(format!(
+                "{label} script exited with {:?}: {stderr}",
+                result.exit_code
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `GET /computers/{id}` — one computer of the caller's tenant.
@@ -12180,6 +14017,57 @@ fn authorize(state: &AppState, principal: Principal, action: Action) -> Result<(
     } else {
         Err(ApiError::forbidden(principal.role, action))
     }
+}
+
+fn normalize_audit_webhook_url(raw: &str) -> Result<String, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > 2048 {
+        return Err(ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must be 1..=2048 characters",
+        ));
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must be an absolute URL",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must use http or https",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must not contain credentials",
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must not contain a fragment",
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must include a hostname",
+        )
+    })?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if parsed.scheme() == "http" && !loopback {
+        return Err(ApiError::bad_request(
+            "invalid_audit_webhook_url",
+            "audit webhook URL must use https outside loopback",
+        ));
+    }
+    Ok(parsed.to_string())
 }
 
 /// Deserialises an optional field into `Option<Option<T>>`, so `null` becomes

@@ -59,7 +59,13 @@ export type RunEventKind =
   | { type: "subrun_finished"; run_id: RunId; status: RunStatus }
   | { type: "usage"; input_tokens: number; output_tokens: number }
   | { type: "run_completed"; message_id: MessageId }
-  | { type: "run_error"; code: string; message: string };
+  | { type: "run_error"; code: string; message: string }
+  | {
+      type: "context_compacted";
+      dropped_messages: number;
+      estimated_input_tokens: number;
+      available_input_tokens: number;
+    };
 
 export interface RunEvent {
   run_id: RunId;
@@ -380,6 +386,15 @@ pub enum RunEventKind {
         /// Human readable error message.
         message: String,
     },
+    /// Older messages were omitted to keep the request inside the model window.
+    ContextCompacted {
+        /// Number of older messages omitted from this request.
+        dropped_messages: u32,
+        /// Estimated prompt tokens after compaction.
+        estimated_input_tokens: u32,
+        /// Prompt token budget available for the selected model.
+        available_input_tokens: u32,
+    },
 }
 
 /// A single event emitted while a run is executing.
@@ -545,6 +560,11 @@ mod tests {
             RunEventKind::RunError {
                 code: "upstream_error".to_owned(),
                 message: "boom".to_owned(),
+            },
+            RunEventKind::ContextCompacted {
+                dropped_messages: 4,
+                estimated_input_tokens: 1_200,
+                available_input_tokens: 8_192,
             },
         ];
 

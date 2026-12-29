@@ -66,6 +66,9 @@ function openAgents(overrides: Routes = {}) {
       [`GET ${BASE}/credentials`]: { body: [] },
       [`GET ${BASE}/agents`]: { body: [AGENT] },
       [`GET ${BASE}/agent-templates`]: { body: [] },
+      [`GET ${BASE}/agent-store/policy`]: {
+        body: { browsing_enabled: true, publishing_enabled: true },
+      },
       [`GET ${BASE}/agent-store`]: { body: [] },
       [`GET ${BASE}/collections`]: {
         body: [
@@ -604,6 +607,26 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
   expect(Boolean(app.clipboard()?.includes(publicUrl))).toBe(true);
   await app.press(`id:agent-store-open-${listingId}`);
   expect(app.openedUrls()).toContain(publicUrl);
+});
+
+test("工作区禁用 Agent Store 时隐藏浏览与发布入口", async () => {
+  const app = await openAgents({
+    [`GET ${BASE}/agent-store/policy`]: {
+      body: { browsing_enabled: false, publishing_enabled: false },
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.waitFor(`id:agent-row-${AGENT_ID}`);
+  expect(app.shows("id:agent-store-search")).toBe(false);
+  expect(app.shows(`id:agent-store-manage-${AGENT_ID}`)).toBe(false);
+  expect(
+    app
+      .requests()
+      .some((request) => request.url === `${BASE}/agent-store`),
+  ).toBe(false);
 });
 
 test("可以把 Agent 发布到 Agent Store 并下架", async () => {

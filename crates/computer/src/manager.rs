@@ -4,6 +4,8 @@
 //! machine. Every method is async and takes the caller's `tenant_id`, so the
 //! store can open a tenant transaction per call; nothing here caches rows.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -64,7 +66,7 @@ fn max_computers_per_space_from_lookup(lookup: impl Fn(&str) -> Option<String>) 
 }
 
 /// Fields of `POST /computers` after the handler applied the defaults.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreateComputer {
     /// Human readable name.
     pub name: String,
@@ -74,6 +76,30 @@ pub struct CreateComputer {
     pub cpu_limit: i32,
     /// Memory limit in MiB.
     pub memory_mb: i32,
+    /// Non-secret environment variables exposed to the workload.
+    pub env_vars: BTreeMap<String, String>,
+    /// Optional per-computer egress host allowlist.
+    pub allowed_hosts: Vec<String>,
+    /// Secrets available only to the egress proxy for placeholder substitution.
+    pub network_secrets: Vec<String>,
+    /// Personal WireGuard configuration applied by a dedicated egress sidecar.
+    pub vpn_config: Option<String>,
+}
+
+impl fmt::Debug for CreateComputer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CreateComputer")
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("cpu_limit", &self.cpu_limit)
+            .field("memory_mb", &self.memory_mb)
+            .field("env_var_names", &self.env_vars.keys().collect::<Vec<_>>())
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("network_secrets", &self.network_secrets)
+            .field("vpn_configured", &self.vpn_config.is_some())
+            .finish()
+    }
 }
 
 impl Default for CreateComputer {
@@ -83,6 +109,10 @@ impl Default for CreateComputer {
             image: DEFAULT_IMAGE.to_owned(),
             cpu_limit: DEFAULT_CPU_LIMIT,
             memory_mb: DEFAULT_MEMORY_MB,
+            env_vars: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            network_secrets: Vec::new(),
+            vpn_config: None,
         }
     }
 }
@@ -171,12 +201,17 @@ impl ComputerManager {
             .await?;
 
         let spec = Spec {
+            tenant_id,
             id: row.id.to_string(),
             name: row.name.clone(),
             image: row.image.clone(),
             cpu_limit: row.cpu_limit,
             memory_mb: row.memory_mb,
             volume_key: row.volume_key.clone(),
+            env_vars: input.env_vars.clone(),
+            allowed_hosts: input.allowed_hosts.clone(),
+            network_secrets: input.network_secrets.clone(),
+            vpn_config: input.vpn_config.clone(),
         };
 
         match self.runtime.start(&spec).await {

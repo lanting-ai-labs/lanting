@@ -9,6 +9,7 @@ import {
   disconnectAgentActionOAuth,
   draftAgent,
   favoriteAgentStoreListing,
+  getAgentStorePolicy,
   getAgentStoreAnalytics,
   getAgentStoreListingForAgent,
   importAgentActions,
@@ -119,6 +120,8 @@ export function AgentsPanel() {
   const templates = signal<AgentTemplate[]>([]);
   const collections = signal<Collection[]>([]);
   const storeListings = signal<AgentStoreListing[]>([]);
+  const storeBrowsingEnabled = signal(true);
+  const storePublishingEnabled = signal(true);
   const storeQuery = signal("");
   const storeCategory = signal<AgentStoreCategory | "">("");
   const storeSort = signal<"popular" | "newest">("popular");
@@ -146,16 +149,26 @@ export function AgentsPanel() {
 
   const load = async (): Promise<void> => {
     try {
-      const [agentList, templateList, collectionList, listingList] = await Promise.all([
+      const [agentList, templateList, collectionList] = await Promise.all([
         listAgents(),
         listAgentTemplates(),
         listCollections(),
-        listAgentStore(),
       ]);
       agents.set(agentList);
       templates.set(templateList);
       collections.set(collectionList);
-      storeListings.set(listingList);
+      let browsing = true;
+      let publishing = true;
+      try {
+        const policy = await getAgentStorePolicy();
+        browsing = policy.browsing_enabled;
+        publishing = policy.publishing_enabled;
+      } catch {
+        // Older gateways do not expose the policy endpoint.
+      }
+      storeBrowsingEnabled.set(browsing);
+      storePublishingEnabled.set(publishing);
+      storeListings.set(browsing ? await listAgentStore() : []);
     } catch (error) {
       message.set(describeError(error));
     }
@@ -199,6 +212,7 @@ export function AgentsPanel() {
   };
 
   const loadStore = async (): Promise<void> => {
+    if (!storeBrowsingEnabled()) return;
     storeBusy.set(true);
     try {
       const listings = await listAgentStore({
@@ -1113,7 +1127,7 @@ export function AgentsPanel() {
         </If>
       </View>
 
-      <If when={storeEditorAgentId()}>
+      <If when={storeEditorAgentId() && storePublishingEnabled()}>
         {(agentId) => (
           <View class="gap-2 rounded-(--radius) border border-border p-3">
             <Text class="text-sm font-medium text-foreground">
@@ -1201,7 +1215,8 @@ export function AgentsPanel() {
         )}
       </If>
 
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
+      <If when={storeBrowsingEnabled()}>
+        <View class="gap-2 rounded-(--radius) border border-border p-3">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="flex-1 text-sm font-medium text-foreground">
             Agent Store
@@ -1368,7 +1383,8 @@ export function AgentsPanel() {
         <If when={!storeBusy() && storeListings().length === 0}>
           <Text class="text-xs text-muted-foreground">没有匹配的 Agent</Text>
         </If>
-      </View>
+        </View>
+      </If>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">团队模板</Text>
@@ -1588,15 +1604,17 @@ export function AgentsPanel() {
               </Each>
             </View>
             <View class="flex-row items-center gap-1">
-              <Button
-                testID={`agent-store-manage-${agent().id}`}
-                onPress={() => {
-                  void openStoreEditor(agent());
-                }}
-                class="rounded-(--radius) px-2 py-1 active:bg-muted"
-              >
-                <Text class="text-xs text-foreground">商店</Text>
-              </Button>
+              <If when={storePublishingEnabled()}>
+                <Button
+                  testID={`agent-store-manage-${agent().id}`}
+                  onPress={() => {
+                    void openStoreEditor(agent());
+                  }}
+                  class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">商店</Text>
+                </Button>
+              </If>
               <Button
                 testID={`agent-share-${agent().id}`}
                 onPress={() => {

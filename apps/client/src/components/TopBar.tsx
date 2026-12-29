@@ -13,6 +13,7 @@ export interface TopBarProps {
   spaces: Accessor<Membership[]>;
   activeSpace: Accessor<string | null>;
   selectedModel: Accessor<string | null>;
+  fallbackModel?: Accessor<string | null>;
   selectedAgent: Accessor<string | null>;
   reasoningEffort: Accessor<ReasoningEffort | null>;
   usage: Accessor<UsageSummary | null>;
@@ -38,6 +39,8 @@ function usageText(usage: UsageSummary | null): string {
 }
 
 export function TopBar(props: TopBarProps) {
+  const effectiveModel = (): string | null =>
+    props.selectedModel() ?? props.fallbackModel?.() ?? null;
   const modelItems = (): SelectItem[] =>
     props.models().map((model) => ({
       value: modelKey(model),
@@ -46,7 +49,7 @@ export function TopBar(props: TopBarProps) {
     }));
 
   const selectedTitle = (): string => {
-    const key = props.selectedModel();
+    const key = effectiveModel();
     if (!key) return "选择模型";
     const found = props.models().find((model) => modelKey(model) === key);
     return found ? found.display_name : key;
@@ -85,7 +88,7 @@ export function TopBar(props: TopBarProps) {
     return props.agents().find((agent) => agent.id === id)?.name ?? "通用助手";
   };
   const reasoningSupported = (): boolean => {
-    const key = props.selectedModel();
+    const key = effectiveModel();
     if (!key) return false;
     const found = props.models().find((model) => modelKey(model) === key);
     return Boolean(found?.capabilities.reasoning);

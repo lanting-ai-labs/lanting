@@ -151,6 +151,8 @@ pub struct AuthenticatedIdentity {
     pub subject: String,
     /// Email claim when present.
     pub email: Option<String>,
+    /// Whether the identity provider marked the email address as verified.
+    pub email_verified: bool,
     /// Display name claim when present.
     pub display_name: Option<String>,
     /// Whether this came from the development token.
@@ -596,6 +598,8 @@ struct OidcClaims {
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     user_id: Option<String>,
@@ -731,6 +735,7 @@ impl AuthState {
                 issuer: "dev".to_owned(),
                 subject: principal.user_id.to_string(),
                 email: None,
+                email_verified: false,
                 display_name: None,
                 is_dev: true,
             })
@@ -779,6 +784,7 @@ impl AuthState {
             issuer: oidc.issuer.clone(),
             subject: claims.sub,
             email: claims.email.map(|email| email.trim().to_ascii_lowercase()),
+            email_verified: claims.email_verified,
             display_name: claims.name,
             is_dev: false,
         })
@@ -1378,13 +1384,19 @@ mod tests {
             "iss": "https://idp.example.invalid",
             "aud": "lanting",
             "exp": Utc::now().timestamp() + 3600,
-            "email": "member@example.invalid"
+            "email": "member@example.invalid",
+            "email_verified": true
         });
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("test-key".to_owned());
         let token = encode(&header, &claims, &EncodingKey::from_secret(secret).unwrap()).unwrap();
         let requested =
             SpaceId::new(Uuid::parse_str("00000000-0000-0000-0000-0000000000c4").unwrap());
+        let identity = state
+            .identity(Some(&format!("Bearer {token}")))
+            .await
+            .unwrap();
+        assert!(identity.email_verified);
         let principal = state
             .authenticate_with_space(Some(&format!("Bearer {token}")), Some(requested))
             .await

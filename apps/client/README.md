@@ -33,9 +33,9 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
 - `src/components/McpAccountPanel.tsx`：对话页“连接器”选择器，按 OAuth MCP Server 列出当前用户已连接账号，可为下一次及后续消息选择指定账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出、批量归档/删除会话与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、工作区 IP 允许列表、Agent Store 访问与发布策略、审计日志外送、空间与成员每日 run 配额、会话保留天数、已验证工作区域名与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
-- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
+- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
@@ -44,7 +44,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
-- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
+- `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、工作区默认模型/统一指令、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
 - `src/components/ImportPanel.tsx`：设置 → 导入页，支持来源选择、JSON bundle 编辑、非写入预览、正式导入、冲突/跳过/待配置结果展示。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
@@ -120,10 +120,15 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/PUT/DELETE /github/connection` → 查询、验证并加密保存或断开当前用户的 GitHub Token
   - `GET/POST /hooks`、`PUT/DELETE /hooks/{id}` → 管理受信任的 MCP Tool / Command 生命周期 Hook
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
-  - `GET/PATCH /space/settings`
+  - `GET/PATCH /space/settings` → 模型白名单、默认模型、工作区统一指令、工作区 IP CIDR 允许列表、run 配额、保留策略与 Legal Hold
+  - `GET/POST /space/domains`、`POST /space/domains/{id}/verify`、`DELETE /space/domains/{id}` → 已验证工作区域名、DNS TXT 验证与 member/viewer 自动加入
+  - `GET/PUT /space/audit-webhook`、`POST /space/audit-webhook/rotate-secret`、`POST /space/audit-webhook/test` → 审计日志 Webhook 配置、一次性 HMAC 密钥轮换与测试投递
   - `GET /agent-templates`、`POST /agent-templates/{id}/install`
+  - `GET /agent-store/policy` → 工作区 Agent Store 浏览/发布控制；策略页可切换，Agents 页按策略隐藏目录或发布入口
   - `GET /computers` → `Computer[]` = `{id,name,state,image,cpu_limit,memory_mb,expires_at,created_at}`
-  - `POST /computers` `{name?, image?, cpu_limit?, memory_mb?}` → 201 `Computer`；超配额 `409 {"code":"computer_quota_exceeded"}`
+  - `POST /computers` `{name?, image?, cpu_limit?, memory_mb?, environment_id?}` → 201 `Computer`；超配额 `409 {"code":"computer_quota_exceeded"}`；环境脚本失败 `502 {"code":"environment_setup_failed"}`
+  - `GET/POST /environments`、`GET/PATCH/DELETE /environments/{id}` → 环境 profile CRUD、发布与可见范围
+  - `GET /me/environment-secrets`、`PUT/DELETE /me/environment-secrets/{name}` → 个人环境密钥库，响应不回显密钥值
   - `GET /computers/{id}` → `Computer`
   - `DELETE /computers/{id}` → 204（幂等）
   - `GET /computers/{id}/terminal?token=<token>` → WebSocket，透传 `stdin` / `stdout` / `resize` / `exit` 文本帧
@@ -142,7 +147,10 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/PUT /me/public-profile`、`PUT/DELETE /me/public-profile/sites/{site_id}`、`GET /profiles/{slug}` → 公开资料、精选 Sites 与公开资料页
   - `GET/PUT/DELETE /me/locked-chat-pin`、`POST /me/locked-chat/unlock`、`GET /sessions/locked`、`POST /sessions/{id}/lock|unlock` → 锁定会话 PIN、15 分钟解锁令牌与锁定列表
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
+  - `POST /sessions/{id}/messages` → 群聊普通消息（返回 `{message, run}`；仅正文包含 `@ChatGPT` 时创建 run）
+  - `GET/POST /sessions/{id}/reads` → 群聊参与者已读游标与当前用户推进已读位置
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
+  - `POST /sessions/bulk` → 原子归档、取消归档、置顶、取消置顶或删除选定会话；`all=true` 只覆盖当前用户普通根会话
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
   - `POST /sessions/{id}/branches` → 在指定消息前 fork 并启动新 run
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
@@ -167,7 +175,8 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET /compliance/conversations?q=&from=&to=&user_id=&session_id=&limit=` → 跨会话合规检索（owner/admin）
   - `GET /compliance/export?format=json|jsonl|csv&q=` → 合规会话证据导出并记录审计（owner/admin）
 - 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
-- 事件映射：`message.delta` 追加到当前消息文本；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
+- 事件映射：`message.delta` 追加到当前消息文本；`context.compacted` 显示省略消息数与估算 token；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
+- 助手文件卡片：助手消息中的 `file` part 还原为附件卡片并解析 `/files/{id}`；点击“下载”先请求 `POST /files/{id}/exports`，再通过系统浏览器打开网关返回的短期 `path`，不把访问令牌拼进公开 URL。
 
 ## 会话管理、项目与模型选择
 
@@ -182,7 +191,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 文件库与输入框“文件库”共享当前账号的个人文件：支持上传文本、图片、PDF/Office、音频和视频，删除后同步清理对象存储；选择文件后以 `file_id` 随消息发送，可跨会话复用。
 - 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。
 - 普通新会话在首轮回复完成后自动获得主题标题；已有标题不会被自动覆盖，run 完成时侧栏立即刷新。
-- 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息。
+- 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数、最近消息已读人数与用户消息作者名。普通群聊消息经 `POST /sessions/{id}/messages` 发送，不启动模型也不显示运行态；仅正文包含 `@ChatGPT` 时由服务端创建 run 并进入事件流。群聊每 4 秒刷新消息、参与者、作者与已读游标，加载新消息后自动推进当前用户的已读位置。
 - 设置 → 个人可编辑昵称、职业、更多关于你、回复指令与回复风格；这些资料会按长度校验并注入 system prompt，昵称为空时回退账号显示名称。页面也可分别切换“自动保存长期记忆”“引用已保存的记忆”和“引用历史对话”；自动记忆显示“来源会话”并可跳转原对话，来源删除后链接自动清空。个人记忆仅本人可见，关闭对应开关后不再自动保存或注入记忆/其他会话片段，未知偏好字段保持原样。
 - 设置 → 个人“数据控制”支持导出并复制当前账号数据（不含凭据、PAT、MCP/OAuth 密钥），以及二次确认删除账号；删除成功后复用登出流程清理本地会话。
 - 设置 → 定时任务可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间。
@@ -240,6 +249,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 客户端从 `GET /auth/config` 自动发现 OIDC issuer/client id；Web 使用同源地址与 `/auth/callback`，桌面继续使用 RFC 8252 loopback。
 - `GET /me` 返回成员可访问的 spaces；顶部空间选择器把当前 `space_id` 存入本地并通过 `X-Lanting-Space` 发送。SSE 和 WebSocket 也携带同一空间，服务端每次重新校验 membership。
 - 设置 → 团队页签支持创建空间、查看成员、改角色、移除成员、创建/撤销邀请以及粘贴一次性 token 接受邀请。管理员不能授予或修改 owner，最后一个 owner 不能被移除或降级。
+- 设置 → 策略页签可添加工作区域名并选择自动加入为 `member` 或 `viewer`，展示待验证 TXT 记录名/值、验证状态与移除确认；移除只停止后续自动加入，不删除现有成员。
 - 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，支持按 action 过滤、切换 JSON/CSV 并导出复制；member/viewer 不显示入口且 API 返回 403。
 - 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
 - 设置 → API 密钥页签同时展示 Service Accounts：可创建 `owner` / `admin` / `member` / `viewer` 身份、启停或删除，并为选中账号创建带 scopes 和 1–365 天有效期的 `lanting_sa_...` token；停用账号前二次确认并撤销全部令牌。
@@ -260,6 +270,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 ## 云电脑与终端（M3）
 
 - 入口：设置面板切到「云电脑」页签。面板加载 `GET /computers`，展示名称、状态、CPU/内存/镜像与到期时间；创建成功后重新拉取列表，`409 computer_quota_exceeded` 在面板错误条中显示。
+- 环境：面板加载 `GET /environments` 与 `GET /me/environment-secrets`，可创建/编辑环境名称、描述、镜像、CPU、内存、install/start script、非敏感 `KEY=VALUE` 环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单、private/space 可见性与发布状态；个人密钥库可保存/覆盖/删除密钥，值不会回显；创建云电脑时选择环境会发送 `environment_id`，缺少必需个人密钥时显示 `missing_environment_secrets`。
 - 删除：先弹二次确认，再调用幂等的 `DELETE /computers/{id}`；若删除的是当前终端对应的电脑，会先关闭本地终端连接。
 - 终端：连接 `GET /computers/{id}/terminal` WebSocket，用户输入编码为 `stdin`，PTY 输出以 base64 字节流解码为 `stdout`，尺寸变化发送 `resize`。`exit` 或连接关闭后显示状态与重连按钮。
 - 文件与命令：文件区列出当前目录，点击目录继续进入、点击文件读取内容并可保存；命令框通过 `/exec` 在当前目录运行命令并显示退出码与输出。

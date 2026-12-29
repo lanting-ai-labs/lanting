@@ -411,3 +411,47 @@ test("可以导出个人数据并二次确认删除账号", async () => {
       .some((request) => request.method === "DELETE" && request.url === `${BASE}/me`),
   );
 });
+
+test("可以归档、恢复并永久删除当前用户的全部会话", async () => {
+  const current = { value: baseMe() };
+  const app = await openProfile(current, {
+    [`POST ${BASE}/sessions/bulk`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      return {
+        body: {
+          action: body.action,
+          affected: 1,
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:profile-archive-all");
+
+  app.onDialog(() => "归档");
+  await app.press("id:profile-archive-all");
+  await app.waitFor("text:/已归档 1 个会话/");
+
+  await app.press("id:profile-unarchive-all");
+  await app.waitFor("text:/已恢复 1 个会话/");
+
+  app.onDialog(() => "永久删除");
+  await app.press("id:profile-delete-all-sessions");
+  await app.waitFor("text:/已永久删除 1 个会话/");
+
+  const calls = app
+    .requests()
+    .filter(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/sessions/bulk`,
+    )
+    .map((request) => JSON.parse(request.body ?? "{}"));
+  expect(calls).toEqual([
+    { action: "archive", all: true },
+    { action: "unarchive", all: true },
+    { action: "delete", all: true, confirm: "DELETE_ALL" },
+  ]);
+});

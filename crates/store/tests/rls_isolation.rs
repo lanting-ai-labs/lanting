@@ -19,12 +19,15 @@
 use chrono::{Duration, Utc};
 use lanting_authz::Role as AuthzRole;
 use lanting_store::{
-    Store, agent_actions, agent_store, agents, artifact_exports, artifacts, builder_profiles,
-    compliance, credentials, events, github_connections, hooks, identities, integrations,
-    invitations, locked_chat, memberships, memories, messages, runs, scim_users, service_accounts,
-    session_drafts, sessions, spaces, tenants, usage, user_files, users,
+    Store, agent_actions, agent_store, agents, artifact_exports, artifacts, audit, audit_webhooks,
+    builder_profiles, compliance, credentials, environment_secrets, events, file_exports,
+    github_connections, group_chat, hooks, identities, integrations, invitations, locked_chat,
+    memberships, memories, messages, project_members, projects, runs, scim_users, service_accounts,
+    session_drafts, sessions, spaces, tenants, usage, user_files, users, workspace_domains,
 };
-use lanting_types::{EventSeq, Part, Role, RunEventKind, RunId, SessionId, SpaceId, TenantId};
+use lanting_types::{
+    EventSeq, Part, Role, RunEventKind, RunId, RunStatus, SessionId, SpaceId, TenantId,
+};
 use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -769,6 +772,144 @@ async fn quota_claim_skips_an_exhausted_space_and_claims_another_space() {
 }
 
 #[tokio::test]
+async fn member_quota_claim_skips_an_exhausted_member() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = db.store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("member-quota-{tenant}"), "Member Quota")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("member-quota-alice-{tenant}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create alice");
+    let bob = users::upsert_by_email(
+        &mut tx,
+        &format!("member-quota-bob-{tenant}@example.invalid"),
+        "Bob",
+    )
+    .await
+    .expect("create bob");
+    let alice_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "alice",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(alice.id),
+        },
+    )
+    .await
+    .expect("create alice session");
+    let alice_used = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: alice_session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(alice.id),
+            model: "demo-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create used alice run");
+    usage::insert(
+        &mut tx,
+        usage::NewUsage {
+            session_id: alice_session.id,
+            run_id: alice_used.id,
+            provider: "mock",
+            model: "demo-model",
+            input_tokens: 1,
+            output_tokens: 1,
+        },
+    )
+    .await
+    .expect("record alice usage");
+    runs::set_status(&mut tx, alice_used.id, RunStatus::Completed, None)
+        .await
+        .expect("finish used alice run");
+    let alice_queued = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: alice_session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(alice.id),
+            model: "demo-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create queued alice run");
+    let bob_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: space.id,
+            project_id: None,
+            title: "bob",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(bob.id),
+        },
+    )
+    .await
+    .expect("create bob session");
+    let bob_queued = runs::create(
+        &mut tx,
+        runs::NewRun {
+            session_id: bob_session.id,
+            parent_run_id: None,
+            agent_id: None,
+            created_by_user_id: Some(bob.id),
+            model: "demo-model",
+            budget: None,
+        },
+    )
+    .await
+    .expect("create queued bob run");
+    integrations::update_member_run_quota(&mut tx, space.id, Some(1))
+        .await
+        .expect("set member quota");
+    tx.commit().await.expect("commit seed");
+
+    let from = Utc::now() - Duration::hours(1);
+    let to = Utc::now() + Duration::hours(1);
+    let mut tx = db.store.begin_tenant(tenant).await.expect("begin claim");
+    assert_eq!(
+        usage::count_runs_for_user(&mut tx, space.id, alice.id, from, to)
+            .await
+            .expect("count alice runs"),
+        1
+    );
+    let claimed = runs::claim_next_with_quota(&mut tx, from, to, 0)
+        .await
+        .expect("claim under member quota")
+        .expect("bob remains eligible");
+    assert_eq!(claimed.id, bob_queued.id);
+    integrations::update_member_run_quota(&mut tx, space.id, None)
+        .await
+        .expect("clear member quota");
+    let claimed = runs::claim_next_with_quota(&mut tx, from, to, 0)
+        .await
+        .expect("claim after clearing member quota")
+        .expect("alice becomes eligible");
+    assert_eq!(claimed.id, alice_queued.id);
+    tx.commit().await.expect("commit claim");
+}
+
+#[tokio::test]
 async fn identities_memberships_and_invitations_are_tenant_scoped() {
     let Some(db) = TestDb::connect().await else {
         return;
@@ -814,6 +955,14 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
     integrations::update_retention_days(&mut tx, a.space, Some(30))
         .await
         .expect("set retention while held");
+    integrations::update_workspace_defaults(
+        &mut tx,
+        a.space,
+        Some(Some("openai:gpt-4o".to_owned())),
+        Some("Use tenant A terminology"),
+    )
+    .await
+    .expect("set workspace defaults");
     let empty_strings: Vec<String> = Vec::new();
     let agent = agents::create(
         &mut tx,
@@ -892,6 +1041,11 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
             .await
             .expect("read legal hold")
     );
+    let settings = integrations::get_space_settings(&mut tx, a.space)
+        .await
+        .expect("read workspace defaults");
+    assert_eq!(settings.default_model.as_deref(), Some("openai:gpt-4o"));
+    assert_eq!(settings.workspace_instructions, "Use tenant A terminology");
     assert!(
         integrations::retention_policies(&mut tx)
             .await
@@ -927,6 +1081,11 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
         .begin_tenant(b.tenant)
         .await
         .expect("begin tenant b");
+    let settings = integrations::get_space_settings(&mut tx, b.space)
+        .await
+        .expect("read isolated workspace defaults");
+    assert_eq!(settings.default_model, None);
+    assert_eq!(settings.workspace_instructions, "");
     assert!(
         identities::find_user(&mut tx, "https://idp.example.invalid", "subject-a")
             .await
@@ -1611,6 +1770,509 @@ async fn service_accounts_and_tokens_are_isolated_per_tenant_and_space() {
 }
 
 #[tokio::test]
+async fn environment_secrets_are_private_per_user_and_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let tenant_a = TenantId::new(Uuid::new_v4());
+    let tenant_b = TenantId::new(Uuid::new_v4());
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_a)
+        .await
+        .expect("begin tenant a");
+    tenants::create(&mut tx, &format!("secrets-a-{tenant_a}"), "Secrets A")
+        .await
+        .expect("create tenant a");
+    let space_a = spaces::create(&mut tx, "Secrets A")
+        .await
+        .expect("create space a");
+    let alice = users::upsert_by_email(
+        &mut tx,
+        &format!("secrets-alice-{tenant_a}@example.invalid"),
+        "Alice",
+    )
+    .await
+    .expect("create alice");
+    let bob = users::upsert_by_email(
+        &mut tx,
+        &format!("secrets-bob-{tenant_a}@example.invalid"),
+        "Bob",
+    )
+    .await
+    .expect("create bob");
+    for (user_id, value) in [(alice.id, 1_u8), (bob.id, 2_u8)] {
+        environment_secrets::upsert(
+            &mut tx,
+            environment_secrets::NewEnvironmentSecret {
+                space_id: space_a.id,
+                user_id,
+                name: "API_KEY",
+                ciphertext: &[value; 16],
+                nonce: &[value; 12],
+            },
+        )
+        .await
+        .expect("store personal secret");
+    }
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_b)
+        .await
+        .expect("begin tenant b");
+    tenants::create(&mut tx, &format!("secrets-b-{tenant_b}"), "Secrets B")
+        .await
+        .expect("create tenant b");
+    let space_b = spaces::create(&mut tx, "Secrets B")
+        .await
+        .expect("create space b");
+    let carol = users::upsert_by_email(
+        &mut tx,
+        &format!("secrets-carol-{tenant_b}@example.invalid"),
+        "Carol",
+    )
+    .await
+    .expect("create carol");
+    tx.commit().await.expect("commit tenant b");
+
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_a)
+        .await
+        .expect("read tenant a");
+    assert_eq!(
+        environment_secrets::list(&mut tx, space_a.id, alice.id)
+            .await
+            .expect("list alice secrets")
+            .len(),
+        1
+    );
+    assert_eq!(
+        environment_secrets::list(&mut tx, space_a.id, bob.id)
+            .await
+            .expect("list bob secrets")
+            .len(),
+        1
+    );
+    assert!(
+        environment_secrets::find_values(&mut tx, space_a.id, bob.id, &["API_KEY".to_owned()])
+            .await
+            .expect("resolve bob secret")
+            .first()
+            .is_some_and(|secret| secret.nonce == vec![2; 12])
+    );
+    tx.commit().await.expect("commit read tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_b)
+        .await
+        .expect("read tenant b");
+    assert!(
+        environment_secrets::list(&mut tx, space_b.id, carol.id)
+            .await
+            .expect("list carol secrets")
+            .is_empty()
+    );
+    assert!(
+        environment_secrets::find_values(&mut tx, space_b.id, carol.id, &["API_KEY".to_owned()])
+            .await
+            .expect("resolve carol secret")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit read tenant b");
+}
+
+#[tokio::test]
+async fn workspace_domains_are_isolated_per_tenant_and_workspace() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let tenant_a = TenantId::new(Uuid::new_v4());
+    let tenant_b = TenantId::new(Uuid::new_v4());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let domain = format!("workspace-{suffix}.example.test");
+
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_a)
+        .await
+        .expect("begin tenant a");
+    tenants::create(&mut tx, &format!("domains-a-{tenant_a}"), "Domains A")
+        .await
+        .expect("create tenant a");
+    let space_a = spaces::create(&mut tx, "Domains A")
+        .await
+        .expect("create space a");
+    let other_space_a = spaces::create(&mut tx, "Other A")
+        .await
+        .expect("create second space a");
+    let owner_a = users::upsert_by_email(
+        &mut tx,
+        &format!("domains-owner-{tenant_a}@example.invalid"),
+        "Owner A",
+    )
+    .await
+    .expect("create owner a");
+    let row_a = workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: space_a.id,
+            domain: &domain,
+            auto_join_role: AuthzRole::Member,
+            created_by_user_id: owner_a.id,
+        },
+    )
+    .await
+    .expect("create domain a");
+    let token_a = row_a.verification_token.clone().expect("pending token");
+    workspace_domains::mark_verified(&mut tx, space_a.id, row_a.id, &token_a)
+        .await
+        .expect("verify domain a");
+    let duplicate = workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: other_space_a.id,
+            domain: &domain,
+            auto_join_role: AuthzRole::Viewer,
+            created_by_user_id: owner_a.id,
+        },
+    )
+    .await
+    .expect_err("a domain may only be claimed once per tenant");
+    assert!(duplicate.is_conflict());
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = db
+        .store
+        .begin_tenant(tenant_b)
+        .await
+        .expect("begin tenant b");
+    tenants::create(&mut tx, &format!("domains-b-{tenant_b}"), "Domains B")
+        .await
+        .expect("create tenant b");
+    let space_b = spaces::create(&mut tx, "Domains B")
+        .await
+        .expect("create space b");
+    let owner_b = users::upsert_by_email(
+        &mut tx,
+        &format!("domains-owner-{tenant_b}@example.invalid"),
+        "Owner B",
+    )
+    .await
+    .expect("create owner b");
+    workspace_domains::create(
+        &mut tx,
+        workspace_domains::NewWorkspaceDomain {
+            space_id: space_b.id,
+            domain: &domain,
+            auto_join_role: AuthzRole::Viewer,
+            created_by_user_id: owner_b.id,
+        },
+    )
+    .await
+    .expect("the same domain may be configured by another tenant");
+    tx.commit().await.expect("commit tenant b");
+
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+    let mut tx = rls_store
+        .begin_tenant(tenant_a)
+        .await
+        .expect("read tenant a");
+    let rows = workspace_domains::list(&mut tx, space_a.id)
+        .await
+        .expect("list tenant a domains");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].auto_join_role, AuthzRole::Member);
+    assert!(rows[0].verified_at.is_some());
+    assert!(
+        workspace_domains::list(&mut tx, other_space_a.id)
+            .await
+            .expect("list other space")
+            .is_empty()
+    );
+    assert!(
+        workspace_domains::get(&mut tx, other_space_a.id, rows[0].id)
+            .await
+            .expect("cross-space lookup")
+            .is_none()
+    );
+    assert!(
+        workspace_domains::auto_join_candidate(&mut tx, &domain, None)
+            .await
+            .expect("find tenant a candidate")
+            .is_some()
+    );
+    tx.commit().await.expect("commit read tenant a");
+
+    let mut tx = rls_store
+        .begin_tenant(tenant_b)
+        .await
+        .expect("read tenant b");
+    let rows = workspace_domains::list(&mut tx, space_b.id)
+        .await
+        .expect("list tenant b domains");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].auto_join_role, AuthzRole::Viewer);
+    assert!(
+        workspace_domains::list(&mut tx, space_a.id)
+            .await
+            .expect("foreign space is hidden")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit read tenant b");
+}
+
+#[tokio::test]
+async fn workspace_ip_allowlists_are_isolated_per_tenant() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    integrations::update_ip_allowlist(&mut tx, a.space, &["203.0.113.0/24".to_owned()])
+        .await
+        .expect("set tenant a allowlist");
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = rls_store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        integrations::get_ip_allowlist(&mut tx, b.space)
+            .await
+            .expect("read tenant b allowlist")
+            .is_empty()
+    );
+    assert!(
+        integrations::get_ip_allowlist(&mut tx, a.space)
+            .await
+            .expect("foreign space allowlist")
+            .is_empty()
+    );
+    integrations::update_ip_allowlist(&mut tx, b.space, &["198.51.100.0/24".to_owned()])
+        .await
+        .expect("set tenant b allowlist");
+    tx.commit().await.expect("commit tenant b");
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("re-read tenant a");
+    assert_eq!(
+        integrations::get_ip_allowlist(&mut tx, a.space)
+            .await
+            .expect("load tenant a allowlist"),
+        vec!["203.0.113.0/24".to_owned()]
+    );
+    tx.commit().await.expect("commit tenant a read");
+}
+
+#[tokio::test]
+async fn audit_webhooks_and_deliveries_are_tenant_scoped() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("audit-{}@example.invalid", Uuid::new_v4()),
+        "Audit User",
+    )
+    .await
+    .expect("create user");
+    let webhook = audit_webhooks::upsert(
+        &mut tx,
+        audit_webhooks::NewAuditWebhook {
+            space_id: a.space,
+            enabled: true,
+            endpoint: "https://siem.example.invalid/audit",
+            secret_ciphertext: &[1; 24],
+            secret_nonce: &[2; 12],
+            created_by_user_id: user.id,
+        },
+    )
+    .await
+    .expect("create audit webhook");
+    assert!(webhook.enabled);
+    audit::record(&mut tx, a.space, user.id, "audit.test", "resource", None)
+        .await
+        .expect("record audit event");
+    let delivery = audit_webhooks::claim_due(&mut tx, Utc::now())
+        .await
+        .expect("claim delivery")
+        .expect("queued delivery");
+    assert_eq!(delivery.space_id, a.space);
+    assert_eq!(delivery.action, "audit.test");
+    assert_eq!(delivery.attempts, 1);
+    audit_webhooks::mark_delivered(&mut tx, &delivery, 202, Utc::now())
+        .await
+        .expect("mark delivered");
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = rls_store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    assert!(
+        audit_webhooks::get(&mut tx, a.space)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        audit_webhooks::claim_due(&mut tx, Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        audit_webhooks::get_delivery(&mut tx, delivery.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.expect("commit tenant b");
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("read tenant a");
+    let delivered = audit_webhooks::get_delivery(&mut tx, delivery.id)
+        .await
+        .unwrap()
+        .expect("delivered row");
+    assert!(delivered.delivered_at.is_some());
+    assert_eq!(delivered.last_http_status, Some(202));
+    audit::record(&mut tx, a.space, user.id, "audit.second", "resource", None)
+        .await
+        .expect("record second event");
+    audit_webhooks::upsert(
+        &mut tx,
+        audit_webhooks::NewAuditWebhook {
+            space_id: a.space,
+            enabled: false,
+            endpoint: "https://siem.example.invalid/audit",
+            secret_ciphertext: &[1; 24],
+            secret_nonce: &[2; 12],
+            created_by_user_id: user.id,
+        },
+    )
+    .await
+    .expect("disable webhook");
+    assert_eq!(
+        audit_webhooks::delete_pending(&mut tx, a.space)
+            .await
+            .expect("clear pending"),
+        1
+    );
+    tx.commit().await.expect("commit disabled webhook");
+}
+
+#[tokio::test]
+async fn bulk_session_mutations_are_tenant_scoped() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    let a = seed_tenant(&db).await;
+    let b = seed_tenant(&db).await;
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("begin tenant a");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("bulk-rls-{}@example.invalid", Uuid::new_v4()),
+        "Bulk RLS",
+    )
+    .await
+    .expect("create user");
+    memberships::upsert(&mut tx, a.space, user.id, AuthzRole::Owner)
+        .await
+        .expect("grant owner");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: a.space,
+            project_id: None,
+            title: "Tenant scoped",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(user.id),
+        },
+    )
+    .await
+    .expect("create session");
+    tx.commit().await.expect("commit tenant a");
+
+    let mut tx = rls_store
+        .begin_user(a.tenant, user.id, AuthzRole::Owner)
+        .await
+        .expect("begin owner");
+    assert_eq!(
+        sessions::bulk_mutate(
+            &mut tx,
+            a.space,
+            user.id,
+            sessions::BulkSessionAction::Archive,
+            None,
+            None,
+        )
+        .await
+        .expect("archive tenant a sessions"),
+        1
+    );
+    tx.commit().await.expect("commit archive");
+
+    let mut tx = rls_store
+        .begin_tenant(b.tenant)
+        .await
+        .expect("begin tenant b");
+    let hidden = sessions::bulk_mutate(
+        &mut tx,
+        a.space,
+        user.id,
+        sessions::BulkSessionAction::Delete,
+        Some(&[session.id]),
+        None,
+    )
+    .await
+    .expect_err("foreign session is hidden");
+    assert!(hidden.is_not_found());
+    tx.commit().await.expect("commit tenant b attempt");
+
+    let mut tx = rls_store
+        .begin_tenant(a.tenant)
+        .await
+        .expect("verify tenant a");
+    assert!(
+        sessions::get(&mut tx, session.id)
+            .await
+            .expect("session remains")
+            .archived
+    );
+    tx.commit().await.expect("commit tenant a verification");
+}
+
+#[tokio::test]
 async fn agent_action_oauth_credentials_are_isolated_per_user_and_tenant() {
     let Some(db) = TestDb::connect().await else {
         return;
@@ -1997,6 +2659,34 @@ async fn personal_file_library_is_private_per_user_and_tenant() {
             .collect::<Vec<_>>(),
         vec![video_file.id]
     );
+    let file_export_hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    assert!(
+        file_exports::create(
+            &mut tx,
+            file_exports::NewFileExport {
+                space_id: a.space,
+                file_id: video_file.id,
+                created_by_user_id: bob.id,
+                token_hash: &file_export_hash,
+                expires_at: Utc::now() + Duration::minutes(5),
+            },
+        )
+        .await
+        .expect_err("Bob cannot export Alice's file")
+        .is_not_found()
+    );
+    file_exports::create(
+        &mut tx,
+        file_exports::NewFileExport {
+            space_id: a.space,
+            file_id: video_file.id,
+            created_by_user_id: alice.id,
+            token_hash: &file_export_hash,
+            expires_at: Utc::now() + Duration::minutes(5),
+        },
+    )
+    .await
+    .expect("Alice can export her own file");
     assert!(
         user_files::get(&mut tx, a.space, alice.id, bob_file.id)
             .await
@@ -2018,6 +2708,15 @@ async fn personal_file_library_is_private_per_user_and_tenant() {
         bob_file.id
     );
     tx.commit().await.expect("commit tenant a");
+    assert_eq!(
+        db.store
+            .lookup_file_export(&file_export_hash)
+            .await
+            .expect("lookup file export")
+            .expect("active file export")
+            .file_id,
+        video_file.id
+    );
 
     let mut tx = db
         .store
@@ -2683,4 +3382,352 @@ async fn locked_sessions_are_hidden_from_users_without_an_unlock_grant() {
         .expect("begin revoked unlock");
     assert!(sessions::get(&mut tx, session.id).await.is_err());
     tx.commit().await.expect("commit revoked read");
+}
+
+#[tokio::test]
+async fn group_chat_read_cursors_enforce_tenant_and_project_acl() {
+    let Some(db) = TestDb::connect().await else {
+        return;
+    };
+    if !rls_enforced(db.probe_pool()).await {
+        println!("skipping: group-chat read cursor ACL assertions require a role subject to RLS");
+        return;
+    }
+
+    let seeded = seed_tenant(&db).await;
+    let other_tenant = seed_tenant(&db).await;
+    let suffix = Uuid::new_v4();
+    let mut tx = db
+        .store
+        .begin_tenant(seeded.tenant)
+        .await
+        .expect("begin tenant");
+    let owner = users::upsert_by_email(
+        &mut tx,
+        &format!("reads-owner-{suffix}@example.invalid"),
+        "Owner",
+    )
+    .await
+    .expect("create owner");
+    let viewer = users::upsert_by_email(
+        &mut tx,
+        &format!("reads-viewer-{suffix}@example.invalid"),
+        "Viewer",
+    )
+    .await
+    .expect("create viewer");
+    let editor = users::upsert_by_email(
+        &mut tx,
+        &format!("reads-editor-{suffix}@example.invalid"),
+        "Editor",
+    )
+    .await
+    .expect("create editor");
+    let outsider = users::upsert_by_email(
+        &mut tx,
+        &format!("reads-outsider-{suffix}@example.invalid"),
+        "Outsider",
+    )
+    .await
+    .expect("create outsider");
+    let nonparticipant = users::upsert_by_email(
+        &mut tx,
+        &format!("reads-nonparticipant-{suffix}@example.invalid"),
+        "Nonparticipant",
+    )
+    .await
+    .expect("create nonparticipant");
+
+    memberships::upsert(&mut tx, seeded.space, owner.id, AuthzRole::Owner)
+        .await
+        .expect("grant owner");
+    for user_id in [viewer.id, editor.id, outsider.id, nonparticipant.id] {
+        memberships::upsert(&mut tx, seeded.space, user_id, AuthzRole::Member)
+            .await
+            .expect("grant member");
+    }
+
+    let project = projects::create(
+        &mut tx,
+        projects::NewProject {
+            space_id: seeded.space,
+            name: "Private group reads",
+            instructions: "",
+            default_model: None,
+            visibility: "private",
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create private project");
+    let session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: Some(project.id),
+            title: "Private group chat",
+            temporary: false,
+            group_chat: true,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create group session");
+    let first_message = messages::insert_with_author(
+        &mut tx,
+        messages::NewMessage {
+            session_id: session.id,
+            role: Role::User,
+            parts: &[Part::Text {
+                text: "first".to_owned(),
+            }],
+            run_id: None,
+        },
+        Some(owner.id),
+    )
+    .await
+    .expect("insert first message");
+    let second_message = messages::insert_with_author(
+        &mut tx,
+        messages::NewMessage {
+            session_id: session.id,
+            role: Role::User,
+            parts: &[Part::Text {
+                text: "second".to_owned(),
+            }],
+            run_id: None,
+        },
+        Some(owner.id),
+    )
+    .await
+    .expect("insert second message");
+    let other_session = sessions::create(
+        &mut tx,
+        sessions::NewSession {
+            space_id: seeded.space,
+            project_id: None,
+            title: "Other session",
+            temporary: false,
+            group_chat: false,
+            created_by_user_id: Some(owner.id),
+        },
+    )
+    .await
+    .expect("create other session");
+    let other_message = messages::insert_with_author(
+        &mut tx,
+        messages::NewMessage {
+            session_id: other_session.id,
+            role: Role::User,
+            parts: &[Part::Text {
+                text: "other".to_owned(),
+            }],
+            run_id: None,
+        },
+        Some(owner.id),
+    )
+    .await
+    .expect("insert other message");
+
+    let first_at = Utc::now() - Duration::minutes(2);
+    let second_at = Utc::now() - Duration::minutes(1);
+    for (message_id, created_at) in [(first_message.id, first_at), (second_message.id, second_at)] {
+        sqlx::query(
+            "UPDATE messages
+                SET created_at = $1
+              WHERE tenant_id = $2 AND id = $3",
+        )
+        .bind(created_at)
+        .bind(seeded.tenant.into_inner())
+        .bind(message_id.into_inner())
+        .execute(tx.connection())
+        .await
+        .expect("set deterministic message timestamp");
+    }
+
+    sessions::add_participants(
+        &mut tx,
+        session.id,
+        seeded.space,
+        owner.id,
+        &[viewer.id, editor.id, outsider.id],
+    )
+    .await
+    .expect("add session participants");
+    project_members::set_role(&mut tx, seeded.space, project.id, viewer.id, "viewer")
+        .await
+        .expect("add project viewer");
+    project_members::set_role(
+        &mut tx,
+        seeded.space,
+        project.id,
+        nonparticipant.id,
+        "viewer",
+    )
+    .await
+    .expect("add nonparticipant project viewer");
+    project_members::set_role(&mut tx, seeded.space, project.id, editor.id, "editor")
+        .await
+        .expect("add project editor");
+    tx.commit().await.expect("commit setup");
+
+    let rls_store = db.app_store.as_ref().unwrap_or(&db.store);
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, owner.id, AuthzRole::Owner)
+        .await
+        .expect("begin owner");
+    let latest = group_chat::mark_read(&mut tx, session.id, owner.id, second_message.id)
+        .await
+        .expect("mark latest message read");
+    assert_eq!(latest.user_id, owner.id);
+    assert_eq!(latest.last_read_message_id, second_message.id);
+    let older = group_chat::mark_read(&mut tx, session.id, owner.id, first_message.id)
+        .await
+        .expect("mark older message read");
+    assert_eq!(
+        older.last_read_message_id, second_message.id,
+        "an older message must not move the cursor backwards"
+    );
+    assert_eq!(older.read_at, latest.read_at);
+    let repeated = group_chat::mark_read(&mut tx, session.id, owner.id, second_message.id)
+        .await
+        .expect("repeat latest message read");
+    assert_eq!(repeated.last_read_message_id, second_message.id);
+    assert_eq!(repeated.read_at, latest.read_at);
+    assert!(
+        group_chat::mark_read(&mut tx, session.id, owner.id, other_message.id)
+            .await
+            .expect_err("message from another session must be rejected")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit owner reads");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, nonparticipant.id, AuthzRole::Member)
+        .await
+        .expect("begin nonparticipant");
+    assert!(
+        group_chat::mark_read(&mut tx, session.id, nonparticipant.id, first_message.id)
+            .await
+            .expect_err("nonparticipant must not mark the session read")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit nonparticipant check");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, viewer.id, AuthzRole::Member)
+        .await
+        .expect("begin viewer");
+    let visible = group_chat::list_read_cursors(&mut tx, session.id)
+        .await
+        .expect("viewer lists cursors");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].user_id, owner.id);
+    assert_eq!(visible[0].last_read_message_id, second_message.id);
+    let deleted = sqlx::query(
+        "DELETE FROM session_read_cursors
+          WHERE tenant_id = $1 AND session_id = $2",
+    )
+    .bind(seeded.tenant.into_inner())
+    .bind(session.id.into_inner())
+    .execute(tx.connection())
+    .await
+    .expect("viewer attempts cursor deletion")
+    .rows_affected();
+    assert_eq!(deleted, 0, "a project viewer must not delete cursors");
+    tx.commit().await.expect("commit viewer read");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, viewer.id, AuthzRole::Member)
+        .await
+        .expect("begin viewer write");
+    let denied = group_chat::mark_read(&mut tx, session.id, viewer.id, first_message.id)
+        .await
+        .expect_err("a project viewer must not write cursors");
+    assert!(
+        denied.to_string().contains("row-level security"),
+        "expected the project ACL to reject the viewer write, got: {denied}"
+    );
+    tx.rollback().await.expect("rollback denied viewer write");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, editor.id, AuthzRole::Member)
+        .await
+        .expect("begin editor");
+    let editor_cursor = group_chat::mark_read(&mut tx, session.id, editor.id, first_message.id)
+        .await
+        .expect("editor marks message read");
+    assert_eq!(editor_cursor.user_id, editor.id);
+    assert_eq!(editor_cursor.last_read_message_id, first_message.id);
+    let cursors = group_chat::list_read_cursors(&mut tx, session.id)
+        .await
+        .expect("editor lists cursors");
+    assert_eq!(cursors.len(), 2);
+    assert!(cursors.iter().any(|cursor| cursor.user_id == owner.id));
+    assert!(cursors.iter().any(|cursor| cursor.user_id == editor.id));
+    for pair in cursors.windows(2) {
+        assert!(
+            pair[0].read_at > pair[1].read_at
+                || (pair[0].read_at == pair[1].read_at && pair[0].user_id <= pair[1].user_id),
+            "read cursors must be ordered by read_at DESC, user_id"
+        );
+    }
+    tx.commit().await.expect("commit editor read");
+
+    let mut tx = rls_store
+        .begin_user(seeded.tenant, outsider.id, AuthzRole::Member)
+        .await
+        .expect("begin outsider");
+    assert!(
+        group_chat::list_read_cursors(&mut tx, session.id)
+            .await
+            .expect("outsider lists cursors")
+            .is_empty(),
+        "a non-collaborator must not see private project read cursors"
+    );
+    assert!(
+        group_chat::mark_read(&mut tx, session.id, outsider.id, first_message.id)
+            .await
+            .expect_err("outsider must not mark the private session read")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit outsider check");
+
+    let mut tx = rls_store
+        .begin_tenant(other_tenant.tenant)
+        .await
+        .expect("begin other tenant");
+    assert!(
+        group_chat::list_read_cursors(&mut tx, session.id)
+            .await
+            .expect("other tenant lists cursors")
+            .is_empty(),
+        "tenant isolation must hide another tenant's read cursors"
+    );
+    assert!(
+        group_chat::mark_read(&mut tx, session.id, owner.id, second_message.id)
+            .await
+            .expect_err("other tenant must not mark the session read")
+            .is_not_found()
+    );
+    tx.commit().await.expect("commit other tenant check");
+
+    let pool = db.probe_pool();
+    let mut tx = raw_tx_with_tenant(pool, seeded.tenant).await;
+    let cross_tenant = sqlx::query(
+        "INSERT INTO session_read_cursors
+             (id, tenant_id, space_id, session_id, user_id, last_read_message_id)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(other_tenant.tenant.into_inner())
+    .bind(seeded.space.into_inner())
+    .bind(session.id.into_inner())
+    .bind(owner.id.into_inner())
+    .bind(second_message.id.into_inner())
+    .execute(&mut *tx)
+    .await;
+    assert_rls_violation(cross_tenant, "session_read_cursors");
+    tx.rollback().await.expect("rollback cross-tenant insert");
 }

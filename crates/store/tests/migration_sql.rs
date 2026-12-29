@@ -113,8 +113,29 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0064_agent_command_hooks.sql"),
     "\n",
     include_str!("../migrations/0065_service_accounts.sql"),
+    "\n",
+    include_str!("../migrations/0066_environment_profiles.sql"),
+    "\n",
+    include_str!("../migrations/0067_environment_secrets.sql"),
+    "\n",
+    include_str!("../migrations/0068_member_run_quota.sql"),
+    "\n",
+    include_str!("../migrations/0069_workspace_domains.sql"),
+    "\n",
+    include_str!("../migrations/0070_workspace_ip_allowlist.sql"),
+    "\n",
+    include_str!("../migrations/0071_audit_webhook_streaming.sql"),
+    "\n",
+    include_str!("../migrations/0072_agent_store_policy.sql"),
+    "\n",
+    include_str!("../migrations/0073_workspace_defaults.sql"),
+    "\n",
+    include_str!("../migrations/0074_file_exports.sql"),
+    "\n",
+    include_str!("../migrations/0075_group_chat_reads.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
+const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
 
 /// Tables that must be protected by row level security.
 const TENANT_SCOPED_TABLES: &[&str] = &[
@@ -155,10 +176,16 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "agent_store_favorites",
     "project_members",
     "session_drafts",
+    "session_read_cursors",
     "mcp_user_oauth_accounts",
     "github_connections",
     "agent_hooks",
     "service_accounts",
+    "environment_profiles",
+    "environment_secrets",
+    "workspace_domains",
+    "audit_webhooks",
+    "audit_webhook_deliveries",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -173,6 +200,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "project_shares",
     "artifact_shares",
     "artifact_export_tokens",
+    "file_export_tokens",
     "saml_assertions",
     "saml_auth_requests",
     "saml_auth_codes",
@@ -398,7 +426,161 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 64, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 71, "unexpected extra table in the migration");
+}
+
+#[test]
+fn file_export_tokens_has_the_expected_shape_and_index() {
+    let statements = statements(MIGRATION);
+    let bodies: Vec<(String, String)> = statements
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+    let (_, body) = bodies
+        .iter()
+        .find(|(created, _)| created == "file_export_tokens")
+        .expect("file_export_tokens must be created");
+
+    for column in [
+        "id uuid PRIMARY KEY",
+        "tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE",
+        "space_id uuid NOT NULL REFERENCES spaces (id) ON DELETE CASCADE",
+        "file_id uuid NOT NULL REFERENCES user_files (id) ON DELETE CASCADE",
+        "created_by_user_id uuid REFERENCES users (id) ON DELETE SET NULL",
+        "token_hash text NOT NULL UNIQUE",
+        "expires_at timestamptz NOT NULL",
+        "created_at timestamptz NOT NULL DEFAULT now()",
+    ] {
+        assert!(
+            body.contains(column),
+            "file_export_tokens must carry `{column}`; body was: {body}"
+        );
+    }
+
+    let indexes: Vec<(String, String)> = statements
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+    let columns = indexes
+        .iter()
+        .find(|(name, _)| name == "file_export_tokens_tenant_file_created_idx")
+        .map(|(_, columns)| columns.as_str())
+        .expect("file_export_tokens_tenant_file_created_idx must exist");
+    assert_eq!(
+        columns, "tenant_id, file_id, created_at DESC",
+        "file export lookup needs (file_id, created_at) under tenant_id"
+    );
+}
+
+#[test]
+fn session_read_cursors_has_the_expected_shape_indexes_and_policies() {
+    let statements = statements(MIGRATION);
+    let bodies: Vec<(String, String)> = statements
+        .iter()
+        .filter_map(|statement| parse_table(statement))
+        .collect();
+    let (_, body) = bodies
+        .iter()
+        .find(|(created, _)| created == "session_read_cursors")
+        .expect("session_read_cursors must be created");
+
+    for column in [
+        "id uuid PRIMARY KEY",
+        "tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE",
+        "space_id uuid NOT NULL REFERENCES spaces (id) ON DELETE CASCADE",
+        "session_id uuid NOT NULL REFERENCES sessions (id) ON DELETE CASCADE",
+        "user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE",
+        "last_read_message_id uuid NOT NULL REFERENCES messages (id) ON DELETE CASCADE",
+        "read_at timestamptz NOT NULL DEFAULT now()",
+    ] {
+        assert!(
+            body.contains(column),
+            "session_read_cursors must carry `{column}`; body was: {body}"
+        );
+    }
+
+    let indexes: Vec<(String, String)> = statements
+        .iter()
+        .filter_map(|statement| parse_index(statement))
+        .collect();
+    let columns_of = |name: &str| -> String {
+        indexes
+            .iter()
+            .find(|(index, _)| index == name)
+            .unwrap_or_else(|| panic!("index {name} must exist"))
+            .1
+            .clone()
+    };
+    assert_eq!(
+        columns_of("session_read_cursors_session_user_key"),
+        "tenant_id, session_id, user_id",
+        "each participant has one read cursor per group session"
+    );
+    assert_eq!(
+        columns_of("session_read_cursors_tenant_session_read_idx"),
+        "tenant_id, session_id, read_at DESC",
+        "listing read cursors needs (session_id, read_at DESC) under tenant_id"
+    );
+    assert!(
+        statements.iter().any(|statement| {
+            statement
+                == "CREATE UNIQUE INDEX session_read_cursors_session_user_key ON session_read_cursors (tenant_id, session_id, user_id)"
+        }),
+        "the per-participant cursor key must be enforced by a unique index"
+    );
+
+    for table_state in ["ENABLE", "FORCE"] {
+        assert!(
+            statements.contains(&format!(
+                "ALTER TABLE session_read_cursors {table_state} ROW LEVEL SECURITY"
+            )),
+            "session_read_cursors must {table_state} ROW LEVEL SECURITY"
+        );
+    }
+
+    let policies: Vec<(String, String, String)> = statements
+        .iter()
+        .filter_map(|statement| parse_policy(statement))
+        .collect();
+    let body_of = |name: &str| -> String {
+        policies
+            .iter()
+            .find(|(policy, _, _)| policy == name)
+            .unwrap_or_else(|| panic!("policy {name} must exist"))
+            .2
+            .clone()
+    };
+
+    let tenant_policy = body_of("session_read_cursors_tenant_isolation");
+    assert!(tenant_policy.contains(&format!("USING ({TENANT_PREDICATE})")));
+    assert!(tenant_policy.contains(&format!("WITH CHECK ({TENANT_PREDICATE})")));
+
+    let project_acl = body_of("session_read_cursors_project_acl");
+    assert!(project_acl.starts_with("AS RESTRICTIVE FOR ALL"));
+    assert!(project_acl.contains("USING (app_session_read_access(session_id))"));
+    assert!(project_acl.contains("WITH CHECK (app_session_write_access(session_id))"));
+
+    let project_acl_delete = body_of("session_read_cursors_project_acl_delete");
+    assert!(project_acl_delete.starts_with("AS RESTRICTIVE FOR DELETE"));
+    assert!(project_acl_delete.contains("USING (app_session_write_access(session_id))"));
+}
+
+#[test]
+fn file_export_creation_filters_on_file_ownership() {
+    let source = FILE_EXPORTS
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        source.contains(
+            "INSERT INTO file_export_tokens (id, tenant_id, space_id, file_id, \
+             created_by_user_id, token_hash, expires_at) SELECT $1, tenant_id, \
+             space_id, id, $5, $6, $7 FROM user_files WHERE tenant_id = $2 AND \
+             space_id = $3 AND id = $4 AND user_id = $5 RETURNING *"
+        ),
+        "file export creation must insert from user_files only after filtering \
+         on tenant_id, space_id, file id, and user_id"
+    );
 }
 
 #[test]

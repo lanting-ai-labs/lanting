@@ -1,22 +1,31 @@
 import { cleanup, Scroll, signal, Text, View, WebView } from "nsh";
-import { AlertDialog, Button, Input, Terminal } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Editor, Input, Terminal } from "nsh/base";
 import type { TerminalRef } from "nsh/base";
 
 import {
   createComputer,
+  createEnvironmentProfile,
   deleteComputer,
+  deleteEnvironmentProfile,
+  deleteEnvironmentSecret,
   execComputerCommand,
   listComputers,
+  listEnvironmentProfiles,
+  listEnvironmentSecrets,
   listComputerFiles,
   openComputerTerminal,
   readToken,
   readComputerFile,
+  updateEnvironmentProfile,
+  upsertEnvironmentSecret,
   writeComputerFile,
 } from "../api";
 import type {
   Computer,
   ComputerState,
   ComputerTerminalConnection,
+  EnvironmentProfile,
+  EnvironmentSecret,
   ExecResult,
   FsEntry,
 } from "../api";
@@ -70,12 +79,148 @@ function parsePositiveInt(value: string): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+function formatEnvironmentVariables(values: Record<string, string> = {}): string {
+  return Object.entries(values)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("\n");
+}
+
+function parseEnvironmentVariables(raw: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  const reservedMarkers = [
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "API_KEY",
+    "ACCESS_KEY",
+    "AUTHORIZATION",
+    "COOKIE",
+    "SESSION",
+  ];
+  for (const [index, line] of raw.split("\n").entries()) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const separator = trimmed.indexOf("=");
+    if (separator <= 0) {
+      throw new Error(`第 ${index + 1} 行应为 KEY=VALUE`);
+    }
+    const key = trimmed.slice(0, separator).trim();
+    const value = trimmed.slice(separator + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key.length > 128) {
+      throw new Error(`环境变量名 ${key || "(空)"} 不合法`);
+    }
+    const upper = key.toUpperCase();
+    if (
+      upper.startsWith("LANTING_") ||
+      ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV"].includes(upper) ||
+      reservedMarkers.some((marker) => upper.includes(marker))
+    ) {
+      throw new Error("环境变量不能使用保留名称或保存密钥");
+    }
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
+      throw new Error(`环境变量 ${key} 重复`);
+    }
+    if (value.length > 4096 || value.includes("\0")) {
+      throw new Error(`环境变量 ${key} 的值过长或包含非法字符`);
+    }
+    result[key] = value;
+  }
+  if (Object.keys(result).length > 64) {
+    throw new Error("环境变量最多 64 项");
+  }
+  return result;
+}
+
+function parseRequiredSecrets(raw: string): string[] {
+  const names = raw
+    .split(/[\s,]+/)
+    .map((value) => value.trim().toUpperCase())
+    .filter(Boolean);
+  if (names.length > 32) {
+    throw new Error("环境最多声明 32 个必需密钥");
+  }
+  const unique: string[] = [];
+  for (const name of names) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || name.length > 128) {
+      throw new Error(`密钥名 ${name} 不合法`);
+    }
+    if (
+      name.startsWith("LANTING_") ||
+      ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV"].includes(name)
+    ) {
+      throw new Error(`密钥名 ${name} 是保留名称`);
+    }
+    if (!unique.includes(name)) unique.push(name);
+  }
+  return unique.sort();
+}
+
+function parseAllowedHosts(raw: string): string[] {
+  const hosts = raw
+    .split(/[\s,]+/)
+    .map((value) => value.trim().toLowerCase().replace(/\.$/, ""))
+    .filter(Boolean);
+  if (hosts.length > 64) {
+    throw new Error("出站白名单最多 64 项");
+  }
+  const unique: string[] = [];
+  for (const host of hosts) {
+    const domain = host.replace(/^(\*\.|\.)/, "");
+    const valid =
+      domain.length > 0 &&
+      domain.length <= 253 &&
+      domain !== "localhost" &&
+      !domain.endsWith(".localhost") &&
+      !/^\d{1,3}(\.\d{1,3}){3}$/.test(domain) &&
+      !domain.includes(":") &&
+      domain.split(".").every(
+        (label) =>
+          label.length > 0 &&
+          label.length <= 63 &&
+          /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+      );
+    if (!valid) {
+      throw new Error(`出站域名 ${host} 不合法`);
+    }
+    if (!unique.includes(host)) unique.push(host);
+  }
+  return unique.sort();
+}
+
 export function ComputerPanel() {
   const computers = signal<Computer[]>([]);
   const nameInput = signal("");
   const imageInput = signal("");
   const cpuInput = signal("");
   const memoryInput = signal("");
+  const environments = signal<EnvironmentProfile[]>([]);
+  const environmentId = signal<string | null>(null);
+  const environmentEditingId = signal<string | null>(null);
+  const environmentName = signal("");
+  const environmentDescription = signal("");
+  const environmentImage = signal("");
+  const environmentCpu = signal("");
+  const environmentMemory = signal("");
+  const environmentInstallScript = signal("");
+  const environmentStartScript = signal("");
+  const environmentVariables = signal("");
+  const environmentRequiredSecrets = signal("");
+  const environmentNetworkSecrets = signal("");
+  const environmentVpnSecret = signal("");
+  const environmentAllowedHosts = signal("");
+  const environmentVisibility = signal<"private" | "space">("private");
+  const environmentPublished = signal(false);
+  const environmentMessage = signal<string | null>(null);
+  const environmentBusy = signal(false);
+  const environmentSecrets = signal<EnvironmentSecret[]>([]);
+  const secretName = signal("");
+  const secretValue = signal("");
+  const secretMessage = signal<string | null>(null);
+  const secretBusy = signal(false);
   const message = signal<string | null>(null);
   const busy = signal(false);
   const selectedId = signal<string | null>(null);
@@ -105,6 +250,252 @@ export function ComputerPanel() {
       computers.set(await listComputers());
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+
+  const loadEnvironments = async (): Promise<void> => {
+    try {
+      const profiles = await listEnvironmentProfiles();
+      environments.set(profiles);
+      if (environmentId() && !profiles.some((profile) => profile.id === environmentId())) {
+        environmentId.set(null);
+      }
+    } catch (error) {
+      environmentMessage.set(describeError(error));
+    }
+  };
+
+  const loadEnvironmentSecrets = async (): Promise<void> => {
+    try {
+      environmentSecrets.set(await listEnvironmentSecrets());
+    } catch (error) {
+      secretMessage.set(describeError(error));
+    }
+  };
+
+  const resetEnvironmentForm = (): void => {
+    environmentEditingId.set(null);
+    environmentName.set("");
+    environmentDescription.set("");
+    environmentImage.set("");
+    environmentCpu.set("");
+    environmentMemory.set("");
+    environmentInstallScript.set("");
+    environmentStartScript.set("");
+    environmentVariables.set("");
+    environmentRequiredSecrets.set("");
+    environmentNetworkSecrets.set("");
+    environmentVpnSecret.set("");
+    environmentAllowedHosts.set("");
+    environmentVisibility.set("private");
+    environmentPublished.set(false);
+  };
+
+  const editEnvironment = (profile: EnvironmentProfile): void => {
+    environmentEditingId.set(profile.id);
+    environmentName.set(profile.name);
+    environmentDescription.set(profile.description);
+    environmentImage.set(profile.image);
+    environmentCpu.set(String(profile.cpu_limit));
+    environmentMemory.set(String(profile.memory_mb));
+    environmentInstallScript.set(profile.install_script);
+    environmentStartScript.set(profile.start_script);
+    environmentVariables.set(formatEnvironmentVariables(profile.env_vars));
+    environmentRequiredSecrets.set((profile.required_secrets ?? []).join(", "));
+    environmentNetworkSecrets.set((profile.network_secrets ?? []).join(", "));
+    environmentVpnSecret.set(profile.vpn_secret ?? "");
+    environmentAllowedHosts.set((profile.allowed_hosts ?? []).join(", "));
+    environmentVisibility.set(profile.visibility);
+    environmentPublished.set(profile.published);
+    environmentMessage.set(null);
+  };
+
+  const saveEnvironment = async (): Promise<void> => {
+    const name = environmentName().trim();
+    if (!name) {
+      environmentMessage.set("请填写环境名称");
+      return;
+    }
+    let envVars: Record<string, string>;
+    try {
+      envVars = parseEnvironmentVariables(environmentVariables());
+    } catch (error) {
+      environmentMessage.set(error instanceof Error ? error.message : "环境变量格式不正确");
+      return;
+    }
+    let requiredSecrets: string[];
+    try {
+      requiredSecrets = parseRequiredSecrets(environmentRequiredSecrets());
+      if (
+        requiredSecrets.some((secret) =>
+          Object.keys(envVars).some((key) => key.toUpperCase() === secret),
+        )
+      ) {
+        throw new Error("同一名称不能同时作为普通环境变量和必需密钥");
+      }
+    } catch (error) {
+      environmentMessage.set(error instanceof Error ? error.message : "必需密钥格式不正确");
+      return;
+    }
+    let networkSecrets: string[];
+    try {
+      networkSecrets = parseRequiredSecrets(environmentNetworkSecrets());
+      if (networkSecrets.some((secret) => !requiredSecrets.includes(secret))) {
+        throw new Error("代理代换密钥必须同时列入必需密钥");
+      }
+    } catch (error) {
+      environmentMessage.set(
+        error instanceof Error ? error.message : "代理代换密钥格式不正确",
+      );
+      return;
+    }
+    let vpnSecret: string | null = null;
+    try {
+      const parsed = parseRequiredSecrets(environmentVpnSecret());
+      if (parsed.length > 1) {
+        throw new Error("VPN 密钥只能填写一个名称");
+      }
+      vpnSecret = parsed[0] ?? null;
+      if (
+        vpnSecret &&
+        (!requiredSecrets.includes(vpnSecret) || networkSecrets.includes(vpnSecret))
+      ) {
+        throw new Error("VPN 密钥必须列入必需密钥，且不能同时作为代理代换密钥");
+      }
+    } catch (error) {
+      environmentMessage.set(error instanceof Error ? error.message : "VPN 密钥格式不正确");
+      return;
+    }
+    let allowedHosts: string[];
+    try {
+      allowedHosts = parseAllowedHosts(environmentAllowedHosts());
+    } catch (error) {
+      environmentMessage.set(error instanceof Error ? error.message : "出站白名单格式不正确");
+      return;
+    }
+    const input = {
+      name,
+      description: environmentDescription().trim(),
+      image: environmentImage().trim() || undefined,
+      cpu_limit: parsePositiveInt(environmentCpu()),
+      memory_mb: parsePositiveInt(environmentMemory()),
+      install_script: environmentInstallScript().trim(),
+      start_script: environmentStartScript().trim(),
+      env_vars: envVars,
+      required_secrets: requiredSecrets,
+      network_secrets: networkSecrets,
+      vpn_secret: vpnSecret ?? "",
+      allowed_hosts: allowedHosts,
+      visibility: environmentVisibility(),
+      published: environmentPublished(),
+    };
+    environmentMessage.set(null);
+    environmentBusy.set(true);
+    try {
+      const editingId = environmentEditingId();
+      if (editingId) {
+        await updateEnvironmentProfile(editingId, input);
+      } else {
+        await createEnvironmentProfile(input);
+      }
+      resetEnvironmentForm();
+      await loadEnvironments();
+      environmentMessage.set(editingId ? "环境已更新" : "环境已创建");
+    } catch (error) {
+      environmentMessage.set(describeError(error));
+    } finally {
+      environmentBusy.set(false);
+    }
+  };
+
+  const toggleEnvironmentPublished = async (profile: EnvironmentProfile): Promise<void> => {
+    environmentMessage.set(null);
+    environmentBusy.set(true);
+    try {
+      await updateEnvironmentProfile(profile.id, {
+        name: profile.name,
+        description: profile.description,
+        image: profile.image,
+        cpu_limit: profile.cpu_limit,
+        memory_mb: profile.memory_mb,
+        install_script: profile.install_script,
+        start_script: profile.start_script,
+        visibility: profile.published ? profile.visibility : "space",
+        published: !profile.published,
+      });
+      await loadEnvironments();
+    } catch (error) {
+      environmentMessage.set(describeError(error));
+    } finally {
+      environmentBusy.set(false);
+    }
+  };
+
+  const removeEnvironment = async (profile: EnvironmentProfile): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除环境？",
+      description: `“${profile.name}” 删除后无法恢复，已创建的云电脑不受影响。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    environmentMessage.set(null);
+    environmentBusy.set(true);
+    try {
+      await deleteEnvironmentProfile(profile.id);
+      if (environmentId() === profile.id) environmentId.set(null);
+      if (environmentEditingId() === profile.id) resetEnvironmentForm();
+      await loadEnvironments();
+    } catch (error) {
+      environmentMessage.set(describeError(error));
+    } finally {
+      environmentBusy.set(false);
+    }
+  };
+
+  const saveEnvironmentSecret = async (): Promise<void> => {
+    const name = secretName().trim().toUpperCase();
+    const value = secretValue();
+    if (!name || !value) {
+      secretMessage.set("请填写密钥名称和值");
+      return;
+    }
+    secretMessage.set(null);
+    secretBusy.set(true);
+    try {
+      await upsertEnvironmentSecret(name, value);
+      secretName.set("");
+      secretValue.set("");
+      await loadEnvironmentSecrets();
+      secretMessage.set("密钥已加密保存");
+    } catch (error) {
+      secretMessage.set(describeError(error));
+    } finally {
+      secretBusy.set(false);
+    }
+  };
+
+  const removeEnvironmentSecret = async (secret: EnvironmentSecret): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "删除个人密钥？",
+      description: `“${secret.name}” 删除后，需要它的环境将无法创建云电脑。`,
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    secretMessage.set(null);
+    secretBusy.set(true);
+    try {
+      await deleteEnvironmentSecret(secret.name);
+      await loadEnvironmentSecrets();
+    } catch (error) {
+      secretMessage.set(describeError(error));
+    } finally {
+      secretBusy.set(false);
     }
   };
 
@@ -219,6 +610,7 @@ export function ComputerPanel() {
         image: image || undefined,
         cpu_limit: parsePositiveInt(cpuInput()),
         memory_mb: parsePositiveInt(memoryInput()),
+        environment_id: environmentId() ?? undefined,
       });
       nameInput.set("");
       imageInput.set("");
@@ -345,6 +737,8 @@ export function ComputerPanel() {
   };
 
   void loadComputers();
+  void loadEnvironments();
+  void loadEnvironmentSecrets();
 
   cleanup(() => {
     connectSeq += 1;
@@ -409,6 +803,35 @@ export function ComputerPanel() {
               style={{ flex: 1, ...fieldStyle }}
             />
           </View>
+          <Text class="text-xs text-muted-foreground">环境</Text>
+          <View class="flex-row flex-wrap gap-1">
+            <Button
+              testID="computer-environment-none"
+              onPress={() => environmentId.set(null)}
+              class={
+                environmentId() === null
+                  ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                  : "rounded-(--radius) px-2 py-1 active:bg-muted"
+              }
+            >
+              <Text class="text-xs text-foreground">不使用</Text>
+            </Button>
+            <Each of={environments()} key={(profile) => profile.id}>
+              {(profile) => (
+                <Button
+                  testID={`computer-environment-${profile().id}`}
+                  onPress={() => environmentId.set(profile().id)}
+                  class={
+                    environmentId() === profile().id
+                      ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                      : "rounded-(--radius) px-2 py-1 active:bg-muted"
+                  }
+                >
+                  <Text class="text-xs text-foreground">{profile().name}</Text>
+                </Button>
+              )}
+            </Each>
+          </View>
           <Button
             testID="computer-create"
             onPress={() => {
@@ -419,6 +842,319 @@ export function ComputerPanel() {
           >
             <Text class="text-sm text-primary-foreground">创建</Text>
           </Button>
+        </View>
+
+        <View class="gap-2 rounded-(--radius) border border-border p-3">
+          <Text class="text-sm font-medium text-foreground">环境</Text>
+          <Input
+            testID="environment-name-input"
+            value={environmentName()}
+            onChange={({ value }) => environmentName.set(value)}
+            placeholder="环境名称"
+            style={fieldStyle}
+          />
+          <Input
+            testID="environment-description-input"
+            value={environmentDescription()}
+            onChange={({ value }) => environmentDescription.set(value)}
+            placeholder="描述（可选）"
+            style={fieldStyle}
+          />
+          <Input
+            testID="environment-image-input"
+            value={environmentImage()}
+            onChange={({ value }) => environmentImage.set(value)}
+            placeholder="镜像（可选）"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <View class="flex-row items-center gap-2">
+            <Input
+              testID="environment-cpu-input"
+              value={environmentCpu()}
+              onChange={({ value }) => environmentCpu.set(value)}
+              placeholder="vCPU"
+              keyboardType="numeric"
+              style={{ flex: 1, ...fieldStyle }}
+            />
+            <Input
+              testID="environment-memory-input"
+              value={environmentMemory()}
+              onChange={({ value }) => environmentMemory.set(value)}
+              placeholder="内存 MB"
+              keyboardType="numeric"
+              style={{ flex: 1, ...fieldStyle }}
+            />
+          </View>
+          <View class="flex-row items-center gap-1">
+            <Button
+              testID="environment-visibility-private"
+              onPress={() => {
+                environmentVisibility.set("private");
+                environmentPublished.set(false);
+              }}
+              class={
+                environmentVisibility() === "private"
+                  ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                  : "rounded-(--radius) px-2 py-1 active:bg-muted"
+              }
+            >
+              <Text class="text-xs text-foreground">私有</Text>
+            </Button>
+            <Button
+              testID="environment-visibility-space"
+              onPress={() => environmentVisibility.set("space")}
+              class={
+                environmentVisibility() === "space"
+                  ? "rounded-(--radius) bg-primary/10 px-2 py-1"
+                  : "rounded-(--radius) px-2 py-1 active:bg-muted"
+              }
+            >
+              <Text class="text-xs text-foreground">空间共享</Text>
+            </Button>
+            <Checkbox
+              testID="environment-published"
+              checked={environmentPublished()}
+              onChange={({ checked }) => {
+                environmentPublished.set(checked);
+                if (checked) environmentVisibility.set("space");
+              }}
+              class="ml-2 flex-row items-center gap-1"
+              indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+              indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+            >
+              <Text class="text-xs text-foreground">发布</Text>
+            </Checkbox>
+          </View>
+          <View class="gap-1">
+            <Text class="text-xs text-muted-foreground">安装脚本</Text>
+            <View class="rounded-(--radius) border border-input" style={{ height: 90 }}>
+              <Editor
+                testID="environment-install-script"
+                value={environmentInstallScript()}
+                onChange={({ value }) => environmentInstallScript.set(value)}
+                language="shell"
+                lineNumbers={false}
+                softWrap
+                placeholder="# setup dependencies"
+                style={{ flex: 1 }}
+              />
+            </View>
+          </View>
+          <View class="gap-1">
+            <Text class="text-xs text-muted-foreground">启动脚本</Text>
+            <View class="rounded-(--radius) border border-input" style={{ height: 75 }}>
+              <Editor
+                testID="environment-start-script"
+                value={environmentStartScript()}
+                onChange={({ value }) => environmentStartScript.set(value)}
+                language="shell"
+                lineNumbers={false}
+                softWrap
+                placeholder="# start services"
+                style={{ flex: 1 }}
+              />
+            </View>
+          </View>
+          <View class="gap-1">
+            <Text class="text-xs text-muted-foreground">环境变量（非敏感，每行 KEY=VALUE）</Text>
+            <View class="rounded-(--radius) border border-input" style={{ height: 80 }}>
+              <Editor
+                testID="environment-variables"
+                value={environmentVariables()}
+                onChange={({ value }) => environmentVariables.set(value)}
+                language="shell"
+                lineNumbers={false}
+                softWrap
+                placeholder="RUST_LOG=debug"
+                style={{ flex: 1 }}
+              />
+            </View>
+          </View>
+          <Input
+            testID="environment-required-secrets"
+            value={environmentRequiredSecrets()}
+            onChange={({ value }) => environmentRequiredSecrets.set(value)}
+            placeholder="必需密钥（逗号或空格分隔，如 API_KEY）"
+            autoCapitalize="characters"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Input
+            testID="environment-network-secrets"
+            value={environmentNetworkSecrets()}
+            onChange={({ value }) => environmentNetworkSecrets.set(value)}
+            placeholder="代理代换密钥（必需密钥子集，如 API_KEY）"
+            autoCapitalize="characters"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Input
+            testID="environment-vpn-secret"
+            value={environmentVpnSecret()}
+            onChange={({ value }) => environmentVpnSecret.set(value)}
+            placeholder="VPN WireGuard 密钥名（必需密钥之一，可留空）"
+            autoCapitalize="characters"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <Input
+            testID="environment-allowed-hosts"
+            value={environmentAllowedHosts()}
+            onChange={({ value }) => environmentAllowedHosts.set(value)}
+            placeholder="出站白名单（逗号分隔，如 .github.com, api.openai.com）"
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={fieldStyle}
+          />
+          <View class="flex-row gap-2">
+            <Button
+              testID="environment-save"
+              disabled={environmentBusy()}
+              onPress={() => {
+                void saveEnvironment();
+              }}
+              class="flex-1 items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {environmentEditingId() ? "更新环境" : "创建环境"}
+              </Text>
+            </Button>
+            <If when={environmentEditingId()}>
+              <Button
+                testID="environment-cancel-edit"
+                onPress={resetEnvironmentForm}
+                class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+              >
+                <Text class="text-sm text-foreground">取消</Text>
+              </Button>
+            </If>
+          </View>
+          <If when={environmentMessage()}>
+            {(text) => (
+              <Text testID="environment-message" class="text-xs text-muted-foreground">
+                {text()}
+              </Text>
+            )}
+          </If>
+          <Each of={environments()} key={(profile) => profile.id}>
+            {(profile) => (
+              <View
+                testID={`environment-row-${profile().id}`}
+                class="flex-row items-center gap-2 rounded-(--radius) bg-muted/40 p-2"
+              >
+                <View class="flex-1">
+                  <Text class="text-xs text-foreground">{profile().name}</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {profile().visibility} · {profile().published ? "已发布" : "草稿"}
+                    {profile().required_secrets?.length
+                      ? ` · 需要 ${profile().required_secrets?.join(", ")}`
+                      : ""}
+                    {profile().network_secrets?.length
+                      ? ` · 代理 ${profile().network_secrets?.join(", ")}`
+                      : ""}
+                    {profile().vpn_secret ? ` · VPN ${profile().vpn_secret}` : ""}
+                    {profile().allowed_hosts?.length
+                      ? ` · 出站 ${profile().allowed_hosts?.length} 项`
+                      : ""}
+                  </Text>
+                </View>
+                <If when={profile().can_edit}>
+                  <Button
+                    testID={`environment-edit-${profile().id}`}
+                    onPress={() => editEnvironment(profile())}
+                    class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                  >
+                    <Text class="text-xs text-primary">编辑</Text>
+                  </Button>
+                  <Button
+                    testID={`environment-toggle-${profile().id}`}
+                    disabled={environmentBusy()}
+                    onPress={() => {
+                      void toggleEnvironmentPublished(profile());
+                    }}
+                    class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-primary">
+                      {profile().published ? "取消发布" : "发布"}
+                    </Text>
+                  </Button>
+                  <Button
+                    testID={`environment-delete-${profile().id}`}
+                    disabled={environmentBusy()}
+                    onPress={() => {
+                      void removeEnvironment(profile());
+                    }}
+                    class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-destructive">删除</Text>
+                  </Button>
+                </If>
+              </View>
+            )}
+          </Each>
+          <View class="gap-2 border-t border-border pt-3">
+            <Text class="text-xs font-medium text-foreground">个人密钥库</Text>
+            <Text class="text-[11px] text-muted-foreground">
+              仅本人可用，保存后不回显；共享环境只保存密钥名称
+            </Text>
+            <Input
+              testID="environment-secret-name"
+              value={secretName()}
+              onChange={({ value }) => secretName.set(value)}
+              placeholder="密钥名称，如 API_KEY"
+              autoCapitalize="characters"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="environment-secret-value"
+              value={secretValue()}
+              onChange={({ value }) => secretValue.set(value)}
+              placeholder="密钥值"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Button
+              testID="environment-secret-save"
+              disabled={secretBusy()}
+              onPress={() => {
+                void saveEnvironmentSecret();
+              }}
+              class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-xs text-foreground">保存密钥</Text>
+            </Button>
+            <If when={secretMessage()}>
+              {(text) => (
+                <Text testID="environment-secret-message" class="text-xs text-muted-foreground">
+                  {text()}
+                </Text>
+              )}
+            </If>
+            <Each of={environmentSecrets()} key={(secret) => secret.id}>
+              {(secret) => (
+                <View
+                  testID={`environment-secret-row-${secret().name}`}
+                  class="flex-row items-center gap-2 rounded-(--radius) bg-muted/40 p-2"
+                >
+                  <Text class="flex-1 text-xs text-foreground">{secret().name}</Text>
+                  <Button
+                    testID={`environment-secret-delete-${secret().name}`}
+                    disabled={secretBusy()}
+                    onPress={() => {
+                      void removeEnvironmentSecret(secret());
+                    }}
+                    class="rounded-(--radius) px-2 py-1 active:bg-muted disabled:opacity-50"
+                  >
+                    <Text class="text-xs text-destructive">删除</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+          </View>
         </View>
 
         <View class="gap-2 rounded-(--radius) border border-border p-3">

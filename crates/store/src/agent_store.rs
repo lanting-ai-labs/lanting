@@ -195,6 +195,33 @@ pub async fn unpublish(
     Ok(row)
 }
 
+/// Unpublishes every listing owned by one space and clears catalog links.
+pub async fn unpublish_all_for_space(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<u64> {
+    let tenant_id = tx.tenant_id();
+    let unpublished = sqlx::query(
+        "UPDATE agent_listings
+            SET published = false, updated_at = now()
+          WHERE tenant_id = $1 AND space_id = $2 AND published",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE agents
+            SET catalog_listing_id = NULL
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND catalog_listing_id IS NOT NULL",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    Ok(unpublished)
+}
+
 /// Loads the listing managed by one source Agent, including unpublished rows.
 pub async fn get_for_agent(
     tx: &mut TenantTx<'_>,

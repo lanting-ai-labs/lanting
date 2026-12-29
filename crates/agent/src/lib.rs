@@ -20,6 +20,7 @@
 //! client missed.
 
 pub mod cancel;
+pub mod context;
 mod error;
 mod executor;
 pub mod hooks;
@@ -33,10 +34,11 @@ pub mod storage;
 pub use cancel::{
     CANCEL_MARKER_TTL, CANCEL_POLL_INTERVAL, CancelCheck, CancelRegistry, cancel_key, event_channel,
 };
+pub use context::{ContextPlan, ContextPlanError, plan_context};
 pub use error::AgentError;
 pub use executor::{
-    CODE_CANCELLED, CODE_PROVIDER_ERROR, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_DELAY, RunExecutor,
-    RunOutcome, split_turn,
+    CODE_CANCELLED, CODE_CONTEXT_LENGTH_EXCEEDED, CODE_PROVIDER_ERROR, DEFAULT_BATCH_BYTES,
+    DEFAULT_BATCH_DELAY, RunExecutor, RunOutcome, split_turn,
 };
 pub use hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};

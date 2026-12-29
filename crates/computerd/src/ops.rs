@@ -8,6 +8,8 @@ use std::time::Duration;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -18,6 +20,8 @@ use tokio::process::Command;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// Largest file read or write accepted by the daemon.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+/// Largest binary file read accepted by the daemon.
+pub const MAX_BINARY_FILE_BYTES: usize = 25 * 1024 * 1024;
 /// Longest command timeout accepted.
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Largest stdin payload accepted by one command execution.
@@ -292,6 +296,31 @@ impl Workspace {
         })
     }
 
+    /// Reads a binary file under the workspace as Base64.
+    pub async fn read_bytes(&self, requested: &str) -> Result<FsBytes, OpsError> {
+        let path = self.resolve_existing(requested).await?;
+        let metadata = tokio::fs::metadata(&path).await?;
+        if !metadata.is_file() {
+            return Err(OpsError::InvalidPath("path is not a file".to_owned()));
+        }
+        if metadata.len() > MAX_BINARY_FILE_BYTES as u64 {
+            return Err(OpsError::TooLarge(format!(
+                "file is larger than {MAX_BINARY_FILE_BYTES} bytes"
+            )));
+        }
+        let bytes = tokio::fs::read(&path).await?;
+        if bytes.len() > MAX_BINARY_FILE_BYTES {
+            return Err(OpsError::TooLarge(format!(
+                "file is larger than {MAX_BINARY_FILE_BYTES} bytes"
+            )));
+        }
+        Ok(FsBytes {
+            path: requested.to_owned(),
+            data_base64: STANDARD.encode(&bytes),
+            size: bytes.len(),
+        })
+    }
+
     /// Writes a UTF-8 file under the workspace.
     pub async fn write(&self, request: FsWriteRequest) -> Result<(), OpsError> {
         if request.content.len() > MAX_FILE_BYTES {
@@ -373,6 +402,17 @@ pub struct FsContent {
     pub size: usize,
 }
 
+/// Result of `GET /fs/read-bytes`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FsBytes {
+    /// Requested path.
+    pub path: String,
+    /// Base64-encoded file bytes.
+    pub data_base64: String,
+    /// Size in bytes.
+    pub size: usize,
+}
+
 /// Request body of `PUT /fs/write`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FsWriteRequest {
@@ -417,6 +457,38 @@ mod tests {
         assert_eq!(listing.entries[0].name, "src");
         let content = workspace.read("src/demo.txt").await.unwrap();
         assert_eq!(content.content, "hello");
+    }
+
+    #[tokio::test]
+    async fn binary_files_round_trip_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).await.unwrap();
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        tokio::fs::write(dir.path().join("all-bytes.bin"), &bytes)
+            .await
+            .unwrap();
+
+        let response = workspace.read_bytes("all-bytes.bin").await.unwrap();
+
+        assert_eq!(response.path, "all-bytes.bin");
+        assert_eq!(response.size, bytes.len());
+        assert_eq!(STANDARD.decode(response.data_base64).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn binary_files_over_the_limit_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).await.unwrap();
+        let path = dir.path().join("too-large.bin");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len((MAX_BINARY_FILE_BYTES + 1) as u64)
+            .unwrap();
+
+        assert!(matches!(
+            workspace.read_bytes("too-large.bin").await,
+            Err(OpsError::TooLarge(_))
+        ));
     }
 
     #[cfg(unix)]

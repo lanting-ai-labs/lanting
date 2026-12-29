@@ -84,6 +84,55 @@ test("assistant 视频 part 解析为可播放的媒体地址", () => {
   expect(video?.attachments?.[0].url).toContain("/media/abc123");
 });
 
+test("assistant 文件 part 还原为附件卡片，tool 角色保持折叠行", () => {
+  const fileId = "00000000-0000-0000-0000-000000000123";
+  const rows = storedMessagesToChat([
+    {
+      id: "m-file-assistant",
+      session_id: "s1",
+      role: "assistant",
+      parts: [
+        {
+          type: "file",
+          name: "report.pdf",
+          mime: "application/pdf",
+          url: `/files/${fileId}`,
+        },
+      ],
+    },
+    {
+      id: "m-file-tool",
+      session_id: "s1",
+      role: "tool",
+      parts: [
+        {
+          type: "file",
+          name: "tool-output.txt",
+          mime: "text/plain",
+          url: `/files/${fileId}`,
+        },
+      ],
+    },
+  ]);
+
+  const card = rows.find((row) => row.id === "m-file-assistant:file:0");
+  expect(card?.role).toBe("assistant");
+  expect(card?.attachments).toEqual([
+    {
+      type: "file",
+      name: "report.pdf",
+      mime: "application/pdf",
+      fileId,
+    },
+  ]);
+  expect(card?.title).toBeUndefined();
+
+  const tool = rows.find((row) => row.id === "m-file-tool:file:0");
+  expect(tool?.role).toBe("tool");
+  expect(tool?.title).toBe("file · tool-output.txt");
+  expect(tool?.collapsed).toBe(true);
+});
+
 test("web_search 与 deep_research 工具结果提取来源并生成来源行", () => {
   const web = extractSources(
     "web_search",

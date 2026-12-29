@@ -101,6 +101,30 @@ pub async fn upsert(
         .ok_or_else(|| StoreError::not_found("membership", user_id))
 }
 
+/// Inserts a membership only when none exists, preserving any current role.
+pub async fn insert_if_absent(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    role: Role,
+) -> Result<bool> {
+    let tenant_id = tx.tenant_id();
+    let inserted = sqlx::query(
+        "INSERT INTO memberships (tenant_id, space_id, user_id, role)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant_id, space_id, user_id) DO NOTHING",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(role.as_db())
+    .execute(tx.conn())
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(inserted)
+}
+
 /// Updates a member's role and returns the updated row.
 pub async fn update_role(
     tx: &mut TenantTx<'_>,

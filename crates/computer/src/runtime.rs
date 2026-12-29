@@ -6,14 +6,20 @@
 //! [`MemoryRuntime`](crate::MemoryRuntime), so the lifecycle logic is verified
 //! without a Docker daemon.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use async_trait::async_trait;
 use lanting_store::ComputerState;
+use lanting_types::TenantId;
 
 use crate::error::ComputerError;
 
 /// Everything needed to start one remote computer container.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Spec {
+    /// Tenant owning the computer, used in signed egress policy tokens.
+    pub tenant_id: TenantId,
     /// Identifier of the computer; also the container name, so a handle can
     /// always be reconstructed from the `computers` row without storing the
     /// container id in the database.
@@ -28,6 +34,34 @@ pub struct Spec {
     pub memory_mb: i32,
     /// Key of the persistent workspace volume mounted at `/workspace`.
     pub volume_key: String,
+    /// Non-secret environment variables exposed to the computer workload.
+    pub env_vars: BTreeMap<String, String>,
+    /// Optional per-computer egress host allowlist. Empty inherits the
+    /// deployment-wide proxy allowlist.
+    pub allowed_hosts: Vec<String>,
+    /// Secrets available only to the egress proxy for placeholder substitution.
+    pub network_secrets: Vec<String>,
+    /// Personal WireGuard configuration. Never exposed to the workload or logs.
+    pub vpn_config: Option<String>,
+}
+
+impl fmt::Debug for Spec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Spec")
+            .field("tenant_id", &self.tenant_id)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("image", &self.image)
+            .field("cpu_limit", &self.cpu_limit)
+            .field("memory_mb", &self.memory_mb)
+            .field("volume_key", &self.volume_key)
+            .field("env_var_names", &self.env_vars.keys().collect::<Vec<_>>())
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("network_secrets", &self.network_secrets)
+            .field("vpn_configured", &self.vpn_config.is_some())
+            .finish()
+    }
 }
 
 /// Handle of a running container.

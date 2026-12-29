@@ -138,6 +138,7 @@ fn output(value: Value) -> ToolOutput {
         is_error: false,
         image_urls: Vec::new(),
         video_urls: Vec::new(),
+        file_outputs: Vec::new(),
     }
 }
 

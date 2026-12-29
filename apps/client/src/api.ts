@@ -96,6 +96,12 @@ export interface MessageAuthor {
   user_id: string;
 }
 
+export interface SessionReadCursor {
+  user_id: string;
+  last_read_message_id: string;
+  read_at: string;
+}
+
 export interface PulseItem {
   kind: "session" | "memory" | "task" | "tip" | string;
   title: string;
@@ -465,6 +471,11 @@ export interface Run {
   created_at?: string;
 }
 
+export interface GroupMessageResponse {
+  message: Message | null;
+  run: Run | null;
+}
+
 export interface RunTreeNode {
   id: string;
   parent_run_id?: string | null;
@@ -520,6 +531,14 @@ export interface UserFile {
   kind: UserFileKind;
   byte_size: number;
   created_at?: string;
+}
+
+export interface UserFileExport {
+  file_id: string;
+  filename: string;
+  mime: string;
+  path: string;
+  expires_at: string;
 }
 
 export interface SearchHit {
@@ -820,12 +839,45 @@ export interface Skill {
 
 export interface SpaceSettings {
   allowed_models: string[];
+  allowed_ip_cidrs?: string[];
+  agent_store_browsing_enabled?: boolean;
+  agent_store_publishing_enabled?: boolean;
+  default_model?: string | null;
+  workspace_instructions?: string;
   retention_days?: number | null;
   run_quota_per_day?: number | null;
+  member_run_quota_per_day?: number | null;
   legal_hold?: boolean;
   legal_hold_reason?: string;
   legal_hold_updated_at?: string | null;
   updated_at?: string;
+}
+
+export type WorkspaceDomainRole = "member" | "viewer";
+
+export interface WorkspaceDomain {
+  id: string;
+  domain: string;
+  auto_join_role: WorkspaceDomainRole;
+  verified: boolean;
+  verification_token?: string | null;
+  verification_record?: string | null;
+  verification_value?: string | null;
+  verified_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditWebhook {
+  configured: boolean;
+  enabled: boolean;
+  endpoint?: string | null;
+  secret_configured: boolean;
+  secret?: string | null;
+  updated_at?: string | null;
+  last_delivery_at?: string | null;
+  last_error?: string | null;
+  consecutive_failures: number;
 }
 
 export interface AgentTemplate {
@@ -899,6 +951,11 @@ export interface AgentStoreQuery {
   limit?: number;
   offset?: number;
   favorites?: boolean;
+}
+
+export interface AgentStorePolicy {
+  browsing_enabled: boolean;
+  publishing_enabled: boolean;
 }
 
 export interface PromptTemplate {
@@ -1211,6 +1268,54 @@ export interface CreateComputerInput {
   image?: string;
   cpu_limit?: number;
   memory_mb?: number;
+  environment_id?: string;
+}
+
+export interface EnvironmentProfile {
+  id: string;
+  space_id?: string;
+  name: string;
+  description: string;
+  image: string;
+  cpu_limit: number;
+  memory_mb: number;
+  install_script: string;
+  start_script: string;
+  env_vars?: Record<string, string>;
+  required_secrets?: string[];
+  network_secrets?: string[];
+  vpn_secret?: string | null;
+  allowed_hosts?: string[];
+  published: boolean;
+  visibility: "private" | "space";
+  created_by_user_id?: string | null;
+  can_edit?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface EnvironmentProfileInput {
+  name?: string;
+  description?: string;
+  image?: string;
+  cpu_limit?: number;
+  memory_mb?: number;
+  install_script?: string;
+  start_script?: string;
+  env_vars?: Record<string, string>;
+  required_secrets?: string[];
+  network_secrets?: string[];
+  vpn_secret?: string | null;
+  allowed_hosts?: string[];
+  published?: boolean;
+  visibility?: "private" | "space";
+}
+
+export interface EnvironmentSecret {
+  id: string;
+  name: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface FsEntry {
@@ -2054,6 +2159,33 @@ export function listMessageAuthors(
   );
 }
 
+/** Latest read positions for the participants of a group conversation. */
+export function listSessionReads(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<SessionReadCursor[]> {
+  return request<SessionReadCursor[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/reads`,
+    undefined,
+    options,
+  );
+}
+
+/** Advance the current user's read position in a group conversation. */
+export function markSessionRead(
+  sessionId: string,
+  messageId: string,
+  options: ApiOptions = {},
+): Promise<SessionReadCursor> {
+  return request<SessionReadCursor>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/reads`,
+    { message_id: messageId },
+    options,
+  );
+}
+
 /** List Pulse digests of the authenticated user. */
 export function listPulse(limit = 10, options: ApiOptions = {}): Promise<PulseDigest[]> {
   return request<PulseDigest[]>("GET", `/pulse?limit=${encodeURIComponent(String(limit))}`, undefined, options);
@@ -2247,6 +2379,49 @@ export function deleteSession(sessionId: string, options: ApiOptions = {}): Prom
     "DELETE",
     `/sessions/${encodeURIComponent(sessionId)}`,
     undefined,
+    options,
+  );
+}
+
+export type SessionBulkAction =
+  | "archive"
+  | "unarchive"
+  | "pin"
+  | "unpin"
+  | "delete";
+
+export interface BulkSessionRequest {
+  sessionIds?: string[];
+  all?: boolean;
+  projectId?: string;
+  confirm?: string;
+}
+
+export interface BulkSessionResult {
+  action: SessionBulkAction;
+  affected: number;
+}
+
+/** Apply one atomic bulk action to selected or all caller-owned sessions. */
+export function bulkSessions(
+  action: SessionBulkAction,
+  input: BulkSessionRequest = {},
+  options: ApiOptions = {},
+): Promise<BulkSessionResult> {
+  return request<BulkSessionResult>(
+    "POST",
+    "/sessions/bulk",
+    {
+      action,
+      ...(input.sessionIds !== undefined
+        ? { session_ids: input.sessionIds }
+        : {}),
+      ...(input.all !== undefined ? { all: input.all } : {}),
+      ...(input.projectId !== undefined
+        ? { project_id: input.projectId }
+        : {}),
+      ...(input.confirm !== undefined ? { confirm: input.confirm } : {}),
+    },
     options,
   );
 }
@@ -2686,6 +2861,29 @@ export function createRun(
   return request<Run>(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/runs`,
+    body,
+    options,
+  );
+}
+
+/** Send a group-chat message; only an explicit `@ChatGPT` mention starts a run. */
+export function sendSessionMessage(
+  sessionId: string,
+  text: string,
+  options: CreateRunOptions = {},
+): Promise<GroupMessageResponse> {
+  const body = definedFields({
+    input: { type: "text", text },
+    model: options.model ?? undefined,
+    attachments: options.attachments?.length ? options.attachments : undefined,
+    agent_id: options.agentId ?? undefined,
+    reasoning_effort: options.reasoningEffort ?? undefined,
+    mode: options.mode ?? undefined,
+    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
+  });
+  return request<GroupMessageResponse>(
+    "POST",
+    `/sessions/${encodeURIComponent(sessionId)}/messages`,
     body,
     options,
   );
@@ -3327,8 +3525,90 @@ export function createComputer(
     image: input.image && input.image.length > 0 ? input.image : undefined,
     cpu_limit: input.cpu_limit,
     memory_mb: input.memory_mb,
+    environment_id: input.environment_id,
   });
   return request<Computer>("POST", "/computers", body, options);
+}
+
+/** List reusable cloud environment profiles visible to the caller. */
+export function listEnvironmentProfiles(
+  options: ApiOptions = {},
+): Promise<EnvironmentProfile[]> {
+  return request<EnvironmentProfile[]>("GET", "/environments", undefined, options);
+}
+
+/** Create one reusable cloud environment profile. */
+export function createEnvironmentProfile(
+  input: EnvironmentProfileInput,
+  options: ApiOptions = {},
+): Promise<EnvironmentProfile> {
+  return request<EnvironmentProfile>("POST", "/environments", input, options);
+}
+
+/** Update one reusable cloud environment profile. */
+export function updateEnvironmentProfile(
+  id: string,
+  input: EnvironmentProfileInput,
+  options: ApiOptions = {},
+): Promise<EnvironmentProfile> {
+  return request<EnvironmentProfile>(
+    "PATCH",
+    `/environments/${encodeURIComponent(id)}`,
+    input,
+    options,
+  );
+}
+
+/** Delete one reusable cloud environment profile. */
+export function deleteEnvironmentProfile(
+  id: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/environments/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** List the caller's personal environment-secret names. */
+export function listEnvironmentSecrets(
+  options: ApiOptions = {},
+): Promise<EnvironmentSecret[]> {
+  return request<EnvironmentSecret[]>(
+    "GET",
+    "/me/environment-secrets",
+    undefined,
+    options,
+  );
+}
+
+/** Create or replace one personal environment secret. */
+export function upsertEnvironmentSecret(
+  name: string,
+  value: string,
+  options: ApiOptions = {},
+): Promise<EnvironmentSecret> {
+  return request<EnvironmentSecret>(
+    "PUT",
+    `/me/environment-secrets/${encodeURIComponent(name)}`,
+    { value },
+    options,
+  );
+}
+
+/** Delete one personal environment secret. */
+export function deleteEnvironmentSecret(
+  name: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/me/environment-secrets/${encodeURIComponent(name)}`,
+    undefined,
+    options,
+  );
 }
 
 /** Read one cloud computer (`GET /computers/{id}`). */
@@ -3656,6 +3936,19 @@ export function getUserFile(id: string, options: ApiOptions = {}): Promise<UserF
     "GET",
     `/files/${encodeURIComponent(id)}`,
     undefined,
+    options,
+  );
+}
+
+/** Mint a short-lived download link for a personal file library item. */
+export function createUserFileExport(
+  fileId: string,
+  options: ApiOptions = {},
+): Promise<UserFileExport> {
+  return request<UserFileExport>(
+    "POST",
+    `/files/${encodeURIComponent(fileId)}/exports`,
+    {},
     options,
   );
 }
@@ -4184,8 +4477,14 @@ export function getSpaceSettings(options: ApiOptions = {}): Promise<SpaceSetting
 }
 
 export interface SpacePolicyUpdate {
+  allowedIpCidrs?: string[];
+  agentStoreBrowsingEnabled?: boolean;
+  agentStorePublishingEnabled?: boolean;
+  defaultModel?: string | null;
+  workspaceInstructions?: string;
   retentionDays?: number | null;
   runQuotaPerDay?: number | null;
+  memberRunQuotaPerDay?: number | null;
   legalHold?: boolean;
   legalHoldReason?: string;
 }
@@ -4201,17 +4500,133 @@ export function updateSpaceSettings(
     "/space/settings",
     {
       ...(allowedModels !== undefined ? { allowed_models: allowedModels } : {}),
+      ...(policy.allowedIpCidrs !== undefined
+        ? { allowed_ip_cidrs: policy.allowedIpCidrs }
+        : {}),
+      ...(policy.agentStoreBrowsingEnabled !== undefined
+        ? { agent_store_browsing_enabled: policy.agentStoreBrowsingEnabled }
+        : {}),
+      ...(policy.agentStorePublishingEnabled !== undefined
+        ? { agent_store_publishing_enabled: policy.agentStorePublishingEnabled }
+        : {}),
+      ...(policy.defaultModel !== undefined
+        ? { default_model: policy.defaultModel }
+        : {}),
+      ...(policy.workspaceInstructions !== undefined
+        ? { workspace_instructions: policy.workspaceInstructions }
+        : {}),
       ...(policy.retentionDays !== undefined
         ? { retention_days: policy.retentionDays }
         : {}),
       ...(policy.runQuotaPerDay !== undefined
         ? { run_quota_per_day: policy.runQuotaPerDay }
         : {}),
+      ...(policy.memberRunQuotaPerDay !== undefined
+        ? { member_run_quota_per_day: policy.memberRunQuotaPerDay }
+        : {}),
       ...(policy.legalHold !== undefined ? { legal_hold: policy.legalHold } : {}),
       ...(policy.legalHoldReason !== undefined
         ? { legal_hold_reason: policy.legalHoldReason }
         : {}),
     },
+    options,
+  );
+}
+
+/** List verified-domain auto-join policies for the active space. */
+export function listWorkspaceDomains(
+  options: ApiOptions = {},
+): Promise<WorkspaceDomain[]> {
+  return request<WorkspaceDomain[]>("GET", "/space/domains", undefined, options);
+}
+
+/** Start DNS verification for a workspace domain. */
+export function createWorkspaceDomain(
+  domain: string,
+  autoJoinRole: WorkspaceDomainRole,
+  options: ApiOptions = {},
+): Promise<WorkspaceDomain> {
+  return request<WorkspaceDomain>(
+    "POST",
+    "/space/domains",
+    { domain, auto_join_role: autoJoinRole },
+    options,
+  );
+}
+
+/** Check the pending DNS TXT record for a workspace domain. */
+export function verifyWorkspaceDomain(
+  id: string,
+  options: ApiOptions = {},
+): Promise<WorkspaceDomain> {
+  return request<WorkspaceDomain>(
+    "POST",
+    `/space/domains/${encodeURIComponent(id)}/verify`,
+    undefined,
+    options,
+  );
+}
+
+/** Remove a workspace domain policy. */
+export function deleteWorkspaceDomain(
+  id: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/space/domains/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Read the workspace audit streaming configuration. */
+export function getAuditWebhook(
+  options: ApiOptions = {},
+): Promise<AuditWebhook> {
+  return request<AuditWebhook>(
+    "GET",
+    "/space/audit-webhook",
+    undefined,
+    options,
+  );
+}
+
+/** Create, update, enable or disable audit streaming. */
+export function updateAuditWebhook(
+  enabled: boolean,
+  url?: string,
+  options: ApiOptions = {},
+): Promise<AuditWebhook> {
+  return request<AuditWebhook>(
+    "PUT",
+    "/space/audit-webhook",
+    {
+      enabled,
+      ...(url !== undefined ? { url } : {}),
+    },
+    options,
+  );
+}
+
+/** Rotate the signing secret and return the new plaintext once. */
+export function rotateAuditWebhookSecret(
+  options: ApiOptions = {},
+): Promise<AuditWebhook> {
+  return request<AuditWebhook>(
+    "POST",
+    "/space/audit-webhook/rotate-secret",
+    undefined,
+    options,
+  );
+}
+
+/** Queue one synthetic audit event for delivery. */
+export function testAuditWebhook(options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "POST",
+    "/space/audit-webhook/test",
+    undefined,
     options,
   );
 }
@@ -4230,6 +4645,18 @@ export function installAgentTemplate(
     "POST",
     `/agent-templates/${encodeURIComponent(templateId)}/install`,
     {},
+    options,
+  );
+}
+
+/** Read workspace Agent Store browsing and publishing controls. */
+export function getAgentStorePolicy(
+  options: ApiOptions = {},
+): Promise<AgentStorePolicy> {
+  return request<AgentStorePolicy>(
+    "GET",
+    "/agent-store/policy",
+    undefined,
     options,
   );
 }

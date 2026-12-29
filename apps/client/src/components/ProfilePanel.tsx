@@ -3,6 +3,7 @@ import { AlertDialog, Button, Checkbox, Editor, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import {
+  bulkSessions,
   deleteMyAccount,
   exportMyData,
   getBuilderProfile,
@@ -104,6 +105,8 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const busy = signal(false);
   const exporting = signal(false);
   const deleting = signal(false);
+  const bulkBusy = signal(false);
+  const bulkMessage = signal<string | null>(null);
   const exportData = signal<string | null>(null);
   const exportMessage = signal<string | null>(null);
   const builderName = signal("");
@@ -338,6 +341,69 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
     } catch (error) {
       message.set(describeError(error));
       deleting.set(false);
+    }
+  };
+
+  const archiveAllSessions = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "归档全部会话？",
+      description: "当前空间内由你创建的普通会话会移入归档箱，可随时取消归档。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "archive", label: "归档" },
+      ],
+    });
+    if (result.action !== "archive") return;
+    bulkMessage.set(null);
+    bulkBusy.set(true);
+    try {
+      const output = await bulkSessions("archive", { all: true });
+      bulkMessage.set(`已归档 ${output.affected} 个会话`);
+      props.onUpdated?.();
+    } catch (error) {
+      bulkMessage.set(describeError(error));
+    } finally {
+      bulkBusy.set(false);
+    }
+  };
+
+  const unarchiveAllSessions = async (): Promise<void> => {
+    bulkMessage.set(null);
+    bulkBusy.set(true);
+    try {
+      const output = await bulkSessions("unarchive", { all: true });
+      bulkMessage.set(`已恢复 ${output.affected} 个会话`);
+      props.onUpdated?.();
+    } catch (error) {
+      bulkMessage.set(describeError(error));
+    } finally {
+      bulkBusy.set(false);
+    }
+  };
+
+  const deleteAllSessions = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "永久删除全部会话？",
+      description: "当前空间内由你创建的普通会话及其消息、运行记录会被永久删除，此操作不可撤销。",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "永久删除", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    bulkMessage.set(null);
+    bulkBusy.set(true);
+    try {
+      const output = await bulkSessions("delete", {
+        all: true,
+        confirm: "DELETE_ALL",
+      });
+      bulkMessage.set(`已永久删除 ${output.affected} 个会话`);
+      props.onUpdated?.();
+    } catch (error) {
+      bulkMessage.set(describeError(error));
+    } finally {
+      bulkBusy.set(false);
     }
   };
 
@@ -712,6 +778,45 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
             </Text>
           </Button>
         </View>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            testID="profile-archive-all"
+            disabled={bulkBusy()}
+            onPress={() => {
+              void archiveAllSessions();
+            }}
+            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-sm text-foreground">归档全部会话</Text>
+          </Button>
+          <Button
+            testID="profile-unarchive-all"
+            disabled={bulkBusy()}
+            onPress={() => {
+              void unarchiveAllSessions();
+            }}
+            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+          >
+            <Text class="text-sm text-foreground">取消归档全部</Text>
+          </Button>
+          <Button
+            testID="profile-delete-all-sessions"
+            disabled={bulkBusy()}
+            onPress={() => {
+              void deleteAllSessions();
+            }}
+            class="rounded-(--radius) border border-destructive/40 px-3 py-1.5 active:bg-destructive/10 disabled:opacity-50"
+          >
+            <Text class="text-sm text-destructive">删除全部会话</Text>
+          </Button>
+        </View>
+        <If when={bulkMessage()}>
+          {(text) => (
+            <Text testID="profile-bulk-message" class="text-xs text-muted-foreground">
+              {text()}
+            </Text>
+          )}
+        </If>
         <If when={exportMessage()}>
           {(text) => (
             <Text testID="profile-export-message" class="text-xs text-muted-foreground">

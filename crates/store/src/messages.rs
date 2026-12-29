@@ -125,6 +125,60 @@ pub async fn list_by_session(
     Ok(rows)
 }
 
+const COUNT_BY_SESSION_SQL: &str = "SELECT COUNT(*)
+       FROM messages
+      WHERE tenant_id = $1
+        AND session_id = $2";
+
+const LIST_AFTER_COUNT_BY_SESSION_SQL: &str = "SELECT *
+       FROM messages
+      WHERE tenant_id = $1
+        AND session_id = $2
+      ORDER BY created_at, id
+      LIMIT $3
+     OFFSET $4";
+
+/// Counts the messages of a session in the current tenant.
+pub async fn count_by_session(tx: &mut TenantTx<'_>, session_id: SessionId) -> Result<i64> {
+    let tenant_id = tx.tenant_id();
+
+    let count = sqlx::query_scalar::<_, i64>(COUNT_BY_SESSION_SQL)
+        .bind(tenant_id.into_inner())
+        .bind(session_id.into_inner())
+        .fetch_one(tx.conn())
+        .await?;
+
+    Ok(count)
+}
+
+/// Lists a page of messages from a session in chronological order.
+///
+/// `offset` is clamped to non-negative values and `limit` is clamped to
+/// `1..=MAX_LIST_LIMIT`.
+pub async fn list_after_count_by_session(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<MessageRow>> {
+    let tenant_id = tx.tenant_id();
+    let (offset, limit) = clamp_page_bounds(offset, limit);
+
+    let rows = sqlx::query_as::<_, MessageRow>(LIST_AFTER_COUNT_BY_SESSION_SQL)
+        .bind(tenant_id.into_inner())
+        .bind(session_id.into_inner())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(tx.conn())
+        .await?;
+
+    Ok(rows)
+}
+
+fn clamp_page_bounds(offset: i64, limit: i64) -> (i64, i64) {
+    (offset.max(0), limit.clamp(1, MAX_LIST_LIMIT))
+}
+
 /// Lists the most recent messages of a session in chronological order.
 ///
 /// The newest `limit` rows are selected, then sorted oldest-first so callers
@@ -365,5 +419,37 @@ mod tests {
         assert!(HISTORY_SEARCH_SQL.contains("AND NOT s.locked"));
         assert!(HISTORY_SEARCH_SQL.contains("ILIKE ANY($4::text[])"));
         assert!(HISTORY_SEARCH_SQL.contains("m.role IN ('user', 'assistant')"));
+    }
+
+    #[test]
+    fn pagination_queries_scope_to_tenant_and_session() {
+        let count_sql = COUNT_BY_SESSION_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let list_sql = LIST_AFTER_COUNT_BY_SESSION_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        assert_eq!(
+            count_sql,
+            "SELECT COUNT(*) FROM messages WHERE tenant_id = $1 AND session_id = $2"
+        );
+        assert_eq!(
+            list_sql,
+            "SELECT * FROM messages WHERE tenant_id = $1 AND session_id = $2 ORDER BY created_at, id LIMIT $3 OFFSET $4"
+        );
+    }
+
+    #[test]
+    fn page_bounds_are_clamped() {
+        assert_eq!(clamp_page_bounds(-10, 0), (0, 1));
+        assert_eq!(
+            clamp_page_bounds(25, MAX_LIST_LIMIT + 1),
+            (25, MAX_LIST_LIMIT)
+        );
+        assert_eq!(clamp_page_bounds(i64::MIN, i64::MIN), (0, 1));
+        assert_eq!(clamp_page_bounds(i64::MAX, 42), (i64::MAX, 42));
     }
 }

@@ -196,6 +196,36 @@ pub async fn count_runs(
     Ok(runs)
 }
 
+/// Counts the distinct runs initiated by one user in a space.
+pub async fn count_runs_for_user(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<i64> {
+    let tenant_id = tx.tenant_id();
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT u.run_id)::bigint
+           FROM usage_records AS u
+           JOIN runs AS r
+             ON r.tenant_id = u.tenant_id AND r.id = u.run_id
+          WHERE u.tenant_id = $1
+            AND u.space_id = $2
+            AND r.created_by_user_id = $3
+            AND u.created_at >= $4
+            AND u.created_at < $5",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(user_id.into_inner())
+    .bind(from)
+    .bind(to)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(runs)
+}
+
 /// Aggregates usage by model, UTC day and session creator.
 pub async fn breakdown(
     tx: &mut TenantTx<'_>,

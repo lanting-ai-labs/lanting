@@ -30,6 +30,7 @@ import {
   createRun,
   createSession,
   createSessionShare,
+  createUserFileExport,
   decideApproval,
   deleteArtifact,
   deleteArtifactComment,
@@ -41,6 +42,7 @@ import {
   getAuthConfig,
   getMe,
   getRunTree,
+  getSpaceSettings,
   getSessionDraft,
   getSessionFamily,
   getUsage,
@@ -59,11 +61,13 @@ import {
   listRunApprovals,
   listSessionShares,
   listSessionParticipants,
+  listSessionReads,
   listMessages,
   listMcpServers,
   listModels,
   markAllNotificationsRead,
   markNotificationRead,
+  markSessionRead,
   listPrompts,
   listProjects,
   listProjectShares,
@@ -76,6 +80,7 @@ import {
   SESSION_PAGE_SIZE,
   searchSessions,
   saveSessionDraft,
+  sendSessionMessage,
   revokeProjectShare,
   revokeArtifactShare,
   revokeSessionShare,
@@ -111,11 +116,13 @@ import type {
   ProjectShare,
   PromptTemplate,
   ReasoningEffort,
+  Run,
   RunAttachment,
   RunTreeNode,
   Session,
   SessionFamilyMember,
   SessionParticipant,
+  SessionReadCursor,
   SessionShare,
   UsageSummary,
   UserFile,
@@ -386,6 +393,7 @@ export function App() {
   const activeSpace = signal<string | null>(null);
   const experimental = signal(true);
   const selectedModel = signal<string | null>(null);
+  const workspaceDefaultModel = signal<string | null>(null);
   const agents = signal<Agent[]>([]);
   const selectedAgentId = signal<string | null>(null);
   const reasoningEffort = signal<ReasoningEffort | null>(null);
@@ -481,11 +489,13 @@ export function App() {
   const feedback = signal<Record<string, FeedbackRating>>({});
   const errorText = signal<string | null>(null);
   const statusText = signal<string | null>(null);
+  const contextNotice = signal<string | null>(null);
   const running = signal(false);
   const currentRunId = signal<string | null>(null);
   const approvals = signal<Approval[]>([]);
   const runTree = signal<RunTreeNode[]>([]);
   const sessionParticipants = signal<SessionParticipant[]>([]);
+  const sessionReadCursors = signal<SessionReadCursor[]>([]);
   const prediction = signal<string | null>(null);
 
   let subscription: RunSubscription | null = null;
@@ -531,6 +541,7 @@ export function App() {
   let branchSeq = 0;
   let sessionOffset = 0;
   let messagesSeq = 0;
+  let readCursorsSeq = 0;
   let loadedSessionId: string | null = null;
   let olderMessageRows: StoredMessage[] = [];
   let latestMessageRows: StoredMessage[] = [];
@@ -908,6 +919,7 @@ export function App() {
 
   const clearMessages = (): void => {
     messagesSeq += 1;
+    readCursorsSeq += 1;
     predictionPending.clear();
     predictionSeq += 1;
     loadedSessionId = null;
@@ -922,12 +934,47 @@ export function App() {
     messageLoadingMore.set(false);
     runTree.set([]);
     feedback.set({});
+    contextNotice.set(null);
     sessionParticipants.set([]);
+    sessionReadCursors.set([]);
     prediction.set(null);
     if (groupPollTimer !== null) {
       clearTimeout(groupPollTimer);
       groupPollTimer = null;
     }
+  };
+
+  const isGroupChatSession = (sessionId: string | null): boolean =>
+    Boolean(
+      sessionId &&
+        sessions().find((session) => session.id === sessionId)?.group_chat,
+    );
+
+  const upsertSessionReadCursor = (cursor: SessionReadCursor): void => {
+    sessionReadCursors.update((list) => [
+      ...list.filter((item) => item.user_id !== cursor.user_id),
+      cursor,
+    ]);
+  };
+
+  const markGroupMessageRead = (
+    sessionId: string,
+    messageId: string,
+    readSeq?: number,
+  ): void => {
+    void markSessionRead(sessionId, messageId)
+      .then((cursor) => {
+        if (
+          activeSessionId() !== sessionId ||
+          (readSeq !== undefined && readSeq !== readCursorsSeq)
+        ) {
+          return;
+        }
+        upsertSessionReadCursor(cursor);
+      })
+      .catch(() => {
+        // Read receipts are best effort and never block messaging.
+      });
   };
 
   const loadMessageFeedback = async (sessionId: string): Promise<void> => {
@@ -1019,12 +1066,18 @@ export function App() {
       return;
     }
     if (!force && loadedSessionId === sessionId) return;
+    if (loadedSessionId !== sessionId) sessionReadCursors.set([]);
     const seq = ++messagesSeq;
+    const readSeq = ++readCursorsSeq;
+    const groupChat = isGroupChatSession(sessionId);
     try {
       const rows = await listMessages(sessionId, 200);
-      const [participants, authors] = await Promise.all([
+      const [participants, authors, reads] = await Promise.all([
         listSessionParticipants(sessionId).catch(() => [] as SessionParticipant[]),
         listMessageAuthors(sessionId).catch(() => [] as MessageAuthor[]),
+        groupChat
+          ? listSessionReads(sessionId).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
       if (running() && !force) return;
@@ -1044,10 +1097,21 @@ export function App() {
       }
       messages.set(storedRowsToChat(mergeStoredRows()));
       sessionParticipants.set(participants);
+      if (groupChat) {
+        if (reads !== null && readSeq === readCursorsSeq) {
+          sessionReadCursors.set(reads);
+        }
+      } else {
+        sessionReadCursors.set([]);
+      }
       loadedSessionId = sessionId;
       void refreshPrediction(sessionId);
       void loadMessageFeedback(sessionId);
-      if (sessions().find((session) => session.id === sessionId)?.group_chat) {
+      if (groupChat) {
+        const latestMessageId = rows[rows.length - 1]?.id;
+        if (latestMessageId) {
+          markGroupMessageRead(sessionId, latestMessageId, readSeq);
+        }
         scheduleGroupPoll(sessionId);
       }
       const lastRun = [...rows]
@@ -1485,6 +1549,15 @@ export function App() {
           }
         }
         break;
+      case "context.compacted": {
+        const dropped = event.droppedMessages ?? 0;
+        const estimated = event.estimatedInputTokens ?? 0;
+        const available = event.availableInputTokens ?? 0;
+        contextNotice.set(
+          `上下文已压缩：省略 ${dropped} 条较早消息（估算 ${estimated} / ${available} tokens）`,
+        );
+        break;
+      }
       case "run.completed": {
         deltaBuffer?.flush();
         deltaBuffer = null;
@@ -1708,11 +1781,13 @@ export function App() {
     const mcpAccounts = snapshot
       ? snapshot.mcpAccounts
       : selectedMcpAccountOverrides();
+    const groupChat = isGroupChatSession(activeSessionId());
     stopSpeaking(true);
     errorText.set(null);
     statusText.set(null);
+    contextNotice.set(null);
     approvals.set([]);
-    running.set(true);
+    if (!groupChat) running.set(true);
     try {
       const token = await readToken();
       if (!token) throw new Error("未登录：未找到访问令牌");
@@ -1736,8 +1811,9 @@ export function App() {
       predictionPending.delete(sessionId);
       predictionSeq += 1;
       prediction.set(null);
+      const optimisticId = localId("user");
       appendMessage({
-        id: localId("user"),
+        id: optimisticId,
         role: "user",
         text,
         streaming: false,
@@ -1751,7 +1827,7 @@ export function App() {
           : mode === "video"
             ? `Use the generate_video tool to create: ${text}`
             : text;
-      const run = await createRun(sessionId, inputText, {
+      const runOptions = {
         model,
         attachments: attachments.map(toRunAttachment),
         agentId,
@@ -1764,11 +1840,56 @@ export function App() {
           mode === "shopping"
             ? mode
             : undefined,
-      });
-      if (generation !== sendGeneration || !running()) {
-        cancelRun(run.id).catch((error) =>
-          console.warn("cancelRun failed:", describeError(error)),
-        );
+      };
+      let run: Run | null = null;
+      if (groupChat) {
+        const result = await sendSessionMessage(sessionId, inputText, runOptions);
+        if (generation !== sendGeneration) {
+          if (result.run) {
+            cancelRun(result.run.id).catch((error) =>
+              console.warn("cancelRun failed:", describeError(error)),
+            );
+          }
+          return "cancelled";
+        }
+        if (result.message) {
+          const persisted = storedMessagesToChat([result.message]).find(
+            (message) => message.role === "user",
+          );
+          if (persisted) {
+            const authorName =
+              (activeAccountId()
+                ? participantNamesById.get(activeAccountId() ?? "")
+                : undefined) ?? displayName();
+            messages.update((list) =>
+              list.map((message) =>
+                message.id === optimisticId
+                  ? { ...persisted, authorName: authorName || undefined }
+                  : message,
+              ),
+            );
+            if (activeAccountId()) {
+              messageAuthorById.set(result.message.id, activeAccountId() ?? "");
+            }
+          }
+        }
+        run = result.run;
+        if (!run) {
+          if (result.message?.id) {
+            markGroupMessageRead(sessionId, result.message.id);
+          }
+          return "started";
+        }
+        running.set(true);
+      } else {
+        run = await createRun(sessionId, inputText, runOptions);
+      }
+      if (generation !== sendGeneration || !running() || !run) {
+        if (run) {
+          cancelRun(run.id).catch((error) =>
+            console.warn("cancelRun failed:", describeError(error)),
+          );
+        }
         return "cancelled";
       }
       const assistantId = localId("assistant");
@@ -1836,6 +1957,7 @@ export function App() {
     if (!sessionId || !beforeMessageId || running()) return false;
     errorText.set(null);
     statusText.set(null);
+    contextNotice.set(null);
     approvals.set([]);
     running.set(true);
     try {
@@ -2077,6 +2199,22 @@ export function App() {
         },
       ].slice(0, 8),
     );
+  };
+
+  const downloadUserFile = async (fileId: string, name: string): Promise<void> => {
+    statusText.set(`正在准备下载：${name}`);
+    try {
+      const ticket = await createUserFileExport(fileId);
+      const url = `${API_BASE_URL.replace(/\/+$/, "")}${ticket.path}`;
+      const result = await openUrl(url);
+      statusText.set(
+        result.opened
+          ? `已打开下载：${ticket.filename}`
+          : `下载失败：无法打开 ${ticket.filename}`,
+      );
+    } catch (error) {
+      statusText.set(`下载失败：${describeError(error)}`);
+    }
   };
 
   const refreshShares = async (sessionId: string): Promise<void> => {
@@ -3316,6 +3454,22 @@ export function App() {
     if (sessionId) selectSession(sessionId);
   };
 
+  const loadWorkspaceDefaultModel = async (): Promise<void> => {
+    try {
+      const settings = await getSpaceSettings();
+      const configured = settings.default_model?.trim() ?? "";
+      const option = models().find(
+        (model) =>
+          model.id === configured ||
+          `${model.provider}:${model.id}` === configured,
+      );
+      const fallback = option ? `${option.provider}:${option.id}` : configured || null;
+      workspaceDefaultModel.set(fallback);
+    } catch {
+      workspaceDefaultModel.set(null);
+    }
+  };
+
   const loadWorkspaceData = async (): Promise<void> => {
     await Promise.all([
       loadSessions(),
@@ -3327,6 +3481,7 @@ export function App() {
       refreshUsage(),
       loadNotifications(),
     ]);
+    await loadWorkspaceDefaultModel();
   };
 
   const refreshAccountState = async (): Promise<void> => {
@@ -3391,6 +3546,7 @@ export function App() {
   const selectSpace = (spaceId: string): void => {
     if (spaceId === activeSpace()) return;
     stop();
+    workspaceDefaultModel.set(null);
     setLockedChatUnlockToken(null);
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
@@ -3444,6 +3600,7 @@ export function App() {
     await writeActiveSpace(null);
     spaces.set([]);
     activeSpace.set(null);
+    workspaceDefaultModel.set(null);
     sessions.set([]);
     projects.set([]);
     models.set([]);
@@ -3522,6 +3679,7 @@ export function App() {
       branchRootId.set(null);
       branchFamily.set([]);
       activeProjectId.set(null);
+      workspaceDefaultModel.set(null);
       selectedModel.set(null);
       selectedAgentId.set(null);
       reasoningEffort.set(null);
@@ -4113,6 +4271,15 @@ export function App() {
           </View>
         )}
       </If>
+      <If when={contextNotice()}>
+        {(notice) => (
+          <View class="border-b border-border bg-muted/60 px-4 py-1.5">
+            <Text testID="context-compacted-notice" class="text-xs text-muted-foreground">
+              {notice()}
+            </Text>
+          </View>
+        )}
+      </If>
 
       <View class="flex-1 flex-row">
         <If when={showSidebar()}>
@@ -4168,6 +4335,7 @@ export function App() {
               spaces={spaces}
               activeSpace={activeSpace}
               selectedModel={selectedModel}
+              fallbackModel={workspaceDefaultModel}
               selectedAgent={selectedAgentId}
               reasoningEffort={reasoningEffort}
               usage={usage}
@@ -4214,6 +4382,7 @@ export function App() {
                 Boolean(sessions().find((session) => session.id === activeSessionId())?.group_chat)
               }
               participants={sessionParticipants}
+              readCursors={sessionReadCursors}
               activeProjectId={activeProjectId()}
               agent={() =>
                 agents().find((item) => item.id === selectedAgentId()) ?? null
@@ -4292,6 +4461,9 @@ export function App() {
               onSaveArtifact={(message) => {
                 void saveMessageAsArtifact(message);
               }}
+              onDownloadFile={(fileId, name) => {
+                void downloadUserFile(fileId, name);
+              }}
               onSpeakMessage={speakMessage}
               onToggleVoice={toggleVoice}
               onOpenMcpAccounts={() => {
@@ -4327,6 +4499,9 @@ export function App() {
               canImport={canImport()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onWorkspaceDefaultsChanged={(model) =>
+                workspaceDefaultModel.set(model)
+              }
               onLockedChatPinChanged={() => {
                 lockedSessions.set([]);
                 void loadSessions();
@@ -4372,6 +4547,9 @@ export function App() {
               canImport={canImport()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
+              onWorkspaceDefaultsChanged={(model) =>
+                workspaceDefaultModel.set(model)
+              }
               onLockedChatPinChanged={() => {
                 lockedSessions.set([]);
                 void loadSessions();

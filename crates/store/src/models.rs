@@ -5,6 +5,8 @@
 //! [`sqlx::FromRow`] implementations (no `query!` macro, the workspace builds
 //! offline without a database).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use lanting_authz::Role as MembershipRole;
 use lanting_types::{
@@ -247,7 +249,7 @@ fn role_from_db(value: &str) -> Result<Role, sqlx::Error> {
     }
 }
 
-fn membership_role_from_db(value: &str) -> Result<MembershipRole, sqlx::Error> {
+pub(crate) fn membership_role_from_db(value: &str) -> Result<MembershipRole, sqlx::Error> {
     MembershipRole::from_db(value).ok_or_else(|| decode_error("memberships.role", value))
 }
 
@@ -621,6 +623,117 @@ pg_row!(AuditEventRow, |row| {
     created_at: row.try_get("created_at")?,
 });
 
+/// Configuration and delivery health for one workspace audit webhook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditWebhookRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Workspace receiving audit events.
+    pub space_id: SpaceId,
+    /// Whether new audit events should be queued.
+    pub enabled: bool,
+    /// Destination URL.
+    pub endpoint: String,
+    /// Sealed HMAC signing secret.
+    pub secret_ciphertext: Vec<u8>,
+    /// AEAD nonce for the signing secret.
+    pub secret_nonce: Vec<u8>,
+    /// Administrator who configured the endpoint.
+    pub created_by_user_id: Option<UserId>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+    /// Most recent successful delivery.
+    pub last_delivery_at: Option<DateTime<Utc>>,
+    /// Most recent delivery error.
+    pub last_error: Option<String>,
+    /// Consecutive failed delivery attempts.
+    pub consecutive_failures: i32,
+}
+
+pg_row!(AuditWebhookRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    enabled: row.try_get("enabled")?,
+    endpoint: row.try_get("endpoint")?,
+    secret_ciphertext: row.try_get("secret_ciphertext")?,
+    secret_nonce: row.try_get("secret_nonce")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+    last_delivery_at: row.try_get("last_delivery_at")?,
+    last_error: row.try_get("last_error")?,
+    consecutive_failures: row.try_get("consecutive_failures")?,
+});
+
+/// One claimed audit webhook delivery joined with its event and endpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditWebhookDeliveryRow {
+    /// Outbox identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Workspace that owns the webhook.
+    pub space_id: SpaceId,
+    /// Audit event identifier.
+    pub audit_event_id: i64,
+    /// Destination URL.
+    pub endpoint: String,
+    /// Sealed HMAC signing secret.
+    pub secret_ciphertext: Vec<u8>,
+    /// AEAD nonce for the signing secret.
+    pub secret_nonce: Vec<u8>,
+    /// Acting user, when known.
+    pub user_id: Option<UserId>,
+    /// Stable audit action.
+    pub action: String,
+    /// Resource identifier or type.
+    pub resource: String,
+    /// Non-secret event metadata.
+    pub metadata: Value,
+    /// Audit event creation timestamp.
+    pub event_created_at: DateTime<Utc>,
+    /// Delivery attempts including the current claim.
+    pub attempts: i32,
+    /// Earliest next delivery attempt.
+    pub next_attempt_at: DateTime<Utc>,
+    /// Successful delivery timestamp.
+    pub delivered_at: Option<DateTime<Utc>>,
+    /// Terminal failure timestamp.
+    pub failed_at: Option<DateTime<Utc>>,
+    /// Last HTTP response status.
+    pub last_http_status: Option<i32>,
+    /// Last delivery error.
+    pub last_error: Option<String>,
+    /// Outbox creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(AuditWebhookDeliveryRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    audit_event_id: row.try_get("audit_event_id")?,
+    endpoint: row.try_get("endpoint")?,
+    secret_ciphertext: row.try_get("secret_ciphertext")?,
+    secret_nonce: row.try_get("secret_nonce")?,
+    user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
+    action: row.try_get("action")?,
+    resource: row.try_get("resource")?,
+    metadata: row.try_get("metadata")?,
+    event_created_at: row.try_get("event_created_at")?,
+    attempts: row.try_get("attempts")?,
+    next_attempt_at: row.try_get("next_attempt_at")?,
+    delivered_at: row.try_get("delivered_at")?,
+    failed_at: row.try_get("failed_at")?,
+    last_http_status: row.try_get("last_http_status")?,
+    last_error: row.try_get("last_error")?,
+    created_at: row.try_get("created_at")?,
+});
+
 /// A row of `sessions`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRow {
@@ -843,6 +956,93 @@ pg_row!(ServiceAccountTokenRow, |row| {
         .map(UserId::new),
     created_at: row.try_get("created_at")?,
     revoked_at: row.try_get("revoked_at")?,
+});
+
+/// One reusable cloud-computer environment profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvironmentProfileRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub name: String,
+    pub description: String,
+    pub image: String,
+    pub cpu_limit: i32,
+    pub memory_mb: i32,
+    pub install_script: String,
+    pub start_script: String,
+    pub env_vars: BTreeMap<String, String>,
+    pub required_secrets: Vec<String>,
+    pub network_secrets: Vec<String>,
+    pub vpn_secret: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    pub published: bool,
+    pub visibility: String,
+    pub created_by_user_id: Option<UserId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(EnvironmentProfileRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    name: row.try_get("name")?,
+    description: row.try_get("description")?,
+    image: row.try_get("image")?,
+    cpu_limit: row.try_get("cpu_limit")?,
+    memory_mb: row.try_get("memory_mb")?,
+    install_script: row.try_get("install_script")?,
+    start_script: row.try_get("start_script")?,
+    env_vars: row.try_get::<Json<BTreeMap<String, String>>, _>("env_vars")?.0,
+    required_secrets: row.try_get("required_secrets")?,
+    network_secrets: row.try_get("network_secrets")?,
+    vpn_secret: row.try_get("vpn_secret")?,
+    allowed_hosts: row.try_get("allowed_hosts")?,
+    published: row.try_get("published")?,
+    visibility: row.try_get("visibility")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// Metadata of one personal environment secret. Ciphertext is deliberately
+/// absent so listing paths cannot leak secret material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentSecretRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub user_id: UserId,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(EnvironmentSecretRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    name: row.try_get("name")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// Sealed value of one personal environment secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentSecretValue {
+    pub name: String,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+}
+
+pg_row!(EnvironmentSecretValue, |row| {
+    name: row.try_get("name")?,
+    ciphertext: row.try_get("ciphertext")?,
+    nonce: row.try_get("nonce")?,
 });
 
 /// One managed lifecycle hook.
@@ -1159,6 +1359,50 @@ pg_row!(BuilderProfileRow, |row| {
     domain: row.try_get("domain")?,
     verification_token: row.try_get("verification_token")?,
     verified_at: row.try_get("verified_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A verified email domain configured for one workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDomainRow {
+    /// Domain configuration identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Workspace joined by matching verified emails.
+    pub space_id: SpaceId,
+    /// Normalized lowercase domain.
+    pub domain: String,
+    /// Pending DNS TXT verification token.
+    pub verification_token: Option<String>,
+    /// Role granted to matching users.
+    pub auto_join_role: MembershipRole,
+    /// Administrator who configured the domain.
+    pub created_by_user_id: Option<UserId>,
+    /// Verification timestamp.
+    pub verified_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(WorkspaceDomainRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    domain: row.try_get("domain")?,
+    verification_token: row.try_get("verification_token")?,
+    auto_join_role: {
+        use sqlx::Row as _;
+        let value: String = row.try_get("auto_join_role")?;
+        membership_role_from_db(&value)?
+    },
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    verified_at: row.try_get("verified_at")?,
+    created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });
 
@@ -2419,10 +2663,22 @@ pub struct SpaceSettingsRow {
     pub space_id: SpaceId,
     /// Allowed model keys; empty means every advertised model is allowed.
     pub allowed_models: Vec<String>,
+    /// Allowed client CIDRs; empty means no network restriction.
+    pub allowed_ip_cidrs: Vec<String>,
+    /// Whether members may browse and install from the Agent Store.
+    pub agent_store_browsing_enabled: bool,
+    /// Whether members may publish Agents to the Agent Store.
+    pub agent_store_publishing_enabled: bool,
+    /// Workspace fallback model when no run, Agent or project overrides it.
+    pub default_model: Option<String>,
+    /// Instructions applied to every run in the workspace.
+    pub workspace_instructions: String,
     /// Conversation retention in days; `None` keeps conversations forever.
     pub retention_days: Option<i32>,
     /// Daily run limit for this space; `None` inherits the deployment limit.
     pub run_quota_per_day: Option<i32>,
+    /// Daily run limit for each member; `None` leaves members unlimited.
+    pub member_run_quota_per_day: Option<i32>,
     /// Whether workspace data is protected from deletion and retention.
     pub legal_hold_enabled: bool,
     /// Human-readable reason for the active or most recent legal hold.
@@ -2437,8 +2693,14 @@ pg_row!(SpaceSettingsRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     allowed_models: row.try_get("allowed_models")?,
+    allowed_ip_cidrs: row.try_get("allowed_ip_cidrs")?,
+    agent_store_browsing_enabled: row.try_get("agent_store_browsing_enabled")?,
+    agent_store_publishing_enabled: row.try_get("agent_store_publishing_enabled")?,
+    default_model: row.try_get("default_model")?,
+    workspace_instructions: row.try_get("workspace_instructions")?,
     retention_days: row.try_get("retention_days")?,
     run_quota_per_day: row.try_get("run_quota_per_day")?,
+    member_run_quota_per_day: row.try_get("member_run_quota_per_day")?,
     legal_hold_enabled: row.try_get("legal_hold_enabled")?,
     legal_hold_reason: row.try_get("legal_hold_reason")?,
     legal_hold_updated_at: row.try_get("legal_hold_updated_at")?,

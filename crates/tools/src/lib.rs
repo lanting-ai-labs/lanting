@@ -24,7 +24,9 @@ use thiserror::Error;
 use url::Url;
 
 pub mod command_rules;
+mod file_outputs;
 mod github;
+pub use file_outputs::FilePublishTool;
 pub use github::{DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubReadTool, GitHubWriteTool};
 
 /// Environment variable containing a SearXNG base URL for `web_search`.
@@ -74,6 +76,13 @@ pub struct ToolContext {
     pub computer_id: Option<ComputerId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolFileOutput {
+    pub name: String,
+    pub mime: String,
+    pub url: String,
+}
+
 /// Result returned to the model and persisted as a `tool_result`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolOutput {
@@ -85,6 +94,7 @@ pub struct ToolOutput {
     pub image_urls: Vec<String>,
     /// Generated video URLs to persist in the assistant message.
     pub video_urls: Vec<String>,
+    pub file_outputs: Vec<ToolFileOutput>,
 }
 
 /// Tool execution failure.
@@ -406,6 +416,7 @@ impl Tool for WebSearchTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -468,6 +479,7 @@ impl WebFetchTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -757,6 +769,7 @@ impl Tool for DeepResearchTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1132,6 +1145,7 @@ impl Tool for HttpActionTool {
             is_error: !status.is_success(),
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1679,6 +1693,7 @@ impl Tool for ChatTitleTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1803,6 +1818,7 @@ impl Tool for ScheduleTaskTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1855,6 +1871,7 @@ impl Tool for ListTasksTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -1974,6 +1991,7 @@ impl Tool for ManageTaskTool {
                 is_error: false,
                 image_urls: Vec::new(),
                 video_urls: Vec::new(),
+                file_outputs: Vec::new(),
             });
         }
         let row = match action.as_str() {
@@ -2030,6 +2048,7 @@ impl Tool for ManageTaskTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2129,6 +2148,7 @@ impl Tool for SaveMemoryTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2299,6 +2319,7 @@ impl Tool for KnowledgeSearchTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2475,6 +2496,7 @@ impl Tool for ArtifactTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2572,6 +2594,7 @@ impl Tool for TeamTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2653,6 +2676,7 @@ impl Tool for SkillLoadTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2749,6 +2773,7 @@ impl Tool for ComputerExecTool {
             is_error: result.exit_code != Some(0),
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2854,6 +2879,7 @@ impl Tool for ComputerFsTool {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -2947,6 +2973,7 @@ impl Tool for BrowserTool {
             is_error: false,
             image_urls,
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }

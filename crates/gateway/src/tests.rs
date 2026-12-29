@@ -2,7 +2,7 @@
 //! in-memory [`Backend`] so the auth, authz, quota, SSE and M1 CRUD paths can
 //! be exercised end to end.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use hmac::{Hmac, Mac};
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{
     AccessTokenResolver, AuthConfig, AuthState, GeneratedIds, Principal, PrincipalResolver,
@@ -183,6 +186,8 @@ type StoredSessionDraft = (String, DateTime<Utc>);
 
 /// A Canvas download ticket as the mock stores it.
 type StoredArtifactExport = (ArtifactView, String, DateTime<Utc>);
+/// A personal file download ticket as the mock stores it.
+type StoredFileExport = (UserFileView, DateTime<Utc>);
 
 /// In-memory [`Backend`] recording what the handlers asked for.
 pub(crate) struct MockBackend {
@@ -191,6 +196,7 @@ pub(crate) struct MockBackend {
     messages: Mutex<Vec<Message>>,
     participants: Mutex<Vec<(SessionId, SessionParticipantView)>>,
     message_authors: Mutex<Vec<(SessionId, MessageAuthorView)>>,
+    read_cursors: Mutex<Vec<(SessionId, SessionReadCursorView)>>,
     display_name: Mutex<Option<String>>,
     preferences: Mutex<Value>,
     builder_profile: Mutex<BuilderProfileView>,
@@ -208,6 +214,8 @@ pub(crate) struct MockBackend {
     collections: Mutex<Vec<CollectionView>>,
     documents: Mutex<Vec<DocumentView>>,
     computers: Mutex<Vec<ComputerView>>,
+    environment_profiles: Mutex<Vec<EnvironmentProfileView>>,
+    environment_secrets: Mutex<HashMap<String, (EnvironmentSecretView, String)>>,
     approvals: Mutex<Vec<ApprovalView>>,
     feedback: Mutex<Vec<MessageFeedbackView>>,
     shares: Mutex<Vec<(SessionShareView, String)>>,
@@ -225,6 +233,7 @@ pub(crate) struct MockBackend {
     artifact_versions: Mutex<Vec<(Uuid, ArtifactVersionView)>>,
     artifact_shares: Mutex<Vec<(ArtifactShareView, String)>>,
     artifact_exports: Mutex<HashMap<String, StoredArtifactExport>>,
+    file_exports: Mutex<HashMap<String, StoredFileExport>>,
     saml_identities: Mutex<HashMap<(String, String), UserId>>,
     saml_assertions: Mutex<HashSet<String>>,
     saml_requests: Mutex<HashMap<String, SamlAuthRequestRow>>,
@@ -247,6 +256,9 @@ pub(crate) struct MockBackend {
     agent_hooks: Mutex<Vec<AgentHookView>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
+    workspace_domains: Mutex<Vec<WorkspaceDomainView>>,
+    audit_webhook: Mutex<AuditWebhookView>,
+    audit_webhook_secret: Mutex<String>,
     pats: Mutex<Vec<(PatView, String)>>,
     service_accounts: Mutex<Vec<ServiceAccountView>>,
     service_account_tokens: Mutex<HashMap<Uuid, Vec<(ServiceAccountTokenView, String)>>>,
@@ -261,6 +273,7 @@ pub(crate) struct MockBackend {
     usage: Mutex<UsageView>,
     /// What `count_runs_between` reports, i.e. the runs already used today.
     runs_today: Mutex<i64>,
+    user_runs_today: Mutex<HashMap<UserId, i64>>,
     /// Whether `POST /credentials` is allowed to seal a key.
     byok: bool,
     /// When set, `get_run` reports a run as cancelled once its marker is
@@ -340,6 +353,7 @@ impl Default for MockBackend {
             messages: Mutex::new(Vec::new()),
             participants: Mutex::new(Vec::new()),
             message_authors: Mutex::new(Vec::new()),
+            read_cursors: Mutex::new(Vec::new()),
             display_name: Mutex::new(None),
             preferences: Mutex::new(json!({})),
             builder_profile: Mutex::new(BuilderProfileView {
@@ -367,6 +381,8 @@ impl Default for MockBackend {
             collections: Mutex::new(Vec::new()),
             documents: Mutex::new(Vec::new()),
             computers: Mutex::new(Vec::new()),
+            environment_profiles: Mutex::new(Vec::new()),
+            environment_secrets: Mutex::new(HashMap::new()),
             approvals: Mutex::new(Vec::new()),
             feedback: Mutex::new(Vec::new()),
             shares: Mutex::new(Vec::new()),
@@ -384,6 +400,7 @@ impl Default for MockBackend {
             artifact_versions: Mutex::new(Vec::new()),
             artifact_shares: Mutex::new(Vec::new()),
             artifact_exports: Mutex::new(HashMap::new()),
+            file_exports: Mutex::new(HashMap::new()),
             saml_identities: Mutex::new(HashMap::new()),
             saml_assertions: Mutex::new(HashSet::new()),
             saml_requests: Mutex::new(HashMap::new()),
@@ -407,13 +424,32 @@ impl Default for MockBackend {
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
                 allowed_models: Vec::new(),
+                allowed_ip_cidrs: Vec::new(),
+                agent_store_browsing_enabled: true,
+                agent_store_publishing_enabled: true,
+                default_model: None,
+                workspace_instructions: String::new(),
                 retention_days: None,
                 run_quota_per_day: None,
+                member_run_quota_per_day: None,
                 legal_hold: false,
                 legal_hold_reason: String::new(),
                 legal_hold_updated_at: None,
                 updated_at: timestamp(),
             }),
+            workspace_domains: Mutex::new(Vec::new()),
+            audit_webhook: Mutex::new(AuditWebhookView {
+                configured: false,
+                enabled: false,
+                endpoint: None,
+                secret_configured: false,
+                secret: None,
+                updated_at: None,
+                last_delivery_at: None,
+                last_error: None,
+                consecutive_failures: 0,
+            }),
+            audit_webhook_secret: Mutex::new(String::new()),
             pats: Mutex::new(Vec::new()),
             service_accounts: Mutex::new(Vec::new()),
             service_account_tokens: Mutex::new(HashMap::new()),
@@ -437,6 +473,7 @@ impl Default for MockBackend {
             hits: Mutex::new(Vec::new()),
             usage: Mutex::new(UsageView::default()),
             runs_today: Mutex::new(0),
+            user_runs_today: Mutex::new(HashMap::new()),
             byok: true,
             observer: None,
             reads_left: Mutex::new(None),
@@ -824,6 +861,11 @@ impl MockBackend {
         self
     }
 
+    fn with_user_runs_today(self, user_id: UserId, runs: i64) -> Self {
+        self.user_runs_today.lock().unwrap().insert(user_id, runs);
+        self
+    }
+
     fn without_byok(self) -> Self {
         Self {
             byok: false,
@@ -1113,6 +1155,106 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    async fn bulk_sessions(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        input: SessionBulkInput,
+    ) -> Result<SessionBulkResultView, StoreError> {
+        if input.action == SessionBulkAction::Delete {
+            self.ensure_deletions_allowed()?;
+        }
+        let explicit = input.session_ids.is_some();
+        let requested = input
+            .session_ids
+            .map(|ids| ids.into_iter().collect::<HashSet<_>>());
+        if requested
+            .as_ref()
+            .is_some_and(|ids| !ids.iter().all(|id| self.session_accessible(*id)))
+        {
+            return Err(StoreError::not_found("session", "selection"));
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(ids) = &requested
+            && !ids.is_empty()
+            && !ids
+                .iter()
+                .all(|id| sessions.iter().any(|session| session.id == *id))
+        {
+            return Err(StoreError::not_found("session", "selection"));
+        }
+        if requested.as_ref().is_some_and(|ids| !ids.is_empty()) {
+            let ids = requested.unwrap();
+            if input.action == SessionBulkAction::Delete {
+                let before = sessions.len();
+                sessions.retain(|session| !ids.contains(&session.id));
+                return Ok(SessionBulkResultView {
+                    action: input.action,
+                    affected: (before - sessions.len()) as u64,
+                });
+            }
+            let mut affected = 0_u64;
+            for session in sessions
+                .iter_mut()
+                .filter(|session| ids.contains(&session.id))
+            {
+                match input.action {
+                    SessionBulkAction::Archive => session.archived = true,
+                    SessionBulkAction::Unarchive => session.archived = false,
+                    SessionBulkAction::Pin => session.pinned = true,
+                    SessionBulkAction::Unpin => session.pinned = false,
+                    SessionBulkAction::Delete => {}
+                }
+                session.updated_at = timestamp();
+                affected += 1;
+            }
+            return Ok(SessionBulkResultView {
+                action: input.action,
+                affected,
+            });
+        }
+        if explicit {
+            return Err(StoreError::not_found("session", "selection"));
+        }
+        if input.action == SessionBulkAction::Delete {
+            let before = sessions.len();
+            sessions.retain(|session| {
+                session.temporary
+                    || session.group_chat
+                    || input
+                        .project_id
+                        .is_some_and(|project_id| session.project_id != Some(project_id))
+            });
+            return Ok(SessionBulkResultView {
+                action: input.action,
+                affected: (before - sessions.len()) as u64,
+            });
+        }
+        let mut affected = 0_u64;
+        for session in sessions.iter_mut().filter(|session| {
+            !session.temporary
+                && !session.group_chat
+                && input
+                    .project_id
+                    .is_none_or(|project_id| session.project_id == Some(project_id))
+        }) {
+            match input.action {
+                SessionBulkAction::Archive => session.archived = true,
+                SessionBulkAction::Unarchive => session.archived = false,
+                SessionBulkAction::Pin => session.pinned = true,
+                SessionBulkAction::Unpin => session.pinned = false,
+                SessionBulkAction::Delete => {}
+            }
+            session.updated_at = timestamp();
+            affected += 1;
+        }
+        Ok(SessionBulkResultView {
+            action: input.action,
+            affected,
+        })
+    }
+
     async fn get_locked_chat_pin(
         &self,
         _tenant_id: TenantId,
@@ -1332,6 +1474,125 @@ impl Backend for MockBackend {
             .filter(|(session, _)| *session == session_id)
             .map(|(_, author)| author.clone())
             .collect())
+    }
+
+    async fn append_group_message(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        parts: &[Part],
+        actor_user_id: UserId,
+    ) -> Result<Message, StoreError> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|session| session.id == session_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("session", session_id))?;
+        if !session.group_chat {
+            return Err(StoreError::Conflict(
+                "messages can only be appended to group chats".to_owned(),
+            ));
+        }
+        if !self
+            .participants
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, participant)| {
+                *session == session_id && participant.user_id == actor_user_id
+            })
+        {
+            return Err(StoreError::Conflict(
+                "user is not a participant in this group chat".to_owned(),
+            ));
+        }
+        let message = Message {
+            id: MessageId::new(Uuid::new_v4()),
+            session_id,
+            role: lanting_types::Role::User,
+            parts: parts.to_vec(),
+            run_id: None,
+            created_at: Utc::now(),
+        };
+        self.messages.lock().unwrap().push(message.clone());
+        self.message_authors.lock().unwrap().push((
+            session_id,
+            MessageAuthorView {
+                message_id: message.id,
+                user_id: actor_user_id,
+            },
+        ));
+        Ok(message)
+    }
+
+    async fn list_session_read_cursors(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionReadCursorView>, StoreError> {
+        Ok(self
+            .read_cursors
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _)| *session == session_id)
+            .map(|(_, cursor)| cursor.clone())
+            .collect())
+    }
+
+    async fn mark_session_read(
+        &self,
+        _tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+        message_id: MessageId,
+    ) -> Result<SessionReadCursorView, StoreError> {
+        if !self
+            .participants
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, participant)| *session == session_id && participant.user_id == user_id)
+        {
+            return Err(StoreError::not_found("participant", user_id));
+        }
+        let messages = self.messages.lock().unwrap();
+        let target_index = messages
+            .iter()
+            .position(|message| message.session_id == session_id && message.id == message_id)
+            .ok_or_else(|| StoreError::not_found("message", message_id))?;
+        drop(messages);
+
+        let mut cursors = self.read_cursors.lock().unwrap();
+        if let Some((_, current)) = cursors
+            .iter_mut()
+            .find(|(session, cursor)| *session == session_id && cursor.user_id == user_id)
+        {
+            let current_index = self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .position(|message| message.id == current.last_read_message_id)
+                .unwrap_or(0);
+            if target_index >= current_index {
+                current.last_read_message_id = message_id;
+                current.read_at = Utc::now();
+            }
+            return Ok(current.clone());
+        }
+
+        let cursor = SessionReadCursorView {
+            user_id,
+            last_read_message_id: message_id,
+            read_at: Utc::now(),
+        };
+        cursors.push((session_id, cursor.clone()));
+        Ok(cursor)
     }
 
     async fn list_messages(
@@ -4187,6 +4448,22 @@ impl Backend for MockBackend {
         Ok(*self.runs_today.lock().unwrap())
     }
 
+    async fn count_user_runs_between(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        user_id: UserId,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        Ok(*self
+            .user_runs_today
+            .lock()
+            .unwrap()
+            .get(&user_id)
+            .unwrap_or(&0))
+    }
+
     async fn usage_summary(
         &self,
         _tenant_id: TenantId,
@@ -4491,6 +4768,48 @@ impl Backend for MockBackend {
         Ok(files.remove(index))
     }
 
+    async fn create_file_export(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        input: FileExportInput<'_>,
+    ) -> Result<UserFileView, StoreError> {
+        let file = self
+            .user_files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == input.file_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("user_file", input.file_id))?;
+        self.file_exports.lock().unwrap().insert(
+            input.token_hash.to_owned(),
+            (file.clone(), input.expires_at),
+        );
+        Ok(file)
+    }
+
+    async fn public_file_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<FileExportDownloadView>, StoreError> {
+        let stored = self.file_exports.lock().unwrap().get(token_hash).cloned();
+        let Some((file, expires_at)) = stored else {
+            return Ok(None);
+        };
+        if expires_at <= Utc::now()
+            || !self
+                .user_files
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.id == file.id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(FileExportDownloadView { file }))
+    }
+
     async fn list_computers(
         &self,
         _tenant_id: TenantId,
@@ -4560,6 +4879,222 @@ impl Backend for MockBackend {
             computer.state = ComputerState::Destroyed;
         }
         Ok(())
+    }
+
+    async fn list_environment_profiles(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        include_all: bool,
+    ) -> Result<Vec<EnvironmentProfileView>, StoreError> {
+        Ok(self
+            .environment_profiles
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|profile| {
+                profile.space_id == space_id
+                    && (include_all
+                        || profile.created_by_user_id == Some(user_id)
+                        || (profile.published && profile.visibility == "space"))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn get_environment_profile(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        self.environment_profiles
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|profile| profile.id == id && profile.space_id == space_id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("environment_profile", id))
+    }
+
+    async fn create_environment_profile(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        let mut profiles = self.environment_profiles.lock().unwrap();
+        if profiles.iter().any(|profile| {
+            profile.space_id == space_id && profile.name.eq_ignore_ascii_case(&input.name)
+        }) {
+            return Err(StoreError::Conflict(format!(
+                "duplicate environment profile {}",
+                input.name
+            )));
+        }
+        let view = EnvironmentProfileView {
+            id: Uuid::new_v4(),
+            space_id,
+            name: input.name,
+            description: input.description,
+            image: input.image,
+            cpu_limit: input.cpu_limit,
+            memory_mb: input.memory_mb,
+            install_script: input.install_script,
+            start_script: input.start_script,
+            env_vars: input.env_vars,
+            required_secrets: input.required_secrets,
+            network_secrets: input.network_secrets,
+            vpn_secret: input.vpn_secret,
+            allowed_hosts: input.allowed_hosts,
+            published: input.published,
+            visibility: input.visibility,
+            created_by_user_id: Some(user_id),
+            can_edit: true,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        profiles.push(view.clone());
+        Ok(view)
+    }
+
+    async fn update_environment_profile(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        let mut profiles = self.environment_profiles.lock().unwrap();
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id == id && profile.space_id == space_id)
+            .ok_or_else(|| StoreError::not_found("environment_profile", id))?;
+        profile.name = input.name;
+        profile.description = input.description;
+        profile.image = input.image;
+        profile.cpu_limit = input.cpu_limit;
+        profile.memory_mb = input.memory_mb;
+        profile.install_script = input.install_script;
+        profile.start_script = input.start_script;
+        profile.env_vars = input.env_vars;
+        profile.required_secrets = input.required_secrets;
+        profile.network_secrets = input.network_secrets;
+        profile.vpn_secret = input.vpn_secret;
+        profile.allowed_hosts = input.allowed_hosts;
+        profile.published = input.published;
+        profile.visibility = input.visibility;
+        profile.updated_at = timestamp();
+        Ok(profile.clone())
+    }
+
+    async fn delete_environment_profile(
+        &self,
+        _tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut profiles = self.environment_profiles.lock().unwrap();
+        let position = profiles
+            .iter()
+            .position(|profile| profile.id == id && profile.space_id == space_id)
+            .ok_or_else(|| StoreError::not_found("environment_profile", id))?;
+        profiles.remove(position);
+        Ok(())
+    }
+
+    async fn list_environment_secrets(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<Vec<EnvironmentSecretView>, StoreError> {
+        let mut views = self
+            .environment_secrets
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(view, _)| view.clone())
+            .collect::<Vec<_>>();
+        views.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(views)
+    }
+
+    async fn upsert_environment_secret(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        name: &str,
+        value: &str,
+    ) -> Result<EnvironmentSecretView, StoreError> {
+        let mut secrets = self.environment_secrets.lock().unwrap();
+        if let Some((view, stored)) = secrets.get_mut(name) {
+            stored.clear();
+            stored.push_str(value);
+            view.updated_at = timestamp();
+            return Ok(view.clone());
+        }
+        let view = EnvironmentSecretView {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        secrets.insert(name.to_owned(), (view.clone(), value.to_owned()));
+        Ok(view)
+    }
+
+    async fn delete_environment_secret(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        self.environment_secrets
+            .lock()
+            .unwrap()
+            .remove(name)
+            .map(|_| ())
+            .ok_or_else(|| StoreError::not_found("environment_secret", name))
+    }
+
+    async fn resolve_environment_secrets(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        let secrets = self.environment_secrets.lock().unwrap();
+        Ok(names
+            .iter()
+            .filter_map(|name| {
+                secrets
+                    .get(name)
+                    .map(|(_, value)| (name.clone(), value.clone()))
+            })
+            .collect())
+    }
+
+    async fn resolve_computer_network_secrets(
+        &self,
+        _tenant_id: TenantId,
+        _computer_id: ComputerId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        let secrets = self.environment_secrets.lock().unwrap();
+        Ok(names
+            .iter()
+            .filter_map(|name| {
+                secrets
+                    .get(name)
+                    .map(|(_, value)| (name.clone(), value.clone()))
+            })
+            .collect())
     }
 
     async fn list_approvals(
@@ -6150,17 +6685,46 @@ impl Backend for MockBackend {
         Ok(self.space_settings.lock().unwrap().clone())
     }
 
+    async fn get_space_ip_allowlist(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(self.space_settings.lock().unwrap().allowed_ip_cidrs.clone())
+    }
+
     async fn update_space_settings(
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
+        allowed_ip_cidrs: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
         run_quota_per_day: Option<Option<i32>>,
+        member_run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
+        default_model: Option<Option<String>>,
+        workspace_instructions: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
         let previous = self.space_settings.lock().unwrap().clone();
+        let allowed_models = allowed_models.unwrap_or(previous.allowed_models);
+        let default_model = match default_model {
+            Some(value) => value,
+            None => previous.default_model,
+        };
+        if let Some(model) = default_model.as_deref()
+            && !allowed_models.is_empty()
+            && !allowed_models.iter().any(|entry| {
+                entry == model
+                    || lanting_provider::upstream_model_id(entry)
+                        == lanting_provider::upstream_model_id(model)
+            })
+        {
+            return Err(StoreError::Conflict(format!(
+                "default_model_not_allowed: default model {model} is not allowed in this space"
+            )));
+        }
         let legal_hold_next = legal_hold.unwrap_or(previous.legal_hold);
         let legal_hold_reason_next = match legal_hold {
             Some(true) => legal_hold_reason
@@ -6172,7 +6736,14 @@ impl Backend for MockBackend {
         let legal_hold_changed = legal_hold_next != previous.legal_hold
             || (legal_hold_next && legal_hold_reason_next != previous.legal_hold_reason);
         let view = SpaceSettingsView {
-            allowed_models: allowed_models.unwrap_or(previous.allowed_models),
+            allowed_models,
+            allowed_ip_cidrs: allowed_ip_cidrs.unwrap_or(previous.allowed_ip_cidrs),
+            agent_store_browsing_enabled: previous.agent_store_browsing_enabled,
+            agent_store_publishing_enabled: previous.agent_store_publishing_enabled,
+            default_model,
+            workspace_instructions: workspace_instructions
+                .map(str::to_owned)
+                .unwrap_or(previous.workspace_instructions),
             retention_days: match retention_days {
                 Some(value) => value,
                 None => previous.retention_days,
@@ -6180,6 +6751,10 @@ impl Backend for MockBackend {
             run_quota_per_day: match run_quota_per_day {
                 Some(value) => value,
                 None => previous.run_quota_per_day,
+            },
+            member_run_quota_per_day: match member_run_quota_per_day {
+                Some(value) => value,
+                None => previous.member_run_quota_per_day,
             },
             legal_hold: legal_hold_next,
             legal_hold_reason: legal_hold_reason_next,
@@ -6192,6 +6767,177 @@ impl Backend for MockBackend {
         };
         *self.space_settings.lock().unwrap() = view.clone();
         Ok(view)
+    }
+
+    async fn update_agent_store_policy(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        browsing_enabled: Option<bool>,
+        publishing_enabled: Option<bool>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let mut settings = self.space_settings.lock().unwrap();
+        settings.agent_store_browsing_enabled =
+            browsing_enabled.unwrap_or(settings.agent_store_browsing_enabled);
+        settings.agent_store_publishing_enabled =
+            publishing_enabled.unwrap_or(settings.agent_store_publishing_enabled);
+        settings.updated_at = timestamp();
+        Ok(settings.clone())
+    }
+
+    async fn list_workspace_domains(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<Vec<WorkspaceDomainView>, StoreError> {
+        Ok(self.workspace_domains.lock().unwrap().clone())
+    }
+
+    async fn create_workspace_domain(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _created_by_user_id: UserId,
+        domain: &str,
+        auto_join_role: Role,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        let mut domains = self.workspace_domains.lock().unwrap();
+        if domains.iter().any(|item| item.domain == domain) {
+            return Err(StoreError::Conflict(
+                "domain is already configured in this tenant".to_owned(),
+            ));
+        }
+        let token = crate::builder_profile::new_verification_token();
+        let view = WorkspaceDomainView {
+            id: Uuid::new_v4(),
+            domain: domain.to_owned(),
+            auto_join_role,
+            verified: false,
+            verification_token: Some(token.clone()),
+            verification_record: Some(crate::builder_profile::verification_record(domain)),
+            verification_value: Some(crate::builder_profile::verification_value(&token)),
+            verified_at: None,
+            created_at: timestamp(),
+            updated_at: timestamp(),
+        };
+        domains.push(view.clone());
+        Ok(view)
+    }
+
+    async fn get_workspace_domain(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        self.workspace_domains
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+            .ok_or_else(|| StoreError::not_found("workspace domain", id))
+    }
+
+    async fn mark_workspace_domain_verified(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        id: Uuid,
+        token: &str,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        let mut domains = self.workspace_domains.lock().unwrap();
+        let domain = domains
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| StoreError::not_found("workspace domain", id))?;
+        if domain.verified {
+            return Ok(domain.clone());
+        }
+        if domain.verification_token.as_deref() != Some(token) {
+            return Err(StoreError::Conflict(
+                "workspace domain verification token does not match".to_owned(),
+            ));
+        }
+        domain.verified = true;
+        domain.verification_token = None;
+        domain.verification_record = None;
+        domain.verification_value = None;
+        domain.verified_at = Some(timestamp());
+        domain.updated_at = timestamp();
+        Ok(domain.clone())
+    }
+
+    async fn delete_workspace_domain(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut domains = self.workspace_domains.lock().unwrap();
+        let before = domains.len();
+        domains.retain(|item| item.id != id);
+        if domains.len() == before {
+            return Err(StoreError::not_found("workspace domain", id));
+        }
+        Ok(())
+    }
+
+    async fn get_audit_webhook(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut view = self.audit_webhook.lock().unwrap().clone();
+        view.secret = None;
+        Ok(view)
+    }
+
+    async fn update_audit_webhook(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _created_by_user_id: UserId,
+        enabled: bool,
+        endpoint: &str,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut view = self.audit_webhook.lock().unwrap();
+        let created_secret = if !view.configured {
+            let secret = crate::state::new_audit_webhook_secret();
+            *self.audit_webhook_secret.lock().unwrap() = secret.clone();
+            Some(secret)
+        } else {
+            None
+        };
+        view.configured = true;
+        view.enabled = enabled;
+        view.endpoint = Some(endpoint.to_owned());
+        view.secret_configured = true;
+        view.secret = None;
+        view.updated_at = Some(timestamp());
+        let mut response = view.clone();
+        response.secret = created_secret;
+        Ok(response)
+    }
+
+    async fn rotate_audit_webhook_secret(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut view = self.audit_webhook.lock().unwrap();
+        if !view.configured {
+            return Err(StoreError::Conflict(
+                "configure the audit webhook before rotating its secret".to_owned(),
+            ));
+        }
+        let secret = crate::state::new_audit_webhook_secret();
+        *self.audit_webhook_secret.lock().unwrap() = secret.clone();
+        view.secret = None;
+        view.updated_at = Some(timestamp());
+        let mut response = view.clone();
+        response.secret = Some(secret);
+        Ok(response)
     }
 
     async fn record_audit(
@@ -7644,6 +8390,74 @@ impl BuilderDomainVerifier for FixedBuilderVerifier {
     }
 }
 
+#[derive(Clone, Default)]
+struct RecordingComputerOps {
+    commands: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ComputerOps for RecordingComputerOps {
+    async fn exec(
+        &self,
+        _computer_id: ComputerId,
+        request: lanting_computerd::ops::ExecRequest,
+    ) -> Result<lanting_computerd::ops::ExecResponse, ComputerOpsError> {
+        self.commands.lock().unwrap().push(request.command.clone());
+        let failed = request.command.contains("fail");
+        Ok(lanting_computerd::ops::ExecResponse {
+            stdout: if failed {
+                String::new()
+            } else {
+                "ok\n".to_owned()
+            },
+            stderr: if failed {
+                "setup failed".to_owned()
+            } else {
+                String::new()
+            },
+            exit_code: Some(if failed { 1 } else { 0 }),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
+
+    async fn list(
+        &self,
+        _computer_id: ComputerId,
+        _path: &str,
+    ) -> Result<lanting_computerd::ops::FsListing, ComputerOpsError> {
+        Err(ComputerOpsError {
+            status: 503,
+            code: "computer_daemon_unavailable".to_owned(),
+            message: "not used".to_owned(),
+        })
+    }
+
+    async fn read(
+        &self,
+        _computer_id: ComputerId,
+        _path: &str,
+    ) -> Result<lanting_computerd::ops::FsContent, ComputerOpsError> {
+        Err(ComputerOpsError {
+            status: 503,
+            code: "computer_daemon_unavailable".to_owned(),
+            message: "not used".to_owned(),
+        })
+    }
+
+    async fn write(
+        &self,
+        _computer_id: ComputerId,
+        _request: lanting_computerd::ops::FsWriteRequest,
+    ) -> Result<(), ComputerOpsError> {
+        Err(ComputerOpsError {
+            status: 503,
+            code: "computer_daemon_unavailable".to_owned(),
+            message: "not used".to_owned(),
+        })
+    }
+}
+
 fn router(role: Role, backend: MockBackend) -> Router {
     build_router(state(role, backend).0)
 }
@@ -7668,6 +8482,29 @@ fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) ->
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     }
+}
+
+fn request_from_peer(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    peer: std::net::IpAddr,
+    forwarded_for: Option<&str>,
+) -> Request<Body> {
+    let mut request = request(method, uri, token, body);
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            peer, 43123,
+        )));
+    if let Some(forwarded_for) = forwarded_for {
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_str(forwarded_for).unwrap(),
+        );
+    }
+    request
 }
 
 fn with_locked_chat_token(mut request: Request<Body>, token: &str) -> Request<Body> {
@@ -7809,6 +8646,7 @@ async fn external_mcp_endpoint_lists_and_calls_platform_tools() {
     assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 2);
 
     let response = app
+        .clone()
         .oneshot(request(
             "POST",
             "/mcp",
@@ -8800,6 +9638,137 @@ async fn group_chat_participants_and_message_authors_roundtrip() {
     assert_eq!(authors.as_array().unwrap().len(), 1);
     assert!(authors[0]["message_id"].is_string());
     assert!(authors[0]["user_id"].is_string());
+}
+
+#[tokio::test]
+async fn group_chat_messages_only_start_runs_on_explicit_chatgpt_mentions() {
+    let backend = Arc::new(MockBackend::default());
+    let member_id = UserId::new(Uuid::from_u128(0xbeef));
+    backend.members.lock().unwrap().push(MemberView {
+        user_id: member_id,
+        email: "bea@example.invalid".to_owned(),
+        display_name: "Bea".to_owned(),
+        role: Role::Member,
+        created_at: timestamp(),
+    });
+    let state = AppState::new(
+        backend.clone(),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    );
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions",
+            Some(TOKEN),
+            Some(json!({
+                "title": "Team",
+                "group_chat": true,
+                "participant_user_ids": [member_id],
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let session = body_json(response).await;
+    let id = session["id"].as_str().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/messages"),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello team"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let human = body_json(response).await;
+    assert!(human["message"]["id"].is_string());
+    assert_eq!(human["message"]["run_id"], Value::Null);
+    assert_eq!(human["run"], Value::Null);
+    assert!(backend.runs.lock().unwrap().is_empty());
+
+    let message_id = human["message"]["id"].as_str().unwrap();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/reads"),
+            Some(TOKEN),
+            Some(json!({"message_id": message_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cursor = body_json(response).await;
+    assert_eq!(cursor["last_read_message_id"], json!(message_id));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{id}/reads"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cursors = body_json(response).await;
+    assert_eq!(cursors.as_array().unwrap().len(), 1);
+    assert_eq!(cursors[0]["last_read_message_id"], json!(message_id));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/messages"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "@chatgptfoo is a handle"}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let not_a_mention = body_json(response).await;
+    assert_eq!(not_a_mention["run"], Value::Null);
+    assert!(not_a_mention["message"]["id"].is_string());
+    assert!(backend.runs.lock().unwrap().is_empty());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{id}/messages"),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "@chatgpt summarize this"}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let assistant = body_json(response).await;
+    assert_eq!(assistant["message"], Value::Null);
+    assert!(assistant["run"]["id"].is_string());
+    assert_eq!(backend.runs.lock().unwrap().len(), 1);
+    assert_eq!(
+        backend
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.run_id.is_some())
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -9850,6 +10819,98 @@ async fn sessions_can_be_searched_and_deleted() {
 }
 
 #[tokio::test]
+async fn bulk_session_actions_validate_scope_and_update_or_delete_chats() {
+    let app = router(
+        Role::Member,
+        MockBackend::default().with_session(session_id()),
+    );
+
+    for body in [
+        json!({"action": "archive", "all": true, "session_ids": [session_id()]}),
+        json!({"action": "archive"}),
+        json!({"action": "pin", "all": true}),
+        json!({"action": "delete", "all": true}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/sessions/bulk", Some(TOKEN), Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "pin",
+                "session_ids": [session_id(), session_id()]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["affected"], json!(1));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({"action": "archive", "all": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["affected"], json!(1));
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/sessions?archived=true", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let archived = body_json(response).await;
+    assert_eq!(archived.as_array().unwrap().len(), 1);
+    assert_eq!(archived[0]["archived"], json!(true));
+    assert_eq!(archived[0]["pinned"], json!(true));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({"action": "unarchive", "all": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["affected"], json!(1));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/sessions/bulk",
+            Some(TOKEN),
+            Some(json!({
+                "action": "delete",
+                "all": true,
+                "confirm": "DELETE_ALL"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(body_json(response).await["affected"], json!(1));
+    let response = app
+        .oneshot(request("GET", "/sessions", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn session_messages_are_restored_in_chronological_order() {
     let messages = vec![
         Message {
@@ -10453,6 +11514,7 @@ async fn an_empty_credential_is_400() {
     );
 
     let response = app
+        .clone()
         .oneshot(request(
             "POST",
             "/credentials",
@@ -10469,6 +11531,7 @@ async fn byok_is_disabled_without_a_master_key() {
     let app = router(Role::Owner, MockBackend::default().without_byok());
 
     let response = app
+        .clone()
         .oneshot(request(
             "POST",
             "/credentials",
@@ -10480,6 +11543,20 @@ async fn byok_is_disabled_without_a_master_key() {
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_json(response).await["code"], json!("byok_disabled"));
+    let response = app
+        .oneshot(request(
+            "PUT",
+            "/me/environment-secrets/API_KEY",
+            Some(TOKEN),
+            Some(json!({ "value": "placeholder-secret" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("secret_vault_disabled")
+    );
 }
 
 #[tokio::test]
@@ -10645,6 +11722,85 @@ async fn space_run_quota_overrides_and_clears_the_deployment_default() {
     assert_eq!(
         body_json(response).await["code"],
         json!("invalid_run_quota_per_day")
+    );
+}
+
+#[tokio::test]
+async fn member_run_quota_blocks_the_exhausted_member_and_can_be_cleared() {
+    let member = UserId::new(Uuid::from_u128(0x0e));
+    let app = build_router(state_with_quota(
+        Role::Owner,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_user_runs_today(member, 2),
+        Quota::new(10),
+    ));
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"member_run_quota_per_day": 2})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["member_run_quota_per_day"],
+        json!(2)
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("member_quota_exceeded")
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"member_run_quota_per_day": null})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await["member_run_quota_per_day"].is_null());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({"input": {"type": "text", "text": "hello"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"member_run_quota_per_day": 0})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_member_run_quota_per_day")
     );
 }
 
@@ -11362,6 +12518,95 @@ async fn agent_store_publish_search_install_and_unpublish_work() {
 }
 
 #[tokio::test]
+async fn agent_store_policy_controls_browsing_and_publishing() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "researcher",
+                "description": "Finds papers",
+                "model": "mock-model"
+            })),
+        ))
+        .await
+        .unwrap();
+    let agent_id = body_json(response).await["id"].as_str().unwrap().to_owned();
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "agent_store_browsing_enabled": false,
+                "agent_store_publishing_enabled": false
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = body_json(response).await;
+    assert_eq!(settings["agent_store_browsing_enabled"], json!(false));
+    assert_eq!(settings["agent_store_publishing_enabled"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/agent-store/policy", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_json(response).await,
+        json!({"browsing_enabled": false, "publishing_enabled": false})
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/agent-store", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("agent_store_disabled")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/agents/{agent_id}/store"),
+            Some(TOKEN),
+            Some(json!({"category": "research", "tags": []})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("agent_store_publishing_disabled")
+    );
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "agent_store_browsing_enabled": true,
+                "agent_store_publishing_enabled": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn openapi_import_builds_agent_actions_without_exposing_secrets() {
     let app = router(Role::Owner, MockBackend::default());
     let response = app
@@ -11950,6 +13195,193 @@ async fn builder_profile_verifies_domains_and_snapshots_store_metadata() {
 }
 
 #[tokio::test]
+async fn workspace_domains_verify_and_auto_join_policy_lifecycle() {
+    let app = router_with_builder_verifier(Role::Owner, MockBackend::default(), true);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "Docs.Example.COM.",
+                "auto_join_role": "admin"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_auto_join_role")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "localhost",
+                "auto_join_role": "member"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_workspace_domain")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "Docs.Example.COM.",
+                "auto_join_role": "member"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body_json(response).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["domain"], json!("docs.example.com"));
+    assert_eq!(created["auto_join_role"], json!("member"));
+    assert_eq!(created["verified"], json!(false));
+    assert_eq!(
+        created["verification_record"],
+        json!("_lanting.docs.example.com")
+    );
+    assert!(
+        created["verification_value"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("lanting-verification="))
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "docs.example.com",
+                "auto_join_role": "viewer"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/domains", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/space/domains/{id}/verify"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let verified = body_json(response).await;
+    assert_eq!(verified["verified"], json!(true));
+    assert!(verified["verification_token"].is_null());
+    assert!(verified["verification_record"].is_null());
+    assert!(verified["verified_at"].is_string());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/space/domains/{id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/domains", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert!(body_json(response).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn workspace_domain_management_requires_verified_dns_and_admin_role() {
+    let rejected = router_with_builder_verifier(Role::Owner, MockBackend::default(), false);
+    let response = rejected
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "example.com",
+                "auto_join_role": "viewer"
+            })),
+        ))
+        .await
+        .unwrap();
+    let created = body_json(response).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let response = rejected
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/space/domains/{id}/verify"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("workspace_domain_not_verified")
+    );
+
+    let member = router(Role::Member, MockBackend::default());
+    let response = member
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/domains",
+            Some(TOKEN),
+            Some(json!({
+                "domain": "example.com",
+                "auto_join_role": "member"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = member
+        .oneshot(request("GET", "/space/domains", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn profile_display_name_and_preferences_can_be_updated() {
     let app = router(Role::Owner, MockBackend::default());
     let response = app
@@ -12354,6 +13786,39 @@ async fn personal_file_library_uploads_lists_attaches_and_deletes_files() {
         .clone()
         .oneshot(request(
             "POST",
+            &format!("/files/{file_id}/exports"),
+            Some(TOKEN),
+            Some(json!({"expires_in_seconds": 60})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let ticket = body_json(response).await;
+    assert_eq!(ticket["file_id"], json!(file_id));
+    assert_eq!(ticket["filename"], json!("notes.txt"));
+    assert_eq!(ticket["mime"], json!("text/plain"));
+    let export_path = ticket["path"].as_str().unwrap().to_owned();
+    assert!(export_path.starts_with("/file-exports/"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &export_path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert!(
+        response.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("notes.txt")
+    );
+    assert_eq!(body_text(response).await, "library marker");
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
             "/sessions",
             Some(TOKEN),
             Some(json!({"title": "library run"})),
@@ -12404,6 +13869,12 @@ async fn personal_file_library_uploads_lists_attaches_and_deletes_files() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(objects.lock().unwrap().is_empty());
+    let response = app
+        .clone()
+        .oneshot(request("GET", &export_path, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let response = app
         .oneshot(request("GET", "/files", Some(TOKEN), None))
@@ -12843,6 +14314,398 @@ async fn computers_list_create_get_delete_roundtrip() {
         .await
         .unwrap();
     assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn environment_profiles_prepare_computers_and_run_setup_scripts() {
+    let ops = Arc::new(RecordingComputerOps::default());
+    let app = build_router(
+        state(Role::Owner, MockBackend::default())
+            .0
+            .with_computer_ops(ops.clone()),
+    );
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "rust-dev",
+                "description": "Rust development",
+                "image": "ubuntu-24.04",
+                "cpu_limit": 4,
+                "memory_mb": 8192,
+                "install_script": "echo install",
+                "start_script": "echo start",
+                "env_vars": {"RUST_LOG": "debug", "CARGO_TERM_COLOR": "always"},
+                "required_secrets": ["api_key", "wireguard_config"],
+                "network_secrets": ["api_key"],
+                "vpn_secret": "wireguard_config",
+                "allowed_hosts": [".github.com", "API.OPENAI.COM"],
+                "published": true,
+                "visibility": "space"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    let environment_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["published"], json!(true));
+    assert_eq!(created["visibility"], json!("space"));
+    assert_eq!(created["env_vars"]["RUST_LOG"], json!("debug"));
+    assert_eq!(
+        created["required_secrets"],
+        json!(["API_KEY", "WIREGUARD_CONFIG"])
+    );
+    assert_eq!(created["network_secrets"], json!(["API_KEY"]));
+    assert_eq!(created["vpn_secret"], json!("WIREGUARD_CONFIG"));
+    assert_eq!(
+        created["allowed_hosts"],
+        json!([".github.com", "api.openai.com"])
+    );
+    assert_eq!(created["can_edit"], json!(true));
+
+    let missing_secret = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/computers",
+            Some(TOKEN),
+            Some(json!({"environment_id": environment_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_secret.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(missing_secret).await["code"],
+        json!("missing_environment_secrets")
+    );
+    let stored_secret = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/environment-secrets/api_key",
+            Some(TOKEN),
+            Some(json!({"value": "placeholder-secret"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stored_secret.status(), StatusCode::OK);
+    assert_eq!(body_json(stored_secret).await["name"], json!("API_KEY"));
+    let listed_secrets = app
+        .clone()
+        .oneshot(request("GET", "/me/environment-secrets", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let listed_secrets = body_json(listed_secrets).await;
+    assert_eq!(listed_secrets.as_array().unwrap().len(), 1);
+    assert_eq!(listed_secrets[0]["name"], json!("API_KEY"));
+    assert!(listed_secrets[0].get("value").is_none());
+    let still_missing_vpn = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/computers",
+            Some(TOKEN),
+            Some(json!({"environment_id": environment_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(still_missing_vpn.status(), StatusCode::CONFLICT);
+    let vpn_secret = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/environment-secrets/WIREGUARD_CONFIG",
+            Some(TOKEN),
+            Some(json!({"value": "[Interface]\nPrivateKey = test-only\n"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(vpn_secret.status(), StatusCode::OK);
+
+    let computer = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/computers",
+            Some(TOKEN),
+            Some(json!({"environment_id": environment_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(computer.status(), StatusCode::CREATED);
+    let computer = body_json(computer).await;
+    assert_eq!(computer["name"], json!("rust-dev"));
+    assert_eq!(computer["image"], json!("ubuntu-24.04"));
+    assert_eq!(computer["cpu_limit"], json!(4));
+    assert_eq!(computer["memory_mb"], json!(8192));
+    assert_eq!(
+        ops.commands.lock().unwrap().as_slice(),
+        ["echo install", "echo start"]
+    );
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/environments/{environment_id}"),
+            Some(TOKEN),
+            Some(json!({"published": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(body_json(published).await["published"], json!(false));
+
+    let listed = app
+        .clone()
+        .oneshot(request("GET", "/environments", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(listed).await.as_array().unwrap().len(), 1);
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/environments/{environment_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let failing = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "broken",
+                "install_script": "fail setup"
+            })),
+        ))
+        .await
+        .unwrap();
+    let failing_id = body_json(failing).await["id"].as_str().unwrap().to_owned();
+    let secret = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "secret-env",
+                "env_vars": {"API_TOKEN": "must-not-be-stored"}
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(secret.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(secret).await["code"],
+        json!("invalid_environment_variables")
+    );
+    let contradictory = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "private-published",
+                "published": true,
+                "visibility": "private"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(contradictory.status(), StatusCode::BAD_REQUEST);
+    let invalid_host = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-egress",
+                "allowed_hosts": ["http://example.com/path"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_host.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_host).await["code"],
+        json!("invalid_environment_hosts")
+    );
+    let invalid_network_secret = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-network-secret",
+                "network_secrets": ["API_KEY"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_network_secret.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_network_secret).await["code"],
+        json!("invalid_environment_secrets")
+    );
+    let invalid_vpn = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/environments",
+            Some(TOKEN),
+            Some(json!({
+                "name": "bad-vpn",
+                "vpn_secret": "WIREGUARD_CONFIG",
+                "allowed_hosts": ["api.openai.com"]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_vpn.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_vpn).await["code"],
+        json!("invalid_environment_vpn")
+    );
+    let failed_setup = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/computers",
+            Some(TOKEN),
+            Some(json!({"environment_id": failing_id})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(failed_setup.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        body_json(failed_setup).await["code"],
+        json!("environment_setup_failed")
+    );
+    let deleted_secret = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            "/me/environment-secrets/API_KEY",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted_secret.status(), StatusCode::NO_CONTENT);
+    let deleted_vpn = app
+        .oneshot(request(
+            "DELETE",
+            "/me/environment-secrets/WIREGUARD_CONFIG",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted_vpn.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn egress_broker_resolves_network_secrets_from_a_signed_policy() {
+    let secret = b"0123456789abcdef0123456789abcdef";
+    let app = build_router(
+        state(Role::Owner, MockBackend::default())
+            .0
+            .with_egress_policy_secret(secret.to_vec()),
+    );
+    let stored = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/me/environment-secrets/API_KEY",
+            Some(TOKEN),
+            Some(json!({"value": "placeholder-secret"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stored.status(), StatusCode::OK);
+
+    let claims = json!({
+        "v": 1,
+        "tenant_id": tenant_id(),
+        "computer_id": computer_id(),
+        "allowed_hosts": [],
+        "network_secrets": ["API_KEY"]
+    });
+    let payload = serde_json::to_vec(&claims).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(&payload);
+    let token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&payload),
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/internal/egress/credentials",
+            Some(std::str::from_utf8(secret).unwrap()),
+            Some(json!({"token": token})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        body_json(response).await["values"]["API_KEY"],
+        json!("placeholder-secret")
+    );
+
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/internal/egress/credentials",
+            Some(std::str::from_utf8(secret).unwrap()),
+            Some(json!({"token": "invalid"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_egress_policy")
+    );
+    let unauthorized = app
+        .oneshot(request(
+            "POST",
+            "/internal/egress/credentials",
+            None,
+            Some(json!({"token": token})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body_json(unauthorized).await["code"],
+        json!("invalid_broker_credentials")
+    );
 }
 
 #[tokio::test]
@@ -13840,6 +15703,97 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
 }
 
 #[tokio::test]
+async fn workspace_defaults_persist_and_require_an_allowed_model() {
+    let app = router(Role::Owner, MockBackend::default());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "allowed_models": ["openai:gpt-4o"],
+                "default_model": "gpt-4o",
+                "workspace_instructions": "  Use approved terminology.  "
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = body_json(response).await;
+    assert_eq!(settings["default_model"], json!("gpt-4o"));
+    assert_eq!(
+        settings["workspace_instructions"],
+        json!("Use approved terminology.")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"default_model": "anthropic:claude-sonnet-4-5"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("default_model_not_allowed")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": ["anthropic:claude-sonnet-4-5"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("default_model_not_allowed")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"workspace_instructions": "x".repeat(8001)})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_workspace_instructions")
+    );
+
+    let response = app
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "default_model": null,
+                "workspace_instructions": ""
+            })),
+        ))
+        .await
+        .unwrap();
+    let settings = body_json(response).await;
+    assert_eq!(settings["default_model"], Value::Null);
+    assert_eq!(settings["workspace_instructions"], json!(""));
+}
+
+#[tokio::test]
 async fn legal_hold_protects_data_and_compliance_export_supports_formats() {
     let message_id = MessageId::new(Uuid::from_u128(0x9a11));
     let backend = MockBackend::default()
@@ -14046,6 +16000,276 @@ async fn space_retention_policy_can_be_set_and_cleared() {
     assert_eq!(
         body_json(response).await["code"],
         json!("invalid_retention_days")
+    );
+}
+
+#[tokio::test]
+async fn workspace_ip_allowlist_blocks_disallowed_clients_and_spoofed_headers() {
+    let state = AppState::new(
+        Arc::new(MockBackend::default()),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    )
+    .with_trusted_proxy_cidrs(
+        crate::network_policy::parse_trusted_proxy_cidrs("10.0.0.0/8").unwrap(),
+    );
+    let app = build_router(state);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_ip_cidrs": ["0.0.0.0/0"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_ip_allowlist")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({
+                "allowed_ip_cidrs": [
+                    "203.0.113.9/24",
+                    "203.0.113.10",
+                    "2001:db8::/32",
+                    "203.0.113.0/24"
+                ]
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["allowed_ip_cidrs"],
+        json!(["203.0.113.0/24", "203.0.113.10/32", "2001:db8::/32"])
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/settings", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["code"], json!("ip_not_allowed"));
+
+    let response = app
+        .clone()
+        .oneshot(request_from_peer(
+            "GET",
+            "/space/settings",
+            Some(TOKEN),
+            None,
+            "10.0.0.2".parse().unwrap(),
+            Some("198.51.100.1, 203.0.113.42, 10.0.0.3"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(request_from_peer(
+            "GET",
+            "/space/settings",
+            Some(TOKEN),
+            None,
+            "10.0.0.2".parse().unwrap(),
+            Some("203.0.113.42, 198.51.100.1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(request_from_peer(
+            "GET",
+            "/space/settings",
+            Some(TOKEN),
+            None,
+            "198.51.100.1".parse().unwrap(),
+            Some("203.0.113.42"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(request_from_peer(
+            "GET",
+            "/space/settings",
+            Some(TOKEN),
+            None,
+            "10.0.0.2".parse().unwrap(),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(request_from_peer(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_ip_cidrs": []})),
+            "10.0.0.2".parse().unwrap(),
+            Some("203.0.113.42"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        body_json(response).await["allowed_ip_cidrs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let response = app
+        .oneshot(request("GET", "/space/settings", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audit_webhook_streaming_configures_secrets_and_queues_test_events() {
+    let backend = Arc::new(MockBackend::default());
+    let app = build_router(AppState::new(
+        backend.clone(),
+        auth_state(Role::Owner),
+        None,
+        Arc::new(CancelRegistry::memory()),
+    ));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/audit-webhook", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["configured"], json!(false));
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/space/audit-webhook",
+            Some(TOKEN),
+            Some(json!({
+                "enabled": true,
+                "url": "http://siem.example.com/audit"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(response).await["code"],
+        json!("invalid_audit_webhook_url")
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/audit-webhook/rotate-secret",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/space/audit-webhook",
+            Some(TOKEN),
+            Some(json!({
+                "enabled": true,
+                "url": "https://siem.example.invalid/audit"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let configured = body_json(response).await;
+    assert_eq!(configured["configured"], json!(true));
+    assert_eq!(configured["enabled"], json!(true));
+    assert_eq!(
+        configured["endpoint"],
+        json!("https://siem.example.invalid/audit")
+    );
+    let first_secret = configured["secret"].as_str().unwrap().to_owned();
+    assert!(first_secret.starts_with("lanting_whsec_"));
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/space/audit-webhook", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let current = body_json(response).await;
+    assert_eq!(current["secret_configured"], json!(true));
+    assert!(current.get("secret").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/audit-webhook/rotate-secret",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated = body_json(response).await;
+    let second_secret = rotated["secret"].as_str().unwrap();
+    assert!(second_secret.starts_with("lanting_whsec_"));
+    assert_ne!(second_secret, first_secret);
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/space/audit-webhook/test",
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let events = backend.audit_events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.action == "audit_webhook.update")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.action == "audit_webhook.secret.rotate")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.action == "audit_webhook.test")
     );
 }
 

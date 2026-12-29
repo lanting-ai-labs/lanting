@@ -726,6 +726,7 @@ impl McpToolset {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 
@@ -772,6 +773,7 @@ impl McpToolset {
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }
@@ -883,6 +885,7 @@ impl ToolExecutor for McpToolset {
             is_error,
             image_urls: parsed.images,
             video_urls: Vec::new(),
+            file_outputs: Vec::new(),
         })
     }
 }

@@ -11,13 +11,14 @@
 //! RLS apply to every statement. The trait exists so the HTTP surface —
 //! including the SSE replay path — can be tested without a database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use ipnet::IpNet;
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{
     AccessTokenResolver, AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver,
@@ -37,9 +38,10 @@ use lanting_provider::{
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
     AgentId, AgentListingId, AgentListingRow, ApprovalId, ApprovalStatus, ArtifactCommentRow,
-    ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow, DocumentId, DocumentStatus,
-    EventRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, SkillId, SkillRow,
-    SpaceSettingsRow, Store, StoreError, TenantTx, UserFileId, UserFileRow,
+    AuditWebhookRow, ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow, DocumentId,
+    DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, SkillId,
+    SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, UserFileId, UserFileRow,
+    WorkspaceDomainRow,
     agent_actions::{
         self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
         StoredAgentAction,
@@ -47,12 +49,13 @@ use lanting_store::{
     agent_shares,
     agent_store::{self, AgentListingFilter, AgentListingSort},
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
-    builder_profiles, collections, compliance, credentials, documents, events, feedback,
-    github_connections, hooks, identities, integrations, invitations, locked_chat, media,
-    memberships, memories, messages, notifications, pats, project_members, project_shares,
-    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts,
-    session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage,
-    user_files, users,
+    audit_webhooks, builder_profiles, collections, compliance, computers, credentials, documents,
+    environment_profiles, environment_secrets, events, feedback, file_exports, github_connections,
+    group_chat, hooks, identities, integrations, invitations, locked_chat, media, memberships,
+    memories, messages, notifications, pats, project_members, project_shares, projects, prompts,
+    public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts, session_drafts,
+    sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
+    workspace_domains,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -72,7 +75,7 @@ use crate::agent_oauth::{
     AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart,
 };
 use crate::builder_profile::{
-    BuilderDomainVerifier, HttpBuilderDomainVerifier, verification_record,
+    BuilderDomainVerifier, HttpBuilderDomainVerifier, verification_record, verification_value,
 };
 use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
@@ -299,6 +302,17 @@ pub struct MessageAuthorView {
     pub message_id: MessageId,
     /// User who authored the message.
     pub user_id: UserId,
+}
+
+/// Last message a group participant has marked as read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReadCursorView {
+    /// User whose read position is recorded.
+    pub user_id: UserId,
+    /// Latest message read by that participant.
+    pub last_read_message_id: MessageId,
+    /// Time the read position last advanced.
+    pub read_at: DateTime<Utc>,
 }
 
 /// One item in a Pulse digest.
@@ -945,6 +959,41 @@ pub struct ArtifactExportDownloadView {
     pub artifact: ArtifactView,
     /// `original` or `json`.
     pub format: String,
+}
+
+/// Input for minting one short-lived personal file download ticket.
+#[derive(Clone, Debug)]
+pub struct FileExportInput<'a> {
+    /// User requesting the download.
+    pub user_id: UserId,
+    /// Personal file being exported.
+    pub file_id: UserFileId,
+    /// SHA-256 hex digest of the bearer token.
+    pub token_hash: &'a str,
+    /// Ticket expiration.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A short-lived download ticket for a personal file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileExportView {
+    /// File being downloaded.
+    pub file_id: UserFileId,
+    /// Suggested download filename.
+    pub filename: String,
+    /// Response content type.
+    pub mime: String,
+    /// Relative bearer download path.
+    pub path: String,
+    /// Ticket expiration.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Resolved personal file download metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileExportDownloadView {
+    /// File metadata at download time.
+    pub file: UserFileView,
 }
 
 /// Input for completing one verified SAML assertion atomically.
@@ -1872,12 +1921,67 @@ pub struct SkillPatchInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceSettingsView {
     pub allowed_models: Vec<String>,
+    pub allowed_ip_cidrs: Vec<String>,
+    pub agent_store_browsing_enabled: bool,
+    pub agent_store_publishing_enabled: bool,
+    pub default_model: Option<String>,
+    pub workspace_instructions: String,
     pub retention_days: Option<i32>,
     pub run_quota_per_day: Option<i32>,
+    pub member_run_quota_per_day: Option<i32>,
     pub legal_hold: bool,
     pub legal_hold_reason: String,
     pub legal_hold_updated_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A workspace email domain and its DNS verification state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDomainView {
+    /// Domain configuration identifier.
+    pub id: Uuid,
+    /// Normalized lowercase domain.
+    pub domain: String,
+    /// Role granted to matching verified emails.
+    pub auto_join_role: lanting_authz::Role,
+    /// Whether the DNS TXT record has been verified.
+    pub verified: bool,
+    /// Pending DNS TXT token, omitted after verification.
+    pub verification_token: Option<String>,
+    /// DNS TXT record name while verification is pending.
+    pub verification_record: Option<String>,
+    /// Exact DNS TXT value while verification is pending.
+    pub verification_value: Option<String>,
+    /// Verification timestamp.
+    pub verified_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Workspace audit webhook configuration and delivery health.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditWebhookView {
+    /// Whether an endpoint and signing secret have been configured.
+    pub configured: bool,
+    /// Whether new audit events are currently queued.
+    pub enabled: bool,
+    /// Destination URL, when configured.
+    pub endpoint: Option<String>,
+    /// Whether an encrypted signing secret exists.
+    pub secret_configured: bool,
+    /// Plaintext secret returned once after creation or rotation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Last configuration update.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Most recent successful delivery.
+    pub last_delivery_at: Option<DateTime<Utc>>,
+    /// Most recent delivery error.
+    pub last_error: Option<String>,
+    /// Consecutive failed delivery attempts.
+    pub consecutive_failures: i32,
 }
 
 /// A personal access token view; plaintext is returned only on creation.
@@ -2239,6 +2343,59 @@ pub struct ComputerView {
     pub created_at: DateTime<Utc>,
 }
 
+/// One reusable cloud-computer environment profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentProfileView {
+    pub id: Uuid,
+    pub space_id: SpaceId,
+    pub name: String,
+    pub description: String,
+    pub image: String,
+    pub cpu_limit: i32,
+    pub memory_mb: i32,
+    pub install_script: String,
+    pub start_script: String,
+    pub env_vars: BTreeMap<String, String>,
+    pub required_secrets: Vec<String>,
+    pub network_secrets: Vec<String>,
+    pub vpn_secret: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    pub published: bool,
+    pub visibility: String,
+    pub created_by_user_id: Option<UserId>,
+    pub can_edit: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fields required to create or replace an environment profile.
+#[derive(Clone, Debug)]
+pub struct EnvironmentProfileInput {
+    pub name: String,
+    pub description: String,
+    pub image: String,
+    pub cpu_limit: i32,
+    pub memory_mb: i32,
+    pub install_script: String,
+    pub start_script: String,
+    pub env_vars: BTreeMap<String, String>,
+    pub required_secrets: Vec<String>,
+    pub network_secrets: Vec<String>,
+    pub vpn_secret: Option<String>,
+    pub allowed_hosts: Vec<String>,
+    pub published: bool,
+    pub visibility: String,
+}
+
+/// Redacted metadata of one personal environment secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentSecretView {
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Filters of `GET /sessions`.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionFilter {
@@ -2278,6 +2435,55 @@ pub struct SessionPatch {
     pub archived: Option<bool>,
     /// New project.
     pub project_id: Option<Option<ProjectId>>,
+}
+
+/// Bulk action over visible sessions or caller-owned root chats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionBulkAction {
+    /// Move sessions into the archive.
+    Archive,
+    /// Restore sessions from the archive.
+    Unarchive,
+    /// Pin selected sessions.
+    Pin,
+    /// Unpin selected sessions.
+    Unpin,
+    /// Permanently delete matching sessions.
+    Delete,
+}
+
+impl SessionBulkAction {
+    /// Stable audit action suffix.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Validated bulk session operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionBulkInput {
+    /// Operation to apply.
+    pub action: SessionBulkAction,
+    /// Explicit session ids, or `None` for caller-owned root chats.
+    pub session_ids: Option<Vec<SessionId>>,
+    /// Optional project filter for an all-sessions operation.
+    pub project_id: Option<ProjectId>,
+}
+
+/// Result of a bulk session operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBulkResultView {
+    /// Operation that ran.
+    pub action: SessionBulkAction,
+    /// Number of affected sessions.
+    pub affected: u64,
 }
 
 /// Fields of `POST /projects`.
@@ -2703,6 +2909,15 @@ pub trait Backend: Send + Sync {
         session_id: SessionId,
     ) -> Result<(), StoreError>;
 
+    /// Applies an atomic bulk session operation.
+    async fn bulk_sessions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: SessionBulkInput,
+    ) -> Result<SessionBulkResultView, StoreError>;
+
     /// Loads the caller's locked-chat PIN status.
     async fn get_locked_chat_pin(
         &self,
@@ -2794,6 +3009,32 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
         session_id: SessionId,
     ) -> Result<Vec<MessageAuthorView>, StoreError>;
+
+    /// Appends a human-authored group message without starting a run.
+    async fn append_group_message(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        parts: &[Part],
+        actor_user_id: UserId,
+    ) -> Result<Message, StoreError>;
+
+    /// Lists the latest read position for every group participant that read.
+    async fn list_session_read_cursors(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionReadCursorView>, StoreError>;
+
+    /// Advances one participant's read position in a group conversation.
+    async fn mark_session_read(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+        message_id: MessageId,
+    ) -> Result<SessionReadCursorView, StoreError>;
 
     /// Searches the sessions of one space by title.
     ///
@@ -3551,6 +3792,16 @@ pub trait Backend: Send + Sync {
         to: DateTime<Utc>,
     ) -> Result<i64, StoreError>;
 
+    /// Counts distinct runs created by one user in one space over `[from, to)`.
+    async fn count_user_runs_between(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<i64, StoreError>;
+
     /// Sums the token usage of one space over `[from, to)`.
     async fn usage_summary(
         &self,
@@ -3697,6 +3948,20 @@ pub trait Backend: Send + Sync {
         id: UserFileId,
     ) -> Result<UserFileView, StoreError>;
 
+    /// Mints a short-lived download ticket for one personal file.
+    async fn create_file_export(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: FileExportInput<'_>,
+    ) -> Result<UserFileView, StoreError>;
+
+    /// Resolves an unexpired personal file download ticket.
+    async fn public_file_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<FileExportDownloadView>, StoreError>;
+
     /// Lists the live computers of one space, newest first.
     async fn list_computers(
         &self,
@@ -3726,6 +3991,93 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         computer_id: ComputerId,
     ) -> Result<(), ComputerError>;
+
+    /// Lists environment profiles visible to the caller.
+    async fn list_environment_profiles(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        include_all: bool,
+    ) -> Result<Vec<EnvironmentProfileView>, StoreError>;
+
+    /// Loads one environment profile.
+    async fn get_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<EnvironmentProfileView, StoreError>;
+
+    /// Creates one environment profile.
+    async fn create_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError>;
+
+    /// Replaces one environment profile.
+    async fn update_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError>;
+
+    /// Deletes one environment profile.
+    async fn delete_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// Lists the caller's personal environment-secret metadata.
+    async fn list_environment_secrets(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Vec<EnvironmentSecretView>, StoreError>;
+
+    /// Encrypts and stores one personal environment secret.
+    async fn upsert_environment_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+        value: &str,
+    ) -> Result<EnvironmentSecretView, StoreError>;
+
+    /// Deletes one personal environment secret.
+    async fn delete_environment_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Resolves and decrypts the caller's requested environment secrets.
+    async fn resolve_environment_secrets(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError>;
+
+    /// Resolves network-only secrets for the owner of one computer.
+    async fn resolve_computer_network_secrets(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError>;
 
     /// Lists approvals requested by a run.
     async fn list_approvals(
@@ -4173,6 +4525,13 @@ pub trait Backend: Send + Sync {
         space_id: SpaceId,
     ) -> Result<SpaceSettingsView, StoreError>;
 
+    /// Reads only the workspace network allowlist for request admission.
+    async fn get_space_ip_allowlist(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<String>, StoreError>;
+
     /// Replaces the space model policy.
     #[allow(clippy::too_many_arguments)]
     async fn update_space_settings(
@@ -4180,11 +4539,90 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
+        allowed_ip_cidrs: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
         run_quota_per_day: Option<Option<i32>>,
+        member_run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
+        default_model: Option<Option<String>>,
+        workspace_instructions: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError>;
+
+    /// Updates Agent Store browsing and publishing controls.
+    async fn update_agent_store_policy(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        browsing_enabled: Option<bool>,
+        publishing_enabled: Option<bool>,
+    ) -> Result<SpaceSettingsView, StoreError>;
+
+    /// Lists the verified-domain policies of one workspace.
+    async fn list_workspace_domains(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<WorkspaceDomainView>, StoreError>;
+
+    /// Creates a pending workspace domain.
+    async fn create_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        domain: &str,
+        auto_join_role: lanting_authz::Role,
+    ) -> Result<WorkspaceDomainView, StoreError>;
+
+    /// Loads one workspace domain.
+    async fn get_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<WorkspaceDomainView, StoreError>;
+
+    /// Marks one workspace domain verified.
+    async fn mark_workspace_domain_verified(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+        token: &str,
+    ) -> Result<WorkspaceDomainView, StoreError>;
+
+    /// Deletes one workspace domain.
+    async fn delete_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// Reads the workspace audit webhook without exposing its secret.
+    async fn get_audit_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError>;
+
+    /// Creates or updates the workspace audit webhook.
+    async fn update_audit_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        enabled: bool,
+        endpoint: &str,
+    ) -> Result<AuditWebhookView, StoreError>;
+
+    /// Rotates the workspace audit webhook signing secret.
+    async fn rotate_audit_webhook_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError>;
 
     /// Records one authorized action in the audit trail.
     async fn record_audit(
@@ -4617,6 +5055,29 @@ impl PgBackend {
         (token, hash)
     }
 
+    fn decrypt_environment_secrets(
+        &self,
+        rows: Vec<lanting_store::EnvironmentSecretValue>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        if rows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| StoreError::Crypto("LANTING_MASTER_KEY is not configured".to_owned()))?;
+        let mut resolved = BTreeMap::new();
+        for row in rows {
+            let plaintext = cipher
+                .decrypt(&row.ciphertext, &row.nonce)
+                .map_err(|err| StoreError::Crypto(err.to_string()))?;
+            let value = String::from_utf8(plaintext)
+                .map_err(|_| StoreError::Crypto("environment secret is not UTF-8".to_owned()))?;
+            resolved.insert(row.name, value);
+        }
+        Ok(resolved)
+    }
+
     /// Wraps a [`Store`]; runs are created against [`DEFAULT_MODEL`].
     ///
     /// The BYOK master key is read from `LANTING_MASTER_KEY`. A missing or
@@ -4734,12 +5195,14 @@ impl PgBackend {
             Some(project_id) => projects::get(tx, project_id).await?.default_model,
             None => None,
         };
-        let selected_model = options
-            .model
-            .or_else(|| agent.as_ref().map(|agent| agent.model.clone()))
-            .or(project_model)
-            .unwrap_or_else(|| self.model.clone());
         let settings = integrations::get_space_settings(tx, space_id).await?;
+        let selected_model = select_run_model(
+            options.model,
+            agent.as_ref().map(|agent| agent.model.clone()),
+            project_model,
+            settings.default_model.clone(),
+            &self.model,
+        );
         if !model_is_allowed(&settings.allowed_models, &selected_model) {
             return Err(StoreError::Conflict(format!(
                 "model {selected_model} is not allowed in this space"
@@ -5003,6 +5466,53 @@ impl PgPrincipalResolver {
     }
 }
 
+async fn auto_join_membership(
+    tx: &mut TenantTx<'_>,
+    user_id: UserId,
+    identity: &AuthenticatedIdentity,
+    requested_space: Option<SpaceId>,
+) -> Result<Option<MembershipRow>, StoreError> {
+    if !identity.email_verified {
+        return Ok(None);
+    }
+    let Some(email) = identity.email.as_deref().map(str::trim) else {
+        return Ok(None);
+    };
+    let Some((_, raw_domain)) = email.rsplit_once('@') else {
+        return Ok(None);
+    };
+    let domain = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return Ok(None);
+    }
+    let Some(candidate) =
+        workspace_domains::auto_join_candidate(tx, &domain, requested_space).await?
+    else {
+        return Ok(None);
+    };
+    let inserted =
+        memberships::insert_if_absent(tx, candidate.space_id, user_id, candidate.auto_join_role)
+            .await?;
+    if inserted {
+        audit::record(
+            tx,
+            candidate.space_id,
+            user_id,
+            "membership.auto_join",
+            &candidate.id.to_string(),
+            Some(serde_json::json!({
+                "domain": candidate.domain,
+                "role": candidate.auto_join_role.as_db(),
+            })),
+        )
+        .await?;
+    }
+    memberships::get(tx, candidate.space_id, user_id)
+        .await?
+        .map(Some)
+        .ok_or_else(|| StoreError::not_found("membership", user_id))
+}
+
 #[async_trait]
 impl PrincipalResolver for PgPrincipalResolver {
     async fn resolve(
@@ -5026,14 +5536,20 @@ impl PrincipalResolver for PgPrincipalResolver {
             .await
             .map_err(|_| AuthError::ProviderUnavailable)?;
         let membership = match requested_space {
-            Some(space_id) => rows
-                .into_iter()
-                .find(|row| row.space_id == space_id)
-                .ok_or(AuthError::Forbidden)?,
-            None => rows
-                .into_iter()
-                .next()
-                .ok_or(AuthError::MembershipRequired)?,
+            Some(space_id) => match rows.into_iter().find(|row| row.space_id == space_id) {
+                Some(row) => row,
+                None => auto_join_membership(&mut tx, user.id, identity, Some(space_id))
+                    .await
+                    .map_err(|_| AuthError::ProviderUnavailable)?
+                    .ok_or(AuthError::Forbidden)?,
+            },
+            None => match rows.into_iter().next() {
+                Some(row) => row,
+                None => auto_join_membership(&mut tx, user.id, identity, None)
+                    .await
+                    .map_err(|_| AuthError::ProviderUnavailable)?
+                    .ok_or(AuthError::MembershipRequired)?,
+            },
         };
         tx.commit()
             .await
@@ -5168,6 +5684,14 @@ fn participant_view(row: sessions::SessionParticipant) -> SessionParticipantView
         display_name: row.display_name,
         email: row.email,
         role: row.role,
+    }
+}
+
+fn read_cursor_view(row: group_chat::SessionReadCursor) -> SessionReadCursorView {
+    SessionReadCursorView {
+        user_id: row.user_id,
+        last_read_message_id: row.last_read_message_id,
+        read_at: row.read_at,
     }
 }
 
@@ -5422,6 +5946,48 @@ fn message_view(row: lanting_store::MessageRow) -> Message {
     }
 }
 
+async fn notify_group_message(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    space_id: SpaceId,
+    actor_user_id: UserId,
+    session_title: &str,
+) -> Result<(), StoreError> {
+    let participants = sessions::list_participants(tx, session_id).await?;
+    let actor_name = participants
+        .iter()
+        .find(|participant| participant.user_id == actor_user_id)
+        .map(|participant| participant.display_name.as_str())
+        .ok_or_else(|| {
+            StoreError::Conflict("user is not a participant in this group chat".to_owned())
+        })?;
+    let title = if session_title.trim().is_empty() {
+        "群聊"
+    } else {
+        session_title.trim()
+    };
+    let body = format!("{actor_name} 在“{title}”中发送了新消息");
+    let link = format!("session:{session_id}");
+    for participant in participants {
+        if participant.user_id == actor_user_id {
+            continue;
+        }
+        notifications::create(
+            tx,
+            notifications::NewNotification {
+                space_id,
+                user_id: participant.user_id,
+                kind: "group_message",
+                title: "群聊新消息",
+                body: &body,
+                link: Some(&link),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn project_view(row: lanting_store::ProjectRow) -> ProjectView {
     ProjectView {
         id: row.id,
@@ -5522,6 +6088,40 @@ fn computer_view(row: ComputerRow) -> ComputerView {
         memory_mb: row.memory_mb,
         expires_at: row.expires_at,
         created_at: row.created_at,
+    }
+}
+
+fn environment_profile_view(row: lanting_store::EnvironmentProfileRow) -> EnvironmentProfileView {
+    EnvironmentProfileView {
+        id: row.id,
+        space_id: row.space_id,
+        name: row.name,
+        description: row.description,
+        image: row.image,
+        cpu_limit: row.cpu_limit,
+        memory_mb: row.memory_mb,
+        install_script: row.install_script,
+        start_script: row.start_script,
+        env_vars: row.env_vars,
+        required_secrets: row.required_secrets,
+        network_secrets: row.network_secrets,
+        vpn_secret: row.vpn_secret,
+        allowed_hosts: row.allowed_hosts,
+        published: row.published,
+        visibility: row.visibility,
+        created_by_user_id: row.created_by_user_id,
+        can_edit: false,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn environment_secret_view(row: lanting_store::EnvironmentSecretRow) -> EnvironmentSecretView {
+    EnvironmentSecretView {
+        id: row.id,
+        name: row.name,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -6478,13 +7078,82 @@ fn skill_view(row: SkillRow) -> SkillView {
 fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
     SpaceSettingsView {
         allowed_models: row.allowed_models,
+        allowed_ip_cidrs: row.allowed_ip_cidrs,
+        agent_store_browsing_enabled: row.agent_store_browsing_enabled,
+        agent_store_publishing_enabled: row.agent_store_publishing_enabled,
+        default_model: row.default_model,
+        workspace_instructions: row.workspace_instructions,
         retention_days: row.retention_days,
         run_quota_per_day: row.run_quota_per_day,
+        member_run_quota_per_day: row.member_run_quota_per_day,
         legal_hold: row.legal_hold_enabled,
         legal_hold_reason: row.legal_hold_reason,
         legal_hold_updated_at: row.legal_hold_updated_at,
         updated_at: row.updated_at,
     }
+}
+
+fn workspace_domain_view(row: WorkspaceDomainRow) -> WorkspaceDomainView {
+    let verified = row.verified_at.is_some();
+    WorkspaceDomainView {
+        id: row.id,
+        domain: row.domain.clone(),
+        auto_join_role: row.auto_join_role,
+        verified,
+        verification_token: row.verification_token.clone(),
+        verification_record: (!verified).then(|| verification_record(&row.domain)),
+        verification_value: row.verification_token.as_deref().map(verification_value),
+        verified_at: row.verified_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn audit_webhook_view(row: Option<AuditWebhookRow>, secret: Option<String>) -> AuditWebhookView {
+    let Some(row) = row else {
+        return AuditWebhookView {
+            configured: false,
+            enabled: false,
+            endpoint: None,
+            secret_configured: false,
+            secret,
+            updated_at: None,
+            last_delivery_at: None,
+            last_error: None,
+            consecutive_failures: 0,
+        };
+    };
+    AuditWebhookView {
+        configured: true,
+        enabled: row.enabled,
+        endpoint: Some(row.endpoint),
+        secret_configured: true,
+        secret,
+        updated_at: Some(row.updated_at),
+        last_delivery_at: row.last_delivery_at,
+        last_error: row.last_error,
+        consecutive_failures: row.consecutive_failures,
+    }
+}
+
+pub(crate) fn new_audit_webhook_secret() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("lanting_whsec_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn encrypt_audit_webhook_secret(
+    cipher: Option<&Cipher>,
+    secret: &str,
+) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    let cipher = cipher.ok_or_else(|| {
+        StoreError::Conflict(
+            "LANTING_MASTER_KEY is required to configure audit webhook secrets".to_owned(),
+        )
+    })?;
+    cipher.encrypt(secret.as_bytes()).map_err(|_| {
+        StoreError::Conflict("could not encrypt the audit webhook signing secret".to_owned())
+    })
 }
 
 async fn ensure_deletions_allowed(
@@ -6597,6 +7266,20 @@ fn model_is_allowed(allowed: &[String], model: &str) -> bool {
         || allowed
             .iter()
             .any(|entry| entry == model || lanting_provider::upstream_model_id(entry) == model)
+}
+
+fn select_run_model(
+    requested: Option<String>,
+    agent_model: Option<String>,
+    project_model: Option<String>,
+    workspace_model: Option<String>,
+    deployment_model: &str,
+) -> String {
+    requested
+        .or(agent_model)
+        .or(project_model)
+        .or(workspace_model)
+        .unwrap_or_else(|| deployment_model.to_owned())
 }
 
 fn merge_run_budget(
@@ -6770,6 +7453,40 @@ impl Backend for PgBackend {
         Ok(())
     }
 
+    async fn bulk_sessions(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: SessionBulkInput,
+    ) -> Result<SessionBulkResultView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        if input.action == SessionBulkAction::Delete {
+            ensure_deletions_allowed(&mut tx, space_id).await?;
+        }
+        let action = match input.action {
+            SessionBulkAction::Archive => sessions::BulkSessionAction::Archive,
+            SessionBulkAction::Unarchive => sessions::BulkSessionAction::Unarchive,
+            SessionBulkAction::Pin => sessions::BulkSessionAction::Pin,
+            SessionBulkAction::Unpin => sessions::BulkSessionAction::Unpin,
+            SessionBulkAction::Delete => sessions::BulkSessionAction::Delete,
+        };
+        let affected = sessions::bulk_mutate(
+            &mut tx,
+            space_id,
+            user_id,
+            action,
+            input.session_ids.as_deref(),
+            input.project_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(SessionBulkResultView {
+            action: input.action,
+            affected,
+        })
+    }
+
     async fn get_locked_chat_pin(
         &self,
         tenant_id: TenantId,
@@ -6941,6 +7658,74 @@ impl Backend for PgBackend {
                 user_id,
             })
             .collect())
+    }
+
+    async fn append_group_message(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        parts: &[Part],
+        actor_user_id: UserId,
+    ) -> Result<Message, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        if !session.group_chat {
+            return Err(StoreError::Conflict(
+                "messages can only be appended to group chats".to_owned(),
+            ));
+        }
+        let participants = sessions::list_participants(&mut tx, session_id).await?;
+        if !participants
+            .iter()
+            .any(|participant| participant.user_id == actor_user_id)
+        {
+            return Err(StoreError::Conflict(
+                "user is not a participant in this group chat".to_owned(),
+            ));
+        }
+        let session_title = session.title.clone();
+        let row = messages::insert_with_author(
+            &mut tx,
+            messages::NewMessage {
+                session_id,
+                role: Role::User,
+                parts,
+                run_id: None,
+            },
+            Some(actor_user_id),
+        )
+        .await?;
+        notify_group_message(&mut tx, session_id, space_id, actor_user_id, &session_title).await?;
+        tx.commit().await?;
+        Ok(message_view(row))
+    }
+
+    async fn list_session_read_cursors(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionReadCursorView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = group_chat::list_read_cursors(&mut tx, session_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(read_cursor_view).collect())
+    }
+
+    async fn mark_session_read(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        user_id: UserId,
+        message_id: MessageId,
+    ) -> Result<SessionReadCursorView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = group_chat::mark_read(&mut tx, session_id, user_id, message_id).await?;
+        tx.commit().await?;
+        Ok(read_cursor_view(row))
     }
 
     async fn search_sessions(
@@ -7323,36 +8108,8 @@ impl Backend for PgBackend {
         if session.group_chat
             && let Some(actor_user_id) = actor_user_id
         {
-            let participants = sessions::list_participants(&mut tx, session_id).await?;
-            let actor_name = participants
-                .iter()
-                .find(|participant| participant.user_id == actor_user_id)
-                .map(|participant| participant.display_name.as_str())
-                .unwrap_or("成员");
-            let session_title = if session.title.trim().is_empty() {
-                "群聊"
-            } else {
-                session.title.trim()
-            };
-            let body = format!("{actor_name} 在“{session_title}”中发送了新消息");
-            let link = format!("session:{session_id}");
-            for participant in participants {
-                if participant.user_id == actor_user_id {
-                    continue;
-                }
-                notifications::create(
-                    &mut tx,
-                    notifications::NewNotification {
-                        space_id,
-                        user_id: participant.user_id,
-                        kind: "group_message",
-                        title: "群聊新消息",
-                        body: &body,
-                        link: Some(&link),
-                    },
-                )
+            notify_group_message(&mut tx, session_id, space_id, actor_user_id, &session.title)
                 .await?;
-            }
         }
 
         tx.commit().await?;
@@ -8145,12 +8902,25 @@ impl Backend for PgBackend {
             return Ok(false);
         }
 
+        let existing_session = match task.session_id {
+            Some(session_id) => sessions::get(&mut tx, session_id)
+                .await
+                .ok()
+                .filter(|session| {
+                    session.space_id == task.space_id && !session.temporary && !session.archived
+                }),
+            None => None,
+        };
+        let effective_project_id = match existing_session.as_ref() {
+            Some(session) => session.project_id,
+            None => task.project_id,
+        };
         let now = Utc::now();
         let (agent_id, selected_model, budget) = self
             .resolve_run_config(
                 &mut tx,
                 task.space_id,
-                task.project_id,
+                effective_project_id,
                 RunOptions {
                     model: task.model.clone(),
                     agent_id: None,
@@ -8162,37 +8932,14 @@ impl Backend for PgBackend {
                 },
             )
             .await?;
-        let session_id = match task.session_id {
-            Some(session_id) => match sessions::get(&mut tx, session_id).await {
-                Ok(session)
-                    if session.space_id == task.space_id
-                        && !session.temporary
-                        && !session.archived =>
-                {
-                    session_id
-                }
-                _ => {
-                    sessions::create(
-                        &mut tx,
-                        sessions::NewSession {
-                            space_id: task.space_id,
-                            project_id: task.project_id,
-                            title: &task.name,
-                            temporary: false,
-                            group_chat: false,
-                            created_by_user_id: task.user_id,
-                        },
-                    )
-                    .await?
-                    .id
-                }
-            },
+        let session_id = match existing_session {
+            Some(session) => session.id,
             None => {
                 sessions::create(
                     &mut tx,
                     sessions::NewSession {
                         space_id: task.space_id,
-                        project_id: task.project_id,
+                        project_id: effective_project_id,
                         title: &task.name,
                         temporary: false,
                         group_chat: false,
@@ -9491,6 +10238,20 @@ impl Backend for PgBackend {
         Ok(runs)
     }
 
+    async fn count_user_runs_between(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let runs = usage::count_runs_for_user(&mut tx, space_id, user_id, from, to).await?;
+        tx.commit().await?;
+        Ok(runs)
+    }
+
     async fn usage_summary(
         &self,
         tenant_id: TenantId,
@@ -9820,6 +10581,51 @@ impl Backend for PgBackend {
         Ok(user_file_view(row))
     }
 
+    async fn create_file_export(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        input: FileExportInput<'_>,
+    ) -> Result<UserFileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        file_exports::create(
+            &mut tx,
+            file_exports::NewFileExport {
+                space_id,
+                file_id: input.file_id,
+                created_by_user_id: input.user_id,
+                token_hash: input.token_hash,
+                expires_at: input.expires_at,
+            },
+        )
+        .await?;
+        let file = user_files::get(&mut tx, space_id, input.user_id, input.file_id).await?;
+        tx.commit().await?;
+        Ok(user_file_view(file))
+    }
+
+    async fn public_file_export(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<FileExportDownloadView>, StoreError> {
+        let Some(ticket) = self.store.lookup_file_export(token_hash).await? else {
+            return Ok(None);
+        };
+        let Some(user_id) = ticket.created_by_user_id else {
+            return Ok(None);
+        };
+        let mut tx = self.store.begin_tenant(ticket.tenant_id).await?;
+        let file = match user_files::get(&mut tx, ticket.space_id, user_id, ticket.file_id).await {
+            Ok(file) => file,
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        tx.commit().await?;
+        Ok(Some(FileExportDownloadView {
+            file: user_file_view(file),
+        }))
+    }
+
     async fn list_computers(
         &self,
         tenant_id: TenantId,
@@ -9858,6 +10664,209 @@ impl Backend for PgBackend {
         computer_id: ComputerId,
     ) -> Result<(), ComputerError> {
         self.computers.delete(tenant_id, computer_id).await
+    }
+
+    async fn list_environment_profiles(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        include_all: bool,
+    ) -> Result<Vec<EnvironmentProfileView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows =
+            environment_profiles::list_visible(&mut tx, space_id, user_id, include_all).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(environment_profile_view).collect())
+    }
+
+    async fn get_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = environment_profiles::get(&mut tx, space_id, id).await?;
+        tx.commit().await?;
+        Ok(environment_profile_view(row))
+    }
+
+    async fn create_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = environment_profiles::create(
+            &mut tx,
+            environment_profiles::NewEnvironmentProfile {
+                space_id,
+                name: &input.name,
+                description: &input.description,
+                image: &input.image,
+                cpu_limit: input.cpu_limit,
+                memory_mb: input.memory_mb,
+                install_script: &input.install_script,
+                start_script: &input.start_script,
+                env_vars: &input.env_vars,
+                required_secrets: &input.required_secrets,
+                network_secrets: &input.network_secrets,
+                vpn_secret: input.vpn_secret.as_deref(),
+                allowed_hosts: &input.allowed_hosts,
+                published: input.published,
+                visibility: &input.visibility,
+                created_by_user_id: user_id,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(environment_profile_view(row))
+    }
+
+    async fn update_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+        input: EnvironmentProfileInput,
+    ) -> Result<EnvironmentProfileView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = environment_profiles::update(
+            &mut tx,
+            space_id,
+            id,
+            environment_profiles::UpdateEnvironmentProfile {
+                name: &input.name,
+                description: &input.description,
+                image: &input.image,
+                cpu_limit: input.cpu_limit,
+                memory_mb: input.memory_mb,
+                install_script: &input.install_script,
+                start_script: &input.start_script,
+                env_vars: &input.env_vars,
+                required_secrets: &input.required_secrets,
+                network_secrets: &input.network_secrets,
+                vpn_secret: input.vpn_secret.as_deref(),
+                allowed_hosts: &input.allowed_hosts,
+                published: input.published,
+                visibility: &input.visibility,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(environment_profile_view(row))
+    }
+
+    async fn delete_environment_profile(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        environment_profiles::delete(&mut tx, space_id, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_environment_secrets(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Vec<EnvironmentSecretView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = environment_secrets::list(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(environment_secret_view).collect())
+    }
+
+    async fn upsert_environment_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+        value: &str,
+    ) -> Result<EnvironmentSecretView, StoreError> {
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| StoreError::Crypto("LANTING_MASTER_KEY is not configured".to_owned()))?;
+        let (ciphertext, nonce) = cipher
+            .encrypt(value.as_bytes())
+            .map_err(|err| StoreError::Crypto(err.to_string()))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let row = environment_secrets::upsert(
+            &mut tx,
+            environment_secrets::NewEnvironmentSecret {
+                space_id,
+                user_id,
+                name,
+                ciphertext: &ciphertext,
+                nonce: &nonce,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(environment_secret_view(row))
+    }
+
+    async fn delete_environment_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        environment_secrets::delete(&mut tx, space_id, user_id, name).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn resolve_environment_secrets(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = environment_secrets::find_values(&mut tx, space_id, user_id, names).await?;
+        tx.commit().await?;
+        self.decrypt_environment_secrets(rows)
+    }
+
+    async fn resolve_computer_network_secrets(
+        &self,
+        tenant_id: TenantId,
+        computer_id: ComputerId,
+        names: &[String],
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut tx = self.begin(tenant_id).await?;
+        let computer = computers::get(&mut tx, computer_id).await?;
+        if computer.state == lanting_store::ComputerState::Destroyed {
+            return Err(StoreError::not_found("computer", computer_id));
+        }
+        let rows = environment_secrets::find_values(
+            &mut tx,
+            computer.space_id,
+            computer.owner_user_id,
+            names,
+        )
+        .await?;
+        tx.commit().await?;
+        self.decrypt_environment_secrets(rows)
     }
 
     async fn list_approvals(
@@ -11576,21 +12585,56 @@ impl Backend for PgBackend {
         Ok(space_settings_view(row))
     }
 
+    async fn get_space_ip_allowlist(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let allowed = integrations::get_ip_allowlist(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(allowed)
+    }
+
     async fn update_space_settings(
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
         allowed_models: Option<Vec<String>>,
+        allowed_ip_cidrs: Option<Vec<String>>,
         retention_days: Option<Option<i32>>,
         run_quota_per_day: Option<Option<i32>>,
+        member_run_quota_per_day: Option<Option<i32>>,
         legal_hold: Option<bool>,
         legal_hold_reason: Option<&str>,
+        default_model: Option<Option<String>>,
+        workspace_instructions: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         let mut row = integrations::get_space_settings(&mut tx, space_id).await?;
+        let effective_allowed = allowed_models
+            .as_deref()
+            .unwrap_or(row.allowed_models.as_slice());
+        let effective_default = default_model
+            .as_ref()
+            .map(|value| value.as_deref())
+            .unwrap_or(row.default_model.as_deref());
+        if let Some(model) = effective_default
+            && !model_is_allowed(effective_allowed, model)
+        {
+            return Err(StoreError::Conflict(format!(
+                "default_model_not_allowed: default model {model} is not allowed in this space"
+            )));
+        }
         if let Some(allowed_models) = allowed_models {
             row = integrations::update_allowed_models(&mut tx, space_id, &allowed_models).await?;
         }
+        let row = match allowed_ip_cidrs {
+            Some(allowed_ip_cidrs) => {
+                integrations::update_ip_allowlist(&mut tx, space_id, &allowed_ip_cidrs).await?
+            }
+            None => row,
+        };
         let row = match retention_days {
             Some(retention_days) => {
                 integrations::update_retention_days(&mut tx, space_id, retention_days).await?
@@ -11603,7 +12647,14 @@ impl Backend for PgBackend {
             }
             None => row,
         };
-        let row = match legal_hold {
+        let row = match member_run_quota_per_day {
+            Some(member_run_quota_per_day) => {
+                integrations::update_member_run_quota(&mut tx, space_id, member_run_quota_per_day)
+                    .await?
+            }
+            None => row,
+        };
+        let mut row = match legal_hold {
             Some(enabled) => {
                 let reason = legal_hold_reason
                     .unwrap_or(&row.legal_hold_reason)
@@ -11618,8 +12669,175 @@ impl Backend for PgBackend {
             }
             None => row,
         };
+        if default_model.is_some() || workspace_instructions.is_some() {
+            row = integrations::update_workspace_defaults(
+                &mut tx,
+                space_id,
+                default_model,
+                workspace_instructions,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(space_settings_view(row))
+    }
+
+    async fn update_agent_store_policy(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        browsing_enabled: Option<bool>,
+        publishing_enabled: Option<bool>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = integrations::get_space_settings(&mut tx, space_id).await?;
+        let browsing = browsing_enabled.unwrap_or(current.agent_store_browsing_enabled);
+        let publishing = publishing_enabled.unwrap_or(current.agent_store_publishing_enabled);
+        let row = integrations::update_agent_store_policy(&mut tx, space_id, browsing, publishing)
+            .await?;
+        if !publishing {
+            agent_store::unpublish_all_for_space(&mut tx, space_id).await?;
+        }
+        tx.commit().await?;
+        Ok(space_settings_view(row))
+    }
+
+    async fn list_workspace_domains(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<Vec<WorkspaceDomainView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let rows = workspace_domains::list(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(rows.into_iter().map(workspace_domain_view).collect())
+    }
+
+    async fn create_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        domain: &str,
+        auto_join_role: lanting_authz::Role,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = workspace_domains::create(
+            &mut tx,
+            workspace_domains::NewWorkspaceDomain {
+                space_id,
+                domain,
+                auto_join_role,
+                created_by_user_id,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(workspace_domain_view(row))
+    }
+
+    async fn get_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = workspace_domains::get(&mut tx, space_id, id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("workspace domain", id))?;
+        tx.commit().await?;
+        Ok(workspace_domain_view(row))
+    }
+
+    async fn mark_workspace_domain_verified(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+        token: &str,
+    ) -> Result<WorkspaceDomainView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = workspace_domains::mark_verified(&mut tx, space_id, id, token).await?;
+        tx.commit().await?;
+        Ok(workspace_domain_view(row))
+    }
+
+    async fn delete_workspace_domain(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        workspace_domains::delete(&mut tx, space_id, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn get_audit_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = audit_webhooks::get(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(audit_webhook_view(row, None))
+    }
+
+    async fn update_audit_webhook(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        created_by_user_id: UserId,
+        enabled: bool,
+        endpoint: &str,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = audit_webhooks::get(&mut tx, space_id).await?;
+        let (ciphertext, nonce, secret) = if let Some(row) = existing {
+            (row.secret_ciphertext, row.secret_nonce, None)
+        } else {
+            let secret = new_audit_webhook_secret();
+            let (ciphertext, nonce) = encrypt_audit_webhook_secret(self.cipher.as_ref(), &secret)?;
+            (ciphertext, nonce, Some(secret))
+        };
+        let row = audit_webhooks::upsert(
+            &mut tx,
+            audit_webhooks::NewAuditWebhook {
+                space_id,
+                enabled,
+                endpoint,
+                secret_ciphertext: &ciphertext,
+                secret_nonce: &nonce,
+                created_by_user_id,
+            },
+        )
+        .await?;
+        if !enabled {
+            audit_webhooks::delete_pending(&mut tx, space_id).await?;
+        }
+        tx.commit().await?;
+        Ok(audit_webhook_view(Some(row), secret))
+    }
+
+    async fn rotate_audit_webhook_secret(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+    ) -> Result<AuditWebhookView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        if audit_webhooks::get(&mut tx, space_id).await?.is_none() {
+            return Err(StoreError::Conflict(
+                "configure the audit webhook before rotating its secret".to_owned(),
+            ));
+        }
+        let secret = new_audit_webhook_secret();
+        let (ciphertext, nonce) = encrypt_audit_webhook_secret(self.cipher.as_ref(), &secret)?;
+        let row = audit_webhooks::rotate_secret(&mut tx, space_id, &ciphertext, &nonce).await?;
+        tx.commit().await?;
+        Ok(audit_webhook_view(Some(row), Some(secret)))
     }
 
     async fn record_audit(
@@ -13010,6 +14228,10 @@ pub struct AppState {
     pub builder_verifier: Arc<dyn BuilderDomainVerifier>,
     /// Bounded video frame and audio extraction for uploaded videos.
     pub video_processor: Arc<dyn VideoProcessor>,
+    /// Shared HMAC secret used to authenticate egress credential broker calls.
+    pub egress_policy_secret: Option<Vec<u8>>,
+    /// Reverse proxies trusted to supply X-Forwarded-For.
+    pub trusted_proxy_cidrs: Arc<Vec<IpNet>>,
 }
 
 impl AppState {
@@ -13037,6 +14259,11 @@ impl AppState {
             collab: Arc::new(CollabHub::new()),
             builder_verifier: Arc::new(HttpBuilderDomainVerifier::from_env()),
             video_processor: Arc::new(FfmpegVideoProcessor::from_env()),
+            egress_policy_secret: std::env::var("LANTING_EGRESS_POLICY_SECRET")
+                .ok()
+                .map(String::into_bytes)
+                .filter(|value| value.len() >= 32),
+            trusted_proxy_cidrs: Arc::new(crate::network_policy::trusted_proxy_cidrs_from_env()),
         }
     }
 
@@ -13085,6 +14312,18 @@ impl AppState {
         self
     }
 
+    /// Replaces the shared egress-policy HMAC secret (tests use a fixed key).
+    pub fn with_egress_policy_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+        self.egress_policy_secret = Some(secret.into());
+        self
+    }
+
+    /// Replaces trusted reverse-proxy CIDRs (tests use explicit peers).
+    pub fn with_trusted_proxy_cidrs(mut self, cidrs: Vec<IpNet>) -> Self {
+        self.trusted_proxy_cidrs = Arc::new(cidrs);
+        self
+    }
+
     /// Replaces the S3-compatible object store.
     pub fn with_object_store(mut self, object_store: Option<S3Store>) -> Self {
         self.object_store = object_store;
@@ -13107,6 +14346,48 @@ mod tests {
         assert!(!model_is_allowed(&allowed, "8b"));
         assert!(!model_is_allowed(&allowed, "gpt-4.1"));
         assert!(model_is_allowed(&[], "anything"));
+    }
+
+    #[test]
+    fn run_model_follows_request_agent_project_workspace_then_deployment() {
+        assert_eq!(
+            select_run_model(
+                Some("request".to_owned()),
+                Some("agent".to_owned()),
+                Some("project".to_owned()),
+                Some("workspace".to_owned()),
+                "deployment",
+            ),
+            "request"
+        );
+        assert_eq!(
+            select_run_model(
+                None,
+                Some("agent".to_owned()),
+                Some("project".to_owned()),
+                Some("workspace".to_owned()),
+                "deployment",
+            ),
+            "agent"
+        );
+        assert_eq!(
+            select_run_model(
+                None,
+                None,
+                Some("project".to_owned()),
+                Some("workspace".to_owned()),
+                "deployment",
+            ),
+            "project"
+        );
+        assert_eq!(
+            select_run_model(None, None, None, Some("workspace".to_owned()), "deployment",),
+            "workspace"
+        );
+        assert_eq!(
+            select_run_model(None, None, None, None, "deployment"),
+            "deployment"
+        );
     }
 
     #[test]

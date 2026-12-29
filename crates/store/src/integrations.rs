@@ -999,8 +999,12 @@ pub async fn get_space_settings(
          VALUES ($1, $2)
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET tenant_id = EXCLUDED.tenant_id
-         RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
@@ -1022,13 +1026,143 @@ pub async fn update_allowed_models(
          VALUES ($1, $2, $3, now())
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET allowed_models = EXCLUDED.allowed_models, updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
     .bind(allowed_models)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Replaces the client IP CIDR allowlist of a space.
+pub async fn update_ip_allowlist(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    allowed_ip_cidrs: &[String],
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings (tenant_id, space_id, allowed_ip_cidrs, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET allowed_ip_cidrs = EXCLUDED.allowed_ip_cidrs, updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(allowed_ip_cidrs)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Reads the client IP CIDR allowlist without creating a settings row.
+pub async fn get_ip_allowlist(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<Vec<String>> {
+    let tenant_id = tx.tenant_id();
+    let allowed = sqlx::query_scalar(
+        "SELECT allowed_ip_cidrs
+           FROM space_settings
+          WHERE tenant_id = $1 AND space_id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(allowed.unwrap_or_default())
+}
+
+/// Replaces the Agent Store browsing and publishing policy of a space.
+pub async fn update_agent_store_policy(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    browsing_enabled: bool,
+    publishing_enabled: bool,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, agent_store_browsing_enabled,
+              agent_store_publishing_enabled, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET agent_store_browsing_enabled = EXCLUDED.agent_store_browsing_enabled,
+                agent_store_publishing_enabled = EXCLUDED.agent_store_publishing_enabled,
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(browsing_enabled)
+    .bind(publishing_enabled)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Sets or clears the workspace default model and instructions.
+///
+/// `default_model` uses double-optional semantics so `Some(None)` clears it
+/// while `None` leaves it unchanged. The instructions use the same presence
+/// rule, with an empty string clearing the text.
+pub async fn update_workspace_defaults(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    default_model: Option<Option<String>>,
+    workspace_instructions: Option<&str>,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let set_default_model = default_model.is_some();
+    let default_model = default_model.and_then(|value| value);
+    let set_workspace_instructions = workspace_instructions.is_some();
+    let workspace_instructions = workspace_instructions.unwrap_or_default();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, default_model, workspace_instructions, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET default_model = CASE
+                    WHEN $5 THEN EXCLUDED.default_model
+                    ELSE space_settings.default_model
+                END,
+                workspace_instructions = CASE
+                    WHEN $6 THEN EXCLUDED.workspace_instructions
+                    ELSE space_settings.workspace_instructions
+                END,
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(default_model)
+    .bind(workspace_instructions)
+    .bind(set_default_model)
+    .bind(set_workspace_instructions)
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
@@ -1046,8 +1180,12 @@ pub async fn update_retention_days(
          VALUES ($1, $2, $3, now())
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET retention_days = EXCLUDED.retention_days, updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
@@ -1072,13 +1210,47 @@ pub async fn update_run_quota(
          ON CONFLICT (tenant_id, space_id) DO UPDATE
             SET run_quota_per_day = EXCLUDED.run_quota_per_day,
                 updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
     .bind(space_id.into_inner())
     .bind(run_quota_per_day)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Sets or clears the per-member daily run quota.
+pub async fn update_member_run_quota(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    member_run_quota_per_day: Option<i32>,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, member_run_quota_per_day, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET member_run_quota_per_day = EXCLUDED.member_run_quota_per_day,
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(member_run_quota_per_day)
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
@@ -1102,8 +1274,12 @@ pub async fn update_legal_hold(
                 legal_hold_reason = EXCLUDED.legal_hold_reason,
                 legal_hold_updated_at = now(),
                 updated_at = now()
-         RETURNING tenant_id, space_id, allowed_models, retention_days,
-                   run_quota_per_day, legal_hold_enabled, legal_hold_reason,
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, workspace_instructions,
+                   retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
     )
     .bind(tenant_id.into_inner())
@@ -1181,8 +1357,15 @@ pub async fn upsert_summary(
              (tenant_id, space_id, session_id, summary, covered_messages)
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (tenant_id, session_id) DO UPDATE
-            SET summary = EXCLUDED.summary,
-                covered_messages = EXCLUDED.covered_messages,
+            SET summary = CASE
+                    WHEN EXCLUDED.covered_messages >= session_summaries.covered_messages
+                    THEN EXCLUDED.summary
+                    ELSE session_summaries.summary
+                END,
+                covered_messages = GREATEST(
+                    session_summaries.covered_messages,
+                    EXCLUDED.covered_messages
+                ),
                 updated_at = now()
          RETURNING *",
     )

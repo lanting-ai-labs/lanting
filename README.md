@@ -110,6 +110,7 @@ export LANTING_COMPUTERD_WORKSPACE='.'
 # 可选：每用户网关令牌桶，默认 50 req/s、burst 100
 # export LANTING_RATE_LIMIT_RPS=50
 # export LANTING_RATE_LIMIT_BURST=100
+# export LANTING_TRUSTED_PROXY_CIDRS=10.0.0.0/8,192.168.0.0/16
 # 可选：从目录导入 SKILL.md；或配置 HTTP MCP server 数组
 # export LANTING_SKILLS_DIR='./skills'
 # export LANTING_MCP_SERVERS='[{"name":"docs","url":"https://mcp.lanting.example/mcp"}]'
@@ -233,6 +234,7 @@ M1/M3 新增的变量由各自的 crate 直接读（不在 `crates/config` 里�
 | `LANTING_GITHUB_API_URL` | gateway / worker | GitHub REST API 基址，缺省 `https://api.github.com`；可指向 GitHub Enterprise 或测试端点 |
 | `LANTING_SKILLS_DIR` | worker | 额外本地 Skill 仓库；持久化 Skill 也会自动加载 |
 | `LANTING_RATE_LIMIT_RPS` / `LANTING_RATE_LIMIT_BURST` | `crates/gateway` | 每用户令牌桶的持续速率与突发容量，默认 `50` / `100`；超限返回 `429 rate_limited` |
+| `LANTING_TRUSTED_PROXY_CIDRS` | `crates/gateway` | 可信反向代理 CIDR，逗号分隔；只有这些代理的 `X-Forwarded-For` 会被采用，未配置时使用 TCP 直连对端 |
 | `LANTING_DOH_URL` | `crates/gateway` | 发布者域名验证使用的 DNS-over-HTTPS JSON 端点，默认 `https://cloudflare-dns.com/dns-query` |
 | `LANTING_SEARXNG_URL` | `crates/worker` / `crates/tools` | 配置后向模型暴露 `web_search`，通过 SearXNG JSON API 搜索公开网页 |
 | `LANTING_WEB_FETCH_HOSTS` | `crates/worker` / `crates/tools` | 逗号分隔的主机白名单；配置后暴露 `web_fetch`，支持精确主机与子域，响应限制 512 KB / 20k 字符 |
@@ -277,6 +279,28 @@ provider/model、UTC 日期和会话创建者拆分的 token 与 run 数。
 suspended → destroyed`。删除会停止容器但保留工作卷，重复删除保持幂等。网关提供
 `/computers` 的创建、查询、删除，以及 `/computers/{id}/terminal` 的 WebSocket
 终端透传。
+
+Cloud Environments：`/environments` 保存可复用的非密钥环境配置，包括镜像、vCPU、内存、
+install script、start script、最多 64 项非敏感环境变量、最多 32 个必需密钥名、发布状态和
+`private` / `space` 可见范围，以及最多 64 个 `allowed_hosts` 出站域名模式。owner/admin 可查看
+并管理全部配置，普通成员可管理自己的配置并使用已发布到空间的配置。`network_secrets` 是
+`required_secrets` 的子集，只以 `NAME=placeholder:NAME` 注入容器，真实值由 egress proxy 经
+签名令牌向网关 broker 获取并在明文 HTTP 头中代换；HTTPS 因端到端加密不做头代换。个人密钥通过
+`/me/environment-secrets` 使用 `LANTING_MASTER_KEY` 加密保存，接口只返回名称和时间；共享
+环境只声明 `required_secrets`，创建云电脑时仅解析调用者自己的密钥并注入其容器。
+`POST /computers` 传入 `environment_id` 时会继承镜像、资源规格、环境变量和出站白名单，并在
+新电脑 ready 后依次执行 install/start 脚本；缺少个人密钥返回 `409 missing_environment_secrets`，
+脚本失败返回 `502 environment_setup_failed` 并删除刚创建的电脑。非空 `allowed_hosts` 会由
+Docker runtime 使用 `LANTING_EGRESS_POLICY_SECRET` 签成绑定 computer ID 的代理令牌，egress
+proxy 验签后只放行该环境的域名，并默认拒绝解析到私网、回环或链路本地地址的目标；代理和
+runtime 必须共享 `LANTING_EGRESS_POLICY_SECRET`，并配置
+`LANTING_COMPUTER_EGRESS_NETWORK` 与 `LANTING_COMPUTER_EGRESS_PROXY_URL`。代理通过
+`LANTING_CREDENTIAL_BROKER_URL` 调用网关的 `POST /internal/egress/credentials`，该入口只接受
+有效 HMAC 策略令牌和代理专属 Bearer 密钥，并返回 `Cache-Control: no-store`；容器只能看到
+占位符和签名令牌，不能直接读取 broker 结果。配置 `vpn_secret` 时，runtime 为每台云电脑启动
+独立 WireGuard egress sidecar（`LANTING_COMPUTER_VPN_IMAGE`，需要 `/dev/net/tun` 与
+`NET_ADMIN`），工作负载只连接 sidecar 的签名策略代理，拿不到 WireGuard 配置；microVM runtime
+会明确拒绝尚未支持的 VPN sidecar 组合。
 
 `computerd` 是运行在云电脑镜像里的 PTY daemon，默认只提供 `/healthz` 与
 `/terminal`。构建镜像前先把二进制复制到镜像目录（该构建产物已加入 `.gitignore`）：
@@ -410,7 +434,8 @@ ChatGPT 对标补齐：会话搜索同时匹配标题与消息正文；侧栏“
 回复完成后会异步预测下一条用户消息，输入框为空时显示建议条，桌面/Web 可按 `Tab`、
 手机可按空格或点击一键填入后继续编辑，预测不消耗用量记录；会话可创建
 可撤销的只读公开链接；登录用户可粘贴分享链接或 token，把公开文本导入当前空间的新会话并继续对话；临时会话不进入历史、不参与长期记忆并在 24 小时后清理；侧栏可
-创建群聊并选择空间成员，群聊显示参与者、消息作者并轮询刷新；TopBar “Pulse” 面板
+创建群聊并选择空间成员，群聊显示参与者、消息作者与最近消息已读人数；普通成员消息只保存讨论，
+仅显式 `@ChatGPT` 时才创建 run，客户端每 4 秒刷新消息、作者与已读游标并自动推进当前用户的已读位置；TopBar “Pulse” 面板
 聚合最近会话、长期记忆与待办生成每日摘要并记录已读；TopBar “通知”显示群聊新消息与
 定时任务运行提醒，支持单条/全部已读并跳转会话；新通知同时通过 NSH `Notifications`
 弹出系统通知并更新应用角标，点击通知可打开对应会话；TopBar “活动”聚合正在执行与
@@ -422,6 +447,13 @@ SearXNG 与网页主机白名单后可启用 `web_search` / `web_fetch`，输入
 提交文件并创建 Pull Request；“购物”入口以 `mode: "shopping"` 启用
 多来源商品比较、价格/规格/运费/退货与引用提示；个人设置支持昵称、职业、更多关于你、
 全局 `custom_instructions`、回复风格（友好/直接/高效/犀利）、朗读声音、听写语言、账号数据导出（不含密钥/令牌）与二次确认删除账号；
+空间管理员还可在设置 → 策略配置工作区默认模型与统一指令；未显式选择模型的普通会话按
+“单次请求 > Agent > 项目 > 工作区 > 部署默认”解析模型，定时任务按“任务覆盖 > 绑定会话/任务项目 >
+工作区 > 部署默认”解析，统一指令会注入该空间内的每次 run；
+长会话会先应用滚动摘要且只重放未摘要消息，模型调用前再按上下文窗口自动保留最新完整后缀；
+发生省略时客户端显示 `context.compacted` 压缩提示；
+连接云电脑后，助手可通过 `publish_file` 把 CSV、XLSX、PDF、DOCX、PPTX、ZIP 或图片发布到当前用户
+个人文件库，并在回复中显示可下载文件卡片；下载使用 30–600 秒短期令牌，文件可在后续对话中继续引用；
 输入框可直接挂载
 PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；个人文件库支持把文本、图片、PDF/Office 和音频
 经网关写入 S3，按用户隔离并跨会话通过 `file_id` 复用，客户端只访问网关而不直接访问对象存储；
@@ -458,7 +490,13 @@ PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；个人文件库支持把�
 卡片展示。输入框“音频”支持上传语音笔记或音频文件，网关调用 OpenAI 转写后注入上下文。
 设置 → 策略可为当前空间配置会话保留天数，worker 定期清理过期非临时会话；留空表示永久保留。
 同一页面可设置当前空间每日 run 配额（1–1,000,000，留空继承部署默认）；网关与 worker 都按该配额
-拒绝或延后超限运行。
+拒绝或延后超限运行，还可单独设置每名成员的每日 run 上限；成员配额耗尽只阻止该成员，其他成员
+仍可继续运行。
+设置 → 个人的数据控制支持归档全部会话、取消归档全部和永久删除全部；全量操作仅覆盖当前空间内
+本人创建的普通根会话，不会触碰临时会话、群聊、锁定会话或他人的会话，永久删除仍需二次确认并受
+Legal Hold 保护。
+owner/admin 可在设置 → 策略分别关闭 Agent Store 浏览/安装与发布权限；关闭浏览后客户端隐藏商店
+入口但已安装 Agent 仍可使用，关闭发布会自动下架当前空间已公开的 Agent，并阻止后续发布或更新。
 自动保存的长期记忆会记录来源会话，设置 → 记忆可一键回到原对话；手动记忆不绑定来源。
 “改图”入口调用 `edit_image` 编辑会话最新图片；设置 → 媒体库集中查看生成的图片、视频与音频。
 项目支持专属文件：在设置 → 知识库选择项目后创建集合/文档，项目会话内的 `search_knowledge`
@@ -473,6 +511,18 @@ PDF/DOCX/PPTX/XLSX 并在服务端同步提取文本；个人文件库支持把�
 企业目录可通过 SCIM 2.0 `/scim/v2` 同步用户与 Owner/Admin/Member/Viewer 角色组；
 在设置中创建带 `scim` scope 的 owner/admin PAT 即可接入身份提供商，停用用户会立即
 撤销空间访问与已有 PAT。
+已验证工作区域名：owner/admin 在设置 → 策略添加域名并选择 `member` 或 `viewer`
+自动加入角色，按页面给出的 `_lanting.<domain>` TXT 记录完成验证。后续 OIDC
+`email_verified=true` 或签名 SAML 邮箱命中已验证域名时会自动加入当前空间，已有成员角色
+不会被覆盖；移除域名策略只停止后续自动加入，不删除已经加入的成员。
+工作区 IP 允许列表可在设置 → 策略填写最多 64 个 IPv4/IPv6 CIDR；留空不限制，
+非空时认证请求必须来自允许网络。部署在反向代理后时，用
+`LANTING_TRUSTED_PROXY_CIDRS` 指定可信代理，网关只采信这些代理追加的
+`X-Forwarded-For`，并按从右到左剥离可信跳点，避免客户端伪造来源地址。
+审计日志可实时外送到 SIEM Webhook：owner/admin 在设置 → 策略配置 HTTPS URL
+并启用后，网关在同一事务内写入持久化 outbox，worker 使用一次性展示的
+`lanting_whsec_...` 密钥生成带时间戳的 HMAC-SHA256 签名并投递；失败自动指数退避，
+密钥可在页面轮换并发送测试事件。
 企业合规可在设置 → 策略中启用 Legal Hold 并填写保全原因；保全期间保留策略与内容
 删除入口会暂停。审计页可按关键词通过 `/compliance/export` 导出 JSONL 或 CSV 会话证据，
 支持按时间、成员和会话过滤。

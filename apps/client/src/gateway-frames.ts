@@ -42,6 +42,12 @@ export const FAILED_TOOL_RESULT_FRAME =
   '{"run_id":"00000000-0000-0000-0000-00000000000d","seq":2,"kind":{"type":"tool_result","id":"call_1","content":"boom","is_error":true},"created_at":"2023-11-14T22:13:20Z"}' +
   "\n\n";
 
+/** Older history was compacted before the model request. */
+export const CONTEXT_COMPACTED_FRAME =
+  "id: 2\nevent: context.compacted\ndata: " +
+  '{"run_id":"00000000-0000-0000-0000-00000000000d","seq":2,"kind":{"type":"context_compacted","dropped_messages":6,"estimated_input_tokens":1200,"available_input_tokens":8192},"created_at":"2023-11-14T22:13:20Z"}' +
+  "\n\n";
+
 /** A `tool_call` that requires approval in the UI. */
 export const TOOL_CALL_FRAME =
   "id: 2\nevent: tool.call\ndata: " +

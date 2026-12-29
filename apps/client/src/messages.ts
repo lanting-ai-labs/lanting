@@ -71,6 +71,11 @@ function resolveMediaUrl(url: string): string {
   return url;
 }
 
+function fileIdFromUrl(url: string): string | undefined {
+  const match = /^\/files\/([^/?#]+)(?:[?#].*)?$/.exec(url.trim());
+  return match?.[1];
+}
+
 /** Convert persisted message parts into the client's chat transcript rows. */
 export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
   const out: ChatMessage[] = [];
@@ -291,17 +296,37 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
           break;
         case "file":
           flushText();
-          out.push({
-            id: `${message.id}:file:${chunk++}`,
-            role: "tool",
-            text: "",
-            streaming: false,
-            messageId: message.id,
-            runId: message.run_id,
-            title: `file · ${part.name}`,
-            detail: `${part.mime} · ${part.url}`,
-            collapsed: true,
-          });
+          if (role === "assistant") {
+            const fileId = fileIdFromUrl(part.url);
+            out.push({
+              id: `${message.id}:file:${chunk++}`,
+              role: "assistant",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              attachments: [
+                {
+                  type: "file",
+                  name: part.name,
+                  mime: part.mime,
+                  ...(fileId ? { fileId } : {}),
+                },
+              ],
+            });
+          } else {
+            out.push({
+              id: `${message.id}:file:${chunk++}`,
+              role: "tool",
+              text: "",
+              streaming: false,
+              messageId: message.id,
+              runId: message.run_id,
+              title: `file · ${part.name}`,
+              detail: `${part.mime} · ${part.url}`,
+              collapsed: true,
+            });
+          }
           break;
         case "attachment":
           flushText();

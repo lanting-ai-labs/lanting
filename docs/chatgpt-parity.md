@@ -8,8 +8,10 @@
 | 流式对话、停止生成、多模型选择 | 支持 | SSE 断线续传、停止 run、多 provider 与模型能力矩阵 | 已有 |
 | 会话历史、自动标题、置顶、归档、项目、分页 | 支持 | 新会话首轮由模型调用 `set_chat_title` 生成简洁主题标题，未调用时自动截取规范化用户输入兜底；已有标题永不覆盖，run 完成后侧栏自动刷新；`sessions` 全量字段、项目、归档箱、游标分页 | 本轮补齐 |
 | 长会话消息分页 | 向上加载更早消息 | `GET /sessions/{id}/messages?limit=&before=<message_id>` 使用 `(created_at, id)` 稳定排序只返回锚点之前的消息页，越权、跨会话或不存在锚点返回 404；客户端首次加载最近 200 条，列表满页时显示“加载更早消息”，按最旧已加载消息 id 继续向前翻页并保留群聊轮询/run 完成刷新前的历史页，滚动位置由列表维持 | 本轮补齐 |
+| 模型感知的上下文压缩 | 长对话自动压缩并保留关键上下文 | `session_summaries.covered_messages` 记录已摘要消息数，执行器只加载该计数之后的消息，避免摘要与旧历史重复送入模型；worker 每次只摘要下一批最多 24 条消息并按实际摘要数量推进覆盖游标。每次 provider 调用前按模型 `max_context_tokens`、预留 `max_output_tokens`、system、tools 与消息内容做保守估算，从最新消息向前保留可容纳的完整后缀，工具调用与连续工具结果不可拆分；发生省略时写入 `context.compacted` 运行事件并显示省略数与估算 token，客户端展示压缩提示。最新消息组本身超过窗口时以 `context_length_exceeded` 明确失败，不发起无效上游请求 | 本轮补齐 |
+| 批量会话管理 | Archive all chats / delete all chats | `POST /sessions/bulk` 支持 `archive` / `unarchive` / `pin` / `unpin` / `delete`；显式 `session_ids` 最多 200 个并去重，必须全部可见且可写，否则整笔事务回滚。`all=true` 只作用于当前空间内调用者创建的普通根会话，排除临时会话、群聊、分支与锁定会话，可附 `project_id` 过滤；全量删除必须提交 `confirm:"DELETE_ALL"` 并继续受 Legal Hold 与项目 ACL 约束。设置 → 个人的数据控制提供归档全部、取消归档全部和二次确认永久删除全部，并刷新会话列表与当前会话 | 本轮补齐 |
 | 草稿持久化与生成中队列 | 输入草稿自动保存；生成中可继续排队消息 | `session_drafts` 按会话与用户隔离并受项目 ACL 约束，输入后 650ms 防抖保存、切换会话立即落盘，重新打开自动恢复；生成中可按普通、搜索、学习、代码、购物、生图、改图或视频模式排队最多 20 条消息，队列可逐条移除，当前回复自然完成后自动发送下一条，手动停止后保留队列并可“继续发送”；草稿不包含附件二进制，会随个人数据导出和会话/账号删除清理 | 本轮补齐 |
-| 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；侧栏“群聊”对话框选择成员创建，会话头部显示人数，用户消息显示作者名，群聊每 4 秒刷新其他成员的新消息；支持参与者查询、添加与移除 | 本轮补齐 |
+| 群聊 / 共享会话 | Group chats | `sessions.group_chat` 标记群聊；`session_participants` 保存空间成员参与者与 owner/member 角色；`messages.created_by_user_id` 记录用户消息作者；`POST /sessions/{id}/messages` 只持久化普通人类讨论，仅正文显式包含 `@ChatGPT`（大小写不敏感且按词边界匹配）时才创建 run；`session_read_cursors` 与 `GET/POST /sessions/{id}/reads` 保存单调已读游标。侧栏“群聊”对话框选择成员创建，会话头部显示人数与最近消息已读人数，用户消息显示作者名，普通消息不进入运行态，群聊每 4 秒刷新消息、作者与已读状态；支持参与者查询、添加与移除 | 本轮补齐 |
 | 会话搜索 | 搜索标题与消息内容 | 标题 + `messages.parts` 全文 `ILIKE` 搜索，排除临时会话 | 本轮补齐 |
 | 全局搜索 | Search across chats, projects, and files | `GET /search?q=&limit=` 聚合当前空间可见的非临时会话（含归档，匹配标题与消息）、项目（名称/指令）、Canvas 页面（标题/正文/语言）、个人文件库、知识库文件与知识库片段；查询限制 200 字符，每区最多 20 条；侧栏“全局”入口打开搜索面板，按分组展示并可跳转到会话、项目、Canvas、文件库或知识库 | 本轮补齐 |
 | 编辑用户消息、重新生成 | 在原会话中切换分支 | 分支会话以 `parent_session_id` 挂在根会话下且不出现在侧栏/搜索中；客户端在同一会话内通过 `‹ 分支 1/N ›` 切换器切换根与各分支，编辑/重新生成后自动进入新分支并立即启动 run；`GET /sessions/{id}/family` 返回根与全部隐藏分支 | 本轮补齐 |
@@ -34,6 +36,7 @@
 | 购物研究 | Shopping research | 输入框“购物”按钮以 `mode: "shopping"` 创建 run；Agent 注入购物研究提示，要求先明确需求/预算/地区，使用 `web_search`、`web_fetch` 与浏览器比较价格、规格、运费、退货与卖家可信度，标注币种/抓取时间与不确定价格，引用来源，未经确认不得下单或填写支付信息；内置 Shopping Researcher 模板 | 本轮补齐 |
 | 音频附件转写 | 语音笔记 / 音频文件 | 输入框“音频”按钮（≤25 MB，mp3/wav/m4a/ogg/webm/flac/aac）→ base64 → 网关调用 OpenAI `/audio/transcriptions`（默认 `gpt-4o-mini-transcribe`，BYOK/部署密钥）→ 转写文本作为 `Part::Attachment` 注入上下文 | 本轮补齐 |
 | 文件库 / Library | 跨会话复用上传文件 | 个人文件库按 tenant/space/user 隔离并强制 RLS，支持文本、图片、PDF/Office、音频和视频；文件经网关上传到 S3，列表/详情只返回元数据，内容通过鉴权网关代理读取；会话附件可发送 `{type:"file", file_id}`，服务端按类型提取文本、转写音频、抽帧理解视频或转成图片输入；设置 → 文件库与输入框“文件库”支持上传、查看、复用和删除 | 本轮补齐 |
+| 助手文件产物 | 生成 CSV / 表格 / 文档 / 图片并可下载复用 | 云电脑工具 `publish_file` 通过 `computerd /fs/read-bytes` 无损读取工作区文件并发布到当前用户个人文件库，支持 CSV/TSV/JSON/MD/TXT、XLSX/PPTX/DOCX/PDF/ZIP 与 PNG/JPEG/WebP/GIF；按 text 2 MiB、image/document 8 MiB 限制并校验文件名、MIME 与类型。对象写入 S3 后在同一租户事务登记 `user_files`，失败时清理对象；助手消息持久化 `Part::File`，客户端渲染为可下载文件卡片。`POST /files/{id}/exports` 仅文件所有者可签发 30–600 秒短期令牌，数据库只存 SHA-256；`GET /file-exports/{token}` 无 Authorization 头下载并强制 `Content-Disposition: attachment`、`Cache-Control: private, no-store`，删除文件会级联撤销全部票据；生成文件可在后续 run 中按 `file_id` 重新引用，ZIP 以文件引用形式传递 | 本轮补齐 |
 | 知识库与引用 | 文件搜索/项目文件 | S3 上传、PDF/Office/HTML 解析、HNSW + 全文 RRF、引用回链 | 已有 |
 | 项目文件 / 项目知识库 | Projects files | `collections.project_id` 绑定项目；`GET /collections?project_id=`、`POST /collections {project_id}`、`GET /documents?project_id=`、`GET /knowledge/search?project_id=`；`search_knowledge` 工具在项目会话中自动限定项目文件（传空字符串可搜全空间）；设置 → 知识库可按项目过滤并创建项目集合，对话页知识库检索随当前项目过滤；删除项目会清理其文件 | 本轮补齐 |
 | 项目模板分享 | Projects sharing / templates | 项目可生成带可选过期时间的可撤销公开链接；公开 HTML/JSON 仅展示项目名称、指令、默认模型、非临时根会话标题与项目文件名，不包含消息正文、文件内容、成员或账号信息；登录用户可在侧栏“导入”粘贴 `/project-shares/` 链接，将项目指令与默认模型复制到当前空间，重名自动追加序号；撤销后公开访问与导入立即失效 | 本轮补齐 |
@@ -44,12 +47,16 @@
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
+| 成员运行配额 | Member usage controls | `space_settings.member_run_quota_per_day` 支持 1–1,000,000 的成员每日 run 上限或 `null` 不限制；网关在创建 run 前返回 `429 member_quota_exceeded`，worker 原子领取 SQL 跳过配额耗尽的成员并继续处理其他成员的 queued run；策略页可单独设置、修改和清空 | 本轮补齐 |
 | 审计日志与导出 | Compliance audit log | `audit_events` 记录管理操作；`GET /audit-events` 返回最近事件；`GET /audit-events/export?format=json\|csv&from=&to=&action=&limit=` 支持时间/动作过滤并导出 JSON 或 CSV（正确转义 metadata），设置 → 审计可切换格式、按 action 过滤并导出复制 | 本轮补齐 |
+| 审计日志实时外送 | Audit log streaming / SIEM webhook | owner/admin 可配置 `audit_webhooks` 目标 URL 与启用状态，创建或轮换时一次性返回 `lanting_whsec_...` 签名密钥，数据库仅保存 `LANTING_MASTER_KEY` AEAD 密文。每个审计事件在同一事务内写入 `audit_webhook_deliveries` outbox；worker 独立循环领取，向目标 POST `audit.event` JSON，并携带 `X-Lanting-Delivery`、时间戳和 `X-Lanting-Signature: sha256=<HMAC(timestamp.body)>`。失败按 5 秒起指数退避、最多 8 次，成功后重置连续失败计数，终态与历史投递 30 天后清理；非回环地址必须使用 HTTPS 且不跟随重定向。设置 → 策略支持配置、一次性密钥复制、轮换与发送测试事件，所有配置变更写入审计 | 本轮补齐 |
 | 项目与全局指令 | Projects / Custom Instructions | 项目 `instructions` 与用户 `preferences.custom_instructions` 均按轮注入 system prompt | 本轮补齐 |
+| 工作区默认模型与统一指令 | Workspace defaults and instructions | `space_settings.default_model` 与 `workspace_instructions` 支持管理员设置空间默认模型和最多 8,000 字符的统一指令。普通 run 与分支按“单次请求 > Agent > 项目 > 工作区 > 部署默认”解析；定时任务当前无 Agent 字段，按“任务覆盖 > 绑定会话/任务项目 > 工作区 > 部署默认”解析，且绑定已有会话时优先继承该会话所属项目。工作区指令按轮注入 system prompt。默认模型必须存在于模型目录且位于空间白名单内，白名单与默认值在同一事务写入，不能留下失效默认值；`PATCH /space/settings` 可设置或清空，变更写入 `space.defaults.update` 审计。客户端只展示工作区回退值，不会把它当作显式请求模型覆盖 Agent/项目，策略页可编辑 | 本轮补齐 |
 | 个人资料、回复风格与朗读声音 | Personalization | 用户偏好支持 `nickname`（希望如何称呼）、`occupation`、`about_user` 与 `custom_instructions`，按长度校验后注入 system prompt；未设置昵称时回退账号显示名称；`response_style` 支持默认/友好/直接/高效/犀利；`tts_voice` 支持 11 种 OpenAI 声音，同时作用于流式连续对话和逐条消息朗读；`speech_language` 支持跟随系统或 12 种 BCP 47 听写语言；设置 → 个人可持久化编辑 | 本轮补齐 |
 | 多账号切换 | Account switching | 客户端 vault 保存多个账号的元数据与独立访问/刷新令牌（桌面端仍使用系统 Keychain 分账号保存）；TopBar 账号选择器与设置 → 团队账号列表可在已保存账号间切换，切换后自动刷新工作区数据并恢复该账号的空间选择；登出仅移除当前账号并保留其他账号；OIDC 刷新后同步对应账号令牌 | 本轮补齐 |
 | GPTs / Agents | 自定义 Agent | 对话顶部可直接选择自定义 Agent（`agent_id`）作为当前助手；Agent Builder 支持输入自然语言用途，调用所选模型生成名称、描述、系统提示与最多 6 条开场白草稿并回填表单继续编辑，`mock-model` 提供离线确定性草稿；支持专属知识集合、工具/Skill/模型/预算配置；开场白显示在空会话中并可一键发送；`agent_versions` 保存每次不可变修订并支持恢复旧版本；绑定知识集合的 Agent 运行时只检索这些集合，显式请求未绑定集合会被拒绝；可生成带可选过期时间的只读分享链接，公开资料隐藏系统提示和知识集合，登录用户可一键安装为当前空间副本；内置 Deep Research、Writing Editor、Data Analyst、Research team 等模板 | 本轮补齐 |
 | GPT Store / Agent Store | GPT Store 发现、收藏与创建者分析 | Agent 可发布到跨空间目录并随时下架，支持 9 个分类、最多 8 个标签、名称/描述/作者/标签搜索、热门/最新排序和详情；安装按当前空间幂等，自动处理重名、剥离 Action 密钥与 OAuth 连接并忽略源知识集合；公开表只保存元数据，完整 Agent 在源租户 RLS 内读取；记录安装量与已安装副本运行量，并按 UTC 日累计 7–90 天创建者趋势；用户可收藏/取消收藏并只看收藏目录；创建者可维护公开名称、网站与 DNS TXT 验证域名，Store 列表显示已验证发布者；每个上架 Agent 拥有免登录 HTML/JSON 公开页、SEO/Open Graph 元数据和客户端复制/打开入口；Agents 页支持发布管理、分析面板、目录搜索筛选、收藏与安装 | 本轮补齐 |
+| Agent Store 管理策略 | Workspace GPT Store controls | `space_settings.agent_store_browsing_enabled` 与 `agent_store_publishing_enabled` 默认开启，owner/admin 可在策略页独立关闭。关闭浏览后，成员的目录查询、详情、安装与收藏接口返回 `403 agent_store_disabled`，客户端隐藏商店区域但保留已安装 Agent 的使用；关闭发布后，发布/更新接口返回 `403 agent_store_publishing_disabled`，并自动下架当前空间全部公开列表、清除源 Agent 的目录关联。管理视图、分析数据与主动下架仍可用，公开匿名页面不被工作区内部策略影响；策略变更写入 `agent_store.policy.update` 审计 | 本轮补齐 |
 | GPT Actions | Custom GPT Actions / OpenAPI | Agent Builder 可粘贴 OpenAPI 3 JSON 或 YAML 并覆盖 Base URL，展开 `components.parameters` / `requestBodies` / `schemas` 等本地 `$ref`，解析最多 20 个 operation 为 `action:<operationId>` 工具；支持 path/query/header 参数、JSON request body、Bearer、Header/Query API Key 与 OAuth 2.1（PKCE S256、Default/Basic token exchange）；静态密钥与 OAuth client secret 加密存储，access/refresh token 按用户隔离并自动刷新，API 只暴露 `has_*secret` 与 `oauth_connected`；GET/HEAD 自动执行，写操作走审批；Actions 随不可变版本保存/恢复，分享安装时剥离密钥 | 本轮补齐 |
 | Deep Research | 多轮规划搜索并输出带引用报告 | `deep_research` 工具按 `depth` 扇出 1/2/4 个 SearXNG 查询、按 URL 去重、并发抓取白名单页面并截取证据摘要；Deep Research 助手模板默认 24 步/40 次工具调用预算，系统提示要求以 `[id]` 引用来源 | 本轮补齐 |
 | 推理强度控制 | low / medium / high 等思考档位 | `POST /sessions/{id}/runs` 与 `/branches` 接受 `reasoning_effort`（`minimal`/`low`/`medium`/`high`），写入 `runs.budget`；OpenAI 发送 `reasoning_effort`，Anthropic 启用 extended thinking 预算，Gemini 设置 `thinkingConfig`；客户端按模型 `capabilities.reasoning` 显示推理选择器并持久化 | 本轮补齐 |
@@ -60,6 +67,7 @@
 | MCP Apps / 结构化工具结果 | Apps SDK widgets / structured output | MCP 工具结果解析 `structuredContent`、`resource_link`、`resource` 与 `image` 内容块；工具 `_meta.ui.resourceUri` 指向的 `text/html;profile=mcp-app` 资源会在执行后读取并连同工具输入/结果写入 `ui` 信封（HTML ≤256 KB）；客户端在无同源、无网络导航、CSP 禁止外部资源的沙箱 WebView 中完成 `ui/initialize` 握手并渲染 Widget，支持 `ui/open-link`、宿主消息转发和 Widget `tools/call`：`auto` 直接经 `POST /mcp-apps/call` 执行，`ask` 先在宿主弹出确认对话框并在同意后显式传 `approved:true`，`deny` 始终拒绝；网关校验角色、Server allowlist、审批策略及当前用户 OAuth/静态 Bearer 后执行并回传结果；同时保留结构化字段与资源链接卡片 | 本轮补齐 |
 | 浏览器操作（Agent mode） | Agent mode / Operator | 云电脑镜像内置 Chromium；`computerd` 的 `POST /browser` 通过 CDP 提供 `open` / `snapshot` / `click` / `type` / `key` / `scroll` / `back` / `forward` / `screenshot`，快照返回可交互元素 `ref` 与文本；worker 注册 `browser` 工具并回传 PNG 截图，内置 Browser Operator Agent 模板 | 本轮补齐 |
 | 代码解释器 / 数据分析 | 托管沙箱 | 云电脑容器或 Firecracker、PTY/fs/exec、审批、出口代理 | 已有 |
+| Cloud Environments | 可复用云环境、安装/启动脚本、发布与共享 | `/environments` 保存名称、描述、镜像、vCPU、内存、install script、start script、最多 64 项非敏感环境变量、最多 32 个必需密钥名、`network_secrets` 子集、可选 `vpn_secret`、最多 64 个 `allowed_hosts` 出站域名模式、`published` 与 `private`/`space` 可见范围，受 RLS 保护并在查询层强制 `space_id` 隔离；owner/admin 可管理全部，成员可管理自己的草稿并使用空间已发布环境。密钥/凭据类普通变量名、`LANTING_*`、代理和动态加载器变量会被拒绝，`private` 草稿不能发布。`/me/environment-secrets` 提供按用户隔离的个人密钥库，使用 `LANTING_MASTER_KEY` 加密保存且 API 永不回显值；共享环境只声明 `required_secrets`，创建云电脑时仅解析调用者自己的密钥，缺失返回 `409 missing_environment_secrets`。传入 `environment_id` 时继承镜像/资源/环境变量/出站白名单并自动执行 install/start 脚本；Docker runtime 将普通个人密钥注入容器、把 `network_secrets` 仅暴露为 `placeholder:NAME`，并用 `LANTING_EGRESS_POLICY_SECRET` 签发绑定 tenant/computer ID 的代理令牌。egress proxy 验签后按环境白名单放行并默认拒绝私网/回环/链路本地地址；明文 HTTP 遇到网络密钥占位符时，携带签名令牌和 proxy-only Bearer 密钥向 `POST /internal/egress/credentials` 换取当前 computer 所有者的密钥值并仅替换请求头，响应使用 `Cache-Control: no-store`，容器本身拿不到 broker 结果。`vpn_secret` 由 runtime 启动独立 WireGuard egress sidecar（需要 `LANTING_COMPUTER_VPN_IMAGE`、`/dev/net/tun` 与 `NET_ADMIN`），工作负载只连接 sidecar 的签名策略代理，拿不到 WireGuard 配置；脚本失败返回 `502 environment_setup_failed` 并清理电脑和 sidecar。云电脑面板提供环境创建、编辑、发布、选择、VPN 配置和密钥库管理 | 本轮补齐 |
 | 会话导出 | 复制/导出 | Markdown 与 JSON 导出，可预览和复制 | 已有 |
 | 三端同步与发布 | Web / Desktop / Mobile | 同一份 NSH TSX，SSE 重放，桌面/Web/iOS/Android 构建发布 | 已有 |
 | 实时语音模式 | 语音输入/输出、连续对话、可打断 | NSH `nsh-extra` 语音识别（macOS/iOS/Android/Windows/Web，边说边出字幕）+ 网关 `POST /audio/speech`（OpenAI TTS，BYOK/部署密钥，音频存入 `generated_media`）+ `AudioPlayer` 排队朗读；回复按句流式切分，边生成边合成播放；连续对话模式在朗读期间保持监听，用户开口立即停止播放、取消当前 run 并发送新语音，支持自动朗读开关与逐条消息“朗读” | 本轮补齐 |
@@ -83,6 +91,8 @@
 | 后台活动 | Activity / Dots | `GET /activity?limit=` 聚合当前用户在当前空间的最近运行、已启用定时任务与最近通知；`queued`/`streaming`/`tool_call`/`waiting_approval` 归入“正在执行”，其余运行归入“已完成”，定时任务归入“持续关注”，通知归入“最近提醒”；TopBar “活动”面板分四区展示状态、模型、详情与时间，支持刷新、空状态和打开关联会话 | 本轮补齐 |
 | 提示词库 | Saved prompts | `prompt_templates` 按用户/空间保存提示词（带 RLS）；`GET/POST /prompts`、`PATCH/DELETE /prompts/{id}`；对话标题栏“提示词”打开提示词库，可把当前输入保存为提示词、一键填入输入框复用、删除 | 本轮补齐 |
 | SAML 2.0 SSO | Enterprise SSO | 部署可通过环境变量接入 SAML IdP；`samael` 校验响应/断言签名、条件、受众、Recipient、Destination 与 `InResponseTo`，要求断言签名并校验证书有效期；一次性 RelayState 请求与断言 ID 重放缓存落库，ACS 成功后创建或复用邮箱用户并绑定 `saml:<IdP entityID>` 身份，再签发 60 秒一次性授权码换取 8 小时 Lanting 会话令牌；客户端设置页自动显示企业 SSO 登录入口，Web/桌面 loopback/移动自定义 scheme 均复用 `/auth/callback` 完成换票 | 本轮补齐 |
+| 已验证工作区域名与自动加入 | Verified domains / domain capture | 空间管理员通过 `GET/POST /space/domains` 配置域名与自动加入角色，`POST /space/domains/{id}/verify` 使用现有 DNS-over-HTTPS 验证器检查 `_lanting.<domain>` TXT 记录，`DELETE /space/domains/{id}` 撤销策略；域名在租户内唯一，未验证域名不生效。OIDC 仅在 `email_verified=true` 且邮箱域名匹配时自动加入，SAML 签名断言中的邮箱在后续认证请求触发加入；只允许 `member` / `viewer`，已有 membership 永不降级或覆盖，显式 `X-Lanting-Space` 只考虑目标空间的已验证域名。设置 → 策略展示 TXT 记录、验证状态、角色与移除确认，创建/验证/删除及 `membership.auto_join` 均写入审计 | 本轮补齐 |
+| 工作区 IP 允许列表 | Trusted networks / IP allowlist | `space_settings.allowed_ip_cidrs` 保存最多 64 个规范化 IPv4/IPv6 CIDR；空列表不限制，非空时认证中间件在 REST、SSE 与 WebSocket 路由进入处理器前统一校验来源 IP，拒绝返回 `403 ip_not_allowed` 并记录 `network.ip_blocked` 审计。直连对端来自服务器 `ConnectInfo`，只有 `LANTING_TRUSTED_PROXY_CIDRS` 中的代理才能提供 `X-Forwarded-For`，并按从右到左剥离可信跳点，防止客户端伪造；代理链缺失或格式错误时 fail closed。设置 → 策略可编辑逗号分隔 CIDR，保存写入 `space.ip_allowlist.update` 审计 | 本轮补齐 |
 | SCIM 目录同步 | Enterprise SCIM provisioning | 空间管理员可创建带 `scim` scope 的 PAT；`/scim/v2` 提供 ServiceProviderConfig、ResourceTypes、Schemas、Users CRUD/PUT/PATCH、常见 `eq` 筛选与分页，以及映射为 Owner/Admin/Member/Viewer 的 Groups 管理；停用用户会立即移除空间成员关系并使 PAT 失效，保留 inactive 资源供目录对账；保护最后一个 owner，管理员不能修改或停用其他 owner；所有写入记入审计 | 本轮补齐 |
 | Service Accounts | 非人类工作区身份与 headless access token | owner/admin 可创建带 `owner` / `admin` / `member` / `viewer` 角色的独立服务账号，并创建 1–365 天有效、最多 16 个 scopes 且必须包含 `codex` 的 `lanting_sa_...` access token；明文只在创建时返回，数据库仅存 SHA-256。token 通过 opaque resolver 认证普通 REST、SSE 与 `/mcp`，run、usage、audit 归属于服务账号的 shadow user；成员列表和最后 owner 保护排除服务账号。支持单 token 撤销、启停和删除：停用立即撤销全部 live token，重新启用必须创建新 token；删除级联清理 shadow user、membership 与 token。完整生命周期与跨租户 RLS 均有真实 PostgreSQL 测试 | 本轮补齐 |
 | 合规保全与 eDiscovery | Legal hold / Compliance API | `space_settings.legal_hold_enabled` 支持带原因的保全开关；保全期间禁止删除会话、项目、知识文档、画布、记忆、提示词、Agent、定时任务、空间或账号，并暂停临时会话与保留期清理；`GET /compliance/conversations` 支持关键词、时间、成员、会话过滤，`GET /compliance/export` 导出完整会话为 JSON、JSONL 或防止公式注入的 CSV；仅 owner/admin 可访问并记录 `compliance.export` 审计 | 本轮补齐 |
@@ -91,7 +101,12 @@
 
 ## 深度对齐清单（持续补齐）
 
-当前矩阵列出的差异项已全部补齐；后续继续跟踪 ChatGPT 新发布能力并补充到矩阵。
+当前矩阵列出的能力已有实现，但 2026-12 的并行产品/代码审计仍确认以下端到端差异，继续保持目标为未完成：
+
+1. **已有会话移入/移出项目（P1）**：`PATCH /sessions/{id}` 已支持 `project_id`，但侧栏与批量操作尚未暴露移动入口。
+2. **Composer 统一 `@` 上下文选择器（P2）**：Agent、文件、知识库与 MCP 账号仍分散在多个控件，尚未统一为输入框内的类型化引用与上下文芯片。
+
+后续继续跟踪 ChatGPT 新发布能力并补充到矩阵；完成上述差异并逐项验证后，才可把整体目标标记为完成。
 
 ## 本轮新增接口
 
@@ -106,6 +121,14 @@
 - `POST /sessions` 新增 `temporary`；`POST /sessions/{id}/runs` 新增 `attachments`。
 - `GET /sessions/{id}/messages` 新增可选 `before=<message_id>`：按 `(created_at, id)` 倒序取锚点前
   的 `limit` 条并在响应中恢复时间正序，供客户端“加载更早消息”；锚点必须属于当前会话。
+- `RunEventKind::ContextCompacted` / `context.compacted`：携带 `dropped_messages`、
+  `estimated_input_tokens` 与 `available_input_tokens`，在摘要覆盖或预算裁剪省略旧消息时发送；
+  客户端显示“上下文已压缩”提示。当前消息组本身无法容纳时返回 `context_length_exceeded`。
+- `publish_file` 工具与 `GET /fs/read-bytes`：从已连接云电脑读取无损二进制并发布到个人文件库；
+  返回 `/files/{id}` 引用并写入助手消息 `Part::File`。
+- `POST /files/{id}/exports`：仅文件所有者可签发 30–600 秒短期下载票据，返回
+  `{file_id, filename, mime, path, expires_at}`；`GET /file-exports/{token}` 以附件形式下载，
+  不缓存且无需 Authorization 头，文件删除时票据级联失效。
 - `POST /sessions/{id}/prediction`：根据会话最近 12 条可见消息预测下一条用户消息，返回
   `{suggestion, model}`；最新消息不是助手消息或没有可见文本时 `suggestion` 为 `null`。
   预测不写入用量记录，过滤推理/工具/系统消息，限制单条消息 1,500 字符、上下文 12,000 字符与
@@ -117,6 +140,10 @@
 - `POST /sessions` 新增 `group_chat` 与 `participant_user_ids`；`GET/POST /sessions/{id}/participants`、
   `DELETE /sessions/{id}/participants/{user_id}` 管理群聊参与者；
   `GET /sessions/{id}/message-authors` 返回消息作者映射。
+- `POST /sessions/{id}/messages`：群聊纯人类消息接口，返回 `{message, run}`；普通消息只保存并通知
+  其他参与者，不创建 run，只有显式 `@ChatGPT` 才进入运行链路。
+- `GET/POST /sessions/{id}/reads`：读取群聊参与者的最新已读游标，或为当前用户推进已读位置；
+  `session_read_cursors` 受租户 RLS 与会话所属项目的限制性 ACL 约束，游标只允许单调前进。
 - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now`：
   定时提示词管理与立即执行。创建/更新支持 `schedule_kind`（`once` / `interval` / `daily` /
   `weekdays` / `weekly` / `monthly`）、`timezone`、`run_time`、`weekdays`、`day_of_month`
@@ -224,6 +251,11 @@
   返回附件下载响应；CSV 对逗号、引号与换行做 RFC 4180 转义。
 - `PATCH /space/settings` 新增 `retention_days`（1–3650 或 `null`）：设置/清空空间会话保留策略，
   worker 每 10 分钟清理一次过期非临时会话。
+- `PATCH /space/settings` 新增 `default_model`（模型 ID 或 `provider:model`，`null` 清空）与
+  `workspace_instructions`（≤8,000 字符，空字符串清空）。默认模型必须是模型目录中的已知模型且
+  位于当前/同时提交的 `allowed_models` 内，否则返回 `400 default_model_not_allowed`；配置变更
+  写入 `space.defaults.update` 审计。网关创建 run、worker 创建定时任务 run 与 Agent 系统提示均
+  读取同一空间设置。
 - `PATCH /space/settings` 新增 `run_quota_per_day`（1–1,000,000 或 `null`）：覆盖部署级
   `LANTING_QUOTA_MAX_RUNS_PER_DAY`，`null` 恢复继承；网关创建 run 与 worker 领取队列均按
   当前空间配额校验，超限返回 `429 quota_exceeded`。
