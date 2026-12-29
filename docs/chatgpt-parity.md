@@ -28,6 +28,7 @@
 | 学习模式 | Study mode | 输入框“学习”按钮以 `mode: "study"` 创建 run；Agent 注入苏格拉底式辅导提示，先诊断理解、分步讲解、一次只问一个聚焦问题、使用主动回忆与间隔练习，不提前给出最终答案，并可生成小测验/闪卡与保存学习计划画布；内置 Study Coach 模板 | 本轮补齐 |
 | 编码 Agent | Codex / Coding agent | 输入框“代码”按钮以 `mode: "code"` 创建 run；Agent 注入编码模式提示，要求先检查工作区、GitHub 仓库与既有约定、做最小完整修改、运行聚焦测试并禁止编造命令输出，最后汇总变更文件、分支/PR 与验证结果；内置 Coding Agent 模板，配备云电脑、浏览器、GitHub 读写、画布、知识库与子 Agent 工具 | 本轮补齐 |
 | 仓库指令 / AGENTS.md | Project guidance | 每次 run 启动前，worker 从已连接云电脑工作区根目录依次检查 `AGENTS.override.md`、`AGENTS.md` 与 `LANTING_PROJECT_DOC_FALLBACK_FILENAMES` 配置的备用文件名；读取首个非空文件，并把来源路径和内容注入 system prompt。内容按 UTF-8 边界安全截断到 `LANTING_PROJECT_DOC_MAX_BYTES`（默认 32 KiB、最大 256 KiB）；没有云电脑、文件不存在或读取失败时跳过，不影响 run，用户 custom instructions 与项目 instructions 继续独立生效 | 本轮补齐 |
+| 命令规则 / Rules | Local command execution policy | 云电脑工作区 `.codex/rules/*.rules` 支持 `prefix_rule(pattern, decision?, justification?, match?, not_match?)` 的 Starlark 安全子集；pattern 元素可为字符串或候选列表，decision 支持 `allow` / `prompt` / `forbidden`，加载时执行 `match` / `not_match` 自检。worker 在 `computer_exec` 调用前读取并缓存规则（最多 64 个文件，单文件 128 KiB、总计 512 KiB），多个匹配取最严格结果；安全线性的 `&&` / `||` / `;` / `|` 命令链逐段匹配，含变量展开、重定向、通配符、子 shell、控制流或环境赋值的脚本按 `bash -lc <script>` 整体保守匹配。`forbidden` 的 justification 作为工具拒绝原因返回；无规则时保持原有审批策略 | 本轮补齐 |
 | GitHub 仓库与 PR 工作流 | Codex cloud tasks / GitHub integration | 设置 → 工具可连接 GitHub Personal Access Token；网关通过 `GET /user` 验证账号，使用主密钥加密后按 tenant/space/user 存入 `github_connections` 并强制 RLS，API 只返回登录名、显示名、头像与时间，不返回令牌；worker 仅按 run 发起者解密连接并注册 `github_read` / `github_write`。`github_read` 可搜索/分页列出仓库、分支、Issue、PR，读取 Issue/PR 详情、评论、变更文件与仓库文件；`github_write` 经人工审批后创建分支、通过 Git Data API 原子提交最多 50 个文件、创建或更新单文件（自动解析已有 SHA）、非强制更新分支、创建 PR、评论 Issue/PR。`LANTING_GITHUB_API_URL` 可切换 GitHub Enterprise 或测试端点 | 本轮补齐 |
 | Managed Hooks | Hooks / lifecycle extensibility | 设置 → 工具的 Agent Hooks 由 owner/admin 管理并视为受信任策略；`agent_hooks` 支持 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop` 事件、正则 matcher、`mcp_tool` / `command` handler、1–600 秒超时和启停。MCP handler 配置 server/tool 与 JSON 参数模板（支持 `${field.nested}` 保留 JSON 类型）；Command handler 在已连接云电脑中通过 `computerd /exec` 执行，stdin 接收事件 JSON，exit `0` 解析 stdout JSON 或按事件规则处理纯文本，exit `2` 用 stderr 阻断，其他退出码记录失败但不阻断。worker 按事件并发执行匹配 Hook；`PreToolUse` 支持拒绝、`updatedInput` 改写和附加模型上下文，`PostToolUse` 可替换工具结果，`Stop` 的 block 会触发一次继续执行；CRUD 写入审计 | 本轮补齐 |
 | 购物研究 | Shopping research | 输入框“购物”按钮以 `mode: "shopping"` 创建 run；Agent 注入购物研究提示，要求先明确需求/预算/地区，使用 `web_search`、`web_fetch` 与浏览器比较价格、规格、运费、退货与卖家可信度，标注币种/抓取时间与不确定价格，引用来源，未经确认不得下单或填写支付信息；内置 Shopping Researcher 模板 | 本轮补齐 |
@@ -360,6 +361,11 @@
   `AGENTS.md` 与安全校验后的备用文件名（最多 16 个），跳过空文件，将首个非空来源按 UTF-8
   字符边界截断到默认 32 KiB 后注入 system prompt。`LANTING_PROJECT_DOC_MAX_BYTES` 可设为
   1–262,144；未连接云电脑或读取失败时静默跳过，不阻断 run。
+- 命令规则：`lanting-tools::command_rules::CommandRuleSet` 解析受信任的 `prefix_rule(...)`
+  Starlark 子集，验证必填 pattern、decision、justification 与内联 match/not_match；
+  `lanting-worker` 通过 `computerd /fs` 与 `/fs/read` 读取工作区 `.codex/rules/*.rules` 并缓存
+  30 秒。`ToolExecutor::approval_for_call` 根据具体 `computer_exec` 参数合并规则与基础审批策略，
+  `forbidden` 可携带 justification，由 Agent 执行器写回 tool result 而不执行命令。
 - Managed Hooks：`GET /hooks` 列出当前空间的受信任 Hook，`POST /hooks` 创建，
   `PUT /hooks/{id}` 替换，`DELETE /hooks/{id}` 删除；仅 owner/admin 可写并记入审计。
   Hook 定义保存 event、matcher、`handler_type`、MCP server/tool 或 command、输入模板、

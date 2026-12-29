@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
 
+pub mod command_rules;
 mod github;
 pub use github::{DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubReadTool, GitHubWriteTool};
 
@@ -43,6 +44,15 @@ pub enum ApprovalPolicy {
     Ask,
     /// Refuse execution.
     Deny,
+}
+
+/// Approval decision for one concrete tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolApproval {
+    /// Policy to apply.
+    pub policy: ApprovalPolicy,
+    /// Optional reason when the call is denied.
+    pub reason: Option<String>,
 }
 
 /// Per-run execution context passed to tools.
@@ -136,6 +146,19 @@ pub trait ToolExecutor: Send + Sync {
     /// Approval policy for `name` in one run context.
     async fn approval_for(&self, _ctx: &ToolContext, name: &str) -> ApprovalPolicy {
         self.approval(name)
+    }
+
+    /// Approval decision for one concrete call, including its arguments.
+    async fn approval_for_call(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        _args: &Value,
+    ) -> ToolApproval {
+        ToolApproval {
+            policy: self.approval_for(ctx, name).await,
+            reason: None,
+        }
     }
 
     /// Executes one tool call.

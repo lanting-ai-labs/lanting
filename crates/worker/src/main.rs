@@ -44,8 +44,9 @@ use lanting_store::{
     messages, notifications, projects, provisioning, runs, sessions, tasks,
 };
 use lanting_tools::{
-    ApprovalPolicy, HttpActionTool, Tool, ToolContext, ToolError, ToolExecutor, ToolOutput,
-    ToolRegistry,
+    ApprovalPolicy, HttpActionTool, Tool, ToolApproval, ToolContext, ToolError, ToolExecutor,
+    ToolOutput, ToolRegistry,
+    command_rules::{CommandRuleDecision, CommandRuleSet},
 };
 use lanting_types::{Role, RunId, SpaceId, TenantId, UserId};
 use regex::Regex;
@@ -85,6 +86,9 @@ const TEMPORARY_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const TEMPORARY_CHAT_TTL_HOURS: i64 = 24;
 const TASK_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_BATCH_LIMIT: i64 = 8;
+const MAX_COMMAND_RULE_FILES: usize = 64;
+const MAX_COMMAND_RULE_FILE_BYTES: u64 = 128 * 1024;
+const MAX_COMMAND_RULES_TOTAL_BYTES: usize = 512 * 1024;
 
 fn worker_tenant_ids(default: TenantId, raw: Option<&str>) -> Result<Vec<TenantId>, String> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -1376,6 +1380,192 @@ struct CachedTools {
     executor: Arc<dyn ToolExecutor>,
 }
 
+struct CachedCommandRules {
+    loaded_at: Instant,
+    rules: Arc<CommandRuleSet>,
+}
+
+struct CommandRuleLoader {
+    computerd_url: String,
+    http: reqwest::Client,
+    cache: RwLock<HashMap<ComputerId, CachedCommandRules>>,
+}
+
+impl CommandRuleLoader {
+    fn new(computerd_url: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            computerd_url,
+            http,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    async fn load(&self, computer_id: ComputerId) -> Arc<CommandRuleSet> {
+        {
+            let cache = self.cache.read().await;
+            if let Some(cached) = cache
+                .get(&computer_id)
+                .filter(|cached| cached.loaded_at.elapsed() < TOOL_CACHE_TTL)
+            {
+                return cached.rules.clone();
+            }
+        }
+        let rules = Arc::new(self.fetch(computer_id).await);
+        self.cache.write().await.insert(
+            computer_id,
+            CachedCommandRules {
+                loaded_at: Instant::now(),
+                rules: rules.clone(),
+            },
+        );
+        rules
+    }
+
+    async fn fetch(&self, computer_id: ComputerId) -> CommandRuleSet {
+        let base = self
+            .computerd_url
+            .replace("{computer_id}", &computer_id.to_string())
+            .trim_end_matches('/')
+            .to_owned();
+        let response = match self
+            .http
+            .get(format!("{base}/fs"))
+            .query(&[("path", ".codex/rules")])
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not load command rules from computerd");
+                return CommandRuleSet::default();
+            }
+        };
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return CommandRuleSet::default();
+        }
+        if !response.status().is_success() {
+            tracing::warn!(
+                status = %response.status(),
+                "could not list workspace command rules"
+            );
+            return CommandRuleSet::default();
+        }
+        let listing = match response.json::<lanting_computerd::ops::FsListing>().await {
+            Ok(listing) => listing,
+            Err(err) => {
+                tracing::warn!(error = %err, "invalid command rule directory response");
+                return CommandRuleSet::default();
+            }
+        };
+        let mut filenames = listing
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == "file"
+                    && entry.name.ends_with(".rules")
+                    && !entry.name.is_empty()
+                    && entry.name.len() <= 160
+                    && !entry.name.contains('/')
+                    && !entry.name.contains('\\')
+                    && !entry.name.chars().any(char::is_control)
+                    && !matches!(entry.name.as_str(), "." | "..")
+                    && entry.size <= MAX_COMMAND_RULE_FILE_BYTES
+            })
+            .map(|entry| entry.name)
+            .take(MAX_COMMAND_RULE_FILES)
+            .collect::<Vec<_>>();
+        filenames.sort();
+        let mut rules = CommandRuleSet::default();
+        let mut total_bytes = 0usize;
+        for filename in filenames {
+            let path = format!(".codex/rules/{filename}");
+            let response = match self
+                .http
+                .get(format!("{base}/fs/read"))
+                .query(&[("path", path.as_str())])
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => response,
+                Ok(response) => {
+                    tracing::warn!(
+                        path = %path,
+                        status = %response.status(),
+                        "could not read command rule file"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(path = %path, error = %err, "could not read command rule file");
+                    continue;
+                }
+            };
+            let content = match response.json::<lanting_computerd::ops::FsContent>().await {
+                Ok(content) => content,
+                Err(err) => {
+                    tracing::warn!(path = %path, error = %err, "invalid command rule file response");
+                    continue;
+                }
+            };
+            if content.content.len() > MAX_COMMAND_RULE_FILE_BYTES as usize {
+                tracing::warn!(path = %path, "ignoring oversized command rule file");
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(content.content.len());
+            if total_bytes > MAX_COMMAND_RULES_TOTAL_BYTES {
+                tracing::warn!("ignoring remaining command rule files after size limit");
+                break;
+            }
+            match CommandRuleSet::parse(&filename, &content.content) {
+                Ok(parsed) => rules.extend(parsed),
+                Err(err) => {
+                    tracing::warn!(path = %path, error = %err, "ignoring invalid command rule file")
+                }
+            }
+        }
+        rules
+    }
+}
+
+fn command_rule_approval(
+    base: ApprovalPolicy,
+    command: &str,
+    rules: &CommandRuleSet,
+) -> ToolApproval {
+    if rules.is_empty() || base == ApprovalPolicy::Deny {
+        return ToolApproval {
+            policy: base,
+            reason: None,
+        };
+    }
+    let baseline = match base {
+        ApprovalPolicy::Auto => CommandRuleDecision::Allow,
+        ApprovalPolicy::Ask => CommandRuleDecision::Prompt,
+        ApprovalPolicy::Deny => CommandRuleDecision::Forbidden,
+    };
+    let evaluation = rules.evaluate(command, baseline);
+    let policy = match evaluation.decision {
+        CommandRuleDecision::Allow => ApprovalPolicy::Auto,
+        CommandRuleDecision::Prompt => ApprovalPolicy::Ask,
+        CommandRuleDecision::Forbidden => ApprovalPolicy::Deny,
+    };
+    let reason = (policy == ApprovalPolicy::Deny).then(|| {
+        evaluation.reason.or_else(|| {
+            evaluation
+                .source
+                .map(|source| format!("command is forbidden by {source}"))
+        })
+    });
+    ToolApproval {
+        policy,
+        reason: reason.flatten(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ToolScopeKey {
     tenant_id: TenantId,
@@ -1397,6 +1587,7 @@ struct SpaceScopedTools {
     embedder: Arc<dyn ModelProvider>,
     computerd_url: String,
     provider_resolver: Arc<dyn ModelProviderResolver>,
+    command_rules: Arc<CommandRuleLoader>,
     cache: RwLock<HashMap<ToolScopeKey, CachedTools>>,
 }
 
@@ -1407,11 +1598,13 @@ impl SpaceScopedTools {
         computerd_url: String,
         provider_resolver: Arc<dyn ModelProviderResolver>,
     ) -> Self {
+        let command_rules = Arc::new(CommandRuleLoader::new(computerd_url.clone()));
         Self {
             store,
             embedder,
             computerd_url,
             provider_resolver,
+            command_rules,
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -1502,6 +1695,41 @@ impl ToolExecutor for SpaceScopedTools {
         )
         .await
         .approval(name)
+    }
+
+    async fn approval_for_call(
+        &self,
+        ctx: &ToolContext,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> ToolApproval {
+        let base = self
+            .tools_for(
+                ctx.tenant_id,
+                ctx.space_id,
+                ctx.user_id,
+                ctx.agent_id,
+                ctx.run_id,
+            )
+            .await
+            .approval(name);
+        if name != "computer_exec" || base == ApprovalPolicy::Deny {
+            return ToolApproval {
+                policy: base,
+                reason: None,
+            };
+        }
+        let (Some(computer_id), Some(command)) = (
+            ctx.computer_id,
+            args.get("command").and_then(serde_json::Value::as_str),
+        ) else {
+            return ToolApproval {
+                policy: base,
+                reason: None,
+            };
+        };
+        let rules = self.command_rules.load(computer_id).await;
+        command_rule_approval(base, command, &rules)
     }
 
     async fn execute(
@@ -4574,5 +4802,122 @@ mod tests {
             .expect("repository guidance");
         assert_eq!(doc.path, "TEAM_GUIDE.md");
         assert_eq!(doc.content, "Run the focused test suite before committing.");
+    }
+
+    #[tokio::test]
+    async fn command_rules_load_from_workspace_and_map_to_approval_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind command rules server");
+        let address = listener.local_addr().expect("command rules address");
+        let app =
+            axum::Router::new()
+                .route(
+                    "/computers/{computer_id}/fs",
+                    axum::routing::get(
+                        |axum::extract::Query(query): axum::extract::Query<
+                            HashMap<String, String>,
+                        >| async move {
+                            assert_eq!(query.get("path").map(String::as_str), Some(".codex/rules"));
+                            axum::Json(lanting_computerd::ops::FsListing {
+                                path: ".codex/rules".to_owned(),
+                                entries: vec![
+                                    lanting_computerd::ops::FsEntry {
+                                        name: "bad.rules".to_owned(),
+                                        kind: "file".to_owned(),
+                                        size: 12,
+                                    },
+                                    lanting_computerd::ops::FsEntry {
+                                        name: "default.rules".to_owned(),
+                                        kind: "file".to_owned(),
+                                        size: 512,
+                                    },
+                                    lanting_computerd::ops::FsEntry {
+                                        name: "ignored.txt".to_owned(),
+                                        kind: "file".to_owned(),
+                                        size: 10,
+                                    },
+                                    lanting_computerd::ops::FsEntry {
+                                        name: "nested.rules".to_owned(),
+                                        kind: "directory".to_owned(),
+                                        size: 0,
+                                    },
+                                ],
+                            })
+                        },
+                    ),
+                )
+                .route(
+                    "/computers/{computer_id}/fs/read",
+                    axum::routing::get(
+                        |axum::extract::Query(query): axum::extract::Query<
+                            HashMap<String, String>,
+                        >| async move {
+                            let path = query.get("path").cloned().unwrap_or_default();
+                            let content = if path.ends_with("default.rules") {
+                                r#"
+                                prefix_rule(pattern = ["git", "add"], decision = "allow")
+                                prefix_rule(pattern = ["git", "status"], decision = "allow")
+                                prefix_rule(
+                                    pattern = ["git", "push"],
+                                    decision = "forbidden",
+                                    justification = "push requires a reviewed branch",
+                                )
+                                prefix_rule(pattern = ["git", "reset"], decision = "prompt")
+                            "#
+                            } else {
+                                "prefix_rule("
+                            };
+                            axum::Json(lanting_computerd::ops::FsContent {
+                                path,
+                                content: content.to_owned(),
+                                size: content.len(),
+                            })
+                        },
+                    ),
+                );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let loader = CommandRuleLoader::new(format!("http://{address}/computers/{{computer_id}}"));
+        let rules = loader
+            .load(ComputerId::new(uuid::Uuid::from_u128(0xabc)))
+            .await;
+        assert_eq!(rules.len(), 4);
+
+        let pushed =
+            command_rule_approval(ApprovalPolicy::Ask, "git push origin main", rules.as_ref());
+        assert_eq!(pushed.policy, ApprovalPolicy::Deny);
+        assert_eq!(
+            pushed.reason.as_deref(),
+            Some("push requires a reviewed branch")
+        );
+        assert_eq!(
+            command_rule_approval(ApprovalPolicy::Ask, "git status --short", rules.as_ref()).policy,
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            command_rule_approval(ApprovalPolicy::Ask, "git reset --hard", rules.as_ref()).policy,
+            ApprovalPolicy::Ask
+        );
+        assert_eq!(
+            command_rule_approval(
+                ApprovalPolicy::Ask,
+                "git add . && git status --short",
+                rules.as_ref()
+            )
+            .policy,
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            command_rule_approval(
+                ApprovalPolicy::Ask,
+                "git add . && rm -rf build",
+                rules.as_ref()
+            )
+            .policy,
+            ApprovalPolicy::Ask
+        );
     }
 }

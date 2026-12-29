@@ -694,11 +694,20 @@ impl RunExecutor {
                             .unwrap_or_else(|| format!("tool {name} was blocked by a hook")),
                     );
                 }
-                let policy = if denied_reason.is_some() {
-                    ApprovalPolicy::Deny
+                let approval = if denied_reason.is_some() {
+                    lanting_tools::ToolApproval {
+                        policy: ApprovalPolicy::Deny,
+                        reason: None,
+                    }
                 } else {
-                    self.tools.approval_for(&tool_context, &name).await
+                    self.tools
+                        .approval_for_call(&tool_context, &name, &args)
+                        .await
                 };
+                if denied_reason.is_none() && approval.reason.is_some() {
+                    denied_reason = approval.reason.clone();
+                }
+                let policy = approval.policy;
                 if policy == ApprovalPolicy::Ask {
                     storage
                         .create_approval(
@@ -2574,6 +2583,53 @@ mod tests {
 
     struct MemoryToolExecutor;
 
+    #[derive(Default)]
+    struct RuleDeniedTools {
+        executed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for RuleDeniedTools {
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "computer_exec".to_owned(),
+                description: "run a command".to_owned(),
+                schema: json!({"type": "object"}),
+            }]
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Ask
+        }
+
+        async fn approval_for_call(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            _args: &Value,
+        ) -> lanting_tools::ToolApproval {
+            lanting_tools::ToolApproval {
+                policy: ApprovalPolicy::Deny,
+                reason: Some("push requires a reviewed branch".to_owned()),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            _name: &str,
+            _args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput {
+                content: "unexpected execution".to_owned(),
+                is_error: false,
+                image_urls: Vec::new(),
+                video_urls: Vec::new(),
+            })
+        }
+    }
+
     #[async_trait]
     impl ToolExecutor for MemoryToolExecutor {
         fn specs(&self) -> Vec<ToolSpec> {
@@ -2843,6 +2899,36 @@ mod tests {
             event,
             RunEventKind::ToolResult { content, .. }
                 if content == &format!("computer={computer_id} user={user_id}")
+        )));
+    }
+
+    #[tokio::test]
+    async fn call_specific_denial_reason_is_returned_without_executing_tool() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model").with_user_message(run_id, "run");
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("computer_exec", json!({"command": "git push origin main"})),
+            ScriptedTurn::text("done"),
+        ]));
+        let tools = Arc::new(RuleDeniedTools::default());
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(tools.clone());
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::ToolResult { content, .. }
+                if content.contains("push requires a reviewed branch")
         )));
     }
 

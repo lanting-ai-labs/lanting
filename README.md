@@ -330,6 +330,13 @@ GitHub / Codex 工作流：设置 → 工具可连接 GitHub Personal Access Tok
 `LANTING_PROJECT_DOC_MAX_BYTES` 调整到最多 256 KiB。没有云电脑或文件不存在时跳过，不影响 run；
 用户 custom instructions 与项目 instructions 继续独立生效。
 
+命令规则：云电脑工作区 `.codex/rules/*.rules` 可声明 `prefix_rule(...)`，支持字符串或候选列表
+pattern、`allow` / `prompt` / `forbidden`、`justification` 与 `match` / `not_match` 自检。
+worker 在 `computer_exec` 审批前加载规则，多个匹配规则按 `forbidden` > `prompt` > `allow`
+取最严格结果；安全的 `&&` / `||` / `;` / `|` 命令链逐段评估，含变量、重定向、通配符、
+子 shell 或其他高级 shell 语法的命令按整体 `bash -lc` 保守匹配。最多加载 64 个文件，
+单文件 128 KiB、总计 512 KiB；非法或超限文件记录告警后忽略。
+
 Managed Hooks：owner/admin 可在设置 → 工具配置 `SessionStart`、`UserPromptSubmit`、
 `PreToolUse`、`PostToolUse`、`Stop` Hook，并选择 `mcp_tool` 或 `command` handler。MCP handler
 指定 Server/Tool、正则 matcher、JSON 参数模板；Command handler 在已连接云电脑中通过
