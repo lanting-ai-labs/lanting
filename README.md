@@ -388,6 +388,13 @@ Service Accounts：owner/admin 可在“设置 → API 密钥”创建独立非�
 membership 与 token。token 可用于普通 REST、SSE 与 `/mcp` 调用，run、usage 和 audit 归属于
 该服务账号；成员列表与最后 owner 保护不把服务账号计作人类成员。
 
+Import from another agent：设置 → 导入支持选择 Claude Code、Claude Cowork、Cursor、Lanting
+或通用来源，粘贴标准化 JSON bundle 后先预览再导入。可导入 custom instructions、项目、
+最多 50 个最近会话（每会话最多 500 条、总计 5000 条消息）、用户记忆、提示词/slash commands、
+Skills、无密钥 MCP 配置、Hooks 与 Agents/subagents；已有同名项和重复内容不会覆盖，而是在结果中
+计入 skipped。普通成员可导入个人与项目内容，Skills/MCP/Hooks 仅 owner/admin 可导入；MCP
+连接不会接收 bearer/token/header 等密钥字段，导入后以 `needs_setup` 提示单独完成授权。
+
 产品补齐：`PATCH /me` 支持显示名称与 `preferences`（默认模型、启动时打开归档箱），
 `GET /sessions?limit=&offset=` 支持分页，`GET /sessions/{id}/export?format=markdown|json`
 导出完整会话；知识库集合支持重命名，Agent 支持编辑描述、开场白、专属知识集合、提示、模型、

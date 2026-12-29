@@ -126,7 +126,8 @@ use crate::state::{
     SessionBranchView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
     SessionParticipantView, SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput,
     SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView,
-    UsageBreakdownView, UsageView, UserFileView, WorkspaceSearchView,
+    UsageBreakdownView, UsageView, UserFileView, WorkspaceImportInput, WorkspaceImportPreview,
+    WorkspaceImportResult, WorkspaceSearchView,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -920,6 +921,316 @@ pub async fn export_me(
             .export_my_data(principal.tenant_id, principal.space_id, principal.user_id)
             .await?,
     ))
+}
+
+/// `POST /imports/preview` — validates and previews another agent's setup.
+pub async fn preview_workspace_import(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(input): Json<WorkspaceImportInput>,
+) -> Result<Json<WorkspaceImportPreview>, ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let (input, permission_warnings) = normalize_workspace_import(input, principal.role)?;
+    let mut preview = state
+        .backend
+        .preview_workspace_import(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &input,
+        )
+        .await?;
+    preview.warnings.extend(permission_warnings);
+    Ok(Json(preview))
+}
+
+/// `POST /imports` — imports supported setup without overwriting existing items.
+pub async fn import_workspace(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(input): Json<WorkspaceImportInput>,
+) -> Result<(StatusCode, Json<WorkspaceImportResult>), ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let (input, permission_warnings) = normalize_workspace_import(input, principal.role)?;
+    let mut result = state
+        .backend
+        .import_workspace(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            input,
+        )
+        .await?;
+    result.warnings.extend(permission_warnings);
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "workspace.import",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+fn normalize_workspace_import(
+    mut input: WorkspaceImportInput,
+    role: Role,
+) -> Result<(WorkspaceImportInput, Vec<String>), ApiError> {
+    input.source = input.source.trim().to_ascii_lowercase();
+    if !matches!(
+        input.source.as_str(),
+        "claude-code" | "claude-cowork" | "cursor" | "lanting" | "generic"
+    ) {
+        return Err(ApiError::bad_request(
+            "invalid_import_source",
+            "source must be claude-code, claude-cowork, cursor, lanting or generic",
+        ));
+    }
+    let mut warnings = Vec::new();
+    if !lanting_authz::can(role, Action::WriteTooling) {
+        if !input.payload.skills.is_empty() {
+            warnings.push("skills require an owner or admin and were skipped".to_owned());
+        }
+        if !input.payload.mcp_servers.is_empty() {
+            warnings.push("MCP servers require an owner or admin and were skipped".to_owned());
+        }
+        if !input.payload.hooks.is_empty() {
+            warnings.push("hooks require an owner or admin and were skipped".to_owned());
+        }
+        input.payload.skills.clear();
+        input.payload.mcp_servers.clear();
+        input.payload.hooks.clear();
+    }
+    if !lanting_authz::can(role, Action::WriteAgent) {
+        if !input.payload.agents.is_empty() {
+            warnings.push("agents require member access or higher and were skipped".to_owned());
+        }
+        input.payload.agents.clear();
+    }
+    let bundle = &mut input.payload;
+    if bundle.custom_instructions.trim().chars().count() > 4_000 {
+        return Err(ApiError::bad_request(
+            "invalid_import_instructions",
+            "imported custom instructions must be at most 4000 characters",
+        ));
+    }
+    if bundle.projects.len() > 100
+        || bundle.chats.len() > 50
+        || bundle.memories.len() > 200
+        || bundle.prompts.len() > 200
+        || bundle.skills.len() > 100
+        || bundle.mcp_servers.len() > 100
+        || bundle.hooks.len() > 100
+        || bundle.agents.len() > 100
+        || bundle
+            .chats
+            .iter()
+            .map(|chat| chat.messages.len())
+            .sum::<usize>()
+            > 5_000
+    {
+        return Err(ApiError::bad_request(
+            "import_too_large",
+            "import exceeds the supported item limits",
+        ));
+    }
+    for project in &mut bundle.projects {
+        project.name = project.name.trim().to_owned();
+        project.instructions = project.instructions.trim().to_owned();
+        if project.name.is_empty()
+            || project.name.chars().count() > 120
+            || project.instructions.chars().count() > 50_000
+            || project
+                .default_model
+                .as_deref()
+                .is_some_and(|model| model.trim().chars().count() > 120)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_import_project",
+                "imported project fields are invalid or too long",
+            ));
+        }
+        project.default_model = project
+            .default_model
+            .take()
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty());
+    }
+    for chat in &mut bundle.chats {
+        chat.title = chat.title.trim().to_owned();
+        chat.project = chat
+            .project
+            .take()
+            .map(|project| project.trim().to_owned())
+            .filter(|project| !project.is_empty());
+        if chat.title.is_empty() || chat.title.chars().count() > 200 || chat.messages.len() > 500 {
+            return Err(ApiError::bad_request(
+                "invalid_import_chat",
+                "imported chats must have a title and at most 500 messages",
+            ));
+        }
+        for message in &mut chat.messages {
+            message.content = message.content.trim().to_owned();
+            if message.content.is_empty() || message.content.chars().count() > 100_000 {
+                return Err(ApiError::bad_request(
+                    "invalid_import_message",
+                    "imported messages must be between 1 and 100000 characters",
+                ));
+            }
+        }
+    }
+    for memory in &mut bundle.memories {
+        memory.content = memory.content.trim().to_owned();
+        if memory.content.is_empty() || memory.content.chars().count() > 10_000 {
+            return Err(ApiError::bad_request(
+                "invalid_import_memory",
+                "imported memories must be between 1 and 10000 characters",
+            ));
+        }
+    }
+    for prompt in &mut bundle.prompts {
+        prompt.title = prompt.title.trim().to_owned();
+        prompt.body = prompt.body.trim().to_owned();
+        validate_prompt_fields(Some(&prompt.title), Some(&prompt.body))?;
+    }
+    for skill in &mut bundle.skills {
+        skill.name = skill.name.trim().to_owned();
+        skill.description = skill.description.trim().to_owned();
+        skill.version = skill.version.trim().to_owned();
+        skill.body = skill.body.trim().to_owned();
+        if skill.name.is_empty()
+            || skill.name.chars().count() > MAX_SKILL_NAME_CHARS
+            || skill.description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS
+            || skill.version.chars().count() > MAX_SKILL_VERSION_CHARS
+            || skill.body.is_empty()
+            || skill.body.chars().count() > MAX_SKILL_BODY_CHARS
+        {
+            return Err(ApiError::bad_request(
+                "invalid_import_skill",
+                "imported skill fields are invalid or too long",
+            ));
+        }
+    }
+    for server in &mut bundle.mcp_servers {
+        server.name = server.name.trim().to_owned();
+        server.transport = server.transport.trim().to_ascii_lowercase();
+        server.approval_policy = server.approval_policy.trim().to_ascii_lowercase();
+        server.endpoint = server
+            .endpoint
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        server.command = server
+            .command
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if server.name.is_empty() || server.name.chars().count() > 120 {
+            return Err(ApiError::bad_request(
+                "invalid_import_mcp_server",
+                "imported MCP server name must be between 1 and 120 characters",
+            ));
+        }
+        match server.transport.as_str() {
+            "http" => {
+                let endpoint = server.endpoint.as_deref().ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_import_mcp_server",
+                        "HTTP MCP import requires an endpoint",
+                    )
+                })?;
+                validate_http_endpoint(endpoint)?;
+                if server.command.is_some() {
+                    return Err(ApiError::bad_request(
+                        "invalid_import_mcp_server",
+                        "HTTP MCP import must not set command",
+                    ));
+                }
+            }
+            "stdio" => {
+                if server.endpoint.is_some() || server.command.is_none() {
+                    return Err(ApiError::bad_request(
+                        "invalid_import_mcp_server",
+                        "stdio MCP import requires command and must not set endpoint",
+                    ));
+                }
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "invalid_import_mcp_server",
+                    "imported MCP transport must be http or stdio",
+                ));
+            }
+        }
+        validate_approval_policy(&server.approval_policy)?;
+        server.allowed_tools = normalize_names(server.allowed_tools.clone());
+        if server.allowed_tools.len() > 100
+            || server.args.len() > 100
+            || server.args.iter().any(|arg| arg.chars().count() > 500)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_import_mcp_server",
+                "imported MCP server has too many or oversized arguments/tools",
+            ));
+        }
+    }
+    for hook in &mut bundle.hooks {
+        let handler_type = if hook.handler_type.trim().is_empty() {
+            if hook.server_name.is_some() && hook.tool_name.is_some() {
+                "mcp_tool".to_owned()
+            } else {
+                "command".to_owned()
+            }
+        } else {
+            hook.handler_type.trim().to_ascii_lowercase()
+        };
+        let validated = validate_agent_hook(AgentHookRequest {
+            name: hook.name.clone(),
+            event: hook.event.clone(),
+            matcher: hook.matcher.clone(),
+            handler_type,
+            server_name: hook.server_name.clone(),
+            tool_name: hook.tool_name.clone(),
+            command: hook.command.clone(),
+            input_template: hook.input_template.clone(),
+            timeout_secs: hook.timeout_secs,
+            enabled: hook.enabled,
+        })?;
+        hook.name = validated.name;
+        hook.event = validated.event;
+        hook.matcher = validated.matcher;
+        hook.handler_type = validated.handler_type;
+        hook.server_name = validated.server_name;
+        hook.tool_name = validated.tool_name;
+        hook.command = validated.command;
+        hook.input_template = validated.input_template;
+        hook.timeout_secs = validated.timeout_secs;
+        hook.enabled = validated.enabled;
+    }
+    for agent in &mut bundle.agents {
+        agent.name = agent.name.trim().to_owned();
+        agent.description = normalize_agent_description(agent.description.clone())?;
+        agent.system_prompt = agent.system_prompt.trim().to_owned();
+        agent.model = agent.model.trim().to_owned();
+        agent.conversation_starters =
+            normalize_agent_starters(agent.conversation_starters.clone())?;
+        if agent.name.is_empty()
+            || agent.name.chars().count() > 120
+            || agent.model.is_empty()
+            || agent.model.chars().count() > 120
+            || agent.system_prompt.chars().count() > 100_000
+            || agent.tools.len() > 100
+            || agent.skills.len() > 100
+        {
+            return Err(ApiError::bad_request(
+                "invalid_import_agent",
+                "imported agent fields are invalid or too long",
+            ));
+        }
+    }
+    Ok((input, warnings))
 }
 
 /// `DELETE /me` — deletes the caller's account unless they are the last owner.

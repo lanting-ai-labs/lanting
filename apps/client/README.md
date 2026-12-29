@@ -33,7 +33,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
 - `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；底部还有「知识库检索」入口（用当前输入作为 query 调 `GET /knowledge/search`，命中片段以可折叠卡片展示）；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
 - `src/components/McpAccountPanel.tsx`：对话页“连接器”选择器，按 OAuth MCP Server 列出当前用户已连接账号，可为下一次及后续消息选择指定账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、会话保留天数与应用更新。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
@@ -46,6 +46,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
 - `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
+- `src/components/ImportPanel.tsx`：设置 → 导入页，支持来源选择、JSON bundle 编辑、非写入预览、正式导入、冲突/跳过/待配置结果展示。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
@@ -159,6 +160,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
   - `GET/POST /api-keys`、`DELETE /api-keys/{id}` → space 级 PAT 管理（owner/admin）；外部 MCP/API 或 SCIM 2.0 目录同步令牌在此创建，SCIM 需填写 `scim` scope
   - `GET/POST /service-accounts`、`GET/PATCH/DELETE /service-accounts/{id}` → 非人类工作区身份与启停生命周期
   - `GET/POST /service-accounts/{id}/tokens`、`DELETE /service-accounts/{id}/tokens/{token_id}` → 1–365 天 access token（必须含 `codex` scope）、明文仅创建时返回、撤销与停用自动吊销
+  - `POST /imports/preview`、`POST /imports` → 预览或导入其他 Agent 的指令、项目、最近会话、记忆、提示词、Skills、无密钥 MCP、Hooks 与 Agents
   - `PATCH /collections/{id}` → 重命名集合；`PATCH /agents/{id}` → 更新 Agent
   - `GET /audit-events?limit=` → 当前空间最近审计事件（owner/admin）
   - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
@@ -241,6 +243,7 @@ mise x nsh@0.10.0 -- nsh build apps/client
 - 设置 → 团队页签还支持重命名/删除当前空间；设置 → 审计页签向 owner/admin 展示最新审计事件，支持按 action 过滤、切换 JSON/CSV 并导出复制；member/viewer 不显示入口且 API 返回 403。
 - 设置 → API 密钥页签向 owner/admin 展示 PAT 列表，支持创建（明文仅显示一次）与撤销；member/viewer 不显示入口。
 - 设置 → API 密钥页签同时展示 Service Accounts：可创建 `owner` / `admin` / `member` / `viewer` 身份、启停或删除，并为选中账号创建带 scopes 和 1–365 天有效期的 `lanting_sa_...` token；停用账号前二次确认并撤销全部令牌。
+- 设置 → 导入页对 member 及以上开放：选择 `claude-code` / `claude-cowork` / `cursor` / `lanting` / `generic`，粘贴 JSON bundle 后可先预览 counts、冲突、警告与 `needs_setup`，再执行不覆盖式导入；Skills/MCP/Hooks 在非管理员会话中自动跳过并提示。
 - 设置 → 个人页签编辑显示名称、默认模型和“启动时默认打开归档箱”；保存后 `PATCH /me` 写回 `users.preferences`，客户端立即刷新工作区。
 - OIDC token 只提供 `sub`、`email` 和可选 `tenant_id`；`space_id` / `role` 以数据库为准，避免切换空间依赖重新签发 JWT。
 

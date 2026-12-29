@@ -158,6 +158,7 @@ test("member 不显示审计入口", async () => {
   await app.waitFor("id:settings-tab-workspace");
   expect(app.shows("id:settings-tab-audit")).toBe(false);
   expect(app.shows("id:settings-tab-api-keys")).toBe(false);
+  expect(app.shows("id:settings-tab-import")).toBe(true);
 });
 
 test("owner 可以创建并撤销 API 密钥", async () => {
@@ -323,6 +324,90 @@ test("owner 可以管理 Service Account、令牌、启停与删除", async () =
   app.onDialog(() => "删除");
   await app.press(`id:service-account-delete-${SERVICE_ACCOUNT_ID}`);
   await app.waitUntil(() => !app.shows(`id:service-account-row-${SERVICE_ACCOUNT_ID}`));
+});
+
+test("可以从其他 Agent 预览并导入项目与会话", async () => {
+  const importedCounts = {
+    custom_instructions: 1,
+    projects: 1,
+    chats: 1,
+    messages: 2,
+    memories: 0,
+    prompts: 0,
+    skills: 0,
+    mcp_servers: 0,
+    hooks: 0,
+    agents: 0,
+  };
+  const emptyCounts = { ...importedCounts, custom_instructions: 0, projects: 0, chats: 0, messages: 0 };
+  const app = await openApp("owner", {
+    [`POST ${BASE}/imports/preview`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.source).toBe("cursor");
+      expect(body.payload).toMatchObject({
+        custom_instructions: "Always run focused tests.",
+        projects: [{ name: "Imported project" }],
+      });
+      return {
+        body: {
+          source: "cursor",
+          counts: importedCounts,
+          conflicts: [],
+          warnings: [],
+          needs_setup: ["MCP credentials"],
+        },
+      };
+    },
+    [`POST ${BASE}/imports`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.source).toBe("cursor");
+      return {
+        status: 201,
+        body: {
+          source: "cursor",
+          imported: importedCounts,
+          skipped: emptyCounts,
+          warnings: [],
+          needs_setup: ["MCP credentials"],
+          project_ids: ["00000000-0000-0000-0000-000000000101"],
+          session_ids: ["00000000-0000-0000-0000-000000000102"],
+          agent_ids: [],
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-import");
+  await app.press("id:settings-tab-import");
+  await app.waitFor("id:import-payload-editor");
+  await app.press("id:import-source-cursor");
+  await app.clear("id:import-payload-editor");
+  await app.type(
+    "id:import-payload-editor",
+    JSON.stringify({
+      custom_instructions: "Always run focused tests.",
+      projects: [{ name: "Imported project", instructions: "Use Rust" }],
+      chats: [
+        {
+          title: "Imported chat",
+          project: "Imported project",
+          messages: [
+            { role: "user", content: "Hello" },
+            { role: "assistant", content: "Hi" },
+          ],
+        },
+      ],
+    }),
+  );
+  await app.press("id:import-preview");
+  await app.waitFor("id:import-preview-summary");
+  expect(app.texts().some((text) => text.includes("项目 1"))).toBe(true);
+  expect(app.texts().some((text) => text.includes("待配置 · MCP credentials"))).toBe(true);
+
+  await app.press("id:import-run");
+  await app.waitFor("id:import-result-summary");
+  expect(app.texts().some((text) => text.includes("已导入 · 指令 1"))).toBe(true);
 });
 
 test("owner 可以重命名并二次确认删除当前空间", async () => {

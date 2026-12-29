@@ -23,6 +23,7 @@ import { AuditPanel } from "./AuditPanel";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
+import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
 import { PolicyPanel } from "./PolicyPanel";
@@ -35,6 +36,7 @@ import type { StoredAccount } from "../vault";
 export type SettingsTab =
   | "profile"
   | "credentials"
+  | "import"
   | "knowledge"
   | "media"
   | "files"
@@ -54,6 +56,7 @@ export interface SettingsPanelProps {
   experimental?: boolean;
   canReadAudit?: boolean;
   canManageCredentials?: boolean;
+  canImport?: boolean;
   activeProjectId?: string | null;
   onProfileUpdated?: () => void;
   onLockedChatPinChanged?: () => void;
@@ -233,6 +236,19 @@ export function SettingsPanel(props: SettingsPanelProps) {
         >
           <Text class="text-sm text-foreground">凭据</Text>
         </Button>
+        <If when={props.canImport ?? true}>
+          <Button
+            testID="settings-tab-import"
+            onPress={() => tab.set("import")}
+            class={
+              tab() === "import"
+                ? "rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                : "rounded-(--radius) px-2 py-1 active:bg-muted"
+            }
+          >
+            <Text class="text-sm text-foreground">导入</Text>
+          </Button>
+        </If>
         <Button
           testID="settings-tab-workspace"
           onPress={() => tab.set("workspace")}
@@ -392,6 +408,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
           onAccountDeleted={props.onLogout}
           onLockedChatPinChanged={props.onLockedChatPinChanged}
         />
+      </If>
+      <If when={tab() === "import"}>
+        <ImportPanel onImported={props.onProfileUpdated} />
       </If>
       <If when={tab() === "knowledge"}>
         <KnowledgePanel activeProjectId={props.activeProjectId} />

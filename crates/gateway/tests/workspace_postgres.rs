@@ -12,13 +12,13 @@ use lanting_gateway::{
     ComplianceSearchFilter, CreateSessionInput, NewArtifactInput, NewMcpServerInput,
     NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput, PgAccessTokenResolver,
     PgBackend, PgPrincipalResolver, PublishSiteInput, RunOptions, SamlLoginCompletion,
-    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput,
+    ScimTokenAuth, ScimUserUpdate, SessionFilter, SkillPatchInput, WorkspaceImportInput,
 };
 use lanting_store::{
     DocumentStatus, Store, agents, artifacts, audit, chunks, collections, crypto::Cipher,
-    documents, github_connections, identities, integrations, memberships, memories, messages,
-    notifications, projects, runs, schedule, service_accounts, sessions, spaces, task_webhooks,
-    tasks, tenants, user_files, users,
+    documents, github_connections, hooks, identities, integrations, memberships, memories,
+    messages, notifications, projects, prompts, runs, schedule, service_accounts, sessions, spaces,
+    task_webhooks, tasks, tenants, user_files, users,
 };
 use lanting_types::{Part, RunStatus, TenantId, UserId};
 use serde_json::json;
@@ -652,6 +652,202 @@ async fn github_connection_validates_and_encrypts_the_access_token() {
         None
     );
     tx.commit().await.expect("commit delete read");
+}
+
+#[tokio::test]
+async fn workspace_import_restores_supported_setup_without_overwriting() {
+    let Some(url) = std::env::var(TEST_DATABASE_URL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        println!("skipping: set {TEST_DATABASE_URL_ENV} to run workspace PostgreSQL tests");
+        return;
+    };
+    let store = Store::connect(&url).await.expect("connect test database");
+    let tenant = TenantId::new(Uuid::new_v4());
+    let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
+    tenants::create(&mut tx, &format!("import-{tenant}"), "Import Test")
+        .await
+        .expect("create tenant");
+    let space = spaces::create(&mut tx, "General")
+        .await
+        .expect("create space");
+    let user = users::upsert_by_email(
+        &mut tx,
+        &format!("import-{tenant}@example.invalid"),
+        "Import User",
+    )
+    .await
+    .expect("create user");
+    memberships::upsert(&mut tx, space.id, user.id, Role::Member)
+        .await
+        .expect("grant member");
+    tx.commit().await.expect("commit seed");
+
+    let input: WorkspaceImportInput = serde_json::from_value(json!({
+        "source": "cursor",
+        "payload": {
+            "custom_instructions": "Always run focused tests.",
+            "projects": [{
+                "name": "Imported project",
+                "instructions": "Use Rust",
+                "default_model": "mock-model"
+            }],
+            "chats": [{
+                "title": "Imported chat",
+                "project": "Imported project",
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi"}
+                ]
+            }],
+            "memories": [{"content": "Prefers concise answers", "pinned": true}],
+            "prompts": [{"title": "Review", "body": "Review this change"}],
+            "skills": [{
+                "name": "concise-writer",
+                "description": "Writes concise copy",
+                "version": "1.0.0",
+                "body": "Write clearly and concisely."
+            }],
+            "mcp_servers": [{
+                "name": "docs",
+                "transport": "http",
+                "endpoint": "https://mcp.example.invalid/mcp",
+                "approval_policy": "ask"
+            }],
+            "hooks": [{
+                "name": "prompt-audit",
+                "event": "UserPromptSubmit",
+                "handler_type": "command",
+                "command": "jq -e '.prompt | length > 0'",
+                "timeout_secs": 30
+            }],
+            "agents": [{
+                "name": "reviewer",
+                "description": "Reviews code",
+                "system_prompt": "Review changes carefully.",
+                "model": "mock-model"
+            }]
+        }
+    }))
+    .expect("deserialize import input");
+    let backend = PgBackend::new(store.clone());
+    let preview = backend
+        .preview_workspace_import(tenant, space.id, user.id, &input)
+        .await
+        .expect("preview import");
+    assert_eq!(preview.counts.projects, 1);
+    assert_eq!(preview.counts.messages, 2);
+    assert!(
+        preview
+            .needs_setup
+            .iter()
+            .any(|value| value.contains("credentials"))
+    );
+
+    let result = backend
+        .import_workspace(tenant, space.id, user.id, input.clone())
+        .await
+        .expect("import workspace");
+    assert_eq!(result.imported.custom_instructions, 1);
+    assert_eq!(result.imported.projects, 1);
+    assert_eq!(result.imported.chats, 1);
+    assert_eq!(result.imported.messages, 2);
+    assert_eq!(result.imported.memories, 1);
+    assert_eq!(result.imported.prompts, 1);
+    assert_eq!(result.imported.skills, 1);
+    assert_eq!(result.imported.mcp_servers, 1);
+    assert_eq!(result.imported.hooks, 1);
+    assert_eq!(result.imported.agents, 1);
+    assert_eq!(result.session_ids.len(), 1);
+
+    let mut tx = store.begin_tenant(tenant).await.expect("begin import read");
+    let stored_user = users::get(&mut tx, user.id).await.expect("reload user");
+    assert_eq!(
+        stored_user.preferences["custom_instructions"],
+        json!("Always run focused tests.")
+    );
+    let projects = projects::list(&mut tx, Some(space.id), 20)
+        .await
+        .expect("list projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "Imported project");
+    let sessions = sessions::list(
+        &mut tx,
+        lanting_store::sessions::SessionFilter {
+            space_id: Some(space.id),
+            project_id: None,
+            archived: None,
+            limit: 20,
+            offset: 0,
+        },
+    )
+    .await
+    .expect("list imported sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].project_id, Some(projects[0].id));
+    let messages = messages::list_by_session(&mut tx, sessions[0].id, 20)
+        .await
+        .expect("list imported messages");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        memories::list_for_user(&mut tx, space.id, user.id)
+            .await
+            .expect("list imported memories")
+            .len(),
+        1
+    );
+    assert_eq!(
+        prompts::list(&mut tx, space.id, user.id)
+            .await
+            .expect("list imported prompts")
+            .len(),
+        1
+    );
+    assert_eq!(
+        integrations::list_skills(&mut tx, space.id)
+            .await
+            .expect("list imported skills")
+            .len(),
+        1
+    );
+    let mcp = integrations::list_mcp_servers(&mut tx, space.id)
+        .await
+        .expect("list imported MCP servers");
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(mcp[0].name, "docs");
+    assert!(!mcp[0].has_bearer);
+    assert_eq!(
+        hooks::list(&mut tx, space.id)
+            .await
+            .expect("list imported hooks")
+            .len(),
+        1
+    );
+    assert_eq!(
+        agents::list(&mut tx, space.id)
+            .await
+            .expect("list imported agents")
+            .len(),
+        1
+    );
+    tx.commit().await.expect("commit import read");
+
+    let second = backend
+        .import_workspace(tenant, space.id, user.id, input)
+        .await
+        .expect("reimport workspace");
+    assert_eq!(second.imported.projects, 0);
+    assert_eq!(second.skipped.custom_instructions, 1);
+    assert_eq!(second.skipped.projects, 1);
+    assert_eq!(second.skipped.chats, 1);
+    assert_eq!(second.skipped.messages, 2);
+    assert_eq!(second.skipped.memories, 1);
+    assert_eq!(second.skipped.prompts, 1);
+    assert_eq!(second.skipped.skills, 1);
+    assert_eq!(second.skipped.mcp_servers, 1);
+    assert_eq!(second.skipped.hooks, 1);
+    assert_eq!(second.skipped.agents, 1);
 }
 
 #[tokio::test]

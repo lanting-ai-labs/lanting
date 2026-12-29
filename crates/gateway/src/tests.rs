@@ -6842,6 +6842,443 @@ impl Backend for MockBackend {
         }))
     }
 
+    async fn preview_workspace_import(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        input: &WorkspaceImportInput,
+    ) -> Result<WorkspaceImportPreview, StoreError> {
+        let existing = crate::state::ImportExisting {
+            custom_instructions: self
+                .preferences
+                .lock()
+                .unwrap()
+                .get("custom_instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            projects: self
+                .projects
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|project| (project.name.to_ascii_lowercase(), project.id))
+                .collect(),
+            sessions: self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|session| session.title.trim().to_ascii_lowercase())
+                .collect(),
+            memories: self
+                .memories
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|memory| memory.content.trim().to_owned())
+                .collect(),
+            prompts: self
+                .prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|prompt| prompt.title.trim().to_ascii_lowercase())
+                .collect(),
+            skills: self
+                .skills
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|skill| skill.name.trim().to_ascii_lowercase())
+                .collect(),
+            mcp_servers: self
+                .mcp_servers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|server| server.name.trim().to_ascii_lowercase())
+                .collect(),
+            hooks: self
+                .agent_hooks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|hook| hook.name.trim().to_ascii_lowercase())
+                .collect(),
+            agents: self
+                .agents
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|agent| agent.name.trim().to_ascii_lowercase())
+                .collect(),
+        };
+        Ok(crate::state::import_preview_from_existing(input, &existing))
+    }
+
+    async fn import_workspace(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: WorkspaceImportInput,
+    ) -> Result<WorkspaceImportResult, StoreError> {
+        let preview = self
+            .preview_workspace_import(tenant_id, space_id, user_id, &input)
+            .await?;
+        let mut imported = ImportCounts::default();
+        let mut skipped = ImportCounts::default();
+        let mut warnings = preview.warnings;
+        let bundle = input.payload;
+
+        let instructions = bundle.custom_instructions.trim();
+        if !instructions.is_empty() {
+            let existing = self
+                .preferences
+                .lock()
+                .unwrap()
+                .get("custom_instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if existing.contains(instructions) {
+                skipped.custom_instructions = 1;
+            } else {
+                let mut merged = if existing.is_empty() {
+                    instructions.to_owned()
+                } else {
+                    format!("{existing}\n\n{instructions}")
+                };
+                if merged.chars().count() > 4_000 {
+                    merged = merged.chars().take(4_000).collect();
+                    warnings.push(
+                        "custom instructions exceeded 4000 characters and were truncated"
+                            .to_owned(),
+                    );
+                }
+                let mut preferences = self.preferences.lock().unwrap();
+                if !preferences.is_object() {
+                    *preferences = json!({});
+                }
+                preferences["custom_instructions"] = json!(merged);
+                imported.custom_instructions = 1;
+            }
+        }
+
+        let mut project_ids: HashMap<String, ProjectId> = self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|project| (project.name.to_ascii_lowercase(), project.id))
+            .collect();
+        let mut created_project_ids = Vec::new();
+        for project in bundle.projects {
+            let key = project.name.trim().to_ascii_lowercase();
+            if project_ids.contains_key(&key) {
+                skipped.projects += 1;
+                continue;
+            }
+            let created = self
+                .create_project(
+                    tenant_id,
+                    space_id,
+                    NewProjectInput {
+                        name: project.name.trim().to_owned(),
+                        instructions: project.instructions.trim().to_owned(),
+                        default_model: project.default_model,
+                        visibility: "space".to_owned(),
+                    },
+                )
+                .await?;
+            project_ids.insert(key, created.id);
+            created_project_ids.push(created.id);
+            imported.projects += 1;
+        }
+
+        let mut session_titles: HashSet<String> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|session| session.title.trim().to_ascii_lowercase())
+            .collect();
+        let mut session_ids = Vec::new();
+        for chat in bundle.chats {
+            let title = chat.title.trim();
+            let key = title.to_ascii_lowercase();
+            if session_titles.contains(&key) {
+                skipped.chats += 1;
+                skipped.messages += chat.messages.len();
+                continue;
+            }
+            let project_id = chat
+                .project
+                .as_deref()
+                .and_then(|name| project_ids.get(&name.trim().to_ascii_lowercase()).copied());
+            if let Some(name) = chat.project.as_deref()
+                && project_id.is_none()
+            {
+                warnings.push(format!(
+                    "chat {title} references unknown project {}; imported without a project",
+                    name.trim()
+                ));
+            }
+            let session = self
+                .create_session(
+                    tenant_id,
+                    space_id,
+                    CreateSessionInput {
+                        title,
+                        project_id,
+                        temporary: false,
+                        group_chat: false,
+                        participant_user_ids: &[],
+                        created_by_user_id: user_id,
+                    },
+                )
+                .await?;
+            session_titles.insert(key);
+            imported.chats += 1;
+            for message in chat.messages {
+                let role = match message.role {
+                    ImportMessageRole::User => lanting_types::Role::User,
+                    ImportMessageRole::Assistant => lanting_types::Role::Assistant,
+                };
+                self.messages.lock().unwrap().push(Message {
+                    id: MessageId::new(Uuid::new_v4()),
+                    session_id: session.id,
+                    role,
+                    parts: vec![Part::Text {
+                        text: message.content.trim().to_owned(),
+                    }],
+                    run_id: None,
+                    created_at: timestamp(),
+                });
+                imported.messages += 1;
+            }
+            session_ids.push(session.id);
+        }
+
+        let mut memory_contents: HashSet<String> = self
+            .memories
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|memory| memory.content.trim().to_owned())
+            .collect();
+        for memory in bundle.memories {
+            let content = memory.content.trim();
+            if memory_contents.contains(content) {
+                skipped.memories += 1;
+                continue;
+            }
+            self.create_memory(
+                tenant_id,
+                space_id,
+                user_id,
+                NewMemoryInput {
+                    scope: lanting_store::MemoryScope::User,
+                    content: content.to_owned(),
+                    pinned: memory.pinned,
+                    project_id: None,
+                },
+            )
+            .await?;
+            memory_contents.insert(content.to_owned());
+            imported.memories += 1;
+        }
+
+        let mut prompt_titles: HashSet<String> = self
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|prompt| prompt.title.trim().to_ascii_lowercase())
+            .collect();
+        for prompt in bundle.prompts {
+            let title = prompt.title.trim();
+            let key = title.to_ascii_lowercase();
+            if prompt_titles.contains(&key) {
+                skipped.prompts += 1;
+                continue;
+            }
+            self.create_prompt(tenant_id, space_id, user_id, title, prompt.body.trim())
+                .await?;
+            prompt_titles.insert(key);
+            imported.prompts += 1;
+        }
+
+        let mut skill_names: HashSet<String> = self
+            .skills
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|skill| skill.name.trim().to_ascii_lowercase())
+            .collect();
+        let mut new_skills = Vec::new();
+        for skill in bundle.skills {
+            let key = skill.name.trim().to_ascii_lowercase();
+            if skill_names.contains(&key) {
+                skipped.skills += 1;
+                continue;
+            }
+            skill_names.insert(key);
+            new_skills.push(NewSkillInput {
+                name: skill.name.trim().to_owned(),
+                description: skill.description.trim().to_owned(),
+                version: skill.version.trim().to_owned(),
+                body: skill.body.trim().to_owned(),
+                scripts: Vec::new(),
+                assets: Vec::new(),
+                ui_package: None,
+                source_url: None,
+            });
+        }
+        if !new_skills.is_empty() {
+            imported.skills = self
+                .import_skills(tenant_id, space_id, new_skills)
+                .await?
+                .len();
+        }
+
+        let mut mcp_names: HashSet<String> = self
+            .mcp_servers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|server| server.name.trim().to_ascii_lowercase())
+            .collect();
+        for server in bundle.mcp_servers {
+            let key = server.name.trim().to_ascii_lowercase();
+            if mcp_names.contains(&key) {
+                skipped.mcp_servers += 1;
+                continue;
+            }
+            self.create_mcp_server(
+                tenant_id,
+                space_id,
+                NewMcpServerInput {
+                    name: server.name.trim().to_owned(),
+                    transport: server.transport.trim().to_ascii_lowercase(),
+                    endpoint: server.endpoint,
+                    command: server.command,
+                    args: json!(server.args),
+                    bearer: None,
+                    oauth_enabled: false,
+                    oauth_client_id: None,
+                    allowed_tools: server.allowed_tools,
+                    approval_policy: server.approval_policy.trim().to_owned(),
+                    enabled: true,
+                },
+            )
+            .await?;
+            mcp_names.insert(key);
+            imported.mcp_servers += 1;
+        }
+
+        let mut hook_names: HashSet<String> = self
+            .agent_hooks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|hook| hook.name.trim().to_ascii_lowercase())
+            .collect();
+        for hook in bundle.hooks {
+            let key = hook.name.trim().to_ascii_lowercase();
+            if hook_names.contains(&key) {
+                skipped.hooks += 1;
+                continue;
+            }
+            let handler_type = if hook.handler_type.trim().is_empty() {
+                if hook.server_name.is_some() && hook.tool_name.is_some() {
+                    "mcp_tool".to_owned()
+                } else {
+                    "command".to_owned()
+                }
+            } else {
+                hook.handler_type.trim().to_ascii_lowercase()
+            };
+            self.create_agent_hook(
+                tenant_id,
+                space_id,
+                user_id,
+                AgentHookInput {
+                    name: hook.name.trim().to_owned(),
+                    event: hook.event.trim().to_owned(),
+                    matcher: hook.matcher.trim().to_owned(),
+                    handler_type,
+                    server_name: hook.server_name,
+                    tool_name: hook.tool_name,
+                    command: hook.command,
+                    input_template: if hook.input_template.is_object() {
+                        hook.input_template
+                    } else {
+                        json!({})
+                    },
+                    timeout_secs: hook.timeout_secs,
+                    enabled: hook.enabled,
+                },
+            )
+            .await?;
+            hook_names.insert(key);
+            imported.hooks += 1;
+        }
+
+        let mut agent_names: HashSet<String> = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|agent| agent.name.trim().to_ascii_lowercase())
+            .collect();
+        let mut agent_ids = Vec::new();
+        for agent in bundle.agents {
+            let key = agent.name.trim().to_ascii_lowercase();
+            if agent_names.contains(&key) {
+                skipped.agents += 1;
+                continue;
+            }
+            let created = self
+                .create_agent(
+                    tenant_id,
+                    space_id,
+                    user_id,
+                    NewAgentInput {
+                        name: agent.name.trim().to_owned(),
+                        description: agent.description.trim().to_owned(),
+                        system_prompt: agent.system_prompt.trim().to_owned(),
+                        model: agent.model.trim().to_owned(),
+                        tools: agent.tools,
+                        skills: agent.skills,
+                        budget: agent.budget,
+                        conversation_starters: agent.conversation_starters,
+                        knowledge_collection_ids: Vec::new(),
+                        actions: Vec::new(),
+                    },
+                )
+                .await?;
+            agent_names.insert(key);
+            agent_ids.push(created.id);
+            imported.agents += 1;
+        }
+
+        Ok(WorkspaceImportResult {
+            source: input.source,
+            imported,
+            skipped,
+            warnings,
+            needs_setup: preview.needs_setup,
+            project_ids: created_project_ids,
+            session_ids,
+            agent_ids,
+        })
+    }
+
     async fn delete_my_account(
         &self,
         _tenant_id: TenantId,
@@ -7655,6 +8092,168 @@ async fn members_cannot_create_service_accounts() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn workspace_import_previews_imports_and_respects_permissions() {
+    let payload = json!({
+        "custom_instructions": "Run focused tests before committing.",
+        "projects": [{
+            "name": "Imported project",
+            "instructions": "Use Rust and keep changes focused.",
+            "default_model": "mock-model"
+        }],
+        "chats": [{
+            "title": "Imported chat",
+            "project": "Imported project",
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"}
+            ]
+        }],
+        "memories": [{"content": "Prefers concise answers"}],
+        "prompts": [{"title": "Review", "body": "Review this change"}],
+        "skills": [{
+            "name": "concise-writer",
+            "description": "Writes concise copy",
+            "version": "1.0.0",
+            "body": "Write clearly and concisely."
+        }],
+        "mcp_servers": [{
+            "name": "docs",
+            "transport": "http",
+            "endpoint": "https://mcp.example.invalid/mcp",
+            "approval_policy": "ask"
+        }],
+        "hooks": [{
+            "name": "prompt-audit",
+            "event": "UserPromptSubmit",
+            "handler_type": "command",
+            "command": "jq -e '.prompt | length > 0'"
+        }],
+        "agents": [{
+            "name": "reviewer",
+            "description": "Reviews code",
+            "system_prompt": "Review changes carefully.",
+            "model": "mock-model"
+        }]
+    });
+    let app = router(Role::Owner, MockBackend::default());
+    let preview = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/imports/preview",
+            Some(TOKEN),
+            Some(json!({"source": "cursor", "payload": payload.clone()})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = body_json(preview).await;
+    assert_eq!(preview["source"], json!("cursor"));
+    assert_eq!(preview["counts"]["projects"], json!(1));
+    assert_eq!(preview["counts"]["messages"], json!(2));
+    assert_eq!(preview["counts"]["agents"], json!(1));
+    assert!(
+        preview["needs_setup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str().unwrap_or_default().contains("credentials"))
+    );
+
+    let imported = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/imports",
+            Some(TOKEN),
+            Some(json!({"source": "cursor", "payload": payload.clone()})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(imported.status(), StatusCode::CREATED);
+    let imported = body_json(imported).await;
+    assert_eq!(imported["imported"]["custom_instructions"], json!(1));
+    assert_eq!(imported["imported"]["projects"], json!(1));
+    assert_eq!(imported["imported"]["messages"], json!(2));
+    assert_eq!(imported["imported"]["skills"], json!(1));
+    assert_eq!(imported["imported"]["mcp_servers"], json!(1));
+    assert_eq!(imported["imported"]["hooks"], json!(1));
+    assert_eq!(imported["imported"]["agents"], json!(1));
+
+    let reimported = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/imports",
+            Some(TOKEN),
+            Some(json!({"source": "cursor", "payload": payload.clone()})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reimported.status(), StatusCode::CREATED);
+    let reimported = body_json(reimported).await;
+    assert_eq!(reimported["skipped"]["projects"], json!(1));
+    assert_eq!(reimported["skipped"]["chats"], json!(1));
+    assert_eq!(reimported["skipped"]["messages"], json!(2));
+    assert_eq!(reimported["skipped"]["agents"], json!(1));
+
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/imports",
+            Some(TOKEN),
+            Some(json!({"source": "unknown", "payload": {}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_import_source")
+    );
+
+    let member = router(Role::Member, MockBackend::default());
+    let member_import = member
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/imports",
+            Some(TOKEN),
+            Some(json!({"source": "claude-code", "payload": payload.clone()})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(member_import.status(), StatusCode::CREATED);
+    let member_import = body_json(member_import).await;
+    assert_eq!(member_import["imported"]["skills"], json!(0));
+    assert_eq!(member_import["imported"]["mcp_servers"], json!(0));
+    assert_eq!(member_import["imported"]["hooks"], json!(0));
+    assert!(
+        member_import["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value
+                .as_str()
+                .unwrap_or_default()
+                .contains("owner or admin"))
+    );
+
+    let viewer = router(Role::Viewer, MockBackend::default());
+    let denied = viewer
+        .oneshot(request(
+            "POST",
+            "/imports/preview",
+            Some(TOKEN),
+            Some(json!({"source": "generic", "payload": {}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

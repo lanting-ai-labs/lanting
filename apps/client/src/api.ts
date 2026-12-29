@@ -419,6 +419,45 @@ export interface ServiceAccountToken {
   token?: string;
 }
 
+export type ImportSource =
+  | "claude-code"
+  | "claude-cowork"
+  | "cursor"
+  | "lanting"
+  | "generic";
+
+export interface ImportCounts {
+  custom_instructions: number;
+  projects: number;
+  chats: number;
+  messages: number;
+  memories: number;
+  prompts: number;
+  skills: number;
+  mcp_servers: number;
+  hooks: number;
+  agents: number;
+}
+
+export interface WorkspaceImportPreview {
+  source: string;
+  counts: ImportCounts;
+  conflicts: string[];
+  warnings: string[];
+  needs_setup: string[];
+}
+
+export interface WorkspaceImportResult {
+  source: string;
+  imported: ImportCounts;
+  skipped: ImportCounts;
+  warnings: string[];
+  needs_setup: string[];
+  project_ids: string[];
+  session_ids: string[];
+  agent_ids: string[];
+}
+
 export interface Run {
   id: string;
   session_id?: string;
@@ -1694,6 +1733,34 @@ export function removeMyPublicProfileSite(
 /** Export the current user's personal data without secrets. */
 export function exportMyData(options: ApiOptions = {}): Promise<Record<string, unknown>> {
   return request<Record<string, unknown>>("GET", "/me/export", undefined, options);
+}
+
+/** Preview another agent's normalized setup without writing anything. */
+export function previewWorkspaceImport(
+  source: ImportSource,
+  payload: Record<string, unknown>,
+  options: ApiOptions = {},
+): Promise<WorkspaceImportPreview> {
+  return request<WorkspaceImportPreview>(
+    "POST",
+    "/imports/preview",
+    { source, payload },
+    options,
+  );
+}
+
+/** Import another agent's setup without overwriting existing items. */
+export function importWorkspace(
+  source: ImportSource,
+  payload: Record<string, unknown>,
+  options: ApiOptions = {},
+): Promise<WorkspaceImportResult> {
+  return request<WorkspaceImportResult>(
+    "POST",
+    "/imports",
+    { source, payload },
+    options,
+  );
 }
 
 /** Delete the current user's account. */

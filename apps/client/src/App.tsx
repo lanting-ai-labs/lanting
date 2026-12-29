@@ -553,6 +553,10 @@ export function App() {
     const role = spaces().find((space) => space.space_id === activeSpace())?.role;
     return role === "owner" || role === "admin";
   };
+  const canImport = (): boolean => {
+    const role = spaces().find((space) => space.space_id === activeSpace())?.role;
+    return role === "owner" || role === "admin" || role === "member";
+  };
 
   const currentSessionTitle = (): string | null => {
     const id = branchRootId() ?? activeSessionId();
@@ -4320,6 +4324,7 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              canImport={canImport()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
               onLockedChatPinChanged={() => {
@@ -4364,6 +4369,7 @@ export function App() {
               experimental={experimental()}
               canReadAudit={isAdmin()}
               canManageCredentials={isAdmin()}
+              canImport={canImport()}
               activeProjectId={activeProjectId()}
               onProfileUpdated={() => void refreshWorkspace()}
               onLockedChatPinChanged={() => {

@@ -60,24 +60,27 @@ pub use state::{
     ComplianceExportView, ComplianceFilterView, ComplianceMessageView, ComplianceSearchFilter,
     ComputerView, CreateSessionInput, CreatedAgentShareView, CreatedArtifactShareView,
     CreatedInvitationView, CreatedProjectShareView, CreatedSessionShareView, CreatedTaskShareView,
-    CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportedArtifactShareView,
-    InvitationView, KnowledgeSearchRequest, LockedChatError, LockedChatPinView,
-    LockedChatUnlockView, McpOAuthConnectionView, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput,
-    NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, PgAccessTokenResolver, PgBackend,
-    PgPrincipalResolver, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
-    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileSiteView,
-    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicShareMessage,
-    PublicSiteView, PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView,
-    RunOptions, RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput,
-    SamlAuthRequestRow, SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate,
-    ScimUserView, SearchHitView, ServiceAccountTokenView, ServiceAccountView, SessionBranchView,
+    CreatedTaskWebhookView, CredentialView, DEFAULT_MODEL, DocumentView, ImportAgent, ImportChat,
+    ImportCounts, ImportHook, ImportMcpServer, ImportMemory, ImportMessage, ImportMessageRole,
+    ImportProject, ImportPrompt, ImportSkill, ImportedArtifactShareView, InvitationView,
+    KnowledgeSearchRequest, LockedChatError, LockedChatPinView, LockedChatUnlockView,
+    McpOAuthConnectionView, McpServerPatchInput, McpServerView, MeView, MediaItemView, MemberView,
+    MembershipView, MemoryPatch, MemoryView, MessageAuthorView, MessageFeedbackView,
+    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewProjectInput, NewSkillInput, NewTaskInput, NewUserFileInput,
+    NotificationView, PatView, PgAccessTokenResolver, PgBackend, PgPrincipalResolver,
+    ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView, PromptView,
+    PublicAgentShareView, PublicArtifactShareView, PublicProfileSiteView, PublicProfileView,
+    PublicProjectShareView, PublicSessionShareView, PublicShareMessage, PublicSiteView,
+    PublicTaskShareView, PublishSiteInput, PulseDigestView, PulseItemView, RunOptions,
+    RunTreeNodeView, RunView, SamlAuthCodeRow, SamlAuthRequestInput, SamlAuthRequestRow,
+    SamlLoginCompletion, ScheduledTaskView, ScimTokenAuth, ScimUserUpdate, ScimUserView,
+    SearchHitView, ServiceAccountTokenView, ServiceAccountView, SessionBranchView,
     SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter, SessionParticipantView,
     SessionPatch, SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView,
     SpaceSettingsView, SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView,
-    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceSearchView,
+    UsageDayView, UsageMemberView, UsageModelView, UsageView, UserFileView, WorkspaceImportBundle,
+    WorkspaceImportInput, WorkspaceImportPreview, WorkspaceImportResult, WorkspaceSearchView,
 };
 pub use terminal::{
     DEFAULT_COMPUTERD_URL, DEFAULT_STREAM_URL, ENV_COMPUTERD_URL, ENV_STREAM_URL,
@@ -307,6 +310,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profiles/{slug}", get(routes::public_profile))
         .route("/profiles/{slug}/json", get(routes::public_profile_json))
         .route("/me/export", get(routes::export_me))
+        .route("/imports/preview", post(routes::preview_workspace_import))
+        .route("/imports", post(routes::import_workspace))
         .route(
             "/me/locked-chat-pin",
             get(routes::get_locked_chat_pin)

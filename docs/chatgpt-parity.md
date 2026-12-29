@@ -40,6 +40,7 @@
 | 私有项目与协作者 | Projects collaboration | 项目支持 `space` / `private` 可见范围；私有项目仅创建者、空间管理员和显式协作者可见，协作者可设为 `editor` 或 `viewer`。PostgreSQL 限制性 RLS 把项目权限传播到会话、消息、运行、事件、用量、项目集合/文档/分块、项目记忆、画布和定时任务，viewer 不能写入或创建分享链接；设置项目时可添加、改权、移除协作者，创建者可管理可见范围 | 本轮补齐 |
 | 长期记忆 | 自动记忆、来源追溯、可见管理与引用开关 | 用户/空间/项目记忆、pgvector 召回、增删改置顶；`save_memory` 工具让模型在用户透露稳定偏好或可复用事实时主动保存，显式“记住”请求作为兜底；自动记忆记录 `source_session_id` / `source_message_id`，来源删除后自动清空链接，设置 → 记忆可一键打开来源会话；用户级记忆仅本人可列出、召回、修改和导出，空间/项目记忆按空间共享；`save_memories` 控制自动保存，`reference_saved_memories` 控制召回，`reference_chat_history` 控制跨会话历史引用 | 本轮补齐 |
 | 数据控制 | Settings → Data controls | `GET /me/export` 导出账号资料、成员关系、当前空间非临时会话与消息、私有草稿、记忆、提示词、用户定时任务、画布、Pulse、通知、文件库元数据及 GitHub 登录名/显示名/连接时间，不包含凭据、PAT、GitHub Token、MCP 密钥、OAuth 令牌或文件二进制；`DELETE /me` 删除账号并级联个人数据，若用户是任一空间唯一 owner 则返回冲突要求先转移所有权；设置 → 个人支持导出预览、复制与二次确认删除账号 | 本轮补齐 |
+| Import from another agent | Claude Code / Claude Cowork / Cursor setup import | 设置 → 导入支持 `claude-code` / `claude-cowork` / `cursor` / `lanting` / `generic` 的标准化 JSON bundle；`POST /imports/preview` 返回 counts、冲突、警告与 `needs_setup`，`POST /imports` 原子导入 custom instructions、项目、最多 50 个会话/5000 条消息、用户记忆、提示词/slash commands、Skills、无密钥 MCP、Hooks 与 Agents/subagents。已有同名项目/会话/记忆/提示词/Skill/MCP/Hook/Agent 不覆盖并计入 skipped；member 及以上可导入个人与项目内容，Skills/MCP/Hooks 仅 owner/admin 可写；MCP bundle 拒绝 bearer/token/header 等未知密钥字段，连接导入后提示单独授权；所有导入写入 `workspace.import` 审计 | 本轮补齐 |
 | 数据保留策略 | Workspace retention | `space_settings.retention_days` 按空间配置非临时会话保留天数（1–3650，留空永久保留）；`PATCH /space/settings` 设置/清空，worker 定期删除超过保留期的会话；设置 → 策略页可编辑并校验 |
 | 用量分析 | Workspace analytics | `GET /usage/breakdown?from=&to=` 在现有 `usage_records` 上按 provider/model、UTC 日期与会话创建者聚合 token 与 run 数，同时返回总量；设置 → 用量支持近 7/30 天切换、刷新与模型/成员/日期明细 | 本轮补齐 |
 | 空间运行配额 | Workspace usage controls | `space_settings.run_quota_per_day` 支持 1–1,000,000 的每日 run 上限或 `null` 继承部署默认；网关在创建 run 前返回 `429 quota_exceeded`，worker 在原子领取队列时使用同一空间配额，策略页可设置/清空 | 本轮补齐 |
@@ -210,6 +211,13 @@
   设置 → 记忆显示“来源会话”并跳转到原对话；手动记忆保持来源为空。
 - `GET /me/export`：导出当前用户的资料与当前空间数据（不含密钥/令牌）；
   `DELETE /me`：删除账号，唯一 owner 场景返回 `409` 要求先转移空间所有权。
+- Import from another agent：`POST /imports/preview` 只读取当前空间已有项目、会话、记忆、
+  提示词、Skills、MCP、Hooks 与 Agents，返回 `{counts, conflicts, warnings, needs_setup}`；
+  `POST /imports` 在单个 PostgreSQL 事务中创建支持项，返回 imported/skipped counts 与新 ID。
+  项目、会话标题、用户记忆文本、提示词标题、Skill/MCP/Hook/Agent 名称重复时跳过且不覆盖；
+  chat 按项目名关联已有或新项目，未知项目会给出 warning 并以无项目会话导入。bundle 使用
+  `deny_unknown_fields`，MCP 只接受 transport/endpoint/command/args/allowlist/approval policy，
+  不保存任何 bearer、token 或 headers；Skill/MCP/Hook 需要 owner/admin，其他项 member 可导入。
 - `GET /usage/breakdown?from=&to=`：按模型、UTC 日期与成员拆分 token 用量和运行次数；
   默认窗口为最近 30 天，非法时间或倒置窗口返回 400。
 - `GET /audit-events/export?format=json|csv&from=&to=&action=&limit=`：导出过滤后的审计事件，

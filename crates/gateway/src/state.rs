@@ -11,7 +11,7 @@
 //! RLS apply to every statement. The trait exists so the HTTP surface —
 //! including the SSE replay path — can be tested without a database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -1917,6 +1917,204 @@ pub struct ServiceAccountTokenView {
     pub revoked_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// One message inside an imported chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportMessageRole {
+    User,
+    Assistant,
+}
+
+/// Imported user custom instructions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportProject {
+    pub name: String,
+    pub instructions: String,
+    pub default_model: Option<String>,
+}
+
+/// One imported chat message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMessage {
+    pub role: ImportMessageRole,
+    pub content: String,
+}
+
+/// One imported conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportChat {
+    pub title: String,
+    pub project: Option<String>,
+    pub messages: Vec<ImportMessage>,
+}
+
+/// One imported long-term memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportMemory {
+    pub content: String,
+    pub pinned: bool,
+}
+
+/// One imported saved prompt or slash command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportPrompt {
+    pub title: String,
+    pub body: String,
+}
+
+/// One imported skill.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportSkill {
+    pub name: String,
+    pub description: String,
+    #[serde(default = "default_import_skill_version")]
+    pub version: String,
+    pub body: String,
+}
+
+/// One imported MCP server registration without credentials.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportMcpServer {
+    pub name: String,
+    pub transport: String,
+    pub endpoint: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    #[serde(default = "default_import_mcp_approval")]
+    pub approval_policy: String,
+}
+
+/// One imported lifecycle hook.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportHook {
+    pub name: String,
+    pub event: String,
+    pub matcher: String,
+    pub handler_type: String,
+    pub server_name: Option<String>,
+    pub tool_name: Option<String>,
+    pub command: Option<String>,
+    #[serde(default = "default_import_input_template")]
+    pub input_template: serde_json::Value,
+    #[serde(default = "default_import_hook_timeout")]
+    pub timeout_secs: i32,
+    #[serde(default = "default_import_enabled")]
+    pub enabled: bool,
+}
+
+/// One imported reusable Agent/subagent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportAgent {
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    #[serde(default = "default_import_agent_model")]
+    pub model: String,
+    pub tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub budget: Option<serde_json::Value>,
+    pub conversation_starters: Vec<String>,
+}
+
+fn default_import_skill_version() -> String {
+    "1.0.0".to_owned()
+}
+
+fn default_import_mcp_approval() -> String {
+    "ask".to_owned()
+}
+
+fn default_import_input_template() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn default_import_hook_timeout() -> i32 {
+    600
+}
+
+fn default_import_enabled() -> bool {
+    true
+}
+
+fn default_import_agent_model() -> String {
+    "mock-model".to_owned()
+}
+
+/// Normalized setup bundle accepted by the import preview and import routes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceImportBundle {
+    pub custom_instructions: String,
+    pub projects: Vec<ImportProject>,
+    pub chats: Vec<ImportChat>,
+    pub memories: Vec<ImportMemory>,
+    #[serde(alias = "slash_commands")]
+    pub prompts: Vec<ImportPrompt>,
+    pub skills: Vec<ImportSkill>,
+    pub mcp_servers: Vec<ImportMcpServer>,
+    pub hooks: Vec<ImportHook>,
+    #[serde(alias = "subagents")]
+    pub agents: Vec<ImportAgent>,
+}
+
+/// Import request including the source agent label.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceImportInput {
+    pub source: String,
+    #[serde(default)]
+    pub payload: WorkspaceImportBundle,
+}
+
+/// Item counts returned by import preview and execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportCounts {
+    pub custom_instructions: usize,
+    pub projects: usize,
+    pub chats: usize,
+    pub messages: usize,
+    pub memories: usize,
+    pub prompts: usize,
+    pub skills: usize,
+    pub mcp_servers: usize,
+    pub hooks: usize,
+    pub agents: usize,
+}
+
+/// Non-mutating preview of one import bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceImportPreview {
+    pub source: String,
+    pub counts: ImportCounts,
+    pub conflicts: Vec<String>,
+    pub warnings: Vec<String>,
+    pub needs_setup: Vec<String>,
+}
+
+/// Result of one completed import.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceImportResult {
+    pub source: String,
+    pub imported: ImportCounts,
+    pub skipped: ImportCounts,
+    pub warnings: Vec<String>,
+    pub needs_setup: Vec<String>,
+    pub project_ids: Vec<ProjectId>,
+    pub session_ids: Vec<SessionId>,
+    pub agent_ids: Vec<AgentId>,
 }
 
 /// Result of authenticating a bearer token against the SCIM directory scope.
@@ -4222,6 +4420,24 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
     ) -> Result<serde_json::Value, StoreError>;
 
+    /// Previews an import without changing stored data.
+    async fn preview_workspace_import(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: &WorkspaceImportInput,
+    ) -> Result<WorkspaceImportPreview, StoreError>;
+
+    /// Imports supported setup and recent chats without overwriting existing items.
+    async fn import_workspace(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: WorkspaceImportInput,
+    ) -> Result<WorkspaceImportResult, StoreError>;
+
     /// Deletes the caller's account unless they are the last owner of a space.
     async fn delete_my_account(
         &self,
@@ -5849,6 +6065,222 @@ fn service_account_token_view(
         created_at: row.created_at,
         revoked_at: row.revoked_at,
         token: None,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ImportExisting {
+    pub(crate) custom_instructions: String,
+    pub(crate) projects: HashMap<String, ProjectId>,
+    pub(crate) sessions: HashSet<String>,
+    pub(crate) memories: HashSet<String>,
+    pub(crate) prompts: HashSet<String>,
+    pub(crate) skills: HashSet<String>,
+    pub(crate) mcp_servers: HashSet<String>,
+    pub(crate) hooks: HashSet<String>,
+    pub(crate) agents: HashSet<String>,
+}
+
+async fn load_import_existing(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    user_id: UserId,
+) -> Result<ImportExisting, StoreError> {
+    let user = users::get(tx, user_id).await?;
+    let custom_instructions = user
+        .preferences
+        .get("custom_instructions")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let projects = projects::list(tx, Some(space_id), projects::MAX_LIST_LIMIT)
+        .await?
+        .into_iter()
+        .map(|project| (project.name.to_ascii_lowercase(), project.id))
+        .collect();
+    let sessions = sessions::list(
+        tx,
+        sessions::SessionFilter {
+            space_id: Some(space_id),
+            project_id: None,
+            archived: None,
+            limit: sessions::MAX_LIST_LIMIT,
+            offset: 0,
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|session| session.title.trim().to_ascii_lowercase())
+    .collect();
+    let memories = memories::list_for_user(tx, space_id, user_id)
+        .await?
+        .into_iter()
+        .map(|memory| memory.content.trim().to_owned())
+        .collect();
+    let prompts = prompts::list(tx, space_id, user_id)
+        .await?
+        .into_iter()
+        .map(|prompt| prompt.title.trim().to_ascii_lowercase())
+        .collect();
+    let skills = integrations::list_skills(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|skill| skill.name.trim().to_ascii_lowercase())
+        .collect();
+    let mcp_servers = integrations::list_mcp_servers(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|server| server.name.trim().to_ascii_lowercase())
+        .collect();
+    let hooks = hooks::list(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|hook| hook.name.trim().to_ascii_lowercase())
+        .collect();
+    let agents = agents::list(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|agent| agent.name.trim().to_ascii_lowercase())
+        .collect();
+    Ok(ImportExisting {
+        custom_instructions,
+        projects,
+        sessions,
+        memories,
+        prompts,
+        skills,
+        mcp_servers,
+        hooks,
+        agents,
+    })
+}
+
+fn import_counts(bundle: &WorkspaceImportBundle) -> ImportCounts {
+    ImportCounts {
+        custom_instructions: usize::from(!bundle.custom_instructions.trim().is_empty()),
+        projects: bundle.projects.len(),
+        chats: bundle.chats.len(),
+        messages: bundle.chats.iter().map(|chat| chat.messages.len()).sum(),
+        memories: bundle.memories.len(),
+        prompts: bundle.prompts.len(),
+        skills: bundle.skills.len(),
+        mcp_servers: bundle.mcp_servers.len(),
+        hooks: bundle.hooks.len(),
+        agents: bundle.agents.len(),
+    }
+}
+
+pub(crate) fn import_preview_from_existing(
+    input: &WorkspaceImportInput,
+    existing: &ImportExisting,
+) -> WorkspaceImportPreview {
+    let bundle = &input.payload;
+    let counts = import_counts(bundle);
+    let mut conflicts = Vec::new();
+    let mut warnings = Vec::new();
+    let mut needs_setup = Vec::new();
+    if !bundle.custom_instructions.trim().is_empty()
+        && existing
+            .custom_instructions
+            .contains(bundle.custom_instructions.trim())
+    {
+        conflicts.push("custom_instructions already imported".to_owned());
+    }
+    let mut imported_projects = existing.projects.clone();
+    for project in &bundle.projects {
+        let key = project.name.trim().to_ascii_lowercase();
+        if existing.projects.contains_key(&key) {
+            conflicts.push(format!("project already exists: {}", project.name.trim()));
+        } else {
+            imported_projects
+                .entry(key)
+                .or_insert_with(|| ProjectId::new(Uuid::nil()));
+        }
+    }
+    for chat in &bundle.chats {
+        let key = chat.title.trim().to_ascii_lowercase();
+        if existing.sessions.contains(&key) {
+            conflicts.push(format!("chat already exists: {}", chat.title.trim()));
+        }
+        if let Some(project) = chat.project.as_deref()
+            && !imported_projects.contains_key(&project.trim().to_ascii_lowercase())
+        {
+            warnings.push(format!(
+                "chat {} references unknown project {}; it will be imported without a project",
+                chat.title.trim(),
+                project.trim()
+            ));
+        }
+    }
+    for memory in &bundle.memories {
+        if existing.memories.contains(memory.content.trim()) {
+            conflicts.push(format!("memory already exists: {}", memory.content.trim()));
+        }
+    }
+    for prompt in &bundle.prompts {
+        if existing
+            .prompts
+            .contains(&prompt.title.trim().to_ascii_lowercase())
+        {
+            conflicts.push(format!("prompt already exists: {}", prompt.title.trim()));
+        }
+    }
+    for skill in &bundle.skills {
+        if existing
+            .skills
+            .contains(&skill.name.trim().to_ascii_lowercase())
+        {
+            conflicts.push(format!("skill already exists: {}", skill.name.trim()));
+        }
+    }
+    let mut known_mcp = existing.mcp_servers.clone();
+    for server in &bundle.mcp_servers {
+        let key = server.name.trim().to_ascii_lowercase();
+        if existing.mcp_servers.contains(&key) {
+            conflicts.push(format!("MCP server already exists: {}", server.name.trim()));
+        } else {
+            known_mcp.insert(key);
+        }
+    }
+    if !bundle.mcp_servers.is_empty() {
+        needs_setup.push(
+            "MCP servers were imported without credentials; finish authentication separately"
+                .to_owned(),
+        );
+    }
+    for hook in &bundle.hooks {
+        if existing
+            .hooks
+            .contains(&hook.name.trim().to_ascii_lowercase())
+        {
+            conflicts.push(format!("hook already exists: {}", hook.name.trim()));
+        }
+        if (hook.handler_type.trim().is_empty() || hook.handler_type == "mcp_tool")
+            && let Some(server) = hook.server_name.as_deref()
+            && !known_mcp.contains(&server.trim().to_ascii_lowercase())
+        {
+            needs_setup.push(format!(
+                "hook {} references unknown MCP server {}",
+                hook.name.trim(),
+                server.trim()
+            ));
+        }
+    }
+    for agent in &bundle.agents {
+        if existing
+            .agents
+            .contains(&agent.name.trim().to_ascii_lowercase())
+        {
+            conflicts.push(format!("agent already exists: {}", agent.name.trim()));
+        }
+    }
+    WorkspaceImportPreview {
+        source: input.source.clone(),
+        counts,
+        conflicts,
+        warnings,
+        needs_setup,
     }
 }
 
@@ -11866,6 +12298,338 @@ impl Backend for PgBackend {
             "public_profile": public_profile,
             "github_connection": github_connection,
         }))
+    }
+
+    async fn preview_workspace_import(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: &WorkspaceImportInput,
+    ) -> Result<WorkspaceImportPreview, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = load_import_existing(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(import_preview_from_existing(input, &existing))
+    }
+
+    async fn import_workspace(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: WorkspaceImportInput,
+    ) -> Result<WorkspaceImportResult, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = load_import_existing(&mut tx, space_id, user_id).await?;
+        let preview = import_preview_from_existing(&input, &existing);
+        let mut imported = ImportCounts::default();
+        let mut skipped = ImportCounts::default();
+        let mut warnings = preview.warnings.clone();
+        let mut project_ids = existing.projects.clone();
+        let mut created_project_ids = Vec::new();
+        let mut session_ids = Vec::new();
+        let mut agent_ids = Vec::new();
+
+        let bundle = input.payload;
+        let instructions = bundle.custom_instructions.trim();
+        if !instructions.is_empty() {
+            if existing.custom_instructions.contains(instructions) {
+                skipped.custom_instructions = 1;
+            } else {
+                let user = users::get(&mut tx, user_id).await?;
+                let mut preferences = user.preferences;
+                if !preferences.is_object() {
+                    preferences = serde_json::json!({});
+                }
+                let mut merged = if existing.custom_instructions.is_empty() {
+                    instructions.to_owned()
+                } else {
+                    format!("{}\n\n{instructions}", existing.custom_instructions)
+                };
+                if merged.chars().count() > 4_000 {
+                    merged = merged.chars().take(4_000).collect();
+                    warnings.push(
+                        "custom instructions exceeded 4000 characters and were truncated"
+                            .to_owned(),
+                    );
+                }
+                preferences["custom_instructions"] = serde_json::json!(merged);
+                users::update_profile(&mut tx, user_id, None, Some(preferences)).await?;
+                imported.custom_instructions = 1;
+            }
+        }
+
+        for project in bundle.projects {
+            let key = project.name.trim().to_ascii_lowercase();
+            if project_ids.contains_key(&key) {
+                skipped.projects += 1;
+                continue;
+            }
+            let row = projects::create(
+                &mut tx,
+                projects::NewProject {
+                    space_id,
+                    name: project.name.trim(),
+                    instructions: project.instructions.trim(),
+                    default_model: project.default_model.as_deref(),
+                    visibility: "space",
+                    created_by_user_id: Some(user_id),
+                },
+            )
+            .await?;
+            project_ids.insert(key, row.id);
+            created_project_ids.push(row.id);
+            imported.projects += 1;
+        }
+
+        let mut session_titles = existing.sessions.clone();
+        for chat in bundle.chats {
+            let title = chat.title.trim();
+            let key = title.to_ascii_lowercase();
+            if session_titles.contains(&key) {
+                skipped.chats += 1;
+                skipped.messages += chat.messages.len();
+                continue;
+            }
+            let project_id = chat
+                .project
+                .as_deref()
+                .and_then(|name| project_ids.get(&name.trim().to_ascii_lowercase()).copied());
+            if let Some(name) = chat.project.as_deref()
+                && project_id.is_none()
+            {
+                warnings.push(format!(
+                    "chat {title} references unknown project {}; imported without a project",
+                    name.trim()
+                ));
+            }
+            let session = sessions::create(
+                &mut tx,
+                sessions::NewSession {
+                    space_id,
+                    project_id,
+                    title,
+                    temporary: false,
+                    group_chat: false,
+                    created_by_user_id: Some(user_id),
+                },
+            )
+            .await?;
+            session_titles.insert(key);
+            imported.chats += 1;
+            for message in chat.messages {
+                let role = match message.role {
+                    ImportMessageRole::User => Role::User,
+                    ImportMessageRole::Assistant => Role::Assistant,
+                };
+                let parts = [Part::Text {
+                    text: message.content.trim().to_owned(),
+                }];
+                messages::insert_with_author(
+                    &mut tx,
+                    messages::NewMessage {
+                        session_id: session.id,
+                        role,
+                        parts: &parts,
+                        run_id: None,
+                    },
+                    (role == Role::User).then_some(user_id),
+                )
+                .await?;
+                imported.messages += 1;
+            }
+            session_ids.push(session.id);
+        }
+
+        let mut memory_contents = existing.memories.clone();
+        for memory in bundle.memories {
+            let content = memory.content.trim();
+            if memory_contents.contains(content) {
+                skipped.memories += 1;
+                continue;
+            }
+            memories::create(
+                &mut tx,
+                memories::NewMemory {
+                    space_id,
+                    project_id: None,
+                    user_id: Some(user_id),
+                    scope: lanting_store::MemoryScope::User,
+                    content: content.to_owned(),
+                    pinned: memory.pinned,
+                    source_session_id: None,
+                    source_message_id: None,
+                },
+            )
+            .await?;
+            memory_contents.insert(content.to_owned());
+            imported.memories += 1;
+        }
+
+        let mut prompt_titles = existing.prompts.clone();
+        for prompt in bundle.prompts {
+            let title = prompt.title.trim();
+            let key = title.to_ascii_lowercase();
+            if prompt_titles.contains(&key) {
+                skipped.prompts += 1;
+                continue;
+            }
+            prompts::create(&mut tx, space_id, user_id, title, prompt.body.trim()).await?;
+            prompt_titles.insert(key);
+            imported.prompts += 1;
+        }
+
+        let mut skill_names = existing.skills.clone();
+        for skill in bundle.skills {
+            let name = skill.name.trim();
+            let key = name.to_ascii_lowercase();
+            if skill_names.contains(&key) {
+                skipped.skills += 1;
+                continue;
+            }
+            integrations::create_skill(
+                &mut tx,
+                integrations::NewSkill {
+                    space_id,
+                    name,
+                    description: skill.description.trim(),
+                    version: skill.version.trim(),
+                    body: skill.body.trim(),
+                    scripts: &[],
+                    assets: &[],
+                    ui_package: None,
+                    source_url: None,
+                },
+            )
+            .await?;
+            skill_names.insert(key);
+            imported.skills += 1;
+        }
+
+        let mut mcp_names = existing.mcp_servers.clone();
+        for server in bundle.mcp_servers {
+            let name = server.name.trim();
+            let key = name.to_ascii_lowercase();
+            if mcp_names.contains(&key) {
+                skipped.mcp_servers += 1;
+                continue;
+            }
+            let args = serde_json::json!(server.args);
+            let oauth = serde_json::json!({});
+            let approval_policy = if server.approval_policy.trim().is_empty() {
+                "ask"
+            } else {
+                server.approval_policy.trim()
+            };
+            integrations::create_mcp_server(
+                &mut tx,
+                integrations::NewMcpServer {
+                    space_id,
+                    name,
+                    transport: server.transport.trim(),
+                    endpoint: server.endpoint.as_deref(),
+                    command: server.command.as_deref(),
+                    args,
+                    bearer_ciphertext: None,
+                    bearer_nonce: None,
+                    oauth: &oauth,
+                    allowed_tools: &server.allowed_tools,
+                    approval_policy,
+                },
+            )
+            .await?;
+            mcp_names.insert(key);
+            imported.mcp_servers += 1;
+        }
+
+        let mut hook_names = existing.hooks.clone();
+        for hook in bundle.hooks {
+            let name = hook.name.trim();
+            let key = name.to_ascii_lowercase();
+            if hook_names.contains(&key) {
+                skipped.hooks += 1;
+                continue;
+            }
+            let handler_type = if hook.handler_type.trim().is_empty() {
+                if hook.server_name.is_some() && hook.tool_name.is_some() {
+                    "mcp_tool"
+                } else {
+                    "command"
+                }
+            } else {
+                hook.handler_type.trim()
+            };
+            let input_template = if hook.input_template.is_object() {
+                hook.input_template
+            } else {
+                serde_json::json!({})
+            };
+            hooks::create(
+                &mut tx,
+                hooks::NewAgentHook {
+                    space_id,
+                    name,
+                    event: hook.event.trim(),
+                    matcher: hook.matcher.trim(),
+                    handler_type,
+                    server_name: hook.server_name.as_deref(),
+                    tool_name: hook.tool_name.as_deref(),
+                    command: hook.command.as_deref(),
+                    input_template: &input_template,
+                    timeout_secs: hook.timeout_secs,
+                    enabled: hook.enabled,
+                    created_by_user_id: user_id,
+                },
+            )
+            .await?;
+            hook_names.insert(key);
+            imported.hooks += 1;
+        }
+
+        let mut agent_names = existing.agents.clone();
+        for agent in bundle.agents {
+            let name = agent.name.trim();
+            let key = name.to_ascii_lowercase();
+            if agent_names.contains(&key) {
+                skipped.agents += 1;
+                continue;
+            }
+            let actions = serde_json::json!([]);
+            let row = agents::create(
+                &mut tx,
+                agents::NewAgent {
+                    space_id,
+                    name,
+                    description: agent.description.trim(),
+                    system_prompt: agent.system_prompt.trim(),
+                    model: agent.model.trim(),
+                    tools: &agent.tools,
+                    skills: &agent.skills,
+                    budget: agent.budget,
+                    conversation_starters: &agent.conversation_starters,
+                    knowledge_collection_ids: &[],
+                    actions: &actions,
+                    created_by_user_id: user_id,
+                },
+            )
+            .await?;
+            agent_names.insert(key);
+            agent_ids.push(row.id);
+            imported.agents += 1;
+        }
+
+        tx.commit().await?;
+        Ok(WorkspaceImportResult {
+            source: input.source,
+            imported,
+            skipped,
+            warnings,
+            needs_setup: preview.needs_setup,
+            project_ids: created_project_ids,
+            session_ids,
+            agent_ids,
+        })
     }
 
     async fn delete_my_account(
