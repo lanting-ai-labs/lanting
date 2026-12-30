@@ -1,0 +1,64 @@
+crates/gateway/src/routes.rs
+  s_7f3f06130eb688::t_7a657c70838da3 3793,6771-6773,6817-6819,7444,7488,7516,7570-7577
+crates/gateway/src/tests.rs
+  s_7f3f06130eb688::t_32b9f039adc7a8 18452,18465-18466,18470-18486,18544-18560
+apps/client/src/vault.ts
+  s_7f3f06130eb688::t_8fabbd0eb8385c 18-37,65-67
+  s_7f3f06130eb688::t_57e2ec574a69bf 46,75
+  s_7f3f06130eb688::t_20c5081064bd2e 42,45,47-50,59-62
+  s_7f3f06130eb688::t_27c1181a387508 9,43,64,72
+apps/client/Composer.test.tsx
+  s_7f3f06130eb688::t_42d20c052a1231 243-288
+apps/client/src/api.ts
+  s_7f3f06130eb688::t_73181af5afeccd 1619,1624,1630-1635,1637-1692
+  s_7f3f06130eb688::t_c316301ab22a5d 1082-1083,3330
+apps/client/Space.test.tsx
+  s_7f3f06130eb688::t_cad5c188950eb4 31,69,72
+apps/client/Profile.test.tsx
+  s_7f3f06130eb688::t_42d20c052a1231 154-191
+apps/client/README.md
+  s_7f3f06130eb688::t_0a2ae6023b95d3 46,48,51-52
+apps/client/src/components/SessionSidebar.tsx
+  s_7f3f06130eb688::t_cfae9a13ab27ab 910
+  s_7f3f06130eb688::t_86f27fb1701e88 1,6-7,103-104,134,136-139,141,143-167,170
+  s_7f3f06130eb688::t_410b2b86ae5207 908-909,911-913,918,920-938,941-964,968-976,978,980-983,985-1001
+  s_7f3f06130eb688::t_f911aeffb3dac5 977,979,1005,1007
+  s_7f3f06130eb688::t_fb8c83a2c5d13a 447,452
+apps/client/src/components/SpacePanel.tsx
+  s_7f3f06130eb688::t_cfae9a13ab27ab 87,93
+crates/agent/src/executor.rs
+  s_7f3f06130eb688::t_29d5fba1c8a87d 3965-3988,3993-3995
+  s_7f3f06130eb688::t_1cb3a3c7df6f23 397-398,703,1033-1036,1344-1345,1355-1359
+  s_7f3f06130eb688::t_697191d4994a44 3989-3992
+apps/client/src/components/ProfilePanel.tsx
+  s_7f3f06130eb688::t_10d871c967bc13 82-96,114,175-184,260-265
+  s_7f3f06130eb688::t_1799f4aeb63c5a 494-496
+  s_7f3f06130eb688::t_add75eadfba349 490-493,497-516
+apps/client/src/App.tsx
+  s_7f3f06130eb688::t_047de642fbe0aa 436
+  s_7f3f06130eb688::t_56d44e2eeeac87 1963
+  s_7f3f06130eb688::t_5a752a8ad794ab 2102
+  s_7f3f06130eb688::t_81147743439819 3719-3727
+apps/client/Layout.test.tsx
+  s_7f3f06130eb688::t_cad5c188950eb4 109,113
+apps/client/src/components/PolicyPanel.tsx
+  s_7f3f06130eb688::t_cfae9a13ab27ab 421
+docs/capabilities.md
+  s_7f3f06130eb688::t_0a2ae6023b95d3 36-38,90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "e20998e2fcc1ea615c5ce87a8110febd1044a9f2",
+  "prompts": {},
+  "sessions": {
+    "s_7f3f06130eb688": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b154-31f1-7270-aa96-3f6219eadba6",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
