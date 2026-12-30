@@ -18,6 +18,7 @@ import {
 import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "nsh/base";
 
 import {
+  ApiError,
   cancelRun,
   bulkSessions,
   createArtifact,
@@ -44,6 +45,7 @@ import {
   getMe,
   getRunTree,
   getSpaceSettings,
+  getTeamConfig,
   getSessionDraft,
   getSessionFamily,
   getUsage,
@@ -58,6 +60,7 @@ import {
   listCollections,
   listMessageAuthors,
   listMessageFeedback,
+  listMcpServers,
   listMembers,
   listNotifications,
   listRunApprovals,
@@ -65,7 +68,6 @@ import {
   listSessionParticipants,
   listSessionReads,
   listMessages,
-  listMcpServers,
   listModels,
   markAllNotificationsRead,
   markNotificationRead,
@@ -139,9 +141,10 @@ import {
 } from "./auth";
 import {
   AGENT_STORAGE_KEY,
-  API_BASE_URL,
   MODEL_STORAGE_KEY,
   REASONING_STORAGE_KEY,
+  apiBaseUrl,
+  ensureClientConfigLoaded,
 } from "./config";
 import { openArtifactCollab } from "./collab";
 import type { ArtifactCollabConnection } from "./collab";
@@ -181,6 +184,7 @@ import {
 } from "./vault";
 import type { StoredAccount } from "./vault";
 import { ChatPanel } from "./components/ChatPanel";
+import { AccessGate } from "./components/AccessGate";
 import type { ChatSendMode, QueuedChatMessage } from "./components/ChatPanel";
 import type { ComposerContextController } from "./components/ComposerContextPicker";
 import type { MobileSection } from "./components/MobileTabs";
@@ -403,6 +407,7 @@ export function App() {
   const mcpAccountsOpen = signal(false);
   const spaces = signal<Membership[]>([]);
   const activeSpace = signal<string | null>(null);
+  const needsAuth = signal(false);
   const experimental = signal(true);
   const selectedModel = signal<string | null>(null);
   const workspaceDefaultModel = signal<string | null>(null);
@@ -2259,7 +2264,7 @@ export function App() {
     statusText.set(`正在准备下载：${name}`);
     try {
       const ticket = await createUserFileExport(fileId);
-      const url = `${API_BASE_URL.replace(/\/+$/, "")}${ticket.path}`;
+      const url = `${apiBaseUrl().replace(/\/+$/, "")}${ticket.path}`;
       const result = await openUrl(url);
       statusText.set(
         result.opened
@@ -2304,7 +2309,7 @@ export function App() {
     shareMessage.set(null);
     try {
       const created = await createSessionShare(sessionId);
-      shareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      shareUrl.set(`${apiBaseUrl().replace(/\/+$/, "")}${created.path}`);
       await refreshShares(sessionId);
     } catch (error) {
       shareMessage.set(describeError(error));
@@ -2378,7 +2383,7 @@ export function App() {
     projectShareMessage.set(null);
     try {
       const created = await createProjectShare(project.id);
-      projectShareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      projectShareUrl.set(`${apiBaseUrl().replace(/\/+$/, "")}${created.path}`);
       await refreshProjectShares(project.id);
     } catch (error) {
       projectShareMessage.set(describeError(error));
@@ -2928,7 +2933,7 @@ export function App() {
     artifactShareMessage.set(null);
     try {
       const created = await createArtifactShare(artifactId);
-      artifactShareUrl.set(`${API_BASE_URL.replace(/\/+$/, "")}${created.path}`);
+      artifactShareUrl.set(`${apiBaseUrl().replace(/\/+$/, "")}${created.path}`);
       await refreshArtifactShares(artifactId);
     } catch (error) {
       artifactShareMessage.set(describeError(error));
@@ -3131,7 +3136,7 @@ export function App() {
     artifactMessage.set("正在准备下载…");
     try {
       const ticket = await createArtifactExport(artifactId);
-      const url = `${API_BASE_URL.replace(/\/+$/, "")}${ticket.path}`;
+      const url = `${apiBaseUrl().replace(/\/+$/, "")}${ticket.path}`;
       const result = await openUrl(url);
       artifactMessage.set(
         result.opened ? `已打开下载：${ticket.filename}` : "无法打开下载链接",
@@ -3321,7 +3326,10 @@ export function App() {
 
   const loadMcpServers = async (): Promise<void> => {
     try {
-      const rows = await listMcpServers();
+      const rows =
+        (await getTeamConfig()
+          .then((config) => config.mcp_servers)
+          .catch(() => null)) ?? (await listMcpServers());
       mcpServers.set(rows);
       selectedMcpAccounts.update((current) => {
         const next: Record<string, string> = {};
@@ -3594,10 +3602,16 @@ export function App() {
 
   const refreshWorkspace = async (): Promise<void> => {
     await refreshAccountState();
+    const token = await readToken();
+    if (!token) {
+      needsAuth.set(true);
+      return;
+    }
     try {
       const authConfig = await getAuthConfig();
       experimental.set(authConfig.features?.experimental ?? true);
       const current = await getMe();
+      needsAuth.set(false);
       await rememberActiveAccount({
         user_id: current.user_id,
         email: current.email,
@@ -3636,6 +3650,17 @@ export function App() {
         statusText.set("请先在“设置 → 团队”接受空间邀请");
       }
     } catch (error) {
+      const apiError = error as { status?: number; code?: string } | null;
+      if (
+        apiError &&
+        (apiError.status === 401 ||
+          apiError.code === "ERR_NO_TOKEN" ||
+          apiError.code === "password_change_required" ||
+          apiError.code === "setup_required")
+      ) {
+        needsAuth.set(true);
+        return;
+      }
       // Older gateways and offline fixtures may not expose /me yet. Fall
       // back to the legacy implicit active space so chat remains usable.
       console.warn("workspace discovery failed:", describeError(error));
@@ -3750,6 +3775,7 @@ export function App() {
     loadingMoreSessions.set(false);
     sessionOffset = 0;
     statusText.set("已退出登录");
+    needsAuth.set(accounts().length === 0);
   };
 
   const switchAccount = async (userId: string): Promise<void> => {
@@ -4358,7 +4384,10 @@ export function App() {
   const showMain = (): boolean => !narrow() || section() === "chat";
   const showMobileSettings = (): boolean => narrow() && section() === "settings";
 
-  void refreshWorkspace();
+  void (async () => {
+    await ensureClientConfigLoaded();
+    await refreshWorkspace();
+  })();
   void loadStoredModel();
   void loadStoredRunOptions();
   void refreshSystemNotificationPermission();
@@ -4443,6 +4472,16 @@ export function App() {
 
   return (
     <View class="flex-1 bg-background">
+      <If when={needsAuth()}>
+        <AccessGate
+          onAuthenticated={async () => {
+            needsAuth.set(false);
+            await refreshWorkspace();
+          }}
+        />
+      </If>
+      <If when={!needsAuth()}>
+      <View class="flex-1 bg-background">
       <If when={errorText()}>
         {(message) => (
           <View class="flex-row items-center justify-between border-b border-destructive/30 bg-destructive/10 px-4 py-2">
@@ -4713,6 +4752,7 @@ export function App() {
                 selectSession(sessionId);
               }}
               onLogout={() => void logout()}
+              onServerChanged={() => void logout()}
             />
           </View>
         </If>
@@ -4762,6 +4802,9 @@ export function App() {
                 selectSession(sessionId);
               }}
               onLogout={() => {
+                void logout();
+              }}
+              onServerChanged={() => {
                 void logout();
               }}
               onClose={() => settingsOpen.set(false)}
@@ -6245,6 +6288,8 @@ export function App() {
           onOpenLink={openNotificationLink}
           onClose={() => notificationsOpen.set(false)}
         />
+      </If>
+      </View>
       </If>
     </View>
   );

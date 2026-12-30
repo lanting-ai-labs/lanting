@@ -45,7 +45,10 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
-- `src/config.ts`：Web 同源优先，原生端可用 `LANTING_API_BASE_URL` 指定自托管网关，默认占位地址 `https://api.lanting.example`；同时保存 OIDC 默认配置、token 过期键与模型键。
+- `src/config.ts`：运行时服务端配置。Web 端优先使用同源地址；桌面端把服务端地址与显示名保存在自己的配置文件 `~/.config/lanting/client.json`（macOS 为 `~/Library/Application Support/lanting/client.json`，Windows 为 `%APPDATA%\lanting\client.json`），不再需要为切换服务端重新编译。`LANTING_API_BASE_URL` 仅作为未写入配置文件时的回退。默认占位地址仍为 `https://api.lanting.example`。
+- `src/components/AccessGate.tsx`：未登录或服务端未配置时的访问入口。支持服务端配置与连通性测试、账号密码登录、开发令牌登录、OIDC/SAML 登录；自部署管理员首次登录会依次进入修改初始密码与工作区初始化向导。
+- `src/components/ServerPanel.tsx`：设置页的“服务端”页签，可随时修改并保存服务端地址，保存后重新登录生效。
+- `src/components/TeamConfigPanel.tsx`：设置页的“团队配置”页签，展示服务端下发的有效模型、MCP、Skill、插件、默认模型、工作区指令与父空间继承关系。
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
@@ -62,16 +65,23 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ## capabilities 白名单
 
-`nsh.json` 的 `capabilities.network.hosts` 只列出允许的网关主机：
+服务端地址由用户在客户端运行时配置，因此 `nsh.json` 的网络与 WebView 白名单使用通配主机：
 
 ```json
 "capabilities": {
-  "network": { "hosts": ["api.lanting.example", "127.0.0.1", "localhost"] },
+  "network": { "hosts": ["*"] },
   "process": { "env": ["LANTING_API_BASE_URL"] }
 }
 ```
 
-声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。`127.0.0.1`/`localhost` 用于本机自托管部署；原生端通过 `LANTING_API_BASE_URL` 环境变量选择网关，Web 端始终使用同源地址。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
+声明 `capabilities` 后，NSH 在应用代码之外强制网络能力边界；客户端只把请求发往当前配置的服务端地址（`apiBaseUrl()`），重定向的每一跳仍会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
+
+## 团队配置与空间继承
+
+- `GET /workspace/config` 返回当前空间的有效团队配置：`models`、`default_model`、`allowed_models`、`workspace_instructions`、`mcp_servers`、`skills`、`plugins`、`ancestors`、`parent_space_id` 与 `inherit_from_parent`。
+- 子空间默认继承父空间的模型白名单/默认模型、工作区指令、MCP、Skill 与插件；同名 MCP/Skill 或同 `plugin_id` 的子空间条目覆盖父空间条目。关闭继承后，该空间从自身配置重新开始。
+- `POST /spaces` / `PATCH /spaces/{id}` 支持 `description`、`parent_space_id`、`inherit_from_parent`、`default_model`、`allowed_models`、`workspace_instructions`，客户端“团队”页创建空间时可直接完成基础信息初始化。
+- 工作区“团队配置”页只读展示服务端下发的有效配置；Worker 执行 run 时也使用同一套继承后的 MCP/Skill/模型设置。
 
 ## 认证与接口约定
 
@@ -313,3 +323,13 @@ mise x nsh@0.11.1 -- nsh build apps/client
 ## 无敏感信息
 
 代码与文档只使用占位主机 `api.lanting.example`、`.invalid` 占位邮箱、零 UUID 夹具和相对路径，不包含真实用户名、主机名、设备标识、绝对路径或邮箱。
+
+## 客户端配置目录
+
+桌面客户端使用独立的 Lanting 配置目录，不读取或复用其他客户端的配置：
+
+- Linux：`${XDG_CONFIG_HOME:-~/.config}/lanting/client.json`
+- macOS：`~/Library/Application Support/lanting/client.json`
+- Windows：`%APPDATA%\lanting\client.json`
+
+配置文件权限为 `0600`，目录权限为 `0700`；只保存服务端地址、服务端显示名等非敏感客户端配置。登录令牌继续由系统凭据库保存，Web 端使用同源 `localStorage`。

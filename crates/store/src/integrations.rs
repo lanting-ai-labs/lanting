@@ -988,8 +988,17 @@ pub async fn delete_skill(tx: &mut TenantTx<'_>, id: SkillId) -> Result<()> {
     Ok(())
 }
 
-/// Returns the settings of a space, creating the empty default row on demand.
+/// Returns the effective settings of a space, including inherited parent
+/// defaults and instructions.
 pub async fn get_space_settings(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+) -> Result<SpaceSettingsRow> {
+    crate::space_config::effective_space_settings(tx, space_id).await
+}
+
+/// Returns only the row owned by `space_id`, creating the default row on demand.
+pub async fn get_own_space_settings(
     tx: &mut TenantTx<'_>,
     space_id: SpaceId,
 ) -> Result<SpaceSettingsRow> {

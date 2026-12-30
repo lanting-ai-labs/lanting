@@ -8,7 +8,7 @@ import {
   updateMyPublicProfile,
 } from "../api";
 import type { MyPublicProfile, PublicProfileSite } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -108,7 +108,7 @@ export function PublicProfilePanel(props: PublicProfilePanelProps = {}) {
 
   const publicUrl = (): string => {
     const path = profile()?.path;
-    return path ? `${API_BASE_URL.replace(/\/+$/, "")}${path}` : "";
+    return path ? `${apiBaseUrl().replace(/\/+$/, "")}${path}` : "";
   };
 
   const copyLink = async (): Promise<void> => {

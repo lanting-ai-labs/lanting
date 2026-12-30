@@ -14,6 +14,23 @@ scripts/selfhost-env.sh deploy/selfhost.env
 The script creates random database, S3, master-key and development-token
 values with mode `0600`. Never commit `deploy/selfhost.env`.
 
+For a self-hosted password login, also set the preconfigured administrator
+account. `scripts/selfhost-env.sh` generates a random initial password:
+
+```dotenv
+LANTING_ADMIN_EMAIL=admin@example.com
+LANTING_ADMIN_PASSWORD=<initial-password>
+LANTING_ADMIN_DISPLAY_NAME=Administrator
+LANTING_WORKSPACE_NAME=Lanting
+```
+
+The administrator is created on first server startup with
+`must_change_password=true` and `setup_completed=false`. The first successful
+login in the client must change the password and complete the workspace
+initialization wizard before normal use. Restarting the server never resets a
+password that has already been changed. Leave `LANTING_ADMIN_EMAIL` empty to
+keep the legacy development bearer-token mode.
+
 For a team deployment, configure an OIDC provider before starting:
 
 ```dotenv

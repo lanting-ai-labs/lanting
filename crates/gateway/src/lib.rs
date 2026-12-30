@@ -340,6 +340,9 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::egress_credentials),
         )
         .route("/auth/config", get(routes::auth_config))
+        .route("/auth/password/login", post(routes::password_login))
+        .route("/auth/password/change", post(routes::change_password))
+        .route("/auth/setup", post(routes::complete_initial_setup))
         .route("/auth/saml/metadata", get(routes::saml_metadata))
         .route("/auth/saml/login", get(routes::saml_login))
         .route("/auth/saml/acs", post(routes::saml_acs))
@@ -393,6 +396,15 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/spaces/{id}",
             patch(routes::update_space).delete(routes::delete_space),
+        )
+        .route("/workspace/config", get(routes::get_team_config))
+        .route(
+            "/plugins",
+            get(routes::list_plugins).post(routes::create_plugin),
+        )
+        .route(
+            "/plugins/{id}",
+            patch(routes::update_plugin).delete(routes::delete_plugin),
         )
         .route("/members", get(routes::list_members))
         .route(

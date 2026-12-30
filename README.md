@@ -163,7 +163,7 @@ OTA 清单与校验和。完整流程见 [`docs/deployment.md`](docs/deployment.
 
 ```bash
 scripts/selfhost-env.sh deploy/selfhost.env
-# 编辑 deploy/selfhost.env，填写 OIDC 与 owner 信息
+# 编辑 deploy/selfhost.env：填写管理员邮箱/初始密码，以及可选的 OIDC
 docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
 docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
   --profile bootstrap run --rm bootstrap
@@ -172,6 +172,11 @@ docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
 镜像同时包含 `lanting-server`、`lanting-worker`、`lanting-migrate`、`lanting-bootstrap`
 和 NSH Web 客户端。OIDC、SAML、备份恢复与升级说明见
 [`docs/selfhosting.md`](docs/selfhosting.md)。
+
+自部署首次登录使用 `LANTING_ADMIN_EMAIL` / `LANTING_ADMIN_PASSWORD`。客户端会先要求修改
+初始密码并完成工作区初始化；桌面客户端的服务端地址保存在独立的
+`~/.config/lanting/client.json`（macOS/Windows 使用各自的应用配置目录），可在登录页或
+设置 → 服务端中随时修改，无需重新编译。
 
 ## 安全与合规
 

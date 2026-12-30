@@ -7,7 +7,7 @@ import {
   revokeTaskShare,
 } from "../api";
 import type { ScheduledTask, TaskShare } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 
 export interface TaskSharePanelProps {
@@ -16,7 +16,7 @@ export interface TaskSharePanelProps {
 }
 
 function publicUrl(path: string): string {
-  return `${API_BASE_URL.replace(/\/+$/, "")}${path}`;
+  return `${apiBaseUrl().replace(/\/+$/, "")}${path}`;
 }
 
 export function TaskSharePanel(props: TaskSharePanelProps) {

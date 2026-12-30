@@ -55,7 +55,7 @@ export function TopBar(props: TopBarProps) {
   const spaceItems = (): SelectItem[] =>
     props.spaces().map((space) => ({
       value: space.space_id,
-      title: `${space.space_name} · ${space.role}`,
+      title: `${space.parent_space_id ? "↳ " : ""}${space.space_name} · ${space.role}`,
     }));
   const activeSpaceTitle = (): string =>
     props.spaces().find((space) => space.space_id === props.activeSpace())?.space_name ??

@@ -133,6 +133,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0074_file_exports.sql"),
     "\n",
     include_str!("../migrations/0075_group_chat_reads.sql"),
+    "\n",
+    include_str!("../migrations/0076_space_hierarchy_local_auth.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
@@ -186,6 +188,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "workspace_domains",
     "audit_webhooks",
     "audit_webhook_deliveries",
+    "workspace_plugins",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -216,6 +219,8 @@ const GLOBAL_TABLES: &[&str] = &[
     "locked_chat_pins",
     "locked_chat_unlocks",
     "service_account_tokens",
+    "local_credentials",
+    "auth_sessions",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -426,7 +431,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 71, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 74, "unexpected extra table in the migration");
 }
 
 #[test]

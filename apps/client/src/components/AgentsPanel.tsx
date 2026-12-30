@@ -43,7 +43,7 @@ import type {
   AgentVersion,
   Collection,
 } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -688,7 +688,7 @@ export function AgentsPanel() {
 
   const copyShare = async (): Promise<void> => {
     const path = createdSharePath();
-    const value = path ? `${API_BASE_URL}${path}` : createdShareToken();
+    const value = path ? `${apiBaseUrl()}${path}` : createdShareToken();
     if (!value) return;
     const result = await Clipboard.writeText(value);
     message.set(result === "failed" ? "复制失败" : "分享链接已复制");

@@ -40,7 +40,7 @@ use uuid::Uuid;
 use super::*;
 use crate::predictions::{mock_prediction, prediction_transcript};
 use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS, MAX_SESSION_DRAFT_CHARS};
-use crate::state::current_locked_chat_unlock_hash;
+use crate::state::{CreateSpaceInput, UpdateSpaceInput, current_locked_chat_unlock_hash};
 
 const TOKEN: &str = "dev-token";
 
@@ -457,6 +457,9 @@ impl Default for MockBackend {
             spaces: Mutex::new(vec![MembershipView {
                 space_id: space_id(),
                 space_name: "Test Space".to_owned(),
+                space_description: String::new(),
+                parent_space_id: None,
+                inherit_from_parent: true,
                 role: Role::Owner,
                 created_at: timestamp(),
             }]),
@@ -7438,6 +7441,8 @@ impl Backend for MockBackend {
             tenant_id: identity.tenant_id,
             memberships: self.spaces.lock().unwrap().clone(),
             preferences: self.preferences.lock().unwrap().clone(),
+            must_change_password: false,
+            setup_completed: true,
         })
     }
 
@@ -8108,11 +8113,14 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _user_id: UserId,
-        name: &str,
+        input: CreateSpaceInput,
     ) -> Result<MembershipView, StoreError> {
         let view = MembershipView {
             space_id: SpaceId::new(Uuid::new_v4()),
-            space_name: name.to_owned(),
+            space_name: input.name,
+            space_description: input.description,
+            parent_space_id: input.parent_space_id,
+            inherit_from_parent: input.inherit_from_parent,
             role: Role::Owner,
             created_at: timestamp(),
         };
@@ -8124,17 +8132,29 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         id: SpaceId,
-        name: &str,
+        input: UpdateSpaceInput,
     ) -> Result<SpaceView, StoreError> {
         let mut spaces = self.spaces.lock().unwrap();
         let space = spaces
             .iter_mut()
             .find(|space| space.space_id == id)
             .ok_or_else(|| StoreError::not_found("space", id))?;
-        space.space_name = name.to_owned();
+        space.space_name = input.name.clone();
+        if let Some(description) = input.description {
+            space.space_description = description;
+        }
+        if let Some(parent) = input.parent_space_id {
+            space.parent_space_id = parent;
+        }
+        if let Some(inherit) = input.inherit_from_parent {
+            space.inherit_from_parent = inherit;
+        }
         Ok(SpaceView {
             id,
-            name: name.to_owned(),
+            name: input.name,
+            description: space.space_description.clone(),
+            parent_space_id: space.parent_space_id,
+            inherit_from_parent: space.inherit_from_parent,
             created_at: space.created_at,
         })
     }
@@ -8260,6 +8280,9 @@ impl Backend for MockBackend {
         let membership = MembershipView {
             space_id: view.space_id,
             space_name: "Invited Space".to_owned(),
+            space_description: String::new(),
+            parent_space_id: None,
+            inherit_from_parent: true,
             role: view.role,
             created_at: timestamp(),
         };
@@ -8275,6 +8298,8 @@ impl Backend for MockBackend {
             tenant_id: identity.tenant_id,
             memberships,
             preferences: self.preferences.lock().unwrap().clone(),
+            must_change_password: false,
+            setup_completed: true,
         })
     }
 

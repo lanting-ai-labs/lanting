@@ -22,7 +22,7 @@ use ipnet::IpNet;
 use lanting_agent::{CancelRegistry, Quota};
 use lanting_auth::{
     AccessTokenResolver, AuthError, AuthState, AuthenticatedIdentity, Principal, PrincipalResolver,
-    SERVICE_ACCOUNT_TOKEN_PREFIX,
+    SERVICE_ACCOUNT_TOKEN_PREFIX, SESSION_TOKEN_PREFIX,
 };
 use lanting_computer::{
     ComputerError, ComputerManager, ComputerState, CreateComputer, PgComputerStore,
@@ -41,7 +41,7 @@ use lanting_store::{
     AuditWebhookRow, ChunkId, CitationRow, CollectionId, ComputerId, ComputerRow, DocumentId,
     DocumentStatus, EventRow, InvitationRow, McpServerId, McpServerRow, MembershipRow, SkillId,
     SkillRow, SpaceSettingsRow, Store, StoreError, TenantTx, UserFileId, UserFileRow,
-    WorkspaceDomainRow,
+    WorkspaceDomainRow, WorkspacePluginRow,
     agent_actions::{
         self, AgentActionAuthType, AgentActionParameter, NewAgentActionOAuthState,
         StoredAgentAction,
@@ -51,11 +51,11 @@ use lanting_store::{
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     audit_webhooks, builder_profiles, collections, compliance, computers, credentials, documents,
     environment_profiles, environment_secrets, events, feedback, file_exports, github_connections,
-    group_chat, hooks, identities, integrations, invitations, locked_chat, media, memberships,
-    memories, messages, notifications, pats, project_members, project_shares, projects, prompts,
-    public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts, session_drafts,
-    sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage, user_files, users,
-    workspace_domains,
+    group_chat, hooks, identities, integrations, invitations, local_auth, locked_chat, media,
+    memberships, memories, messages, notifications, pats, project_members, project_shares,
+    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts,
+    session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage,
+    user_files, users, workspace_domains,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -1917,6 +1917,36 @@ pub struct SkillPatchInput {
     pub enabled: Option<bool>,
 }
 
+/// One server-delivered workspace plugin descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePluginView {
+    pub id: Uuid,
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub manifest_url: Option<String>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Effective team configuration delivered to clients for one space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamConfigView {
+    pub space: SpaceView,
+    pub parent_space_id: Option<SpaceId>,
+    pub inherit_from_parent: bool,
+    pub ancestors: Vec<SpaceView>,
+    pub default_model: Option<String>,
+    pub allowed_models: Vec<String>,
+    pub workspace_instructions: String,
+    pub models: Vec<lanting_provider::ModelInfo>,
+    pub mcp_servers: Vec<McpServerView>,
+    pub skills: Vec<SkillView>,
+    pub plugins: Vec<WorkspacePluginView>,
+}
+
 /// Space-level policy visible to every member.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceSettingsView {
@@ -2685,6 +2715,12 @@ pub struct MembershipView {
     pub space_id: SpaceId,
     /// Space display name.
     pub space_name: String,
+    /// Space description.
+    pub space_description: String,
+    /// Parent space for inherited team configuration.
+    pub parent_space_id: Option<SpaceId>,
+    /// Whether the space inherits its parent's configuration.
+    pub inherit_from_parent: bool,
     /// Role inside the space.
     pub role: lanting_authz::Role,
     /// Membership creation time.
@@ -2698,8 +2734,38 @@ pub struct SpaceView {
     pub id: SpaceId,
     /// Space display name.
     pub name: String,
+    /// Space description.
+    pub description: String,
+    /// Parent space for inherited team configuration.
+    pub parent_space_id: Option<SpaceId>,
+    /// Whether the space inherits its parent's configuration.
+    pub inherit_from_parent: bool,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
+}
+
+/// Fields used when creating a space and initializing its team configuration.
+#[derive(Clone, Debug, Default)]
+pub struct CreateSpaceInput {
+    pub name: String,
+    pub description: String,
+    pub parent_space_id: Option<SpaceId>,
+    pub inherit_from_parent: bool,
+    pub default_model: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub workspace_instructions: Option<String>,
+}
+
+/// Fields used when updating a space and its team configuration.
+#[derive(Clone, Debug, Default)]
+pub struct UpdateSpaceInput {
+    pub name: String,
+    pub description: Option<String>,
+    pub parent_space_id: Option<Option<SpaceId>>,
+    pub inherit_from_parent: Option<bool>,
+    pub default_model: Option<Option<String>>,
+    pub allowed_models: Option<Vec<String>>,
+    pub workspace_instructions: Option<String>,
 }
 
 /// Current authenticated user and their workspace memberships.
@@ -2717,6 +2783,16 @@ pub struct MeView {
     pub memberships: Vec<MembershipView>,
     /// Client preferences stored with the account.
     pub preferences: serde_json::Value,
+    /// Whether the user must change the initial local password.
+    #[serde(default)]
+    pub must_change_password: bool,
+    /// Whether the first-login workspace setup wizard has been completed.
+    #[serde(default = "default_true")]
+    pub setup_completed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Public builder profile and domain verification state.
@@ -4900,15 +4976,15 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         user_id: UserId,
-        name: &str,
+        input: CreateSpaceInput,
     ) -> Result<MembershipView, StoreError>;
 
-    /// Renames a space.
+    /// Updates a space's basic information and hierarchy.
     async fn update_space(
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        name: &str,
+        input: UpdateSpaceInput,
     ) -> Result<SpaceView, StoreError>;
 
     /// Deletes a space.
@@ -5607,6 +5683,45 @@ impl AccessTokenResolver for PgAccessTokenResolver {
         token: &str,
         requested_space: Option<SpaceId>,
     ) -> Result<Option<Principal>, AuthError> {
+        if token.starts_with(SESSION_TOKEN_PREFIX) {
+            let Some((session, status)) = local_auth::lookup_session(&self.store, token)
+                .await
+                .map_err(|_| AuthError::ProviderUnavailable)?
+            else {
+                return Ok(None);
+            };
+            if status.must_change_password {
+                return Err(AuthError::PasswordChangeRequired);
+            }
+            let mut tx = self
+                .store
+                .begin_tenant(session.tenant_id)
+                .await
+                .map_err(|_| AuthError::ProviderUnavailable)?;
+            let rows = memberships::list_for_user(&mut tx, session.user_id)
+                .await
+                .map_err(|_| AuthError::ProviderUnavailable)?;
+            tx.commit()
+                .await
+                .map_err(|_| AuthError::ProviderUnavailable)?;
+            let membership = match requested_space {
+                Some(space_id) => rows.into_iter().find(|row| row.space_id == space_id),
+                None => rows.into_iter().next(),
+            };
+            let Some(membership) = membership else {
+                return if requested_space.is_some() {
+                    Err(AuthError::Forbidden)
+                } else {
+                    Err(AuthError::MembershipRequired)
+                };
+            };
+            return Ok(Some(Principal {
+                tenant_id: session.tenant_id,
+                space_id: membership.space_id,
+                user_id: session.user_id,
+                role: membership.role,
+            }));
+        }
         let hash = hex::encode(Sha256::digest(token.as_bytes()));
         let account = self
             .store
@@ -5621,6 +5736,39 @@ impl AccessTokenResolver for PgAccessTokenResolver {
                 user_id: account.user_id,
                 role: account.role,
             }))
+    }
+
+    async fn identity(&self, token: &str) -> Result<Option<AuthenticatedIdentity>, AuthError> {
+        if !token.starts_with(SESSION_TOKEN_PREFIX) {
+            return Ok(None);
+        }
+        let Some((session, _)) = local_auth::lookup_session(&self.store, token)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?
+        else {
+            return Ok(None);
+        };
+        let mut tx = self
+            .store
+            .begin_tenant(session.tenant_id)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        let user = users::get(&mut tx, session.user_id)
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| AuthError::ProviderUnavailable)?;
+        Ok(Some(AuthenticatedIdentity {
+            tenant_id: session.tenant_id,
+            user_id: session.user_id,
+            issuer: "local".to_owned(),
+            subject: session.user_id.to_string(),
+            email: Some(user.email),
+            email_verified: true,
+            display_name: Some(user.display_name),
+            is_dev: false,
+        }))
     }
 }
 
@@ -6908,7 +7056,7 @@ pub(crate) fn import_preview_from_existing(
     }
 }
 
-fn mcp_server_view(
+pub(crate) fn mcp_server_view(
     row: McpServerRow,
     user_accounts: &[lanting_store::McpUserOAuthAccountRow],
 ) -> McpServerView {
@@ -7082,7 +7230,7 @@ fn apply_oauth_token(
     Ok(())
 }
 
-fn skill_view(row: SkillRow) -> SkillView {
+pub(crate) fn skill_view(row: SkillRow) -> SkillView {
     SkillView {
         id: row.id,
         name: row.name,
@@ -7093,6 +7241,20 @@ fn skill_view(row: SkillRow) -> SkillView {
         assets: row.assets,
         ui_package: row.ui_package,
         source_url: row.source_url,
+        enabled: row.enabled,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+pub(crate) fn workspace_plugin_view(row: WorkspacePluginRow) -> WorkspacePluginView {
+    WorkspacePluginView {
+        id: row.id,
+        plugin_id: row.plugin_id,
+        name: row.name,
+        version: row.version,
+        description: row.description,
+        manifest_url: row.manifest_url,
         enabled: row.enabled,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -7225,15 +7387,21 @@ fn membership_view(row: MembershipRow) -> MembershipView {
     MembershipView {
         space_id: row.space_id,
         space_name: row.space_name,
+        space_description: row.space_description,
+        parent_space_id: row.space_parent_space_id,
+        inherit_from_parent: row.space_inherit_from_parent,
         role: row.role,
         created_at: row.created_at,
     }
 }
 
-fn space_view(row: lanting_store::SpaceRow) -> SpaceView {
+pub(crate) fn space_view(row: lanting_store::SpaceRow) -> SpaceView {
     SpaceView {
         id: row.id,
         name: row.name,
+        description: row.description,
+        parent_space_id: row.parent_space_id,
+        inherit_from_parent: row.inherit_from_parent,
         created_at: row.created_at,
     }
 }
@@ -12642,7 +12810,9 @@ impl Backend for PgBackend {
         space_id: SpaceId,
     ) -> Result<Vec<String>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        let allowed = integrations::get_ip_allowlist(&mut tx, space_id).await?;
+        let allowed = integrations::get_space_settings(&mut tx, space_id)
+            .await?
+            .allowed_ip_cidrs;
         tx.commit().await?;
         Ok(allowed)
     }
@@ -12662,15 +12832,12 @@ impl Backend for PgBackend {
         workspace_instructions: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        let mut row = integrations::get_space_settings(&mut tx, space_id).await?;
+        let effective = integrations::get_space_settings(&mut tx, space_id).await?;
+        let mut row = integrations::get_own_space_settings(&mut tx, space_id).await?;
         let effective_allowed = allowed_models
             .as_deref()
-            .unwrap_or(row.allowed_models.as_slice());
-        let effective_default = default_model
-            .as_ref()
-            .map(|value| value.as_deref())
-            .unwrap_or(row.default_model.as_deref());
-        if let Some(model) = effective_default
+            .unwrap_or(effective.allowed_models.as_slice());
+        if let Some(model) = default_model.as_ref().and_then(|value| value.as_deref())
             && !model_is_allowed(effective_allowed, model)
         {
             return Err(StoreError::Conflict(format!(
@@ -12705,7 +12872,7 @@ impl Backend for PgBackend {
             }
             None => row,
         };
-        let mut row = match legal_hold {
+        let _ = match legal_hold {
             Some(enabled) => {
                 let reason = legal_hold_reason
                     .unwrap_or(&row.legal_hold_reason)
@@ -12721,7 +12888,7 @@ impl Backend for PgBackend {
             None => row,
         };
         if default_model.is_some() || workspace_instructions.is_some() {
-            row = integrations::update_workspace_defaults(
+            integrations::update_workspace_defaults(
                 &mut tx,
                 space_id,
                 default_model,
@@ -12729,8 +12896,9 @@ impl Backend for PgBackend {
             )
             .await?;
         }
+        let effective = integrations::get_space_settings(&mut tx, space_id).await?;
         tx.commit().await?;
-        Ok(space_settings_view(row))
+        Ok(space_settings_view(effective))
     }
 
     async fn update_agent_store_policy(
@@ -13279,7 +13447,7 @@ impl Backend for PgBackend {
 
     async fn me(&self, identity: &AuthenticatedIdentity) -> Result<MeView, StoreError> {
         let mut tx = self.begin(identity.tenant_id).await?;
-        let user = if identity.is_dev {
+        let user = if identity.is_dev || identity.issuer == "local" {
             users::get(&mut tx, identity.user_id).await?
         } else {
             match identities::find_user(&mut tx, &identity.issuer, &identity.subject).await? {
@@ -13297,10 +13465,13 @@ impl Backend for PgBackend {
                         tenant_id: identity.tenant_id,
                         memberships: Vec::new(),
                         preferences: serde_json::json!({}),
+                        must_change_password: false,
+                        setup_completed: true,
                     });
                 }
             }
         };
+        let auth_status = local_auth::get_status(&mut tx, user.id).await?;
         let memberships = memberships::list_for_user(&mut tx, user.id).await?;
         tx.commit().await?;
         Ok(MeView {
@@ -13310,6 +13481,8 @@ impl Backend for PgBackend {
             tenant_id: identity.tenant_id,
             memberships: memberships.into_iter().map(membership_view).collect(),
             preferences: user.preferences,
+            must_change_password: auth_status.must_change_password,
+            setup_completed: auth_status.setup_completed,
         })
     }
 
@@ -13320,7 +13493,7 @@ impl Backend for PgBackend {
         preferences: Option<serde_json::Value>,
     ) -> Result<MeView, StoreError> {
         let mut tx = self.begin(identity.tenant_id).await?;
-        let user = if identity.is_dev {
+        let user = if identity.is_dev || identity.issuer == "local" {
             users::get(&mut tx, identity.user_id).await?
         } else {
             match identities::find_user(&mut tx, &identity.issuer, &identity.subject).await? {
@@ -13343,6 +13516,7 @@ impl Backend for PgBackend {
                 }
             }
         };
+        let auth_status = local_auth::get_status(&mut tx, user.id).await?;
         let updated = users::update_profile(&mut tx, user.id, display_name, preferences).await?;
         let memberships = memberships::list_for_user(&mut tx, updated.id).await?;
         tx.commit().await?;
@@ -13353,6 +13527,8 @@ impl Backend for PgBackend {
             tenant_id: identity.tenant_id,
             memberships: memberships.into_iter().map(membership_view).collect(),
             preferences: updated.preferences,
+            must_change_password: auth_status.must_change_password,
+            setup_completed: auth_status.setup_completed,
         })
     }
 
@@ -13938,10 +14114,29 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         user_id: UserId,
-        name: &str,
+        input: CreateSpaceInput,
     ) -> Result<MembershipView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        let space = spaces::create(&mut tx, name).await?;
+        let space = spaces::create_with(
+            &mut tx,
+            &input.name,
+            &input.description,
+            input.parent_space_id,
+            input.inherit_from_parent,
+        )
+        .await?;
+        if let Some(models) = input.allowed_models.as_deref() {
+            integrations::update_allowed_models(&mut tx, space.id, models).await?;
+        }
+        if input.default_model.is_some() || input.workspace_instructions.is_some() {
+            integrations::update_workspace_defaults(
+                &mut tx,
+                space.id,
+                Some(input.default_model),
+                input.workspace_instructions.as_deref(),
+            )
+            .await?;
+        }
         let membership =
             memberships::upsert(&mut tx, space.id, user_id, lanting_authz::Role::Owner).await?;
         tx.commit().await?;
@@ -13952,10 +14147,30 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-        name: &str,
+        input: UpdateSpaceInput,
     ) -> Result<SpaceView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        let row = spaces::update(&mut tx, space_id, name).await?;
+        let row = spaces::update_details(
+            &mut tx,
+            space_id,
+            &input.name,
+            input.description.as_deref(),
+            input.parent_space_id,
+            input.inherit_from_parent,
+        )
+        .await?;
+        if let Some(models) = input.allowed_models.as_deref() {
+            integrations::update_allowed_models(&mut tx, space_id, models).await?;
+        }
+        if input.default_model.is_some() || input.workspace_instructions.is_some() {
+            integrations::update_workspace_defaults(
+                &mut tx,
+                space_id,
+                input.default_model,
+                input.workspace_instructions.as_deref(),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(space_view(row))
     }
@@ -14138,6 +14353,8 @@ impl Backend for PgBackend {
             tenant_id: identity.tenant_id,
             memberships: rows.into_iter().map(membership_view).collect(),
             preferences: user.preferences,
+            must_change_password: false,
+            setup_completed: true,
         })
     }
 
@@ -14255,6 +14472,8 @@ impl Backend for PgBackend {
 pub struct AppState {
     /// Storage operations.
     pub backend: Arc<dyn Backend>,
+    /// Direct PostgreSQL store for authentication and effective team config.
+    pub store: Option<Store>,
     /// Dev mode authentication.
     pub auth: AuthState,
     /// Redis client used to wake up SSE streams; `None` falls back to polling.
@@ -14295,6 +14514,7 @@ impl AppState {
     ) -> Self {
         Self {
             backend,
+            store: None,
             auth,
             redis,
             cancel,
@@ -14316,6 +14536,12 @@ impl AppState {
                 .filter(|value| value.len() >= 32),
             trusted_proxy_cidrs: Arc::new(crate::network_policy::trusted_proxy_cidrs_from_env()),
         }
+    }
+
+    /// Installs the shared store used by password login and team config.
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Sets the daily run quota enforced by `POST /sessions/{id}/runs`.

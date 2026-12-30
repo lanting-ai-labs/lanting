@@ -33,7 +33,7 @@ import { describeError } from "../format";
 import { decodeBase64, encodeResizeFrame, encodeStdinFrame } from "../terminal-frames";
 import { computerDesktopPageUrl, selectStreamingMode } from "../streaming";
 import type { StreamingMode } from "../streaming";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 
 const STATE_CLASS: Record<ComputerState, string> = {
   provisioning: "border-primary/30 bg-primary/10 text-primary",
@@ -724,7 +724,7 @@ export function ComputerPanel() {
       const token = await readToken();
       if (!token) throw new Error("未登录：未找到访问令牌");
       desktopMode.set(selectStreamingMode());
-      desktopUrl.set(computerDesktopPageUrl(computer.id, token, API_BASE_URL));
+      desktopUrl.set(computerDesktopPageUrl(computer.id, token, apiBaseUrl()));
     } catch (error) {
       desktopMessage.set(describeError(error));
     }

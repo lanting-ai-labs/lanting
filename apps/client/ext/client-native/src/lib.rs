@@ -11,6 +11,44 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.module::<Keychain>();
     registry.module::<Loopback>();
+    registry.module::<ClientConfig>();
+}
+
+/// Per-user Lanting client configuration file.
+///
+/// The file lives in the product's own configuration directory (`~/.config/lanting`
+/// on Linux, `Library/Application Support/lanting` on macOS and
+/// `%APPDATA%\lanting` on Windows) and is never shared with other clients.
+#[module]
+pub struct ClientConfig;
+
+#[module]
+impl ClientConfig {
+    /// Absolute path of `client.json`.
+    pub fn path() -> Result<String, String> {
+        platform::config_path().map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// Reads the raw JSON configuration, or `null` when it does not exist yet.
+    pub fn read() -> Result<Option<String>, String> {
+        let path = platform::config_path()?;
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Writes the raw JSON configuration and returns its path.
+    pub fn write(contents: String) -> Result<String, String> {
+        let path = platform::config_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            platform::restrict_dir(parent)?;
+        }
+        platform::write_file(&path, contents.as_bytes())?;
+        Ok(path.to_string_lossy().into_owned())
+    }
 }
 
 /// OS-backed credential storage.
@@ -136,6 +174,63 @@ impl Loopback {
 ))]
 mod platform {
     use keyring::{Entry, Error};
+    use std::path::PathBuf;
+
+    pub fn config_path() -> Result<PathBuf, String> {
+        if let Ok(dir) = std::env::var("LANTING_CONFIG_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed).join("client.json"));
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or("HOME is not set")?;
+        let base = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(xdg)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                PathBuf::from(&home).join("Library/Application Support")
+            }
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("APPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&home).join("AppData/Roaming"))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                PathBuf::from(&home).join(".config")
+            }
+        };
+        Ok(base.join("lanting").join("client.json"))
+    }
+
+    pub fn restrict_dir(path: &std::path::Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| err.to_string())?;
+        }
+        let _ = path;
+        Ok(())
+    }
+
+    pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|err| err.to_string())?;
+        file.write_all(bytes).map_err(|err| err.to_string())?;
+        file.flush().map_err(|err| err.to_string())
+    }
 
     pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
         let entry = Entry::new(service, account).map_err(|err| err.to_string())?;
@@ -168,6 +263,20 @@ mod platform {
     not(target_arch = "wasm32")
 )))]
 mod platform {
+    use std::path::{Path, PathBuf};
+
+    pub fn config_path() -> Result<PathBuf, String> {
+        Err("client config file is unavailable on this platform".to_owned())
+    }
+
+    pub fn restrict_dir(_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn write_file(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
+        Err("client config file is unavailable on this platform".to_owned())
+    }
+
     pub fn get(_service: &str, _account: &str) -> Result<Option<String>, String> {
         Err("OS credential store is unavailable on this platform".to_owned())
     }

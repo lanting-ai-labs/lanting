@@ -1,6 +1,6 @@
 import { List, Scroll, signal, Text, View } from "nsh";
 import type { Accessor } from "nsh";
-import { AlertDialog, Button, Input, Select } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import {
@@ -12,13 +12,14 @@ import {
   getMe,
   listInvitations,
   listMembers,
+  listModels,
   readActiveSpace,
   revokeInvitation,
   updateMember,
-  updateSpace,
+  updateSpaceDetails,
   writeActiveSpace,
 } from "../api";
-import type { Invitation, Me, Member, Membership } from "../api";
+import type { Invitation, Me, Member, Membership, ModelInfo } from "../api";
 import { describeError } from "../format";
 import type { StoredAccount } from "../vault";
 
@@ -49,18 +50,42 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
   const me = signal<Me | null>(null);
   const activeSpace = signal<string | null>(null);
   const spaceName = signal("");
+  const spaceDescription = signal("");
   const members = signal<Member[]>([]);
   const invitations = signal<Invitation[]>([]);
+  const models = signal<ModelInfo[]>([]);
   const email = signal("");
   const role = signal<Membership["role"]>("member");
   const inviteToken = signal("");
   const createdToken = signal<string | null>(null);
   const newSpaceName = signal("");
+  const newSpaceDescription = signal("");
+  const newSpaceParent = signal("");
+  const newSpaceInherit = signal(true);
+  const newSpaceDefaultModel = signal("");
+  const newSpaceInstructions = signal("");
   const message = signal<string | null>(null);
   const busy = signal(false);
 
   const currentMembership = (): Membership | null =>
     me()?.memberships.find((item) => item.space_id === activeSpace()) ?? null;
+  const parentName = (parentId?: string | null): string =>
+    me()?.memberships.find((item) => item.space_id === parentId)?.space_name ??
+    (parentId ? parentId : "无（根空间）");
+  const parentItems = (): SelectItem[] => [
+    { value: "", title: "无（根空间）" },
+    ...(me()?.memberships ?? [])
+      .filter((item) => item.space_id !== activeSpace())
+      .map((item) => ({ value: item.space_id, title: item.space_name })),
+  ];
+  const modelItems = (): SelectItem[] => [
+    { value: "", title: "跟随父空间 / 服务端默认" },
+    ...models().map((model) => ({
+      value: `${model.provider}:${model.id}`,
+      title: model.display_name,
+      group: model.provider,
+    })),
+  ];
 
   const load = async (): Promise<void> => {
     try {
@@ -75,16 +100,23 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
       spaceName.set(
         current.memberships.find((item) => item.space_id === selected)?.space_name ?? "",
       );
+      spaceDescription.set(
+        current.memberships.find((item) => item.space_id === selected)?.space_description ??
+          "",
+      );
       if (selected) {
-        const [memberList, invitationList] = await Promise.all([
+        const [memberList, invitationList, modelList] = await Promise.all([
           listMembers(),
           listInvitations(),
+          listModels(),
         ]);
         members.set(memberList);
         invitations.set(invitationList);
+        models.set(modelList);
       } else {
         members.set([]);
         invitations.set([]);
+        models.set([]);
       }
     } catch (error) {
       message.set(describeError(error));
@@ -136,10 +168,23 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
     if (!name) return;
     message.set(null);
     try {
-      const created = await createSpace(name);
+      const parent = newSpaceParent().trim() || null;
+      const created = await createSpace({
+        name,
+        description: newSpaceDescription().trim() || undefined,
+        parent_space_id: parent,
+        inherit_from_parent: parent ? newSpaceInherit() : true,
+        default_model: newSpaceDefaultModel().trim() || null,
+        workspace_instructions: newSpaceInstructions().trim() || undefined,
+      });
       newSpaceName.set("");
+      newSpaceDescription.set("");
+      newSpaceParent.set("");
+      newSpaceInherit.set(true);
+      newSpaceDefaultModel.set("");
+      newSpaceInstructions.set("");
       await writeActiveSpace(created.space_id);
-      message.set("空间已创建，请重新加载会话");
+      message.set("空间已创建并完成基础信息初始化");
       await load();
     } catch (error) {
       message.set(describeError(error));
@@ -152,18 +197,31 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
     if (!id || !name) return;
     message.set(null);
     try {
-      await updateSpace(id, name);
+      const previousDescription =
+        currentMembership()?.space_description?.trim() ?? "";
+      const nextDescription = spaceDescription().trim();
+      const descriptionChanged = nextDescription !== previousDescription;
+      await updateSpaceDetails(id, {
+        name,
+        ...(descriptionChanged ? { description: nextDescription } : {}),
+      });
       me.update((current) =>
         current
           ? {
               ...current,
               memberships: current.memberships.map((item) =>
-                item.space_id === id ? { ...item, space_name: name } : item,
+                item.space_id === id
+                  ? {
+                      ...item,
+                      space_name: name,
+                      space_description: nextDescription,
+                    }
+                  : item,
               ),
             }
           : current,
       );
-      message.set("空间已重命名");
+      message.set(descriptionChanged ? "空间信息已保存" : "空间已重命名");
     } catch (error) {
       message.set(describeError(error));
     }
@@ -326,6 +384,22 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
               <Text class="text-sm text-foreground">重命名</Text>
             </Button>
           </View>
+          <Input
+            testID="current-space-description"
+            value={spaceDescription()}
+            onChange={({ value }) => spaceDescription.set(value)}
+            placeholder="空间简介（可选）"
+            style={fieldStyle}
+          />
+          <Text testID="current-space-parent" class="text-xs text-muted-foreground">
+            父空间：{parentName(currentMembership()?.parent_space_id)}
+            {" · "}
+            {currentMembership()?.parent_space_id
+              ? currentMembership()?.inherit_from_parent === false
+                ? "不继承父空间配置"
+                : "继承父空间模型/MCP/Skill/插件配置"
+              : "根空间"}
+          </Text>
           <If when={activeSpace()}>
             <Button
               testID="delete-space"
@@ -373,24 +447,101 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-semibold text-foreground">创建空间</Text>
-        <View class="flex-row gap-2">
-          <Input
-            testID="new-space-name"
-            value={newSpaceName()}
-            onChange={({ value }) => newSpaceName.set(value)}
-            placeholder="空间名称"
-            style={{ ...fieldStyle, flex: 1 }}
-          />
-          <Button
-            testID="create-space"
-            onPress={() => {
-              void addSpace();
+        <Input
+          testID="new-space-name"
+          value={newSpaceName()}
+          onChange={({ value }) => newSpaceName.set(value)}
+          placeholder="空间名称"
+          style={fieldStyle}
+        />
+        <Input
+          testID="new-space-description"
+          value={newSpaceDescription()}
+          onChange={({ value }) => newSpaceDescription.set(value)}
+          placeholder="空间简介（可选）"
+          style={fieldStyle}
+        />
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">父空间</Text>
+          <Select
+            items={parentItems()}
+            value={newSpaceParent()}
+            onChange={({ value }) => {
+              if (typeof value === "string") newSpaceParent.set(value);
             }}
-            class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
-          >
-            <Text class="text-sm text-foreground">创建</Text>
-          </Button>
+            accessibilityLabel="父空间"
+            popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+            backdropClass="bg-black/30"
+            itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground"
+            trigger={
+              <View
+                testID="new-space-parent"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-3 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {parentItems().find((item) => item.value === newSpaceParent())
+                    ?.title ?? "无（根空间）"}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
         </View>
+        <Checkbox
+          testID="new-space-inherit"
+          checked={newSpaceInherit()}
+          onChange={({ checked }) => newSpaceInherit.set(checked)}
+          class="flex-row items-center gap-2 py-1"
+          indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+          indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
+        >
+          <Text class="text-xs text-foreground">
+            默认继承父空间的模型、MCP、Skill 与插件配置
+          </Text>
+        </Checkbox>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">默认模型</Text>
+          <Select
+            items={modelItems()}
+            value={newSpaceDefaultModel()}
+            onChange={({ value }) => {
+              if (typeof value === "string") newSpaceDefaultModel.set(value);
+            }}
+            accessibilityLabel="新空间默认模型"
+            popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+            backdropClass="bg-black/30"
+            itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground"
+            trigger={
+              <View
+                testID="new-space-default-model"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-3 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {modelItems().find(
+                    (item) => item.value === newSpaceDefaultModel(),
+                  )?.title ?? "跟随父空间 / 服务端默认"}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+        </View>
+        <Input
+          testID="new-space-instructions"
+          value={newSpaceInstructions()}
+          onChange={({ value }) => newSpaceInstructions.set(value)}
+          placeholder="工作区指令（可选）"
+          style={fieldStyle}
+        />
+        <Button
+          testID="create-space"
+          onPress={() => {
+            void addSpace();
+          }}
+          class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+        >
+          <Text class="text-sm text-foreground">创建并初始化</Text>
+        </Button>
       </View>
 
       <If when={canManage()}>

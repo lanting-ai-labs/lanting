@@ -102,6 +102,7 @@ pub mod hooks;
 pub mod identities;
 pub mod integrations;
 pub mod invitations;
+pub mod local_auth;
 pub mod locked_chat;
 pub mod media;
 pub mod memberships;
@@ -128,6 +129,7 @@ pub mod session_drafts;
 pub mod sessions;
 pub mod shares;
 pub mod sites;
+pub mod space_config;
 pub mod spaces;
 pub mod task_shares;
 pub mod task_webhooks;
@@ -138,6 +140,7 @@ pub mod usage;
 pub mod user_files;
 pub mod users;
 pub mod workspace_domains;
+pub mod workspace_plugins;
 
 pub use error::{Result, StoreError};
 pub use file_exports::FileExportTokenRow;
@@ -156,7 +159,7 @@ pub use models::{
     ScheduledTaskRow, ScimUserRow, ScoredChunkRow, ServiceAccountRow, ServiceAccountTokenRow,
     SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
     SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
-    UsageRecordRow, UserFileId, UserFileRow, UserRow, WorkspaceDomainRow,
+    UsageRecordRow, UserFileId, UserFileRow, UserRow, WorkspaceDomainRow, WorkspacePluginRow,
 };
 pub use tx::TenantTx;
 

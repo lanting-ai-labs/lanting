@@ -28,6 +28,8 @@ import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { ProfilePanel } from "./ProfilePanel";
+import { ServerPanel } from "./ServerPanel";
+import { TeamConfigPanel } from "./TeamConfigPanel";
 import { TasksPanel } from "./TasksPanel";
 import { UsagePanel } from "./UsagePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
@@ -50,6 +52,8 @@ export type SettingsTab =
   | "integrations"
   | "policy"
   | "workspace"
+  | "teamConfig"
+  | "server"
   | "apiKeys"
   | "audit";
 
@@ -65,6 +69,7 @@ export interface SettingsPanelProps {
   onLockedChatPinChanged?: () => void;
   onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
+  onServerChanged?: () => void;
   onClose?: () => void;
   accounts?: Accessor<StoredAccount[]>;
   activeAccountId?: Accessor<string | null>;
@@ -83,6 +88,8 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "credentials", label: "凭据", icon: "key-round" },
   { id: "import", label: "导入", icon: "import" },
   { id: "workspace", label: "团队", icon: "users" },
+  { id: "teamConfig", label: "团队配置", icon: "plug" },
+  { id: "server", label: "服务端", icon: "monitor" },
   { id: "apiKeys", label: "API 密钥", icon: "shield" },
   { id: "knowledge", label: "知识库", icon: "library" },
   { id: "media", label: "媒体库", icon: "images" },
@@ -380,6 +387,14 @@ export function SettingsPanel(props: SettingsPanelProps) {
           onSwitchAccount={props.onSwitchAccount}
           onAddAccount={props.onAddAccount}
         />
+      </If>
+      <If when={tab() === "teamConfig"}>
+        <TeamConfigPanel />
+      </If>
+      <If when={tab() === "server"}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
+          <ServerPanel onSaved={props.onServerChanged} />
+        </Scroll>
       </If>
       <If when={props.canManageCredentials && tab() === "apiKeys"}>
         <ApiKeysPanel />

@@ -8,6 +8,7 @@ APP_ID="com.lanting.client"
 APP_DIR="$PREFIX/lib/$APP_ID"
 ARCHIVE="${LANTING_CLIENT_LINUX_ARCHIVE:-}"
 API_BASE_URL="${LANTING_API_BASE_URL:-}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lanting"
 
 if [[ -z "$ARCHIVE" ]]; then
   shopt -s nullglob
@@ -41,7 +42,9 @@ install -d \
   "$PREFIX/bin" \
   "$PREFIX/share/applications" \
   "$PREFIX/share/icons/hicolor/256x256/apps" \
-  "$PREFIX/share/metainfo"
+  "$PREFIX/share/metainfo" \
+  "$CONFIG_DIR"
+chmod 0700 "$CONFIG_DIR"
 
 install -m 0755 "$payload/Lanting" "$APP_DIR/Lanting"
 install -d "$APP_DIR/nsh"

@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "./config";
+import { apiBaseUrl } from "./config";
 import { ApiError, readActiveSpace, readToken } from "./api";
 import { parseCollabMessage } from "./collab-protocol";
 import type {
@@ -13,7 +13,7 @@ export type { CollabParticipant, CursorPosition } from "./collab-protocol";
 export function artifactCollabUrl(
   artifactId: string,
   token: string,
-  baseUrl: string = API_BASE_URL,
+  baseUrl: string = apiBaseUrl(),
   spaceId: string | null = null,
 ): string {
   const base = baseUrl.replace(/\/+$/, "");
@@ -68,7 +68,7 @@ export async function openArtifactCollab(
   const url = artifactCollabUrl(
     artifactId,
     token,
-    options.baseUrl ?? API_BASE_URL,
+    options.baseUrl ?? apiBaseUrl(),
     await readActiveSpace(),
   );
   const factory = options.socketFactory ?? ((target: string) => new WebSocket(target));

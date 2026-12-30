@@ -4,7 +4,7 @@ import { Button, Dialog } from "nsh/base";
 
 import { getArtifact, listSites, listSpaceArtifacts } from "../api";
 import type { Artifact, Site } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 import { FileLibraryPanel } from "./FileLibraryPanel";
 import { MediaPanel } from "./MediaPanel";
@@ -321,7 +321,7 @@ export function SpacePanel(props: SpacePanelProps) {
                     testID={`space-site-open-${site().id}`}
                     onPress={() => {
                       void openUrl(
-                        `${API_BASE_URL.replace(/\/+$/, "")}${site().path}`,
+                        `${apiBaseUrl().replace(/\/+$/, "")}${site().path}`,
                       );
                     }}
                     class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"

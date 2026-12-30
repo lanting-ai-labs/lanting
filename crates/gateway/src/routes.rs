@@ -92,6 +92,7 @@ use lanting_store::{
     AgentId, AgentListingId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId,
     McpServerId, SkillId, UserFileId,
     agent_actions::{AgentActionAuthType, AgentActionParameter},
+    integrations, local_auth, space_config, workspace_plugins,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId, TenantId,
@@ -134,9 +135,10 @@ use crate::state::{
     SessionBulkInput, SessionBulkResultView, SessionDraftView, SessionExportData,
     SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionReadCursorView,
     SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
-    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, UsageBreakdownView, UsageView,
-    UserFileView, WorkspaceDomainView, WorkspaceImportInput, WorkspaceImportPreview,
-    WorkspaceImportResult, WorkspaceSearchView,
+    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, TeamConfigView, UsageBreakdownView,
+    UsageView, UserFileView, WorkspaceDomainView, WorkspaceImportInput, WorkspaceImportPreview,
+    WorkspaceImportResult, WorkspacePluginView, WorkspaceSearchView, mcp_server_view, skill_view,
+    space_view, workspace_plugin_view,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -157,7 +159,7 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Va
 /// Public, non-secret OIDC configuration consumed by the NSH client.
 #[derive(Clone, Debug, Serialize)]
 pub struct AuthConfigView {
-    /// `oidc`, `saml`, or `dev`.
+    /// `oidc`, `saml`, `password`, or `dev`.
     pub mode: &'static str,
     /// Public OIDC settings when enabled.
     pub oidc: Option<lanting_auth::PublicOidcConfig>,
@@ -183,6 +185,8 @@ pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> 
             "oidc"
         } else if saml.is_some() {
             "saml"
+        } else if lanting_auth::local_auth_enabled() {
+            "password"
         } else {
             "dev"
         },
@@ -192,6 +196,160 @@ pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> 
             experimental: experimental_features_enabled(),
         },
     })
+}
+
+/// Request body of `POST /auth/password/login`.
+#[derive(Debug, Deserialize)]
+pub struct PasswordLoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+/// Response of `POST /auth/password/login`.
+#[derive(Debug, Serialize)]
+pub struct PasswordLoginView {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub user_id: UserId,
+    pub email: String,
+    pub display_name: String,
+    pub tenant_id: TenantId,
+    pub must_change_password: bool,
+    pub setup_completed: bool,
+}
+
+/// `POST /auth/password/login` — self-hosted administrator password login.
+pub async fn password_login(
+    State(state): State<AppState>,
+    Json(body): Json<PasswordLoginRequest>,
+) -> Result<Json<PasswordLoginView>, ApiError> {
+    if !lanting_auth::local_auth_enabled() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "password authentication is not enabled",
+        ));
+    }
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "password authentication is not configured",
+        )
+    })?;
+    let Some(login) = local_auth::login(store, &body.email, &body.password).await? else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "invalid email or password",
+        ));
+    };
+    let expires_in = (login.expires_at - Utc::now()).num_seconds().max(0);
+    Ok(Json(PasswordLoginView {
+        access_token: login.token,
+        token_type: "Bearer",
+        expires_in,
+        user_id: login.user_id,
+        email: login.email,
+        display_name: login.display_name,
+        tenant_id: login.tenant_id,
+        must_change_password: login.must_change_password,
+        setup_completed: login.setup_completed,
+    }))
+}
+
+/// Request body of `POST /auth/password/change`.
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// Local onboarding status returned after a password change.
+#[derive(Debug, Serialize)]
+pub struct PasswordStatusView {
+    pub must_change_password: bool,
+    pub setup_completed: bool,
+}
+
+/// `POST /auth/password/change` — changes the initial local password.
+pub async fn change_password(
+    State(state): State<AppState>,
+    IdentityAuth(identity): IdentityAuth,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<Json<PasswordStatusView>, ApiError> {
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "password authentication is not configured",
+        )
+    })?;
+    local_auth::change_password(
+        store,
+        identity.user_id,
+        &body.current_password,
+        &body.new_password,
+    )
+    .await?;
+    let mut tx = store.begin_tenant(identity.tenant_id).await?;
+    let status = local_auth::get_status(&mut tx, identity.user_id).await?;
+    tx.commit().await?;
+    Ok(Json(PasswordStatusView {
+        must_change_password: status.must_change_password,
+        setup_completed: status.setup_completed,
+    }))
+}
+
+/// Request body of `POST /auth/setup`.
+#[derive(Debug, Deserialize)]
+pub struct InitialSetupRequest {
+    pub workspace_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_instructions: Option<String>,
+}
+
+/// `POST /auth/setup` — completes the first-login workspace initialization.
+pub async fn complete_initial_setup(
+    State(state): State<AppState>,
+    IdentityAuth(identity): IdentityAuth,
+    Json(body): Json<InitialSetupRequest>,
+) -> Result<Json<MeView>, ApiError> {
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "workspace setup is not configured",
+        )
+    })?;
+    let (default_model, allowed_models) = validate_space_models(
+        body.default_model.as_deref(),
+        body.allowed_models.as_deref(),
+    )?;
+    let instructions = validate_workspace_instructions(body.workspace_instructions.as_deref())?;
+    let space_id = local_auth::primary_space(store, identity.tenant_id, identity.user_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("no workspace is available for this administrator"))?;
+    local_auth::complete_setup(
+        store,
+        identity.tenant_id,
+        space_id,
+        identity.user_id,
+        &body.workspace_name,
+        body.description.as_deref().unwrap_or_default(),
+        default_model.as_deref(),
+        allowed_models.as_deref(),
+        instructions.as_deref(),
+    )
+    .await?;
+    Ok(Json(state.backend.me(&identity).await?))
 }
 
 /// `GET /auth/saml/metadata` — SAML 2.0 Service Provider metadata.
@@ -1255,10 +1413,99 @@ pub async fn delete_me(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Request body of `POST /spaces` and `PATCH /spaces/{id}`.
+/// Request body of `POST /spaces`.
 #[derive(Debug, Deserialize)]
-pub struct SpaceRequest {
+pub struct CreateSpaceRequest {
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parent_space_id: Option<lanting_types::SpaceId>,
+    #[serde(default)]
+    pub inherit_from_parent: Option<bool>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_instructions: Option<String>,
+}
+
+/// Request body of `PATCH /spaces/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateSpaceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub parent_space_id: Option<Option<lanting_types::SpaceId>>,
+    #[serde(default)]
+    pub inherit_from_parent: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub default_model: Option<Option<String>>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub workspace_instructions: Option<String>,
+}
+
+fn validate_space_models(
+    default_model: Option<&str>,
+    allowed_models: Option<&[String]>,
+) -> Result<(Option<String>, Option<Vec<String>>), ApiError> {
+    let catalogue = lanting_provider::known_models();
+    let find = |raw: &str| {
+        let raw = raw.trim();
+        catalogue
+            .iter()
+            .find(|candidate| {
+                candidate.id == raw || format!("{}:{}", candidate.provider, candidate.id) == raw
+            })
+            .map(|candidate| candidate.id.clone())
+    };
+    let default_model = match default_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(find(raw).ok_or_else(|| {
+            ApiError::bad_request("unknown_model", format!("unknown model {raw}"))
+        })?),
+        None => None,
+    };
+    let allowed_models = match allowed_models {
+        Some(models) => {
+            let mut normalized = Vec::new();
+            for raw in models {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let model = find(raw).ok_or_else(|| {
+                    ApiError::bad_request("unknown_model", format!("unknown model {raw}"))
+                })?;
+                if !normalized.contains(&model) {
+                    normalized.push(model);
+                }
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    Ok((default_model, allowed_models))
+}
+
+fn validate_workspace_instructions(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 8000 || trimmed.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_workspace_instructions",
+            "workspace_instructions must be at most 8000 characters and contain no NUL",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// `GET /spaces` — spaces available to the caller.
@@ -1279,7 +1526,7 @@ pub async fn list_spaces(
 pub async fn create_space(
     State(state): State<AppState>,
     Auth(principal): Auth,
-    Json(body): Json<SpaceRequest>,
+    Json(body): Json<CreateSpaceRequest>,
 ) -> Result<(StatusCode, Json<MembershipView>), ApiError> {
     authorize(&state, principal, Action::WriteWorkspace)?;
     let name = body.name.trim();
@@ -1289,9 +1536,34 @@ pub async fn create_space(
             "space name is empty",
         ));
     }
+    let description = body.description.unwrap_or_default().trim().to_owned();
+    if description.chars().count() > 2000 {
+        return Err(ApiError::bad_request(
+            "invalid_space_description",
+            "space description must be at most 2000 characters",
+        ));
+    }
+    let (default_model, allowed_models) = validate_space_models(
+        body.default_model.as_deref(),
+        body.allowed_models.as_deref(),
+    )?;
+    let workspace_instructions =
+        validate_workspace_instructions(body.workspace_instructions.as_deref())?;
     let membership = state
         .backend
-        .create_space(principal.tenant_id, principal.user_id, name)
+        .create_space(
+            principal.tenant_id,
+            principal.user_id,
+            crate::state::CreateSpaceInput {
+                name: name.to_owned(),
+                description,
+                parent_space_id: body.parent_space_id,
+                inherit_from_parent: body.inherit_from_parent.unwrap_or(true),
+                default_model,
+                allowed_models,
+                workspace_instructions,
+            },
+        )
         .await?;
     let _ = state
         .backend
@@ -1310,7 +1582,7 @@ pub async fn update_space(
     State(state): State<AppState>,
     Auth(principal): Auth,
     Path(space_id): Path<lanting_types::SpaceId>,
-    Json(body): Json<SpaceRequest>,
+    Json(body): Json<UpdateSpaceRequest>,
 ) -> Result<Json<SpaceView>, ApiError> {
     authorize(&state, principal, Action::WriteWorkspace)?;
     if principal.space_id != space_id {
@@ -1327,9 +1599,47 @@ pub async fn update_space(
             "space name is empty",
         ));
     }
+    let description = body.description.map(|value| value.trim().to_owned());
+    if description
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 2000)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_space_description",
+            "space description must be at most 2000 characters",
+        ));
+    }
+    let default_model = match body.default_model {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let (validated, _) = validate_space_models(Some(trimmed), None)?;
+                Some(Some(validated.expect("validated model must be present")))
+            }
+        }
+    };
+    let (_, allowed_models) = validate_space_models(None, body.allowed_models.as_deref())?;
+    let workspace_instructions =
+        validate_workspace_instructions(body.workspace_instructions.as_deref())?;
     let view = state
         .backend
-        .update_space(principal.tenant_id, space_id, name)
+        .update_space(
+            principal.tenant_id,
+            space_id,
+            crate::state::UpdateSpaceInput {
+                name: name.to_owned(),
+                description,
+                parent_space_id: body.parent_space_id,
+                inherit_from_parent: body.inherit_from_parent,
+                default_model,
+                allowed_models,
+                workspace_instructions,
+            },
+        )
         .await?;
     let _ = state
         .backend
@@ -1361,6 +1671,237 @@ pub async fn delete_space(
         .backend
         .delete_space(principal.tenant_id, space_id)
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /workspace/config` — effective team configuration for the active space.
+pub async fn get_team_config(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<TeamConfigView>, ApiError> {
+    authorize(&state, principal, Action::ReadWorkspace)?;
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            "team configuration storage is unavailable",
+        )
+    })?;
+    let mut tx = store.begin_tenant(principal.tenant_id).await?;
+    let effective = space_config::effective_config(&mut tx, principal.space_id).await?;
+    let allowed = &effective.settings.allowed_models;
+    let models = lanting_provider::known_models()
+        .into_iter()
+        .filter(|model| {
+            allowed.is_empty()
+                || allowed.iter().any(|item| {
+                    item == &model.id || item == &format!("{}:{}", model.provider, model.id)
+                })
+        })
+        .collect();
+    let mut mcp_servers = Vec::with_capacity(effective.mcp_servers.len());
+    for row in effective.mcp_servers {
+        let accounts = integrations::list_mcp_user_oauth_accounts_for_server(
+            &mut tx,
+            row.id,
+            principal.user_id,
+        )
+        .await?;
+        mcp_servers.push(mcp_server_view(row, &accounts));
+    }
+    let skills = effective.skills.into_iter().map(skill_view).collect();
+    let plugins = effective
+        .plugins
+        .into_iter()
+        .map(workspace_plugin_view)
+        .collect();
+    let ancestors = effective
+        .ancestors
+        .iter()
+        .cloned()
+        .map(space_view)
+        .collect();
+    let space = space_view(effective.space);
+    let view = TeamConfigView {
+        parent_space_id: space.parent_space_id,
+        inherit_from_parent: space.inherit_from_parent,
+        space,
+        ancestors,
+        default_model: effective.settings.default_model,
+        allowed_models: effective.settings.allowed_models,
+        workspace_instructions: effective.settings.workspace_instructions,
+        models,
+        mcp_servers,
+        skills,
+        plugins,
+    };
+    tx.commit().await?;
+    Ok(Json(view))
+}
+
+/// Request body of `POST /plugins`.
+#[derive(Debug, Deserialize)]
+pub struct WorkspacePluginRequest {
+    pub plugin_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+fn validate_plugin_text(value: &str, field: &str, max: usize) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > max || trimmed.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_plugin",
+            format!("{field} must be 1..={max} characters and contain no NUL"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// `GET /plugins` — plugin descriptors owned by the active space.
+pub async fn list_plugins(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<WorkspacePluginView>>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            "plugin storage is unavailable",
+        )
+    })?;
+    let mut tx = store.begin_tenant(principal.tenant_id).await?;
+    let rows = workspace_plugins::list(&mut tx, principal.space_id).await?;
+    tx.commit().await?;
+    Ok(Json(rows.into_iter().map(workspace_plugin_view).collect()))
+}
+
+/// `POST /plugins` — registers a server-delivered plugin descriptor.
+pub async fn create_plugin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<WorkspacePluginRequest>,
+) -> Result<(StatusCode, Json<WorkspacePluginView>), ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            "plugin storage is unavailable",
+        )
+    })?;
+    let plugin_id = validate_plugin_text(&body.plugin_id, "plugin_id", 160)?;
+    let name = validate_plugin_text(&body.name, "name", 160)?;
+    let version = body.version.unwrap_or_default();
+    let description = body.description.unwrap_or_default();
+    let mut tx = store.begin_tenant(principal.tenant_id).await?;
+    let row = workspace_plugins::create(
+        &mut tx,
+        principal.space_id,
+        workspace_plugins::NewWorkspacePlugin {
+            plugin_id: &plugin_id,
+            name: &name,
+            version: &version,
+            description: &description,
+            manifest_url: body.manifest_url.as_deref(),
+            enabled: body.enabled.unwrap_or(true),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "plugin.create",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(workspace_plugin_view(row))))
+}
+
+/// Request body of `PATCH /plugins/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct WorkspacePluginPatchRequest {
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub manifest_url: Option<Option<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `PATCH /plugins/{id}` — updates one plugin descriptor.
+pub async fn update_plugin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+    Json(body): Json<WorkspacePluginPatchRequest>,
+) -> Result<Json<WorkspacePluginView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            "plugin storage is unavailable",
+        )
+    })?;
+    let mut tx = store.begin_tenant(principal.tenant_id).await?;
+    let manifest_url = body.manifest_url.map(|value| {
+        value
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+    });
+    let row = workspace_plugins::update(
+        &mut tx,
+        principal.space_id,
+        id,
+        workspace_plugins::WorkspacePluginPatch {
+            plugin_id: body.plugin_id.as_deref(),
+            name: body.name.as_deref(),
+            version: body.version.as_deref(),
+            description: body.description.as_deref(),
+            manifest_url: manifest_url.as_ref().map(|value| value.as_deref()),
+            enabled: body.enabled,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(workspace_plugin_view(row)))
+}
+
+/// `DELETE /plugins/{id}` — removes one plugin descriptor.
+pub async fn delete_plugin(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "config_unavailable",
+            "plugin storage is unavailable",
+        )
+    })?;
+    let mut tx = store.begin_tenant(principal.tenant_id).await?;
+    workspace_plugins::delete(&mut tx, principal.space_id, id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4728,6 +5269,9 @@ pub async fn artifact_collab(
                 err.to_string(),
             ),
             AuthError::MembershipRequired | AuthError::Forbidden => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
+            AuthError::PasswordChangeRequired | AuthError::SetupRequired => {
                 ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
             }
         })?;
@@ -13349,6 +13893,9 @@ pub async fn computer_terminal(
             AuthError::MembershipRequired | AuthError::Forbidden => {
                 ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
             }
+            AuthError::PasswordChangeRequired | AuthError::SetupRequired => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
         })?;
 
     authorize(&state, principal, Action::WriteComputer)?;
@@ -13412,6 +13959,9 @@ pub async fn computer_stream(
                 err.to_string(),
             ),
             AuthError::MembershipRequired | AuthError::Forbidden => {
+                ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
+            }
+            AuthError::PasswordChangeRequired | AuthError::SetupRequired => {
                 ApiError::new(StatusCode::FORBIDDEN, "forbidden", err.to_string())
             }
         })?;

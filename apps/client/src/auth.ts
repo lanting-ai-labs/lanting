@@ -2,7 +2,6 @@ import { openUrl, platform, Storage, UrlScheme } from "nsh";
 import { Loopback } from "client-native";
 
 import {
-  API_BASE_URL,
   DEFAULT_OIDC_CLIENT_ID,
   DEFAULT_OIDC_ISSUER,
   DEFAULT_OIDC_REDIRECT_URI,
@@ -12,6 +11,7 @@ import {
   OIDC_SCOPES,
   RUNTIME_ORIGIN,
   TOKEN_EXPIRES_AT_STORAGE_KEY,
+  apiBaseUrl,
   resolveRuntimeLocation,
 } from "./config";
 import { clearToken, getAuthConfig, writeToken } from "./api";
@@ -170,7 +170,7 @@ export function buildSamlLoginUrl(
   config: SamlLoginConfig,
   redirectUri: string,
   state: string,
-  baseUrl: string = API_BASE_URL,
+  baseUrl: string = apiBaseUrl(),
 ): string {
   const url = new URL(
     `${baseUrl.replace(/\/+$/, "")}${config.loginPath}`,
@@ -430,7 +430,7 @@ export async function completeSamlLogin(
   const exchange = exchangePath ?? (await getSamlConfig())?.exchangePath;
   if (!exchange) throw new Error("SAML exchange endpoint is unavailable");
   const response = await fetchImpl(
-    `${API_BASE_URL.replace(/\/+$/, "")}${exchange}`,
+    `${apiBaseUrl().replace(/\/+$/, "")}${exchange}`,
     {
       method: "POST",
       headers: {

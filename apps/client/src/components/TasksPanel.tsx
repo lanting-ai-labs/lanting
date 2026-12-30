@@ -12,7 +12,7 @@ import {
   updateTask,
 } from "../api";
 import type { ScheduledTask } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 import { TaskSharePanel } from "./TaskSharePanel";
 
@@ -92,7 +92,7 @@ function scheduleSummary(task: ScheduledTask): string {
 }
 
 function taskWebhookUrl(path: string): string {
-  return `${API_BASE_URL.replace(/\/+$/, "")}${path}`;
+  return `${apiBaseUrl().replace(/\/+$/, "")}${path}`;
 }
 
 export function TasksPanel() {

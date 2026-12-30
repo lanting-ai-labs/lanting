@@ -149,27 +149,50 @@ async fn main() -> ExitCode {
         // Explicit tenant lists are provisioned by the identity/deployment
         // control plane, so the worker must not create placeholder users in
         // production tenants.
-        if let Err(err) = provisioning::ensure_dev_scope(
-            &store,
-            principal.tenant_id,
-            principal.space_id,
-            principal.user_id,
-            principal.role,
-        )
-        .await
-        {
-            eprintln!(
-                "lanting worker: could not ensure the dev tenant, space and membership exist: {err}"
+        if lanting_auth::local_auth_enabled() {
+            let workspace_name =
+                std::env::var("LANTING_WORKSPACE_NAME").unwrap_or_else(|_| "Lanting".to_owned());
+            if let Err(err) = lanting_store::local_auth::ensure_local_scope(
+                &store,
+                principal.tenant_id,
+                principal.space_id,
+                &workspace_name,
+            )
+            .await
+            {
+                eprintln!(
+                    "lanting worker: could not ensure the local tenant and root space exist: {err}"
+                );
+                return ExitCode::from(1);
+            }
+            tracing::info!(
+                tenant_id = %principal.tenant_id,
+                space_id = %principal.space_id,
+                "ensured the local tenant and root space exist"
             );
-            return ExitCode::from(1);
+        } else {
+            if let Err(err) = provisioning::ensure_dev_scope(
+                &store,
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                principal.role,
+            )
+            .await
+            {
+                eprintln!(
+                    "lanting worker: could not ensure the dev tenant, space and membership exist: {err}"
+                );
+                return ExitCode::from(1);
+            }
+            tracing::info!(
+                tenant_id = %principal.tenant_id,
+                space_id = %principal.space_id,
+                user_id = %principal.user_id,
+                role = %principal.role,
+                "ensured the dev tenant, space and membership exist"
+            );
         }
-        tracing::info!(
-            tenant_id = %principal.tenant_id,
-            space_id = %principal.space_id,
-            user_id = %principal.user_id,
-            role = %principal.role,
-            "ensured the dev tenant, space and membership exist"
-        );
     }
 
     let redis = open_redis(&config.redis_url).await;
@@ -2969,7 +2992,7 @@ async fn load_persisted_mcp_servers(
     lanting_store::StoreError,
 > {
     let mut tx = store.begin_tenant(tenant_id).await?;
-    let rows = integrations::worker_mcp_servers(&mut tx, space_id).await?;
+    let rows = lanting_store::space_config::worker_effective_mcp_servers(&mut tx, space_id).await?;
     tx.commit().await?;
     let cipher = Cipher::from_env().ok();
     let mut clients = Vec::new();
@@ -3381,7 +3404,7 @@ async fn load_persisted_skills(
             return registry;
         }
     };
-    let rows = match integrations::list_skills(&mut tx, space_id).await {
+    let rows = match lanting_store::space_config::effective_skills(&mut tx, space_id).await {
         Ok(rows) => rows,
         Err(err) => {
             tracing::warn!(error = %err, "could not load persisted skills");

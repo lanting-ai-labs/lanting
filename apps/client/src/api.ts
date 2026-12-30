@@ -2,8 +2,9 @@ import { Storage } from "nsh";
 
 import {
   ACTIVE_SPACE_STORAGE_KEY,
-  API_BASE_URL,
   TOKEN_EXPIRES_AT_STORAGE_KEY,
+  apiBaseUrl,
+  ensureClientConfigLoaded,
 } from "./config";
 import type { FetchLike } from "./sse";
 import { decodeTerminalFrame, encodeTerminalFrame } from "./terminal-frames";
@@ -227,7 +228,7 @@ export interface PublicSamlConfig {
 }
 
 export interface AuthConfig {
-  mode: "oidc" | "saml" | "dev";
+  mode: "oidc" | "saml" | "password" | "dev";
   oidc?: PublicOidcConfig | null;
   saml?: PublicSamlConfig | null;
   features?: {
@@ -238,6 +239,9 @@ export interface AuthConfig {
 export interface Membership {
   space_id: string;
   space_name: string;
+  space_description?: string;
+  parent_space_id?: string | null;
+  inherit_from_parent?: boolean;
   role: "owner" | "admin" | "member" | "viewer";
   created_at?: string;
 }
@@ -249,6 +253,8 @@ export interface Me {
   tenant_id: string;
   memberships: Membership[];
   preferences?: Record<string, unknown>;
+  must_change_password?: boolean;
+  setup_completed?: boolean;
 }
 
 export interface BuilderProfile {
@@ -296,6 +302,9 @@ export interface MyPublicProfile {
 export interface Space {
   id: string;
   name: string;
+  description?: string;
+  parent_space_id?: string | null;
+  inherit_from_parent?: boolean;
   created_at?: string;
 }
 
@@ -835,6 +844,32 @@ export interface Skill {
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface WorkspacePlugin {
+  id: string;
+  plugin_id: string;
+  name: string;
+  version: string;
+  description: string;
+  manifest_url?: string | null;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TeamConfig {
+  space: Space;
+  parent_space_id?: string | null;
+  inherit_from_parent: boolean;
+  ancestors: Space[];
+  default_model?: string | null;
+  allowed_models: string[];
+  workspace_instructions: string;
+  models: ModelInfo[];
+  mcp_servers: McpServer[];
+  skills: Skill[];
+  plugins: WorkspacePlugin[];
 }
 
 export interface SpaceSettings {
@@ -1640,6 +1675,7 @@ async function request<T>(
   body: unknown,
   options: ApiOptions,
 ): Promise<T> {
+  await ensureClientConfigLoaded();
   const token = await readToken();
   if (!token) {
     throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
@@ -1660,7 +1696,7 @@ async function request<T>(
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
     method,
     headers,
@@ -1682,6 +1718,7 @@ async function request<T>(
 }
 
 async function requestText(path: string, options: ApiOptions = {}): Promise<string> {
+  await ensureClientConfigLoaded();
   const token = await readToken();
   if (!token) {
     throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
@@ -1697,7 +1734,7 @@ async function requestText(path: string, options: ApiOptions = {}): Promise<stri
   if (lockedChatUnlockToken) {
     headers[LOCKED_CHAT_HEADER] = lockedChatUnlockToken;
   }
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
     method: "GET",
     headers,
@@ -1715,7 +1752,8 @@ async function requestText(path: string, options: ApiOptions = {}): Promise<stri
 }
 
 async function publicRequest<T>(path: string, options: ApiOptions = {}): Promise<T> {
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  await ensureClientConfigLoaded();
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
     method: "GET",
     headers: { Accept: "application/json" },
@@ -1732,9 +1770,91 @@ async function publicRequest<T>(path: string, options: ApiOptions = {}): Promise
   return (await response.json()) as T;
 }
 
+async function publicPost<T>(
+  path: string,
+  body: unknown,
+  options: ApiOptions = {},
+): Promise<T> {
+  await ensureClientConfigLoaded();
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
+  const response = await (options.fetchImpl ?? fetch)(`${base}${path}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    signal: options.signal,
+  });
+  if (!response.ok) {
+    const { code, detail } = await readError(response);
+    throw new ApiError(
+      `POST ${path} 失败（HTTP ${response.status} ${code}）：${detail}`,
+      response.status,
+      code,
+    );
+  }
+  return (await response.json()) as T;
+}
+
 /** Public client authentication configuration. */
 export function getAuthConfig(options: ApiOptions = {}): Promise<AuthConfig> {
   return publicRequest<AuthConfig>("/auth/config", options);
+}
+
+export interface PasswordLoginResult {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user_id: string;
+  email: string;
+  display_name: string;
+  tenant_id: string;
+  must_change_password: boolean;
+  setup_completed: boolean;
+}
+
+/** Self-hosted password login; the token is written by the caller. */
+export function passwordLogin(
+  email: string,
+  password: string,
+  options: ApiOptions = {},
+): Promise<PasswordLoginResult> {
+  return publicPost<PasswordLoginResult>(
+    "/auth/password/login",
+    { email, password },
+    options,
+  );
+}
+
+/** Change the initial local password. */
+export function changePassword(
+  currentPassword: string,
+  newPassword: string,
+  options: ApiOptions = {},
+): Promise<{ must_change_password: boolean; setup_completed: boolean }> {
+  return request(
+    "POST",
+    "/auth/password/change",
+    { current_password: currentPassword, new_password: newPassword },
+    options,
+  );
+}
+
+export interface InitialSetupInput {
+  workspace_name: string;
+  description?: string;
+  default_model?: string;
+  allowed_models?: string[];
+  workspace_instructions?: string;
+}
+
+/** Complete the first-login workspace initialization. */
+export function completeInitialSetup(
+  input: InitialSetupInput,
+  options: ApiOptions = {},
+): Promise<Me> {
+  return request("POST", "/auth/setup", input, options);
 }
 
 /** Read the selected workspace space id. */
@@ -1880,9 +2000,23 @@ export function listSpaces(options: ApiOptions = {}): Promise<Membership[]> {
   return request<Membership[]>("GET", "/spaces", undefined, options);
 }
 
-/** Create a space owned by the current user. */
-export function createSpace(name: string, options: ApiOptions = {}): Promise<Membership> {
-  return request<Membership>("POST", "/spaces", { name }, options);
+export interface CreateSpaceInput {
+  name: string;
+  description?: string;
+  parent_space_id?: string | null;
+  inherit_from_parent?: boolean;
+  default_model?: string | null;
+  allowed_models?: string[];
+  workspace_instructions?: string;
+}
+
+/** Create a space owned by the current user and initialize its basic info. */
+export function createSpace(
+  input: string | CreateSpaceInput,
+  options: ApiOptions = {},
+): Promise<Membership> {
+  const body = typeof input === "string" ? { name: input } : input;
+  return request<Membership>("POST", "/spaces", body, options);
 }
 
 /** Rename the selected space. */
@@ -1893,6 +2027,35 @@ export function updateSpace(id: string, name: string, options: ApiOptions = {}):
     { name },
     options,
   );
+}
+
+export interface UpdateSpaceInput {
+  name: string;
+  description?: string;
+  parent_space_id?: string | null;
+  inherit_from_parent?: boolean;
+  default_model?: string | null;
+  allowed_models?: string[];
+  workspace_instructions?: string;
+}
+
+/** Update the selected space's basic info, hierarchy and team configuration. */
+export function updateSpaceDetails(
+  id: string,
+  input: UpdateSpaceInput,
+  options: ApiOptions = {},
+): Promise<Space> {
+  return request<Space>(
+    "PATCH",
+    `/spaces/${encodeURIComponent(id)}`,
+    input,
+    options,
+  );
+}
+
+/** Effective team configuration for the active space. */
+export function getTeamConfig(options: ApiOptions = {}): Promise<TeamConfig> {
+  return request<TeamConfig>("GET", "/workspace/config", undefined, options);
 }
 
 /** Delete the selected space. */
@@ -3704,7 +3867,7 @@ export function execComputerCommand(
 export function computerTerminalUrl(
   computerId: string,
   token: string,
-  baseUrl: string = API_BASE_URL,
+  baseUrl: string = apiBaseUrl(),
   spaceId: string | null = null,
 ): string {
   const base = baseUrl.replace(/\/+$/, "");
@@ -3724,6 +3887,7 @@ export async function openComputerTerminal(
   handlers: ComputerTerminalHandlers,
   options: ComputerTerminalOptions = {},
 ): Promise<ComputerTerminalConnection> {
+  await ensureClientConfigLoaded();
   const token = await readToken();
   if (!token) {
     throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
@@ -3731,7 +3895,7 @@ export async function openComputerTerminal(
   const url = computerTerminalUrl(
     computerId,
     token,
-    options.baseUrl ?? API_BASE_URL,
+    options.baseUrl ?? apiBaseUrl(),
     await readActiveSpace(),
   );
   const factory = options.socketFactory ?? ((target: string) => new WebSocket(target));
@@ -3887,6 +4051,7 @@ export async function uploadUserFile(
   input: { name: string; mime: string; bytes: Uint8Array },
   options: ApiOptions = {},
 ): Promise<UserFile> {
+  await ensureClientConfigLoaded();
   const token = await readToken();
   if (!token) {
     throw new ApiError("未登录：未找到访问令牌", 0, "ERR_NO_TOKEN");
@@ -3900,7 +4065,7 @@ export async function uploadUserFile(
   if (activeSpace?.trim()) {
     headers["X-Lanting-Space"] = activeSpace.trim();
   }
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   const path = withQuery("/files", [
     ["name", input.name],
     ["mime", input.mime],
@@ -4692,7 +4857,7 @@ export function listAgentStore(
 
 /** Build the anonymous shareable Agent Store page URL. */
 export function agentStorePublicUrl(listingId: string): string {
-  const base = API_BASE_URL.replace(/\/+$/, "");
+  const base = apiBaseUrl().replace(/\/+$/, "");
   return `${base}/agent-store/${encodeURIComponent(listingId)}/public`;
 }
 
@@ -4862,7 +5027,7 @@ export async function synthesizeSpeech(
     }),
     options,
   );
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   return {
     ...clip,
     url: clip.url.startsWith("/media/") ? `${base}${clip.url}` : clip.url,
@@ -4885,7 +5050,7 @@ export async function listMedia(
   input: { sessionId?: string | null; limit?: number } = {},
   options: ApiOptions = {},
 ): Promise<MediaItem[]> {
-  const base = (options.baseUrl ?? API_BASE_URL).replace(/\/+$/, "");
+  const base = (options.baseUrl ?? apiBaseUrl()).replace(/\/+$/, "");
   const rows = await request<MediaItem[]>(
     "GET",
     withQuery("/media", [

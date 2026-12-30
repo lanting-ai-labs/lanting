@@ -173,6 +173,18 @@ pub trait PrincipalResolver: Send + Sync {
 
 /// Prefix reserved for opaque service-account access tokens.
 pub const SERVICE_ACCOUNT_TOKEN_PREFIX: &str = "lanting_sa_";
+/// Prefix reserved for opaque password-login session tokens.
+pub const SESSION_TOKEN_PREFIX: &str = "lanting_session_";
+
+/// Whether self-hosted local password authentication is enabled.
+///
+/// A non-empty `LANTING_ADMIN_EMAIL` switches the deployment to local
+/// administrator credentials and disables the development bearer token.
+pub fn local_auth_enabled() -> bool {
+    std::env::var("LANTING_ADMIN_EMAIL")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+}
 
 /// Resolves an opaque service-account token into a workspace principal.
 #[async_trait]
@@ -183,6 +195,11 @@ pub trait AccessTokenResolver: Send + Sync {
         token: &str,
         requested_space: Option<SpaceId>,
     ) -> Result<Option<Principal>, AuthError>;
+
+    /// Resolves the identity behind a session token for `/me` and onboarding.
+    async fn identity(&self, _token: &str) -> Result<Option<AuthenticatedIdentity>, AuthError> {
+        Ok(None)
+    }
 }
 
 /// Records which dev identifiers were derived instead of read from the
@@ -526,6 +543,10 @@ pub enum AuthError {
     MembershipRequired,
     /// The requested workspace is not available to the caller.
     Forbidden,
+    /// The user must change the initial password before continuing.
+    PasswordChangeRequired,
+    /// The user must complete the first-login workspace setup.
+    SetupRequired,
 }
 
 impl fmt::Display for AuthError {
@@ -537,6 +558,10 @@ impl fmt::Display for AuthError {
             Self::ProviderUnavailable => f.write_str("OIDC provider is unavailable"),
             Self::MembershipRequired => f.write_str("workspace membership is required"),
             Self::Forbidden => f.write_str("workspace access is forbidden"),
+            Self::PasswordChangeRequired => {
+                f.write_str("password change is required before continuing")
+            }
+            Self::SetupRequired => f.write_str("workspace setup is required before continuing"),
         }
     }
 }
@@ -551,12 +576,16 @@ impl IntoResponse for AuthError {
             Self::ProviderUnavailable => "auth_unavailable",
             Self::MembershipRequired => "membership_required",
             Self::Forbidden => "forbidden",
+            Self::PasswordChangeRequired => "password_change_required",
+            Self::SetupRequired => "setup_required",
         };
         let status = match self {
             Self::MissingToken | Self::InvalidToken => StatusCode::UNAUTHORIZED,
             Self::Misconfigured => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::MembershipRequired | Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::PasswordChangeRequired => StatusCode::FORBIDDEN,
+            Self::SetupRequired => StatusCode::FORBIDDEN,
         };
         (
             status,
@@ -689,7 +718,9 @@ impl AuthState {
     ) -> Result<Principal, AuthError> {
         let header = authorization.ok_or(AuthError::MissingToken)?;
         let token = bearer_token(header).ok_or(AuthError::MissingToken)?;
-        if token.starts_with(SERVICE_ACCOUNT_TOKEN_PREFIX) {
+        if token.starts_with(SERVICE_ACCOUNT_TOKEN_PREFIX)
+            || token.starts_with(SESSION_TOKEN_PREFIX)
+        {
             let resolver = self.access_tokens.as_ref().ok_or(AuthError::InvalidToken)?;
             return resolver
                 .resolve(token, requested_space)
@@ -713,6 +744,14 @@ impl AuthState {
         let header = authorization.ok_or(AuthError::MissingToken)?;
         let token = bearer_token(header).ok_or(AuthError::MissingToken)?;
 
+        if token.starts_with(SESSION_TOKEN_PREFIX) {
+            let resolver = self.access_tokens.as_ref().ok_or(AuthError::InvalidToken)?;
+            return resolver
+                .identity(token)
+                .await?
+                .ok_or(AuthError::InvalidToken);
+        }
+
         if let Some(saml) = &self.saml
             && let Ok(identity) = saml.authenticate_session(token)
         {
@@ -724,6 +763,10 @@ impl AuthState {
         }
 
         if self.config.saml.is_some() {
+            return Err(AuthError::InvalidToken);
+        }
+
+        if local_auth_enabled() {
             return Err(AuthError::InvalidToken);
         }
 

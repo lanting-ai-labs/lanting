@@ -1,3 +1,6 @@
+import { platform, Storage } from "nsh";
+import { ClientConfig as NativeClientConfig } from "client-native";
+
 export interface RuntimeLocation {
   origin?: string;
   href?: string;
@@ -56,6 +59,18 @@ export function resolveRuntimeLocation(): RuntimeLocation | undefined {
 
 export const RUNTIME_ORIGIN = resolveRuntimeOrigin();
 
+export interface ClientConfigData {
+  serverUrl?: string;
+  serverName?: string;
+}
+
+const CLIENT_CONFIG_STORAGE_KEY = "client.config";
+export const DEFAULT_API_BASE_URL = "https://api.lanting.example";
+
+let clientConfig: ClientConfigData = {};
+let clientConfigLoaded = false;
+let clientConfigLoad: Promise<ClientConfigData> | null = null;
+
 function envApiBaseUrl(): string | undefined {
   try {
     const value = (
@@ -72,14 +87,177 @@ function envApiBaseUrl(): string | undefined {
   return undefined;
 }
 
+function normalizeServerUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed || !/^https?:\/\//.test(trimmed)) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the client is the browser build served by the Rust gateway. */
+export function isWebClient(): boolean {
+  return Boolean(RUNTIME_ORIGIN && /^https?:\/\//.test(RUNTIME_ORIGIN));
+}
+
+/** Whether the client runs as a native desktop app with a config file. */
+export function isNativeDesktop(): boolean {
+  if (isWebClient()) return false;
+  const expectedHost =
+    platform.os === "macos"
+      ? "darwin"
+      : platform.os === "windows"
+        ? "win32"
+        : platform.os === "linux"
+          ? "linux"
+          : null;
+  if (!expectedHost) return false;
+  const hostPlatform = (
+    globalThis as { process?: { platform?: string } }
+  ).process?.platform;
+  return !hostPlatform || hostPlatform === expectedHost;
+}
+
+function defaultApiBaseUrl(): string {
+  if (RUNTIME_ORIGIN && /^https?:\/\//.test(RUNTIME_ORIGIN)) {
+    return RUNTIME_ORIGIN.replace(/\/+$/, "");
+  }
+  return envApiBaseUrl() ?? DEFAULT_API_BASE_URL;
+}
+
+/** Current runtime API base; Web uses same-origin, native uses saved config. */
+export function apiBaseUrl(): string {
+  if (isWebClient()) return defaultApiBaseUrl();
+  return normalizeServerUrl(clientConfig.serverUrl) ?? defaultApiBaseUrl();
+}
+
+/** Display name of the configured server, when one was saved. */
+export function serverDisplayName(): string {
+  const name = clientConfig.serverName?.trim();
+  if (name) return name;
+  try {
+    return new URL(apiBaseUrl()).host;
+  } catch {
+    return apiBaseUrl();
+  }
+}
+
+/** Loads the native client config file (or Storage fallback) once. */
+export function loadClientConfig(): Promise<ClientConfigData> {
+  if (clientConfigLoaded) return Promise.resolve(clientConfig);
+  if (clientConfigLoad) return clientConfigLoad;
+  clientConfigLoad = (async () => {
+    let raw: string | null = null;
+    if (isNativeDesktop()) {
+      try {
+        raw = await NativeClientConfig.read();
+      } catch {
+        // Native config is unavailable in tests and non-desktop embeddings.
+      }
+    }
+    if (!raw) {
+      try {
+        raw = await Storage.getItem(CLIENT_CONFIG_STORAGE_KEY);
+      } catch {
+        raw = null;
+      }
+    }
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          clientConfig = {
+            serverUrl: normalizeServerUrl(parsed.serverUrl),
+            serverName:
+              typeof parsed.serverName === "string"
+                ? parsed.serverName.trim()
+                : undefined,
+          };
+        }
+      } catch {
+        clientConfig = {};
+      }
+    }
+    clientConfigLoaded = true;
+    return clientConfig;
+  })();
+  return clientConfigLoad;
+}
+
+/** Ensures the config file has been read before issuing a request. */
+export function ensureClientConfigLoaded(): Promise<ClientConfigData> {
+  return loadClientConfig();
+}
+
+/** Saves server connection settings into the client's own config directory. */
+export async function saveClientConfig(
+  patch: ClientConfigData,
+): Promise<ClientConfigData> {
+  const next: ClientConfigData = {
+    serverUrl: normalizeServerUrl(
+      patch.serverUrl !== undefined ? patch.serverUrl : clientConfig.serverUrl,
+    ),
+    serverName:
+      patch.serverName !== undefined
+        ? patch.serverName.trim() || undefined
+        : clientConfig.serverName,
+  };
+  clientConfig = next;
+  clientConfigLoaded = true;
+  const encoded = JSON.stringify(next);
+  if (isNativeDesktop()) {
+    try {
+      await NativeClientConfig.write(encoded);
+    } catch {
+      // Fall back to NSH Storage on embeddings without a native config file.
+    }
+  }
+  try {
+    await Storage.setItem(CLIENT_CONFIG_STORAGE_KEY, encoded);
+  } catch {
+    // Storage is best-effort when the native file succeeded.
+  }
+  return next;
+}
+
+/** Clears saved server settings. */
+export async function clearClientConfig(): Promise<void> {
+  clientConfig = {};
+  clientConfigLoaded = true;
+  if (isNativeDesktop()) {
+    try {
+      await NativeClientConfig.write("{}");
+    } catch {
+      // Ignore unavailable native config.
+    }
+  }
+  try {
+    await Storage.removeItem(CLIENT_CONFIG_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/** Absolute path of the native config file, when available. */
+export async function clientConfigFilePath(): Promise<string | null> {
+  if (!isNativeDesktop()) return null;
+  try {
+    return await NativeClientConfig.path();
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Same-origin when served by the Rust gateway as a Web app; native builds read
- * `LANTING_API_BASE_URL` so a desktop install can target a self-hosted server.
+ * Initial/default API base kept for modules that need a synchronous value
+ * before config loading. Prefer `apiBaseUrl()` in request code.
  */
-export const API_BASE_URL =
-  RUNTIME_ORIGIN && /^https?:\/\//.test(RUNTIME_ORIGIN)
-    ? RUNTIME_ORIGIN
-    : envApiBaseUrl() ?? "https://api.lanting.example";
+export const API_BASE_URL = defaultApiBaseUrl();
 
 /** Storage key holding the bearer token sent as `Authorization: Bearer <token>`. */
 export const TOKEN_STORAGE_KEY = "auth.token";
@@ -92,7 +270,6 @@ export const AGENT_STORAGE_KEY = "ui.agent";
 
 /** Storage key holding the reasoning effort (`minimal`..`high`). */
 export const REASONING_STORAGE_KEY = "ui.reasoning_effort";
-
 /** OIDC defaults. They share the API host so the network capability stays narrow. */
 export const OIDC_ISSUER_STORAGE_KEY = "auth.oidc.issuer";
 export const OIDC_CLIENT_ID_STORAGE_KEY = "auth.oidc.client_id";

@@ -7,7 +7,7 @@ import {
   unpublishArtifactSite,
 } from "../api";
 import type { Artifact, Site } from "../api";
-import { API_BASE_URL } from "../config";
+import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 
 export interface SitePanelProps {
@@ -16,7 +16,7 @@ export interface SitePanelProps {
 }
 
 function publicSiteUrl(site: Site): string {
-  return `${API_BASE_URL.replace(/\/+$/, "")}${site.path}`;
+  return `${apiBaseUrl().replace(/\/+$/, "")}${site.path}`;
 }
 
 const fieldStyle = {

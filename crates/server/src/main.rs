@@ -42,7 +42,40 @@ async fn main() -> ExitCode {
     // have to exist before the first `POST /sessions` hits the foreign key on
     // `sessions.space_id`. Provisioning is idempotent and never logs the token.
     if auth_config.oidc.is_none() {
-        if let Err(err) = provisioning::ensure_dev_scope(
+        if lanting_auth::local_auth_enabled() {
+            let email = std::env::var("LANTING_ADMIN_EMAIL").unwrap_or_default();
+            let password = std::env::var("LANTING_ADMIN_PASSWORD").ok();
+            let display_name = std::env::var("LANTING_ADMIN_DISPLAY_NAME")
+                .unwrap_or_else(|_| "Administrator".to_owned());
+            let workspace_name =
+                std::env::var("LANTING_WORKSPACE_NAME").unwrap_or_else(|_| "Lanting".to_owned());
+            match lanting_store::local_auth::ensure_local_admin(
+                &store,
+                principal.tenant_id,
+                principal.space_id,
+                &email,
+                password.as_deref(),
+                &display_name,
+                &workspace_name,
+            )
+            .await
+            {
+                Ok(bootstrap) => {
+                    tracing::info!(
+                        tenant_id = %principal.tenant_id,
+                        space_id = %principal.space_id,
+                        admin_email = %email,
+                        created = bootstrap.created,
+                        must_change_password = bootstrap.must_change_password,
+                        "ensured the local administrator account"
+                    );
+                }
+                Err(err) => {
+                    eprintln!("lanting server: could not bootstrap the local administrator: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else if let Err(err) = provisioning::ensure_dev_scope(
             &store,
             principal.tenant_id,
             principal.space_id,
@@ -55,21 +88,22 @@ async fn main() -> ExitCode {
                 "lanting server: could not ensure the dev tenant, space and membership exist: {err}"
             );
             return ExitCode::from(1);
+        } else {
+            tracing::info!(
+                tenant_id = %principal.tenant_id,
+                space_id = %principal.space_id,
+                user_id = %principal.user_id,
+                role = %principal.role,
+                "ensured the dev tenant, space and membership exist"
+            );
         }
-        tracing::info!(
-            tenant_id = %principal.tenant_id,
-            space_id = %principal.space_id,
-            user_id = %principal.user_id,
-            role = %principal.role,
-            "ensured the dev tenant, space and membership exist"
-        );
     }
 
     let redis = open_redis(&config.redis_url).await;
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let resolver = Arc::new(PgPrincipalResolver::new(store.clone()));
     let access_tokens = Arc::new(PgAccessTokenResolver::new(store.clone()));
-    let backend = Arc::new(PgBackend::new(store).with_model(default_model()));
+    let backend = Arc::new(PgBackend::new(store.clone()).with_model(default_model()));
     let quota = Quota::from_env();
     tracing::info!(
         max_runs_per_day = quota.max_runs_per_day(),
@@ -83,7 +117,8 @@ async fn main() -> ExitCode {
         redis,
         cancel,
     )
-    .with_quota(quota);
+    .with_quota(quota)
+    .with_store(store);
     let router = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(&config.bind_addr).await {

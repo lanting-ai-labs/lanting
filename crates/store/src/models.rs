@@ -414,6 +414,12 @@ pub struct SpaceRow {
     pub tenant_id: TenantId,
     /// Human readable name.
     pub name: String,
+    /// Optional description shown in the workspace picker.
+    pub description: String,
+    /// Parent space for inherited team configuration.
+    pub parent_space_id: Option<SpaceId>,
+    /// Whether the space inherits its parent's model, MCP, skill and plugin config.
+    pub inherit_from_parent: bool,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
 }
@@ -422,6 +428,11 @@ pg_row!(SpaceRow, |row| {
     id: SpaceId::new(row.try_get("id")?),
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     name: row.try_get("name")?,
+    description: row.try_get("description")?,
+    parent_space_id: row
+        .try_get::<Option<Uuid>, _>("parent_space_id")?
+        .map(SpaceId::new),
+    inherit_from_parent: row.try_get("inherit_from_parent")?,
     created_at: row.try_get("created_at")?,
 });
 
@@ -457,6 +468,12 @@ pub struct MembershipRow {
     pub space_id: SpaceId,
     /// Space display name.
     pub space_name: String,
+    /// Space description.
+    pub space_description: String,
+    /// Parent space of the membership's space.
+    pub space_parent_space_id: Option<SpaceId>,
+    /// Whether the membership's space inherits parent configuration.
+    pub space_inherit_from_parent: bool,
     /// Member user identifier.
     pub user_id: UserId,
     /// Member email.
@@ -473,10 +490,111 @@ pg_row!(MembershipRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     space_name: row.try_get("space_name")?,
+    space_description: row.try_get("space_description")?,
+    space_parent_space_id: row
+        .try_get::<Option<Uuid>, _>("space_parent_space_id")?
+        .map(SpaceId::new),
+    space_inherit_from_parent: row.try_get("space_inherit_from_parent")?,
     user_id: UserId::new(row.try_get("user_id")?),
     email: row.try_get("email")?,
     display_name: row.try_get("display_name")?,
     role: membership_role_from_db(row.try_get("role")?)?,
+    created_at: row.try_get("created_at")?,
+});
+
+/// A server-delivered workspace plugin descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePluginRow {
+    /// Plugin row identifier.
+    pub id: Uuid,
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space that owns the descriptor.
+    pub space_id: SpaceId,
+    /// Stable extension/plugin identifier.
+    pub plugin_id: String,
+    /// Human-readable name.
+    pub name: String,
+    /// Optional version string.
+    pub version: String,
+    /// Optional description.
+    pub description: String,
+    /// Signed extension manifest/feed URL.
+    pub manifest_url: Option<String>,
+    /// Whether the plugin is enabled.
+    pub enabled: bool,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(WorkspacePluginRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    plugin_id: row.try_get("plugin_id")?,
+    name: row.try_get("name")?,
+    version: row.try_get("version")?,
+    description: row.try_get("description")?,
+    manifest_url: row.try_get("manifest_url")?,
+    enabled: row.try_get("enabled")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// Local password credential and onboarding status for one user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCredentialRow {
+    /// User identifier.
+    pub user_id: UserId,
+    /// Tenant the local account belongs to.
+    pub tenant_id: TenantId,
+    /// Argon2 PHC password hash.
+    pub password_hash: String,
+    /// Whether the user must choose a new password before continuing.
+    pub must_change_password: bool,
+    /// Whether the first-login workspace setup wizard has been completed.
+    pub setup_completed: bool,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(LocalCredentialRow, |row| {
+    user_id: UserId::new(row.try_get("user_id")?),
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    password_hash: row.try_get("password_hash")?,
+    must_change_password: row.try_get("must_change_password")?,
+    setup_completed: row.try_get("setup_completed")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// One opaque password-login session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthSessionRow {
+    /// Session identifier.
+    pub id: Uuid,
+    /// Tenant of the authenticated user.
+    pub tenant_id: TenantId,
+    /// Authenticated user.
+    pub user_id: UserId,
+    /// SHA-256 hash of the bearer token.
+    pub token_hash: String,
+    /// Session expiry.
+    pub expires_at: DateTime<Utc>,
+    /// Revocation timestamp.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(AuthSessionRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    token_hash: row.try_get("token_hash")?,
+    expires_at: row.try_get("expires_at")?,
+    revoked_at: row.try_get("revoked_at")?,
     created_at: row.try_get("created_at")?,
 });
 

@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "./config";
+import { apiBaseUrl } from "./config";
 import { getLockedChatUnlockToken } from "./api";
 
 /** The shape of `fetch` the SSE client and the REST wrapper depend on. */
@@ -271,7 +271,7 @@ export class DeltaBuffer {
 export function runEventsUrl(
   runId: string,
   fromSeq: number | string = 0,
-  baseUrl: string = API_BASE_URL,
+  baseUrl: string = apiBaseUrl(),
 ): string {
   const base = baseUrl.replace(/\/+$/, "");
   return `${base}/runs/${encodeURIComponent(runId)}/events?from_seq=${encodeURIComponent(String(fromSeq))}`;
@@ -346,7 +346,7 @@ export function subscribeRun(options: SubscribeRunOptions): RunSubscription {
     signal,
     token,
     spaceId,
-    baseUrl = API_BASE_URL,
+    baseUrl = apiBaseUrl(),
     fetchImpl = fetch,
     minRetryDelayMs = 500,
     maxRetryDelayMs = 30_000,

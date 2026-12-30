@@ -122,6 +122,10 @@ impl From<AuthError> for ApiError {
             AuthError::ProviderUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "auth_unavailable"),
             AuthError::MembershipRequired => (StatusCode::FORBIDDEN, "membership_required"),
             AuthError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            AuthError::PasswordChangeRequired => {
+                (StatusCode::FORBIDDEN, "password_change_required")
+            }
+            AuthError::SetupRequired => (StatusCode::FORBIDDEN, "setup_required"),
         };
         Self::new(status, code, err.to_string())
     }

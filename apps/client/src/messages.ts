@@ -1,5 +1,5 @@
 import type { Message } from "./api";
-import { API_BASE_URL } from "./config";
+import { apiBaseUrl } from "./config";
 import { formatDetail } from "./format";
 import type { ChatAppData, ChatAttachment, ChatMessage, ChatSource } from "./format";
 
@@ -66,7 +66,7 @@ function parseToolApp(content: string): { detail: string; app?: ChatAppData } {
 /** Token-scoped generated media lives on the gateway and is stored as a path. */
 function resolveMediaUrl(url: string): string {
   if (url.startsWith("/media/")) {
-    return `${API_BASE_URL.replace(/\/+$/, "")}${url}`;
+    return `${apiBaseUrl().replace(/\/+$/, "")}${url}`;
   }
   return url;
 }
