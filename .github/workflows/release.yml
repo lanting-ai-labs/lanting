@@ -1,0 +1,273 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish (for example v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate release tag
+        id: meta
+        shell: bash
+        env:
+          RAW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RAW_TAG#v}"
+          tag="v$tag"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || {
+            echo "release tags must match vMAJOR.MINOR.PATCH[-prerelease]: $RAW_TAG" >&2
+            exit 1
+          }
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || {
+              echo "tag does not exist on origin: $tag" >&2
+              exit 1
+            }
+          fi
+          version="${tag#v}"
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "build=$GITHUB_RUN_NUMBER" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+
+  server:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build server binaries
+        run: |
+          cargo build --release --locked --bins \
+            -p lanting-server \
+            -p lanting-worker \
+            -p lanting-computerd
+      - name: Package server bundle
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="lanting-${VERSION}-server-linux-x86_64"
+          mkdir -p "dist/${name}/bin"
+          for binary in lanting-server lanting-worker lanting-migrate lanting-bootstrap computerd; do
+            install -m 0755 "target/release/${binary}" "dist/${name}/bin/${binary}"
+          done
+          cp README.md LICENSE "dist/${name}/"
+          if [[ -f README.zh-CN.md ]]; then
+            cp README.zh-CN.md "dist/${name}/"
+          fi
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-server
+          path: dist/lanting-*-server-linux-x86_64.tar.gz
+
+  container:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve image metadata
+        id: image
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/lanting-ai-labs/lanting
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.tag }}
+            type=raw,value=${{ needs.prepare.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=Lanting
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Publish container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          labels: ${{ steps.image.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  client:
+    needs: prepare
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-client.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      build: ${{ needs.prepare.outputs.build }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.tag }}
+      allow_unsigned: true
+      publish_release: false
+    secrets: inherit
+
+  publish:
+    needs: [prepare, server, container, client]
+    if: >-
+      needs.server.result == 'success' &&
+      needs.container.result == 'success' &&
+      needs.client.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-server
+          path: dist/server
+      - uses: actions/download-artifact@v4
+        with:
+          name: lanting-client-finalized
+          path: dist/client
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          cp dist/server/lanting-* dist/release/
+          find dist/client -maxdepth 1 -type f \
+            ! -name 'SHA256SUMS' \
+            ! -name 'SHA256SUMS.sig' \
+            -exec cp -t dist/release {} +
+      - name: Generate checksums and signature
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY_BASE64: ${{ secrets.LANTING_RELEASE_SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          cd dist/release
+          rm -f SHA256SUMS SHA256SUMS.sig
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | while IFS= read -r file; do sha256sum "$file"; done >SHA256SUMS
+          if [[ -n "$RELEASE_SIGNING_KEY_BASE64" ]]; then
+            python3 -c 'import base64, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(sys.stdin.buffer.read()))' \
+              "$RUNNER_TEMP/release-signing.key" <<<"$RELEASE_SIGNING_KEY_BASE64"
+            chmod 600 "$RUNNER_TEMP/release-signing.key"
+            openssl dgst -sha256 -sign "$RUNNER_TEMP/release-signing.key" \
+              -out SHA256SUMS.sig SHA256SUMS
+          fi
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+      - name: Check complete product bundle
+        id: completeness
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          stable=true
+          [[ "$TAG_PRERELEASE" == "true" ]] && stable=false
+          [[ -f dist/release/latest.json ]] || stable=false
+          compgen -G "dist/release/lanting-${VERSION}-ios-*.ipa" >/dev/null || stable=false
+          compgen -G "dist/release/lanting-${VERSION}-android-universal.aab" >/dev/null || stable=false
+          echo "stable=$stable" >>"$GITHUB_OUTPUT"
+      - name: Prepare container promotion
+        if: steps.completeness.outputs.stable == 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Log in for container promotion
+        if: steps.completeness.outputs.stable == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote stable container image
+        if: steps.completeness.outputs.stable == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/lanting-ai-labs/lanting:latest \
+            "ghcr.io/lanting-ai-labs/lanting:${VERSION}"
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          prerelease="$TAG_PRERELEASE"
+          [[ -f dist/release/latest.json ]] || prerelease=true
+          compgen -G "dist/release/lanting-${VERSION}-ios-*.ipa" >/dev/null || prerelease=true
+          compgen -G "dist/release/lanting-${VERSION}-android-universal.aab" >/dev/null || prerelease=true
+
+          mapfile -t assets < <(find dist/release -maxdepth 1 -type f -printf '%p\n' | LC_ALL=C sort)
+          [[ "${#assets[@]}" -gt 0 ]] || {
+            echo "no release assets found" >&2
+            exit 1
+          }
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mapfile -t old_assets < <(
+              gh release view "$TAG" --json assets --jq '.assets[].name'
+            )
+            for asset in "${old_assets[@]}"; do
+              [[ -n "$asset" ]] && gh release delete-asset "$TAG" "$asset" --yes
+            done
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [[ "$prerelease" == "true" ]]; then
+              gh release edit "$TAG" --title "Lanting $VERSION" --prerelease
+            else
+              gh release edit "$TAG" --title "Lanting $VERSION" --prerelease=false --latest
+            fi
+          else
+            args=(
+              release create "$TAG" "${assets[@]}"
+              --verify-tag
+              --title "Lanting $VERSION"
+              --generate-notes
+            )
+            [[ "$prerelease" == "true" ]] && args+=(--prerelease)
+            gh "${args[@]}"
+          fi

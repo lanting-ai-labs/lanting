@@ -1,4 +1,4 @@
-import { Scroll, signal, Storage, Text, token, View } from "nsh";
+import { Scroll, signal, Storage, Text, token, View, windowSize } from "nsh";
 import { Button, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -38,10 +38,10 @@ type GatePhase = "loading" | "server" | "login" | "change" | "setup";
 
 const fieldStyle = () => ({
   paddingHorizontal: 12,
-  paddingVertical: 10,
+  paddingVertical: 11,
   borderWidth: 1,
   borderColor: token("input"),
-  borderRadius: 10,
+  borderRadius: 8,
 });
 
 export function AccessGate(props: AccessGateProps) {
@@ -341,6 +341,7 @@ export function AccessGate(props: AccessGateProps) {
     authConfig()?.mode === "oidc" || Boolean(authConfig()?.oidc);
   const samlLoginAvailable = (): boolean =>
     authConfig()?.mode === "saml" || Boolean(authConfig()?.saml);
+  const narrow = (): boolean => windowSize().width < 840;
 
   return (
     <View class="flex-1 bg-background">
@@ -351,22 +352,70 @@ export function AccessGate(props: AccessGateProps) {
       </If>
 
       <If when={phase() !== "loading"}>
-        <View class="flex-1 items-center justify-center bg-background p-6">
+        <View
+          class={
+            narrow()
+              ? "flex-1 items-center justify-center bg-background"
+              : "flex-1 flex-row bg-background"
+          }
+        >
+          <If when={!narrow()}>
+            <View class="flex-1 justify-center border-r border-border bg-sidebar px-12">
+              <View class="max-w-[420px] gap-5">
+                <View class="h-14 w-14 items-center justify-center rounded-2xl bg-primary">
+                  <Text class="text-xl font-semibold text-primary-foreground">L</Text>
+                </View>
+                <View class="gap-2">
+                  <Text class="text-[34px] font-semibold text-sidebar-foreground">
+                    Lanting
+                  </Text>
+                  <Text class="text-base text-muted-foreground">
+                    群贤毕至，少长咸集
+                  </Text>
+                </View>
+                <View class="h-px w-12 bg-primary" />
+                <Text class="text-sm text-muted-foreground">兰亭 AI 工作空间</Text>
+              </View>
+            </View>
+          </If>
+          <View
+            class={
+              narrow()
+                ? "w-full flex-1 justify-center px-5 py-6"
+                : "w-[560px] justify-center px-10"
+            }
+          >
           <Scroll
-            style={{ width: "100%", maxWidth: 460 }}
-            contentStyle={{ padding: 4 }}
+            style={{ width: "100%", maxWidth: 460, alignSelf: "center" }}
+            contentStyle={{ paddingVertical: narrow() ? 0 : 24 }}
           >
             <View
               testID="auth-gate"
-              class="gap-4 rounded-2xl border border-border bg-background p-6 shadow-sm"
+              class={
+                narrow()
+                  ? "gap-4 rounded-2xl border border-border bg-card p-6 shadow-sm"
+                  : "gap-5 py-4"
+              }
             >
-              <View class="items-center gap-2">
-                <View class="h-12 w-12 items-center justify-center rounded-2xl bg-primary">
-                  <Text class="text-lg font-semibold text-primary-foreground">L</Text>
+              <If when={narrow()}>
+                <View class="items-center gap-2">
+                  <View class="h-12 w-12 items-center justify-center rounded-2xl bg-primary">
+                    <Text class="text-lg font-semibold text-primary-foreground">L</Text>
+                  </View>
+                  <Text class="text-2xl font-semibold text-foreground">Lanting</Text>
+                  <Text class="text-sm text-muted-foreground">{phaseLabel()}</Text>
                 </View>
-                <Text class="text-2xl font-semibold text-foreground">Lanting</Text>
-                <Text class="text-sm text-muted-foreground">{phaseLabel()}</Text>
-              </View>
+              </If>
+              <If when={!narrow()}>
+                <View class="gap-1">
+                  <Text class="text-[26px] font-semibold text-foreground">
+                    {phaseLabel()}
+                  </Text>
+                  <Text class="text-sm text-muted-foreground">
+                    连接工作空间并继续你的工作
+                  </Text>
+                </View>
+              </If>
 
               <If when={phase() === "server"}>
                 <ServerPanel onSaved={handleServerSaved} />
@@ -700,6 +749,7 @@ export function AccessGate(props: AccessGateProps) {
               </If>
             </View>
           </Scroll>
+          </View>
         </View>
       </If>
     </View>

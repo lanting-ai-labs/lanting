@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
 
 import { createMemory, deleteMemory, listMemories, updateMemory } from "../api";
@@ -9,7 +9,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 
@@ -93,7 +93,7 @@ export function MemoryPanel(props: MemoryPanelProps = {}) {
   void load();
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">新增长期记忆</Text>
         <Input

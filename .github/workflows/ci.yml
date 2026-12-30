@@ -37,6 +37,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check bilingual READMEs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f README.md
+          test -f README.zh-CN.md
+          head -n 1 README.md | grep -Fx 'English | [简体中文](README.zh-CN.md)'
+          head -n 1 README.zh-CN.md | grep -Fx '[English](README.md) | 简体中文'
+          test "$(grep -c '^## ' README.md)" -eq "$(grep -c '^## ' README.zh-CN.md)"
+
       - name: Install Helm
         uses: azure/setup-helm@v4
 

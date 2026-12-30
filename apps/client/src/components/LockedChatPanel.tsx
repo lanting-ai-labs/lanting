@@ -1,4 +1,4 @@
-import { signal, Text, View } from "nsh";
+import { signal, Text, token, View } from "nsh";
 import type { Accessor } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
 
@@ -13,7 +13,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 

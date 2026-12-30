@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text, token, View } from "nsh";
 import { Button, Checkbox, Editor, Input } from "nsh/base";
 
 import {
@@ -174,12 +174,12 @@ export function ImportPanel(props: ImportPanelProps = {}) {
   };
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
+      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
         <View class="gap-0.5">
-          <Text class="text-sm font-medium text-foreground">导入来源</Text>
+          <Text class="text-sm font-semibold text-foreground">1. 选择导入来源</Text>
           <Text class="text-xs text-muted-foreground">
-            选择要扫描或导入的 Agent
+            选择需要扫描会话或读取导入包的 Agent
           </Text>
         </View>
         <View class="flex-row flex-wrap gap-1">
@@ -206,11 +206,11 @@ export function ImportPanel(props: ImportPanelProps = {}) {
         </View>
       </View>
 
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
+      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
         <View class="gap-0.5">
-          <Text class="text-sm font-medium text-foreground">一键扫描会话</Text>
+          <Text class="text-sm font-semibold text-foreground">2. 扫描并确认会话</Text>
           <Text class="text-xs text-muted-foreground">
-            扫描本机 Agent 会话目录，勾选后导入到当前空间
+            扫描本机目录，人工勾选需要导入到当前空间的会话
           </Text>
         </View>
         <Input
@@ -224,7 +224,7 @@ export function ImportPanel(props: ImportPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -338,9 +338,9 @@ export function ImportPanel(props: ImportPanelProps = {}) {
         </If>
       </View>
 
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
+      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
         <View class="gap-0.5">
-          <Text class="text-sm font-medium text-foreground">手动 JSON 导入</Text>
+          <Text class="text-sm font-semibold text-foreground">3. 手动导入完整数据包</Text>
           <Text class="text-xs text-muted-foreground">
             粘贴完整导入包，先预览再导入
           </Text>

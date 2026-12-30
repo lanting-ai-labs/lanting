@@ -36,7 +36,7 @@ export function TopBar(props: TopBarProps) {
           testID="sidebar-toggle"
           accessibilityLabel={props.sidebarVisible() ? "收起边栏" : "展开边栏"}
           onPress={props.onToggleSidebar}
-          class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+          class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
         >
           <UiIcon name="panel-left" size={20} color={token("foreground")} />
         </Button>
@@ -55,7 +55,7 @@ export function TopBar(props: TopBarProps) {
               backdropClass="bg-black/30"
               itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
               trigger={
-                <View class="h-9 flex-row items-center gap-1 rounded-[10px] px-2.5 active:bg-accent">
+                <View class="h-9 flex-row items-center gap-1 rounded-[8px] px-2.5 active:bg-accent">
                   <Text
                     class="text-[13px] text-muted-foreground"
                     style={{ numberOfLines: 1 }}
@@ -80,7 +80,7 @@ export function TopBar(props: TopBarProps) {
             testID="activity-button"
             accessibilityLabel="活动"
             onPress={props.onOpenActivity}
-            class="h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+            class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-accent"
           >
             <UiIcon name="activity" size={18} color={token("foreground")} />
           </Button>
@@ -88,7 +88,7 @@ export function TopBar(props: TopBarProps) {
             testID="notifications-button"
             accessibilityLabel="通知"
             onPress={props.onOpenNotifications}
-            class="relative h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+            class="relative h-8 w-8 items-center justify-center rounded-[8px] active:bg-accent"
           >
             <UiIcon name="bell" size={18} color={token("foreground")} />
             <If when={props.unreadNotifications() > 0}>
@@ -99,7 +99,7 @@ export function TopBar(props: TopBarProps) {
             testID="pulse-button"
             accessibilityLabel="Pulse"
             onPress={props.onOpenPulse}
-            class="h-8 w-8 items-center justify-center rounded-[10px] active:bg-accent"
+            class="h-8 w-8 items-center justify-center rounded-[8px] active:bg-accent"
           >
             <UiIcon name="sparkles" size={18} color={token("foreground")} />
           </Button>

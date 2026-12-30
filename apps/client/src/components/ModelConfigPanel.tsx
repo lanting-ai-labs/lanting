@@ -1,4 +1,4 @@
-import { signal, Text, View } from "nsh";
+import { signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -28,8 +28,8 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 9,
   borderWidth: 1,
-  borderColor: "#d0d7de",
-  borderRadius: 10,
+  borderColor: token("input"),
+  borderRadius: 8,
 };
 
 function conservativeCapabilities(): ModelCapabilities {
@@ -72,6 +72,7 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
   const scope = signal<ModelConfigScope>(
     props.canManageTeam === false ? "personal" : "team",
   );
+  const formOpen = signal(false);
   const editingId = signal<string | null>(null);
   const name = signal("");
   const provider = signal("openai-compat");
@@ -93,6 +94,7 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
   void load();
 
   const resetForm = (): void => {
+    formOpen.set(false);
     editingId.set(null);
     name.set("");
     provider.set("openai-compat");
@@ -105,9 +107,11 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
   const startCreate = (): void => {
     resetForm();
     error.set(null);
+    formOpen.set(true);
   };
 
   const startEdit = (config: ModelConfig): void => {
+    formOpen.set(true);
     editingId.set(config.id);
     scope.set(config.scope);
     name.set(config.name);
@@ -330,7 +334,12 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
         )}
       </If>
 
-      <If when={scope() === "personal" || props.canManageTeam !== false}>
+      <If
+        when={
+          (scope() === "personal" || props.canManageTeam !== false) &&
+          formOpen()
+        }
+      >
       <View class="gap-2 rounded-(--radius) border border-border bg-muted/20 p-3">
         <Text class="text-sm font-medium text-foreground">
           {editingId() ? "编辑模型配置" : `新建${scope() === "team" ? "团队" : "个人"}模型配置`}

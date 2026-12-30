@@ -26,7 +26,7 @@ const fieldStyle = () => ({
   paddingVertical: 10,
   borderWidth: 1,
   borderColor: token("input"),
-  borderRadius: 12,
+  borderRadius: 8,
 });
 
 export interface SessionSidebarProps {
@@ -381,17 +381,22 @@ export function SessionSidebar(props: SessionSidebarProps) {
       class={
         props.narrow()
           ? "flex-1 bg-sidebar"
-          : "w-[260px] border-r border-sidebar-border bg-sidebar"
+          : "w-[264px] border-r border-sidebar-border bg-sidebar"
       }
     >
-      <View class="h-14 flex-row items-center justify-between px-4">
-        <Text class="text-[20px] font-semibold text-sidebar-foreground">Lanting</Text>
+      <View class="h-16 flex-row items-center justify-between px-4">
+        <View class="flex-row items-center gap-2.5">
+          <View class="h-8 w-8 items-center justify-center rounded-[8px] bg-primary">
+            <Text class="text-sm font-semibold text-primary-foreground">L</Text>
+          </View>
+          <Text class="text-[18px] font-semibold text-sidebar-foreground">Lanting</Text>
+        </View>
         <If when={props.narrow()}>
           <Button
             testID="mobile-sidebar-close"
             accessibilityLabel="关闭边栏"
             onPress={() => props.onCloseSidebar?.()}
-            class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-sidebar-accent"
+            class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
           >
             <UiIcon name="x" size={19} color={token("sidebar-foreground")} />
           </Button>
@@ -403,7 +408,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
           testID="new-session"
           accessibilityLabel="新会话"
           onPress={props.onNewSession}
-          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+          class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
         >
           <UiIcon name="square-pen" size={18} color={token("sidebar-foreground")} />
           <Text class="text-sm font-medium text-sidebar-foreground">新会话</Text>
@@ -414,7 +419,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID="open-space"
             accessibilityLabel="Space"
             onPress={props.onOpenSpace}
-            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+            class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
           >
             <UiIcon name="library" size={18} color={token("sidebar-foreground")} />
             <Text class="text-sm text-sidebar-foreground">Space</Text>
@@ -425,7 +430,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID="open-tasks"
             accessibilityLabel="定时任务"
             onPress={() => props.onOpenTasks?.()}
-            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+            class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
           >
             <UiIcon name="clock" size={18} color={token("sidebar-foreground")} />
             <Text class="text-sm text-sidebar-foreground">定时任务</Text>
@@ -435,7 +440,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
           testID="import-share"
           accessibilityLabel="导入分享"
           onPress={openImportDialog}
-          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+          class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
         >
           <UiIcon name="import" size={18} color={token("sidebar-foreground")} />
           <Text class="text-sm text-sidebar-foreground">导入分享</Text>
@@ -483,7 +488,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
           trigger={
             <View
               testID="project-trigger"
-              class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+              class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
             >
               <UiIcon name="folder" size={18} color={token("sidebar-foreground")} />
               <Text
@@ -599,8 +604,8 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID={`session-row-${session().id}`}
             class={
               session().id === props.activeSessionId()
-                ? "rounded-[10px] bg-sidebar-accent"
-                : "rounded-[10px] active:bg-sidebar-accent/70"
+                ? "rounded-[8px] bg-sidebar-accent"
+                : "rounded-[8px] active:bg-sidebar-accent/70"
             }
           >
             <View class="min-h-10 flex-row items-center gap-2 px-2">
@@ -778,7 +783,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             testID="load-more-sessions"
             disabled={props.loadingMoreSessions()}
             onPress={props.onLoadMoreSessions}
-            class="h-9 items-center rounded-[10px] px-3 active:bg-sidebar-accent disabled:opacity-40"
+            class="h-9 items-center rounded-[8px] px-3 active:bg-sidebar-accent disabled:opacity-40"
           >
             <Text class="text-xs text-muted-foreground">
               {props.loadingMoreSessions() ? "加载中…" : "加载更多会话"}
@@ -833,7 +838,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
             trigger={
               <View
                 testID="account-trigger"
-                class="h-10 w-full flex-row items-center gap-2 rounded-[10px] px-2 active:bg-sidebar-accent"
+                class="h-10 w-full flex-row items-center gap-2 rounded-[8px] px-2 active:bg-sidebar-accent"
               >
                 <View class="h-8 w-8 items-center justify-center rounded-full bg-primary">
                   <Text class="text-xs font-semibold text-primary-foreground">
@@ -867,7 +872,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
           testID="settings-button"
           accessibilityLabel="设置"
           onPress={props.onOpenSettings}
-          class="h-10 w-10 items-center justify-center rounded-[10px] active:bg-sidebar-accent"
+          class="h-10 w-10 items-center justify-center rounded-[8px] active:bg-sidebar-accent"
         >
           <UiIcon name="settings" size={17} color={token("sidebar-foreground")} />
         </Button>

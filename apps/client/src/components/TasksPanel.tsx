@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -22,7 +22,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 
@@ -379,21 +379,21 @@ export function TasksPanel() {
   void load();
 
   return (
-    <View class="flex-1">
-      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 14 }}>
+    <View class="flex-1 bg-background">
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
         <View class="flex-row items-center justify-between gap-2">
-          <View class="gap-0.5">
-            <Text class="text-sm font-semibold text-foreground">
-              已安排 {tasks().length} 个任务
+          <View class="gap-1">
+            <Text class="text-[22px] font-semibold text-foreground">
+              定时任务
             </Text>
             <Text class="text-xs text-muted-foreground">
-              按计划自动运行提示词
+              已安排 {tasks().length} 个任务 · 按计划自动运行提示词
             </Text>
           </View>
           <Button
             testID="task-new"
             onPress={openCreate}
-            class="rounded-[10px] bg-primary px-3 py-2 active:bg-primary/90"
+            class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90"
           >
             <Text class="text-sm text-primary-foreground">新建任务</Text>
           </Button>
@@ -454,7 +454,7 @@ export function TasksPanel() {
           {(task) => (
             <View
               testID={`task-row-${task().id}`}
-              class="gap-2.5 rounded-(--radius) border border-border p-3.5"
+              class="gap-3 rounded-(--radius) border border-border bg-card p-4"
             >
               <View class="flex-row items-center justify-between gap-2">
                 <Text class="flex-1 text-sm font-semibold text-foreground">

@@ -206,7 +206,7 @@ export function TeamConfigPanel(props: TeamConfigPanelProps = {}) {
   );
   if (props.embedded) return body;
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20 }}>
       {body}
     </Scroll>
   );

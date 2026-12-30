@@ -1,45 +1,57 @@
-# Lanting（兰亭）
+English | [简体中文](README.zh-CN.md)
 
-Lanting 是一个面向团队的开源 AI 工作空间，由 Rust 服务端和一份 NSH TSX 客户端组成。
-客户端覆盖桌面、Web 与移动端，服务端负责多租户隔离、会话、模型接入、知识库、长期记忆、
-Agent、工具审批、远程电脑与审计治理。
+# Lanting
 
-“兰亭”取自王羲之《兰亭集序》。“群贤毕至，少长咸集”对应多人、多 Agent 在同一空间协作；
-“仰观宇宙之大，俯察品类之盛”对应在统一工作区中检索知识、调用工具并沉淀可追溯的结果。
-品牌与命名原则见 [`docs/brand.md`](docs/brand.md)。
+Lanting is an open-source AI workspace for teams, built with a Rust server and one
+NSH TSX client shared by desktop, web, and mobile. The server provides tenant
+isolation, conversations, model access, knowledge collections, long-term memory,
+agents, tool approvals, remote computers, and audit governance.
 
-## 核心能力
+The name comes from Wang Xizhi's *Lantingji Xu*. Its image of people gathering
+from near and far reflects collaboration between members and agents in a shared
+workspace; its attention to the wider world reflects discovering knowledge,
+using tools, and preserving traceable results in one place. See
+[`docs/brand.md`](docs/brand.md) for the naming and product principles.
 
-- **对话与协作**：流式输出、停止生成、多模型选择、分支会话、消息反馈、草稿持久化、
-  生成中队列、会话导出；输入框内置 `@智能体`、模型、思考强度和权限模式选择；模型与
-  思考强度在同一选择器中展示和配置，执行过程默认折叠。
-- **Agent 与工具**：自定义 Agent、版本历史、Agent Store、MCP、Skill、HTTP Actions、
-  生命周期 Hooks、子 Agent 团队、预算与级联取消；支持请求批准、帮我批准和完全访问
-  三种运行级权限模式。完全访问模式配合本机 `computerd` 可直接操作宿主机工作区。
-- **模型配置**：团队与个人模型服务配置，支持 Base URL + Token、一键拉取模型、编辑
-  上下文窗口/最大输出/多模态/工具/思考等能力；模型选择器统一展示并使用个人、团队与
-  内置模型列表，所有模型选择位置均改为从模型配置读取。
-- **插件扩展**：服务端下发的团队插件、用户自定义 JSON 清单与输入框命令、签名 `.nshpkg`
-  扩展包的安装/更新/卸载，以及插件市场地址配置。
-- **知识库与记忆**：对象存储上传、文档解析、结构感知分块、pgvector 与全文 RRF 检索、
-  引用回链、用户/空间/项目记忆及来源追溯。
-- **远程电脑**：Docker 与 Firecracker 运行时、PTY 终端、文件与命令执行、浏览器操作、
-  出口代理、环境模板、个人密钥库和 VPN 边界；自托管部署也可通过本机 `computerd`
-  挂载宿主机工作区。
-- **文件与内容生产**：个人文件库、PDF/Office/音视频理解、图片/视频生成、助手文件产物、
-  短期下载票据、可版本化画布、演示文稿、多人协作和公开 Sites。
-- **团队治理**：OIDC、SAML、SCIM、PAT、Service Accounts、RBAC、PostgreSQL RLS、
-  Legal Hold、合规导出、保留策略、配额、审计与实时 Webhook。
-- **多端交付**：桌面、Web、Mobile 共用同一套客户端代码；桌面窗口默认居中并按常见屏幕
-  尺寸自适应，关闭最后窗口会退出进程，支持签名包、OTA 与跨平台安装包。
+## Capabilities
 
-完整能力清单见 [`docs/capabilities.md`](docs/capabilities.md)。
+- **Conversation and collaboration**: streaming responses, stop and queue,
+  multi-model selection, branches, message feedback, persistent drafts, session
+  export, and inline `@agent` selection. Model and reasoning effort are configured
+  together, while tool execution and reasoning traces remain collapsed by default.
+- **Agents and tools**: custom agents, version history, Agent Store, MCP, Skills,
+  HTTP Actions, lifecycle Hooks, sub-agent teams, budgets, and cascading
+  cancellation. Runs support request approval, automatic approval, and full access.
+- **Model configuration**: team and personal providers configured with a base URL
+  and token. Users can fetch available models, choose the models to enable, and
+  edit context size, output limit, multimodal input, tool use, and reasoning
+  capabilities. Every model picker reads from the configured model list.
+- **Plugin extensions**: team-distributed plugins, custom JSON manifests and
+  composer commands, signed `.nshpkg` extensions, and configurable plugin markets.
+- **Knowledge and memory**: object storage uploads, document parsing,
+  structure-aware chunking, pgvector and full-text hybrid retrieval, citations,
+  and traceable user, space, and project memories.
+- **Remote computers**: Docker and Firecracker runtimes, terminal and file tools,
+  browser operation, outbound proxies, environment templates, personal secrets,
+  and VPN boundaries. Self-hosted deployments can connect a local `computerd`.
+- **Files and content creation**: personal file libraries, document and media
+  understanding, image and video generation, artifacts, presentations,
+  collaboration, and public Sites.
+- **Team governance**: OIDC, SAML, SCIM, PATs, service accounts, RBAC, PostgreSQL
+  RLS, Legal Hold, compliance export, retention policies, quotas, audit events,
+  and webhooks.
+- **Multi-platform delivery**: desktop, web, and mobile share one client codebase.
+  Desktop windows open centered, keep a usable default size, and exit when the
+  last window closes. Signed packages, OTA updates, and platform installers are
+  produced by the release workflow.
 
-## 架构
+The complete capability reference is in [`docs/capabilities.md`](docs/capabilities.md).
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph clients["NSH 客户端"]
+    subgraph clients["NSH client"]
         desktop["Desktop"]
         web["Web"]
         mobile["Mobile"]
@@ -47,14 +59,14 @@ flowchart LR
 
     gateway["gateway<br/>HTTP / SSE / WebSocket"]
 
-    subgraph data["数据层"]
+    subgraph data["Data"]
         postgres[("PostgreSQL + pgvector")]
         redis[("Redis")]
         s3[("S3 / MinIO")]
     end
 
-    worker["worker<br/>Agent 运行时"]
-    computer["远程电脑<br/>computerd"]
+    worker["worker<br/>Agent runtime"]
+    computer["remote computer<br/>computerd"]
 
     desktop --> gateway
     web --> gateway
@@ -69,50 +81,53 @@ flowchart LR
     worker --> computer
 ```
 
-服务端是唯一状态源。REST 管理控制面，SSE 承载 run 事件与断线续传，WebSocket 用于终端、
-桌面串流与画布协作。多租户隔离由 PostgreSQL Row Level Security 强制执行，应用角色不能绕过。
-详细设计见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/adr/`](docs/adr/)。
+The server is the source of truth. REST provides the management plane, SSE carries
+run events and resumable streams, and WebSocket supports terminals, desktop
+streaming, and artifact collaboration. PostgreSQL Row Level Security enforces
+tenant isolation below the application role. See
+[`docs/architecture.md`](docs/architecture.md) and [`docs/adr/`](docs/adr/).
 
-## 仓库结构
+## Repository Layout
 
 ```text
 .
 ├── crates/
-│   ├── types/       # 共享领域类型与事件协议
-│   ├── config/      # 环境变量配置
-│   ├── store/       # PostgreSQL 迁移、RLS 与仓储
-│   ├── auth/        # OIDC / SAML / PAT / Service Account 认证
-│   ├── authz/       # 角色与动作授权
-│   ├── provider/    # OpenAI / Anthropic / Gemini / OpenAI-compatible
-│   ├── agent/       # run 执行、上下文规划、工具循环与审批
-│   ├── knowledge/   # 摄取、分块、嵌入与混合检索
-│   ├── tools/       # 内置工具、命令规则与外部集成
-│   ├── skills/      # SKILL.md 解析与渐进披露
-│   ├── mcp/         # MCP 客户端、资源与提示词桥接
-│   ├── computer/    # 远程电脑生命周期与运行时
-│   ├── computerd/   # 远程电脑内 PTY / fs / exec / browser daemon
-│   ├── gateway/     # NSH 网关与 API
-│   ├── server/      # API 服务入口
-│   └── worker/      # run、摄取、摘要、审计外送与清理
-├── apps/client/     # NSH 三端客户端
-├── images/          # 远程电脑、出口代理、VPN 与串流镜像
-├── scripts/         # 构建、发布与部署脚本
-├── packages/schema/ # Rust 领域类型生成的 TypeScript 契约
-├── deploy/          # Docker Compose 与 Helm
-└── docs/            # 架构、能力、品牌、部署与安全文档
+│   ├── types/       # shared domain types and event protocol
+│   ├── config/      # environment configuration
+│   ├── store/       # PostgreSQL migrations, RLS, repositories
+│   ├── auth/        # OIDC, SAML, PAT, and service account authentication
+│   ├── authz/       # roles and action authorization
+│   ├── provider/    # OpenAI, Anthropic, Gemini, OpenAI-compatible providers
+│   ├── agent/       # run execution, context planning, tools, approvals
+│   ├── knowledge/   # ingestion, chunking, embeddings, hybrid retrieval
+│   ├── tools/       # built-in tools, command rules, integrations
+│   ├── skills/      # SKILL.md parsing and progressive disclosure
+│   ├── mcp/         # MCP clients, resources, and prompt bridge
+│   ├── computer/    # remote computer lifecycle and runtimes
+│   ├── computerd/   # PTY, filesystem, exec, and browser daemon
+│   ├── gateway/     # NSH gateway and API
+│   ├── server/      # API service entry points
+│   └── worker/      # runs, ingestion, summaries, audit delivery, cleanup
+├── apps/client/     # shared NSH client
+├── images/          # remote computer, egress proxy, VPN, streaming images
+├── scripts/         # build, release, and deployment scripts
+├── packages/schema/ # TypeScript contracts generated from Rust types
+├── deploy/          # Docker Compose and Helm
+└── docs/            # architecture, capabilities, brand, deployment, security
 ```
 
-## 本地开发
+## Local Development
 
-### 1. 启动依赖
+### 1. Start dependencies
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-容器会按顺序初始化 PostgreSQL 角色、执行 `crates/store/migrations/*.sql` 并授权应用角色。
+The containers initialize PostgreSQL roles in order, apply
+`crates/store/migrations/*.sql`, and grant the application role access.
 
-### 2. 配置环境
+### 2. Configure the environment
 
 ```bash
 export LANTING_DATABASE_URL='postgres://lanting_app:lanting_app_dev_changeme@localhost:5432/lanting'
@@ -121,10 +136,12 @@ export LANTING_DEV_TOKEN='dev-token'
 export LANTING_MASTER_KEY="$(openssl rand -hex 32)"
 ```
 
-`LANTING_DATABASE_URL` 必须使用受 RLS 约束的应用角色。`LANTING_MASTER_KEY` 只通过环境变量注入，
-不要写入仓库；未配置时模型服务密钥与模型配置无法保存，但本地 mock 模型链路仍可运行。
+`LANTING_DATABASE_URL` must use an application role constrained by RLS.
+`LANTING_MASTER_KEY` is supplied only through the environment and must never be
+committed. Without it, model credentials and model configuration tokens cannot be
+saved, although local mock-model runs still work.
 
-### 3. 启动服务端
+### 3. Start the server
 
 ```bash
 cargo run -p lanting-server
@@ -132,18 +149,18 @@ cargo run -p lanting-worker
 cargo run -p lanting-computerd
 ```
 
-### 4. 启动客户端
+### 4. Start the client
 
 ```bash
 mise x nsh@0.11.1 -- nsh run apps/client --target linux
 ```
 
-其他目标包括 `web`、`macos`、`windows`、`ios` 与 `android`。详见
-[`apps/client/README.md`](apps/client/README.md)。
+Other targets are `web`, `macos`, `windows`, `ios`, and `android`. See
+[`apps/client/README.md`](apps/client/README.md) for details.
 
-## 构建与发布
+## Build and Release
 
-Rust workspace：
+Build and test the Rust workspace:
 
 ```bash
 cargo build --workspace --release
@@ -151,79 +168,95 @@ cargo test --workspace
 cargo clippy --all-targets -- -D warnings
 ```
 
-客户端安装包：
+Build client packages locally:
 
 ```bash
 LANTING_ALLOW_UNSIGNED=1 scripts/build-client-release.sh linux web
 ```
 
-产物写入 `dist/client`。Linux 本地安装可使用：
+Artifacts are written to `dist/client`. On Linux, the local installer is:
 
 ```bash
 scripts/install-client-linux.sh
 ```
 
-正式发布由 `.github/workflows/release-client.yml` 生成并签名桌面、Web、移动端安装包、
-OTA 清单与校验和。完整流程见 [`docs/deployment.md`](docs/deployment.md)。
+Pushing a tag matching `vMAJOR.MINOR.PATCH[-prerelease]` starts the unified
+release workflow. It builds the server bundle, GHCR image, desktop, web, and
+mobile clients, generates OTA metadata and checksums, and publishes a GitHub
+Release. Stable versions update the container `latest` tag; prerelease tags and
+incomplete product bundles do not. See
+[`docs/deployment.md`](docs/deployment.md) for signing secrets and manual reruns.
 
-## 自托管
+## Self-Hosting
 
-单机团队版使用仓库根目录的 `Dockerfile` 与 `deploy/compose.yaml`：
+The single-node team edition uses the repository root `Dockerfile` and
+`deploy/compose.yaml`:
 
 ```bash
 scripts/selfhost-env.sh deploy/selfhost.env
-# 编辑 deploy/selfhost.env：填写管理员邮箱/初始密码，以及可选的 OIDC
+# Edit deploy/selfhost.env with the admin email/password and optional OIDC settings.
 docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
 docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
   --profile bootstrap run --rm bootstrap
 ```
 
-镜像同时包含 `lanting-server`、`lanting-worker`、`lanting-migrate`、`lanting-bootstrap`
-和 NSH Web 客户端。OIDC、SAML、备份恢复与升级说明见
-[`docs/selfhosting.md`](docs/selfhosting.md)。
+The image contains `lanting-server`, `lanting-worker`, `lanting-migrate`,
+`lanting-bootstrap`, and the NSH web client. OIDC, SAML, backup and restore, and
+upgrade instructions are in [`docs/selfhosting.md`](docs/selfhosting.md).
 
-自部署首次登录使用 `LANTING_ADMIN_EMAIL` / `LANTING_ADMIN_PASSWORD`。客户端会先要求修改
-初始密码并完成工作区初始化；桌面客户端的服务端地址保存在独立的
-`~/.config/lanting/client.json`（macOS/Windows 使用各自的应用配置目录），可在登录页或
-设置 → 服务端中随时修改，无需重新编译。
+The first self-hosted login uses `LANTING_ADMIN_EMAIL` and
+`LANTING_ADMIN_PASSWORD`. The client requires a password change and workspace
+initialization before normal use. The desktop client stores its server address
+in its own `~/.config/lanting/client.json` directory, or the corresponding
+macOS/Windows application configuration directory, and can change it without a
+rebuild.
 
-登录页同时支持平台账号密码登录与 OIDC / SAML / 自定义 OAuth 登录；服务端配置了 OIDC
-时仍可保留平台账号入口。自部署初始化后可在设置 → 服务端维护 OIDC / SAML 登录参数。
+The login page supports platform accounts and OIDC, SAML, or custom OAuth. The
+password login remains available when an identity provider is configured.
+Self-hosted administrators can maintain these settings under Settings > Server.
 
-若希望“完全访问”模式直接操作宿主机，在运行 Podman/Docker 栈之前先构建并安装本机
-`computerd`：
+To let full-access runs operate directly on the host, build and install local
+`computerd` before starting the Podman or Docker stack:
 
 ```bash
 cargo build --release -p lanting-computerd
 scripts/install-local-computerd.sh
 ```
 
-安装脚本会生成 bearer token、写入 `~/.config/lanting/selfhost.env`，并以 systemd 用户服务
-启动 `lanting-computerd`。daemon 默认监听 `0.0.0.0:7777`、工作区为 `$HOME`，因为 rootless
-Podman 需要通过 `host.containers.internal` 访问宿主机。请用防火墙限制 7777 端口只对容器
-网桥或本机开放；`LANTING_COMPUTERD_WORKSPACE` 可收紧可访问目录。
+The installer creates a bearer token, writes
+`~/.config/lanting/selfhost.env`, and starts the `lanting-computerd` user
+service. The daemon listens on `0.0.0.0:7777` with `$HOME` as its workspace
+because rootless Podman reaches the host through `host.containers.internal`.
+Restrict port 7777 to the container bridge or local host with a firewall.
+`LANTING_COMPUTERD_WORKSPACE` can reduce the accessible directory.
 
-## 安全与合规
+## Security and Compliance
 
-- 所有租户表启用并强制 PostgreSQL RLS；应用连接角色不是表所有者且无 `BYPASSRLS`。
-- 模型服务密钥与模型配置 Token、PAT、OAuth Token、Webhook 密钥与环境密钥加密保存；
-  接口只返回脱敏元数据。
-- 模型生成的命令与写操作按工具策略进入人工审批；远程电脑默认无公网，出口由代理白名单控制。
-- 支持 Legal Hold、合规检索与导出、审计外送、工作区 IP 允许列表、已验证域名和会话锁定。
+- Tenant tables use enforced PostgreSQL RLS; the application role is not a table
+  owner and cannot bypass RLS.
+- Model credentials, model configuration tokens, PATs, OAuth tokens, webhook
+  secrets, and environment secrets are encrypted at rest. APIs return only
+  redacted metadata.
+- Generated commands and write operations follow tool policy and approval mode.
+  Remote computers have no public network by default and use an egress proxy
+  allowlist.
+- Legal Hold, compliance search and export, audit delivery, workspace IP
+  allowlists, verified domains, and locked conversations are supported.
 
-上线前检查 [`docs/security-checklist.md`](docs/security-checklist.md)。
+Review [`docs/security-checklist.md`](docs/security-checklist.md) before production
+deployment.
 
-## 文档
+## Documentation
 
-- [`docs/brand.md`](docs/brand.md)：Lanting 名称、含义与设计原则
-- [`docs/capabilities.md`](docs/capabilities.md)：完整能力手册
-- [`docs/architecture.md`](docs/architecture.md)：系统架构、数据模型与 API
-- [`docs/selfhosting.md`](docs/selfhosting.md)：单机与团队自托管
-- [`docs/deployment.md`](docs/deployment.md)：生产部署与升级
-- [`docs/security-checklist.md`](docs/security-checklist.md)：安全基线
-- [`docs/dependency-policy.md`](docs/dependency-policy.md)：依赖与许可证策略
-- [`docs/adr/`](docs/adr/)：架构决策记录
+- [`docs/brand.md`](docs/brand.md): name, meaning, visual system, product principles
+- [`docs/capabilities.md`](docs/capabilities.md): complete capability reference
+- [`docs/architecture.md`](docs/architecture.md): architecture, data model, APIs
+- [`docs/selfhosting.md`](docs/selfhosting.md): single-node and team self-hosting
+- [`docs/deployment.md`](docs/deployment.md): production deployment and releases
+- [`docs/security-checklist.md`](docs/security-checklist.md): security baseline
+- [`docs/dependency-policy.md`](docs/dependency-policy.md): dependency and license policy
+- [`docs/adr/`](docs/adr/): architecture decision records
 
-## 许可证
+## License
 
-MIT，见 [LICENSE](LICENSE)。
+MIT. See [LICENSE](LICENSE).

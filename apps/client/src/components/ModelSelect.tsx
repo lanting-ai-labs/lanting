@@ -121,7 +121,7 @@ export function ModelSelect(props: ModelSelectProps) {
       itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
       trigger={
         <View
-          class="h-10 flex-row items-center justify-between gap-2 rounded-[10px] border border-input bg-background px-2.5 active:bg-accent"
+          class="h-10 flex-row items-center justify-between gap-2 rounded-[8px] border border-input bg-background px-2.5 active:bg-accent"
         >
           <Text
             class="min-w-0 flex-1 text-sm text-foreground"

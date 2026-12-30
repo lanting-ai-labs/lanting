@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Editor, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 import { promptForUpdate, shellInfo } from "nsh/updater";
@@ -363,7 +363,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
   void load();
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">工作区默认设置</Text>
         <View class="gap-1">
@@ -481,7 +481,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -569,7 +569,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -587,7 +587,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -608,7 +608,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -658,7 +658,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -690,7 +690,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
             paddingHorizontal: 10,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: "#d0d7de",
+            borderColor: token("input"),
             borderRadius: 8,
           }}
         />
@@ -729,7 +729,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
               paddingHorizontal: 10,
               paddingVertical: 8,
               borderWidth: 1,
-              borderColor: "#d0d7de",
+              borderColor: token("input"),
               borderRadius: 8,
             }}
           />

@@ -399,7 +399,7 @@ export function ChatPanel(props: ChatPanelProps) {
 
   return (
     <View class="flex-1 bg-background" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
-      <View class="h-12 flex-row items-center gap-2 px-3">
+      <View class="h-14 flex-row items-center gap-2 border-b border-border/60 px-4">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text
             testID="chat-title"
@@ -431,7 +431,7 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="prompt-library"
               accessibilityLabel="提示词"
               onPress={() => props.onOpenPrompts?.()}
-              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+              class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
             >
               <UiIcon name="message-square" size={18} color={token("foreground")} />
             </Button>
@@ -441,7 +441,7 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="open-canvas"
               accessibilityLabel="画布"
               onPress={() => props.onOpenCanvas?.()}
-              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+              class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
             >
               <UiIcon name="panel-top" size={18} color={token("foreground")} />
             </Button>
@@ -451,7 +451,7 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="share-session"
               accessibilityLabel="分享"
               onPress={() => props.onShare?.()}
-              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+              class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
             >
               <UiIcon name="share" size={17} color={token("foreground")} />
             </Button>
@@ -461,7 +461,7 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="export-session"
               accessibilityLabel="导出"
               onPress={() => props.onExport?.()}
-              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+              class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
             >
               <UiIcon name="download" size={17} color={token("foreground")} />
             </Button>
@@ -515,9 +515,9 @@ export function ChatPanel(props: ChatPanelProps) {
         estimatedItemSize={88}
         style={{ flex: 1 }}
         contentStyle={{
-          paddingHorizontal: props.narrow() ? 16 : 24,
-          paddingVertical: 20,
-          gap: 22,
+          paddingHorizontal: props.narrow() ? 16 : 32,
+          paddingVertical: 24,
+          gap: 24,
         }}
         maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 100 }}
         keyboardDismissMode={keyboardDismissMode}
@@ -526,7 +526,7 @@ export function ChatPanel(props: ChatPanelProps) {
             class="items-center justify-center gap-4 px-5 py-12"
             style={{ minHeight: 420 }}
           >
-            <Text class="text-center text-[30px] font-medium text-foreground">
+            <Text class="text-center text-[28px] font-medium text-foreground">
               {props.agent?.()?.name
                 ? `与 ${props.agent?.()?.name} 开始对话`
                 : "今天有什么可以帮你？"}
@@ -576,7 +576,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </List>
 
       <If when={props.runTree().length > 1}>
-        <View class="w-full max-w-[768px] self-center px-4 pb-2">
+        <View class="w-full max-w-[820px] self-center px-4 pb-2">
           <View class="gap-1 rounded-2xl border border-border bg-background p-3">
             <Text class="text-xs font-medium text-foreground">Agent 团队</Text>
             <Each of={props.runTree()} key={(node) => node.id}>
@@ -603,7 +603,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <If when={props.approvals().some((approval) => approval.status === "pending")}>
-        <View class="w-full max-w-[768px] self-center gap-2 px-4 pb-2">
+        <View class="w-full max-w-[820px] self-center gap-2 px-4 pb-2">
           <Each
             of={props.approvals().filter((approval) => approval.status === "pending")}
             key={(approval) => approval.id}
@@ -642,7 +642,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <If when={props.queuedMessages().length > 0}>
-        <View class="w-full max-w-[768px] self-center px-3 pb-2">
+        <View class="w-full max-w-[820px] self-center px-3 pb-2">
           <View
             testID="message-queue"
             class="gap-2 rounded-2xl border border-border bg-background p-3 shadow-sm"
@@ -697,7 +697,7 @@ export function ChatPanel(props: ChatPanelProps) {
           !props.running()
         }
       >
-        <View class="w-full max-w-[768px] self-center items-end px-4 pb-2">
+        <View class="w-full max-w-[820px] self-center items-end px-4 pb-2">
           <Button
             testID="accept-prediction"
             onPress={() => props.onAcceptPrediction?.()}
@@ -725,7 +725,7 @@ export function ChatPanel(props: ChatPanelProps) {
           Boolean(props.dictationError?.())
         }
       >
-        <View class="w-full max-w-[768px] self-center items-center px-4 pb-2">
+        <View class="w-full max-w-[820px] self-center items-center px-4 pb-2">
           <Text
             testID="composer-dictation-status"
             class={
@@ -745,7 +745,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <If when={Boolean(props.composerContext)}>
-        <View class="w-full max-w-[768px] self-center px-3">
+        <View class="w-full max-w-[820px] self-center px-3">
           <ComposerContextPicker
             controller={props.composerContext!}
             mention={contextMention}
@@ -765,7 +765,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <If when={Boolean(props.composerContext)}>
-        <View class="w-full max-w-[768px] self-center px-4">
+        <View class="w-full max-w-[820px] self-center px-4">
           <ComposerContextChips
             controller={props.composerContext!}
             attachments={props.pendingAttachments}
@@ -775,7 +775,7 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <View class="px-3 pb-4 pt-2">
-        <View class="relative w-full max-w-[768px] self-center rounded-[28px] border border-border bg-background px-2.5 pb-2.5 pt-2 shadow-sm">
+        <View class="relative w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm">
           <If when={toolsOpen()}>
             <View
               testID="composer-tools"
@@ -1305,14 +1305,13 @@ export function ChatPanel(props: ChatPanelProps) {
                 testID="voice-mode"
                 accessibilityLabel="语音模式"
                 onPress={() => props.onToggleVoice?.()}
-                class="h-10 w-10 items-center justify-center rounded-full active:opacity-80"
-                style={{ backgroundColor: "#0b7ff0" }}
+                class="h-10 w-10 items-center justify-center rounded-full bg-primary active:opacity-80"
               >
                 <UiIcon
                   name="audio-lines"
                   size={19}
                   strokeWidth={2}
-                  color="#ffffff"
+                  color={token("primary-foreground")}
                 />
               </Button>
             </If>
@@ -1402,7 +1401,7 @@ function MessageRow(props: {
   };
 
   return (
-    <View class="w-full max-w-[768px] self-center">
+    <View class="w-full max-w-[820px] self-center">
       <If
         when={props.message().role === "tool"}
         else={
@@ -1410,7 +1409,7 @@ function MessageRow(props: {
             <View
               class={
                 props.message().role === "user"
-                  ? "max-w-[78%] rounded-[24px] bg-secondary px-4 py-3"
+                  ? "max-w-[78%] rounded-2xl bg-accent px-4 py-3"
                   : "w-full"
               }
             >
@@ -1613,7 +1612,7 @@ function MessageRow(props: {
                         size={13}
                         color={
                           currentRating() === "down"
-                            ? "#ffffff"
+                            ? token("primary-foreground")
                             : token("muted-foreground")
                         }
                       />

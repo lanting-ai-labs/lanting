@@ -31,7 +31,7 @@ const fieldStyle = () => ({
   paddingVertical: 9,
   borderWidth: 1,
   borderColor: token("input"),
-  borderRadius: 10,
+  borderRadius: 8,
 });
 
 function pluginStateLabel(state: ExtensionInfo["state"]): string {
@@ -293,7 +293,7 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
   void load();
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <If when={message()}>
         {(value) => (
           <Text testID="plugins-message" class="text-xs text-primary">

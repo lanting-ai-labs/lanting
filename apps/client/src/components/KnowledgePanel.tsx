@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -32,7 +32,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 
@@ -314,7 +314,7 @@ export function KnowledgePanel(props: KnowledgePanelProps = {}) {
 
   return (
     <View testID="knowledge-panel" style={{ flex: 1 }}>
-      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
         <If when={message()}>
           {(text) => (
             <View

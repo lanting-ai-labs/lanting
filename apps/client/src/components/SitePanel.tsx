@@ -1,4 +1,4 @@
-import { Clipboard, openUrl, signal, Text, View } from "nsh";
+import { Clipboard, openUrl, signal, Text, token, View } from "nsh";
 import { Button, Dialog, Input, TextView } from "nsh/base";
 
 import {
@@ -23,7 +23,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 

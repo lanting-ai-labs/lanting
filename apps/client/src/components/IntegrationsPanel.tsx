@@ -1,4 +1,4 @@
-import { openUrl, Scroll, signal, Text, View } from "nsh";
+import { openUrl, Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Dialog, Input } from "nsh/base";
 
 import {
@@ -41,7 +41,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 
@@ -551,7 +551,7 @@ export function IntegrationsPanel() {
   refreshExtensions();
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <If when={message()}>
         {(text) => (
           <View class="rounded-(--radius) border border-destructive/30 bg-destructive/10 px-2 py-1.5">

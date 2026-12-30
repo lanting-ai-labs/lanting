@@ -11,6 +11,7 @@ import {
   signal,
   Storage,
   Text,
+  token,
   untracked,
   View,
   windowSize,
@@ -2823,7 +2824,10 @@ export function App() {
           end: { line, column },
         },
         label: participant.name,
-        labelStyle: { backgroundColor: participant.color, color: "#ffffff" },
+        labelStyle: {
+          backgroundColor: participant.color,
+          color: token("primary-foreground"),
+        },
       };
     });
   };
@@ -4657,7 +4661,7 @@ export function App() {
                   <Button
                     testID="tasks-back-chat"
                     onPress={() => toolPanel.set("chat")}
-                    class="rounded-[10px] border border-border px-3 py-1.5 active:bg-muted"
+                    class="rounded-[8px] border border-border px-3 py-1.5 active:bg-muted"
                   >
                     <Text class="text-xs text-foreground">返回对话</Text>
                   </Button>
@@ -5498,7 +5502,7 @@ export function App() {
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 borderWidth: 1,
-                borderColor: "#d0d7de",
+                borderColor: token("input"),
                 borderRadius: 8,
               }}
             />
@@ -5566,7 +5570,7 @@ export function App() {
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 borderWidth: 1,
-                borderColor: "#d0d7de",
+                borderColor: token("input"),
                 borderRadius: 8,
               }}
             />
@@ -5656,7 +5660,7 @@ export function App() {
                     paddingHorizontal: 10,
                     paddingVertical: 8,
                     borderWidth: 1,
-                    borderColor: "#d0d7de",
+                    borderColor: token("input"),
                     borderRadius: 8,
                   }}
                 />
@@ -5671,7 +5675,7 @@ export function App() {
                     paddingHorizontal: 10,
                     paddingVertical: 8,
                     borderWidth: 1,
-                    borderColor: "#d0d7de",
+                    borderColor: token("input"),
                     borderRadius: 8,
                   }}
                 />
@@ -5758,7 +5762,7 @@ export function App() {
                     paddingHorizontal: 10,
                     paddingVertical: 8,
                     borderWidth: 1,
-                    borderColor: "#d0d7de",
+                    borderColor: token("input"),
                     borderRadius: 8,
                   }}
                 />
@@ -6137,7 +6141,7 @@ export function App() {
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 borderWidth: 1,
-                borderColor: "#d0d7de",
+                borderColor: token("input"),
                 borderRadius: 8,
               }}
             />

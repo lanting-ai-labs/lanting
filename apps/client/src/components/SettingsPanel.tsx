@@ -83,26 +83,27 @@ interface SettingsTabItem {
   id: SettingsTab;
   label: string;
   icon: UiIconName;
+  group: "账户与空间" | "配置" | "资源" | "扩展" | "管理与洞察";
 }
 
 const SETTINGS_TABS: SettingsTabItem[] = [
-  { id: "profile", label: "个人", icon: "user" },
-  { id: "credentials", label: "模型配置", icon: "key-round" },
-  { id: "import", label: "导入", icon: "import" },
-  { id: "workspace", label: "团队", icon: "users" },
-  { id: "server", label: "服务端", icon: "monitor" },
-  { id: "apiKeys", label: "API 密钥", icon: "shield" },
-  { id: "knowledge", label: "知识库", icon: "library" },
-  { id: "media", label: "媒体库", icon: "images" },
-  { id: "files", label: "文件库", icon: "folder" },
-  { id: "usage", label: "用量", icon: "activity" },
-  { id: "computers", label: "云电脑", icon: "monitor" },
-  { id: "memories", label: "记忆", icon: "sparkles" },
-  { id: "agents", label: "Agents", icon: "bot" },
-  { id: "integrations", label: "MCP / Skill", icon: "plug" },
-  { id: "plugins", label: "插件市场", icon: "sparkles" },
-  { id: "policy", label: "策略", icon: "settings" },
-  { id: "audit", label: "审计", icon: "file-text" },
+  { id: "profile", label: "个人", icon: "user", group: "账户与空间" },
+  { id: "workspace", label: "团队", icon: "users", group: "账户与空间" },
+  { id: "server", label: "服务端", icon: "monitor", group: "账户与空间" },
+  { id: "credentials", label: "模型配置", icon: "key-round", group: "配置" },
+  { id: "import", label: "导入", icon: "import", group: "配置" },
+  { id: "apiKeys", label: "API 密钥", icon: "shield", group: "配置" },
+  { id: "knowledge", label: "知识库", icon: "library", group: "资源" },
+  { id: "media", label: "媒体库", icon: "images", group: "资源" },
+  { id: "files", label: "文件库", icon: "folder", group: "资源" },
+  { id: "memories", label: "记忆", icon: "sparkles", group: "资源" },
+  { id: "computers", label: "云电脑", icon: "monitor", group: "扩展" },
+  { id: "agents", label: "Agents", icon: "bot", group: "扩展" },
+  { id: "integrations", label: "MCP / Skill", icon: "plug", group: "扩展" },
+  { id: "plugins", label: "插件市场", icon: "sparkles", group: "扩展" },
+  { id: "usage", label: "用量", icon: "activity", group: "管理与洞察" },
+  { id: "policy", label: "策略", icon: "settings", group: "管理与洞察" },
+  { id: "audit", label: "审计", icon: "file-text", group: "管理与洞察" },
 ];
 
 const fieldStyle = () => ({
@@ -110,7 +111,7 @@ const fieldStyle = () => ({
   paddingVertical: 10,
   borderWidth: 1,
   borderColor: token("input"),
-  borderRadius: 12,
+  borderRadius: 8,
 });
 
 const credentialProviderItems: SelectItem[] = [
@@ -128,6 +129,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const message = signal<string | null>(null);
   const busy = signal(false);
   const tab = signal<SettingsTab>(props.initialTab ?? "credentials");
+  const mobileDetail = signal(false);
   const oidcIssuer = signal("");
   const oidcClientId = signal("");
   const oidcRedirectUri = signal("");
@@ -256,48 +258,79 @@ export function SettingsPanel(props: SettingsPanelProps) {
     });
   const activeTabLabel = (): string =>
     SETTINGS_TABS.find((item) => item.id === tab())?.label ?? "设置";
+  const visibleTabGroups = (): Array<{
+    label: SettingsTabItem["group"];
+    items: SettingsTabItem[];
+  }> => {
+    const groups: SettingsTabItem["group"][] = [
+      "账户与空间",
+      "配置",
+      "资源",
+      "扩展",
+      "管理与洞察",
+    ];
+    return groups
+      .map((label) => ({
+        label,
+        items: visibleTabs().filter((item) => item.group === label),
+      }))
+      .filter((group) => group.items.length > 0);
+  };
+  const openTab = (id: SettingsTab): void => {
+    tab.set(id);
+    mobileDetail.set(true);
+  };
 
   return (
     <View class="flex-1 flex-row overflow-hidden bg-background">
       <If when={!narrow()}>
-        <View class="w-56 border-r border-sidebar-border bg-sidebar">
-          <View class="h-14 justify-center px-5">
+        <View class="w-[232px] border-r border-sidebar-border bg-sidebar">
+          <View class="h-16 justify-center px-5">
             <Text class="text-[18px] font-semibold text-sidebar-foreground">设置</Text>
           </View>
           <Scroll
             style={{ flex: 1 }}
-            contentStyle={{ paddingHorizontal: 8, paddingBottom: 12, gap: 2 }}
+            contentStyle={{ paddingHorizontal: 10, paddingBottom: 16, gap: 16 }}
           >
-            <Each of={visibleTabs()} key={(item) => item.id}>
-              {(item) => (
-                <Button
-                  testID={tabTestId(item().id)}
-                  onPress={() => tab.set(item().id)}
-                  class={
-                    tab() === item().id
-                      ? "h-10 flex-row items-center gap-3 rounded-[10px] bg-sidebar-accent px-3"
-                      : "h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
-                  }
-                >
-                  <UiIcon
-                    name={item().icon}
-                    size={17}
-                    color={
-                      tab() === item().id
-                        ? token("sidebar-accent-foreground")
-                        : token("muted-foreground")
-                    }
-                  />
-                  <Text
-                    class={
-                      tab() === item().id
-                        ? "text-sm font-medium text-sidebar-foreground"
-                        : "text-sm text-sidebar-foreground"
-                    }
-                  >
-                    {item().label}
+            <Each of={visibleTabGroups()} key={(group) => group.label}>
+              {(group) => (
+                <View class="gap-1">
+                  <Text class="px-3 pb-1 text-[11px] font-semibold text-muted-foreground">
+                    {group().label}
                   </Text>
-                </Button>
+                  <Each of={group().items} key={(item) => item.id}>
+                    {(item) => (
+                      <Button
+                        testID={tabTestId(item().id)}
+                        onPress={() => openTab(item().id)}
+                        class={
+                          tab() === item().id
+                            ? "h-10 flex-row items-center gap-3 rounded-[8px] bg-sidebar-accent px-3"
+                            : "h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
+                        }
+                      >
+                        <UiIcon
+                          name={item().icon}
+                          size={17}
+                          color={
+                            tab() === item().id
+                              ? token("sidebar-accent-foreground")
+                              : token("muted-foreground")
+                          }
+                        />
+                        <Text
+                          class={
+                            tab() === item().id
+                              ? "text-sm font-medium text-sidebar-foreground"
+                              : "text-sm text-sidebar-foreground"
+                          }
+                        >
+                          {item().label}
+                        </Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
               )}
             </Each>
           </Scroll>
@@ -305,43 +338,79 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
 
       <View class="flex-1 bg-background">
-        <View class="h-14 flex-row items-center justify-between border-b border-border px-4">
-          <Text class="text-[17px] font-semibold text-foreground">
-            {activeTabLabel()}
-          </Text>
+        <View class="h-16 flex-row items-center justify-between border-b border-border px-4">
+          <View class="flex-row items-center gap-2">
+            <If when={narrow() && mobileDetail()}>
+              <Button
+                testID="settings-mobile-back"
+                accessibilityLabel="返回设置列表"
+                onPress={() => mobileDetail.set(false)}
+                class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
+              >
+                <Text class="text-2xl text-foreground">‹</Text>
+              </Button>
+            </If>
+            <Text class="text-[18px] font-semibold text-foreground">
+              {narrow() && !mobileDetail() ? "设置" : activeTabLabel()}
+            </Text>
+          </View>
           <If when={props.onClose}>
             <Button
               testID="settings-close"
               accessibilityLabel="关闭设置"
               onPress={() => props.onClose?.()}
-              class="h-9 w-9 items-center justify-center rounded-[10px] active:bg-accent"
+              class="h-9 w-9 items-center justify-center rounded-[8px] active:bg-accent"
             >
               <UiIcon name="x" size={19} color={token("foreground")} />
             </Button>
           </If>
         </View>
 
-        <If when={narrow()}>
-          <View class="flex-row flex-wrap items-center gap-1 border-b border-border px-3 py-2">
-            <Each of={visibleTabs()} key={(item) => item.id}>
-              {(item) => (
-                <Button
-                  testID={tabTestId(item().id)}
-                  onPress={() => tab.set(item().id)}
-                  class={
-                    tab() === item().id
-                      ? "rounded-full bg-secondary px-3 py-1.5"
-                      : "rounded-full px-3 py-1.5 active:bg-accent"
-                  }
-                >
-                  <Text class="text-xs text-foreground">{item().label}</Text>
-                </Button>
+        <If when={narrow() && !mobileDetail()}>
+          <Scroll
+            style={{ flex: 1 }}
+            contentStyle={{ paddingHorizontal: 16, paddingVertical: 18, gap: 20 }}
+          >
+            <Each of={visibleTabGroups()} key={(group) => group.label}>
+              {(group) => (
+                <View class="gap-2">
+                  <Text class="px-1 text-xs font-semibold text-muted-foreground">
+                    {group().label}
+                  </Text>
+                  <View class="overflow-hidden rounded-(--radius) border border-border bg-card">
+                    <Each of={group().items} key={(item) => item.id}>
+                      {(item) => (
+                        <Button
+                          testID={tabTestId(item().id)}
+                          onPress={() => openTab(item().id)}
+                          class="h-12 flex-row items-center gap-3 border-b border-border px-3 active:bg-accent"
+                        >
+                          <View class="h-8 w-8 items-center justify-center rounded-[8px] bg-secondary">
+                            <UiIcon
+                              name={item().icon}
+                              size={16}
+                              color={token("foreground")}
+                            />
+                          </View>
+                          <Text class="flex-1 text-sm font-medium text-foreground">
+                            {item().label}
+                          </Text>
+                          <Text class="text-lg text-muted-foreground">›</Text>
+                        </Button>
+                      )}
+                    </Each>
+                  </View>
+                </View>
               )}
             </Each>
-          </View>
+          </Scroll>
         </If>
 
-        <View class="flex-1">
+        <If when={!narrow() || mobileDetail()}>
+          <View
+            class="flex-1"
+            style={{ width: "100%", maxWidth: 880, alignSelf: "center" }}
+          >
 
       <If when={tab() === "profile"}>
         <ProfilePanel
@@ -360,7 +429,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <MediaPanel />
       </If>
       <If when={tab() === "files"}>
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20 }}>
           <FileLibraryPanel />
         </Scroll>
       </If>
@@ -397,7 +466,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         />
       </If>
       <If when={tab() === "server"}>
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
           <ServerPanel onSaved={props.onServerChanged} />
           <View class="gap-2 rounded-(--radius) border border-border p-3">
             <View class="gap-0.5">
@@ -476,7 +545,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
 
       <If when={tab() === "credentials"}>
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
           <ModelConfigPanel
             canManageTeam={props.canManageCredentials}
             onChanged={props.onModelsChanged}
@@ -485,10 +554,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
           <View class="gap-2 rounded-(--radius) border border-border p-3">
             <View class="gap-0.5">
               <Text class="text-sm font-medium text-foreground">
-                内置模型服务密钥
+                平台模型服务凭据
               </Text>
               <Text class="text-xs text-muted-foreground">
-                为 OpenAI、Anthropic、Gemini 等内置模型提供 API Key
+                由平台统一调用模型服务，凭据仅在服务端加密保存
               </Text>
             </View>
             <If when={message()}>
@@ -535,7 +604,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               disabled={busy()}
               class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
             >
-              <Text class="text-sm text-primary-foreground">保存模型服务密钥</Text>
+              <Text class="text-sm text-primary-foreground">保存凭据</Text>
             </Button>
 
             <If
@@ -564,16 +633,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </View>
               }
             >
-              <Text class="text-sm text-muted-foreground">暂无模型服务密钥</Text>
+              <Text class="text-sm text-muted-foreground">暂无平台模型服务凭据</Text>
             </If>
           </View>
 
           <Text class="text-xs text-muted-foreground">
-            服务端未配置主密钥时，保存模型服务密钥会返回 503 byok_disabled，并在上方显示错误。
+            凭据只用于当前工作区的模型调用，保存后不会再次显示完整内容。
           </Text>
         </Scroll>
       </If>
-        </View>
+          </View>
+        </If>
       </View>
     </View>
   );

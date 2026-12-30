@@ -19,7 +19,7 @@ const fieldStyle = () => ({
   paddingVertical: 9,
   borderWidth: 1,
   borderColor: token("input"),
-  borderRadius: 10,
+  borderRadius: 8,
 });
 
 function normalizeUrl(raw: string): string {

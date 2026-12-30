@@ -1,4 +1,4 @@
-import { List, Scroll, signal, Text, View } from "nsh";
+import { List, Scroll, signal, Text, token, View } from "nsh";
 import type { Accessor } from "nsh";
 import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
@@ -36,7 +36,7 @@ const fieldStyle = {
   paddingHorizontal: 10,
   paddingVertical: 8,
   borderWidth: 1,
-  borderColor: "#d0d7de",
+  borderColor: token("input"),
   borderRadius: 8,
 };
 
@@ -301,7 +301,7 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
   void load();
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <If when={message()}>
         {(value) => (
           <Text testID="workspace-message" class="text-sm text-destructive">

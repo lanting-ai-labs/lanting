@@ -72,7 +72,7 @@ export function MediaPanel() {
   };
 
   return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <View class="flex-row items-center justify-between gap-2">
         <View class="gap-1">
           <Text class="text-sm font-medium text-foreground">媒体库</Text>

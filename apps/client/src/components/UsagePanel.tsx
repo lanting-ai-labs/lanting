@@ -38,7 +38,7 @@ export function UsagePanel() {
   void load();
 
   return (
-    <Scroll testID="usage-panel" style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+    <Scroll testID="usage-panel" style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-sm font-semibold text-foreground">用量分析</Text>
         <View class="flex-row items-center gap-2">

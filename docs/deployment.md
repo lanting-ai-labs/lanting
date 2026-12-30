@@ -59,8 +59,8 @@ scripts/bootstrap-release-keys.sh
 ```
 
 The certificate covers `com.lanting.client` and `ai.lanting.skill-ui`. Build
-artifacts on each host/toolchain (or use
-`.github/workflows/release-client.yml`):
+artifacts on each host/toolchain (or use the unified
+`.github/workflows/release.yml`):
 
 ```bash
 export LANTING_NSH_RELEASE_KEY="$LANTING_RELEASE_KEYS_DIR/release.secret"
@@ -81,7 +81,7 @@ scripts/build-client-release.sh android
 
 Web 目标启用了 `nsh-extra` 的 `speech` 模块，需要与 `nsh-extra 0.11.1` 匹配的
 `wasm-bindgen-cli 0.2.129`：`cargo install wasm-bindgen-cli --version 0.2.129 --locked`。
-容器镜像构建与 Release Client 的 `web` job 已自动安装。
+容器镜像构建与统一发布流程的客户端 `web` job 已自动安装。
 
 `build-client-release.sh` accepts `LANTING_CLIENT_VERSION` and
 `LANTING_CLIENT_BUILD` overrides, packages with the Lanting icon/name, normalizes
@@ -98,14 +98,33 @@ release secret key.
 
 ### GitHub Release workflow
 
-`.github/workflows/release-client.yml` runs on a `v*` tag or manually:
+`.github/workflows/release.yml` is the single tag-driven release entry point.
+Pushing a tag matching `vMAJOR.MINOR.PATCH[-prerelease]` builds and publishes:
+
+- `lanting-<version>-server-linux-x86_64.tar.gz` with `lanting-server`,
+  `lanting-worker`, `lanting-migrate`, `lanting-bootstrap`, and `computerd`.
+- `ghcr.io/lanting-ai-labs/lanting` images tagged with the complete tag and
+  version. Stable releases also update `latest`.
+- Web, Linux, Windows, macOS, iOS, and Android client artifacts, OTA metadata,
+  extension packages, and signatures when signing secrets are configured.
+- A combined `SHA256SUMS`, optional `SHA256SUMS.sig`, and generated GitHub
+  Release notes.
+
+The container workflow and reusable client workflow no longer publish on tags
+themselves. Both are invoked by the release coordinator so one tag produces one
+consistent release. An existing tag can be rebuilt manually:
 
 ```bash
-gh workflow run release-client.yml \
-  -f version=1.0.0 -f build=1 \
-  -f allow_unsigned=true -f publish_release=true
+gh workflow run release.yml -f tag=v1.0.0
 ```
 
+Manual runs first verify that the tag exists on `origin`, then check out that
+exact tag. Reruns replace the release assets and regenerate checksums, so a
+failed release can be repaired without creating a second tag.
+
+A tag with a prerelease suffix never updates the container `latest` tag. A
+stable tag is also published as a prerelease, without updating `latest`, when
+the complete signed OTA feed or the iOS/Android release artifacts are missing.
 Tag and manual builds use signing material when present. When the NSH release
 key, iOS signing, or Android AAB signing is absent, the workflow builds
 unsigned/ad-hoc artifacts and marks the GitHub Release as a prerelease.
@@ -127,7 +146,8 @@ Required/optional secrets:
 - `LANTING_RELEASE_SIGNING_KEY_BASE64` for optional OpenSSL
   `SHA256SUMS.sig`.
 
-The release job uploads `lanting-<version>-web.zip`,
+The publish job uploads `lanting-<version>-server-linux-x86_64.tar.gz`,
+`lanting-<version>-web.zip`,
 `lanting-<version>-linux-*`, `lanting-<version>-macos-*`,
 `lanting-<version>-windows-*`, `lanting-<version>-ios-*`,
 `lanting-<version>-android-*`, the extension feed zip, the signed app

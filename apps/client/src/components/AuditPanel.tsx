@@ -1,4 +1,4 @@
-import { Clipboard, List, signal, Text, View } from "nsh";
+import { Clipboard, List, signal, Text, token, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
 import { exportAuditEvents, exportComplianceData, listAuditEvents } from "../api";
@@ -94,7 +94,7 @@ export function AuditPanel() {
           value={complianceQuery()}
           onChange={({ value }) => complianceQuery.set(value)}
           placeholder="关键词（可选）"
-          style={{ width: 180, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 8 }}
+          style={{ width: 180, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1, borderColor: token("input"), borderRadius: 8 }}
         />
         <Button
           testID="compliance-export"
@@ -146,7 +146,7 @@ export function AuditPanel() {
           placeholder="按 action 过滤（可选）"
           autoCapitalize="none"
           autoCorrect={false}
-          style={{ width: 180, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1, borderColor: "#d0d7de", borderRadius: 8 }}
+          style={{ width: 180, paddingHorizontal: 8, paddingVertical: 5, borderWidth: 1, borderColor: token("input"), borderRadius: 8 }}
         />
         <Button
           testID="audit-export"
