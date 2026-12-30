@@ -1,0 +1,23 @@
+assets/icon.svg
+  s_c5b6fd65336e66::t_06ff9d95cbb56f 1-5
+index.html
+  s_c5b6fd65336e66::t_bcaee9e388bbeb 1-174
+styles.css
+  s_c5b6fd65336e66::t_839ebcb13ec499 1-507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "bebcfbb8e7420f0d3b78a4769380639c5337f50e",
+  "prompts": {},
+  "sessions": {
+    "s_c5b6fd65336e66": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba3d-953b-7040-b5b1-5eaa608887cc",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
