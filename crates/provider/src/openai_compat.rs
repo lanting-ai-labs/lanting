@@ -18,7 +18,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::capabilities::capabilities_for;
 use crate::openai::{OpenAiProvider, build_chat_body, decode_openai_chunk};
@@ -219,6 +219,11 @@ pub fn build_compat_chat_body(req: &ChatRequest, options: &CompatOptions) -> Val
     if let Some(object) = body.as_object_mut() {
         if !options.send_stream_options {
             object.remove("stream_options");
+        }
+        if let Some(effort) = req.reasoning_effort
+            && capabilities_for("openai-compat", &req.model).reasoning
+        {
+            object.insert("reasoning_effort".to_owned(), json!(effort.as_str()));
         }
         if options.supports_tool_choice && !req.tools.is_empty() {
             object.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));

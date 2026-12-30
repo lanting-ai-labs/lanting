@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ModelCapabilities;
 
+/// Environment variable listing extra models as a JSON array.
+///
+/// Each entry is `{ "provider": "openai-compat", "id": "...",
+/// "display_name": "...", "capabilities": { ... } }`; `display_name` and
+/// `capabilities` are optional. The provider must be one of the built-in
+/// provider names or aliases.
+pub const ENV_EXTRA_MODELS: &str = "LANTING_EXTRA_MODELS";
+
 /// One model advertised by [`known_models`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -33,6 +41,17 @@ pub struct ModelInfo {
 /// or `openai-compat` (any OpenAI compatible gateway, including OpenRouter,
 /// vLLM and Ollama); anything else yields the conservative default.
 pub fn capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
+    if let Some(provider) = canonical_provider(provider)
+        && let Some(extra) = extra_models_from_env()
+            .into_iter()
+            .find(|entry| entry.provider == provider && entry.id == model.trim())
+    {
+        return extra.capabilities;
+    }
+    base_capabilities_for(provider, model)
+}
+
+fn base_capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
     let provider = provider.trim().to_ascii_lowercase();
     let model = normalize_model_id(model);
 
@@ -58,7 +77,7 @@ pub fn capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
 /// Every entry's [`ModelInfo::capabilities`] is exactly what
 /// [`capabilities_for`] returns for its `(provider, id)` pair.
 pub fn known_models() -> Vec<ModelInfo> {
-    KNOWN_MODELS
+    let mut models: Vec<ModelInfo> = KNOWN_MODELS
         .iter()
         .map(|(provider, id, display_name)| ModelInfo {
             id: (*id).to_owned(),
@@ -66,7 +85,96 @@ pub fn known_models() -> Vec<ModelInfo> {
             display_name: (*display_name).to_owned(),
             capabilities: capabilities_for(provider, id),
         })
-        .collect()
+        .collect();
+    for extra in extra_models_from_env() {
+        if !models
+            .iter()
+            .any(|model| model.provider == extra.provider && model.id == extra.id)
+        {
+            models.push(extra);
+        }
+    }
+    models
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtraModelSpec {
+    provider: String,
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    capabilities: Option<ExtraCapabilities>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExtraCapabilities {
+    tools: Option<bool>,
+    vision: Option<bool>,
+    reasoning: Option<bool>,
+    prompt_cache: Option<bool>,
+    max_context_tokens: Option<u32>,
+    max_output_tokens: Option<u32>,
+}
+
+fn extra_models_from_env() -> Vec<ModelInfo> {
+    let Some(raw) = std::env::var(ENV_EXTRA_MODELS)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    parse_extra_models(&raw)
+}
+
+fn parse_extra_models(raw: &str) -> Vec<ModelInfo> {
+    let specs: Vec<ExtraModelSpec> = serde_json::from_str(raw).unwrap_or_default();
+    let mut models = Vec::new();
+    for spec in specs {
+        let Some(provider) = canonical_provider(&spec.provider) else {
+            continue;
+        };
+        let id = spec.id.trim();
+        if id.is_empty() || id.chars().count() > 256 || id.chars().any(char::is_control) {
+            continue;
+        }
+        let mut capabilities = base_capabilities_for(provider, id);
+        if let Some(patch) = spec.capabilities {
+            if let Some(value) = patch.tools {
+                capabilities.tools = value;
+            }
+            if let Some(value) = patch.vision {
+                capabilities.vision = value;
+            }
+            if let Some(value) = patch.reasoning {
+                capabilities.reasoning = value;
+            }
+            if let Some(value) = patch.prompt_cache {
+                capabilities.prompt_cache = value;
+            }
+            if let Some(value) = patch.max_context_tokens.filter(|value| *value > 0) {
+                capabilities.max_context_tokens = value;
+            }
+            if let Some(value) = patch.max_output_tokens.filter(|value| *value > 0) {
+                capabilities.max_output_tokens = value;
+            }
+        }
+        if capabilities.max_output_tokens > capabilities.max_context_tokens {
+            capabilities.max_output_tokens = capabilities.max_context_tokens;
+        }
+        let display_name = spec
+            .display_name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| id.to_owned());
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            display_name,
+            capabilities,
+        });
+    }
+    models
 }
 
 const KNOWN_MODELS: &[(&str, &str, &str)] = &[
@@ -103,10 +211,17 @@ pub fn provider_for_model(model: &str) -> Option<&'static str> {
     if let Some((provider, _)) = split_model_selector(model) {
         return Some(provider);
     }
-    KNOWN_MODELS
+    if let Some(provider) = KNOWN_MODELS
         .iter()
         .find(|(_, id, _)| *id == model)
         .map(|(provider, _, _)| *provider)
+    {
+        return Some(provider);
+    }
+    extra_models_from_env()
+        .into_iter()
+        .find(|entry| entry.id == model)
+        .and_then(|entry| canonical_provider(&entry.provider))
 }
 
 /// Returns the model identifier sent to the upstream adapter.
@@ -132,7 +247,7 @@ fn canonical_provider(provider: &str) -> Option<&'static str> {
         "openai" => Some("openai"),
         "anthropic" | "claude" => Some("anthropic"),
         "gemini" | "google" => Some("gemini"),
-        "openai-compat" | "openai-compatible" | "compat" => Some("openai-compat"),
+        "openai-compat" | "openai_compat" | "openai-compatible" | "compat" => Some("openai-compat"),
         _ => None,
     }
 }
@@ -588,6 +703,33 @@ mod tests {
         assert_eq!(provider_for_model("unknown-model"), None);
         assert_eq!(upstream_model_id("anthropic:gpt-4o"), "gpt-4o");
         assert_eq!(upstream_model_id("llama3.1:8b"), "llama3.1:8b");
+    }
+
+    #[test]
+    fn extra_models_parse_and_can_override_capabilities() {
+        let models = parse_extra_models(
+            r#"[
+                {
+                    "provider": "openai-compat",
+                    "id": "claude-deepseek-v4.1-flash",
+                    "display_name": "DeepSeek V4.1 Flash",
+                    "capabilities": {
+                        "reasoning": true,
+                        "max_context_tokens": 1000000,
+                        "max_output_tokens": 65536
+                    }
+                },
+                { "provider": "unknown-vendor", "id": "ignored" }
+            ]"#,
+        );
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.provider, "openai-compat");
+        assert_eq!(model.id, "claude-deepseek-v4.1-flash");
+        assert_eq!(model.display_name, "DeepSeek V4.1 Flash");
+        assert!(model.capabilities.reasoning);
+        assert_eq!(model.capabilities.max_context_tokens, 1_000_000);
+        assert_eq!(model.capabilities.max_output_tokens, 65_536);
     }
 
     #[test]

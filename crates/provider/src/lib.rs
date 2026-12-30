@@ -39,7 +39,8 @@ mod transport;
 
 pub use anthropic::AnthropicProvider;
 pub use capabilities::{
-    ModelInfo, capabilities_for, known_models, provider_for_model, upstream_model_id,
+    ENV_EXTRA_MODELS, ModelInfo, capabilities_for, known_models, provider_for_model,
+    upstream_model_id,
 };
 pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedTurn};

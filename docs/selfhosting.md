@@ -96,6 +96,13 @@ fallbacks use `LANTING_OPENAI_API_KEY`, `LANTING_ANTHROPIC_API_KEY`,
 `LANTING_GEMINI_API_KEY` and `LANTING_OPENAI_COMPAT_API_KEY`; keep them in
 `deploy/selfhost.env` or an external secret manager.
 
+For an OpenAI-compatible gateway, set `LANTING_DEFAULT_PROVIDER=openai-compat`,
+`LANTING_OPENAI_COMPAT_BASE_URL` and `LANTING_DEFAULT_MODEL`. Gateways whose
+model ids are not in the built-in catalogue can advertise them with
+`LANTING_EXTRA_MODELS`, a JSON array such as
+`[{"provider":"openai-compat","id":"custom-model","display_name":"Custom"}]`.
+Optional per-model `capabilities` fields override the conservative defaults.
+
 The Compose profile defaults `LANTING_EXPERIMENTAL_FEATURES=false`, keeping
 the core team workspace focused on chat, knowledge and approved tools. Set it
 to `true` to expose the existing cloud-computer and agent-team panels.
