@@ -12,6 +12,7 @@ import {
   OIDC_SCOPES,
   RUNTIME_ORIGIN,
   TOKEN_EXPIRES_AT_STORAGE_KEY,
+  resolveRuntimeLocation,
 } from "./config";
 import { clearToken, getAuthConfig, writeToken } from "./api";
 import { removeRefreshToken, storeRefreshToken } from "./vault";
@@ -487,16 +488,29 @@ export async function completeWebOidcCallback(
   fetchImpl: AuthFetch = fetch,
 ): Promise<TokenResponse | null> {
   const runtime = globalThis as typeof globalThis & {
-    location?: { href?: string; pathname?: string; search?: string };
+    top?: {
+      history?: {
+        replaceState: (data: unknown, unused: string, url?: string) => void;
+      };
+    };
     history?: { replaceState: (data: unknown, unused: string, url?: string) => void };
   };
-  const location = runtime.location;
+  const location = resolveRuntimeLocation();
   if (
     !location?.href ||
     !isWebOidcCallbackPath(location.pathname, location.search)
   ) {
     return null;
   }
+  const replaceUrl = (url: string): void => {
+    try {
+      runtime.top?.history?.replaceState({}, "", url);
+      return;
+    } catch {
+      // Cross-origin top windows are unreadable; fall back to the local history.
+    }
+    runtime.history?.replaceState({}, "", url);
+  };
   try {
     const callback = new URL(location.href);
     const samlState = await Storage.getItem(SAML_STATE_KEY);
@@ -506,10 +520,10 @@ export async function completeWebOidcCallback(
     const token = isSaml
       ? await completeSamlLogin(location.href, fetchImpl)
       : await completeOidcLogin(location.href, fetchImpl);
-    runtime.history?.replaceState({}, "", "/");
+    replaceUrl("/");
     return token;
   } catch (error) {
-    runtime.history?.replaceState({}, "", "/");
+    replaceUrl("/");
     throw error;
   }
 }

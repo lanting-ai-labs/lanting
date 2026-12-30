@@ -1,6 +1,60 @@
-export const RUNTIME_ORIGIN = (
-  globalThis as typeof globalThis & { location?: { origin?: string } }
-).location?.origin;
+export interface RuntimeLocation {
+  origin?: string;
+  href?: string;
+  pathname?: string;
+  search?: string;
+}
+
+interface RuntimeGlobal {
+  location?: RuntimeLocation;
+  top?: { location?: RuntimeLocation; history?: unknown };
+  document?: { baseURI?: string };
+}
+
+function runtimeGlobal(): RuntimeGlobal {
+  return globalThis as unknown as RuntimeGlobal;
+}
+
+/**
+ * Resolves the page origin even when NSH runs the Web app inside an
+ * `about:blank` iframe: the iframe's own `location.origin` is `"null"`, while
+ * the top-level page and the injected `<base href>` carry the real origin.
+ */
+export function resolveRuntimeOrigin(): string | undefined {
+  const runtime = runtimeGlobal();
+  const candidates: Array<string | undefined> = [];
+  try {
+    candidates.push(runtime.top?.location?.origin);
+  } catch {
+    // Cross-origin top windows are unreadable; fall through to local signals.
+  }
+  candidates.push(runtime.location?.origin);
+  try {
+    const base = runtime.document?.baseURI;
+    candidates.push(base ? new URL(base).origin : undefined);
+  } catch {
+    // Ignore malformed or non-URL base documents.
+  }
+  return candidates.find(
+    (candidate): candidate is string =>
+      Boolean(candidate) && /^https?:\/\//.test(candidate ?? ""),
+  );
+}
+
+/** Resolves the real page location for same-origin Web OIDC/SAML callbacks. */
+export function resolveRuntimeLocation(): RuntimeLocation | undefined {
+  const runtime = runtimeGlobal();
+  try {
+    const top = runtime.top?.location;
+    if (top?.href && /^https?:\/\//.test(top.href)) return top;
+  } catch {
+    // Cross-origin top windows are unreadable; fall back to the local location.
+  }
+  const local = runtime.location;
+  return local?.href && /^https?:\/\//.test(local.href) ? local : undefined;
+}
+
+export const RUNTIME_ORIGIN = resolveRuntimeOrigin();
 
 /**
  * Same-origin when served by the Rust gateway as a Web app; native builds keep
