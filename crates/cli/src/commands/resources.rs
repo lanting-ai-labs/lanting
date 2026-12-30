@@ -13,6 +13,7 @@ use crate::{
     ProjectsArgs, ProjectsCmd, PromptsArgs, PromptsCmd, PulseArgs, PulseCmd, SearchArgs, SearchCmd,
     SitesArgs, SitesCmd, TasksArgs, TasksCmd, UsageArgs, UsageCmd,
 };
+use crate::{ConnectorsArgs, ConnectorsCmd};
 
 pub async fn models(ctx: &Ctx, args: ModelsArgs) -> Result<()> {
     match args.cmd {
@@ -23,6 +24,7 @@ pub async fn models(ctx: &Ctx, args: ModelsArgs) -> Result<()> {
             }
             ctx.print(&ctx.api.get("/models", &query).await?)
         }
+        ModelsCmd::Providers => ctx.print(&ctx.api.get("/providers", &[]).await?),
         ModelsCmd::Configs { scope } => {
             let mut query = Vec::new();
             push_opt(&mut query, "scope", scope);
@@ -66,6 +68,53 @@ pub async fn models(ctx: &Ctx, args: ModelsArgs) -> Result<()> {
             )?;
             ctx.print(&ctx.api.post("/model-configs/fetch-models", body).await?)
         }
+    }
+}
+
+pub async fn connectors(ctx: &Ctx, args: ConnectorsArgs) -> Result<()> {
+    match args.cmd {
+        ConnectorsCmd::List => ctx.print(&ctx.api.get("/connectors", &[]).await?),
+        ConnectorsCmd::Create {
+            name,
+            prompt,
+            agent_id,
+            model,
+            project,
+            enabled,
+            data,
+        } => {
+            let body = merge_data(
+                json!({
+                    "name": name,
+                    "prompt": prompt,
+                    "agent_id": agent_id,
+                    "model": model,
+                    "project_id": project,
+                    "enabled": enabled,
+                }),
+                data.as_deref(),
+            )?;
+            ctx.print(&ctx.api.post("/connectors", body).await?)
+        }
+        ConnectorsCmd::Update { id, data } => {
+            let body = parse_json_object(Some(&data))?;
+            ctx.print(&ctx.api.patch(&format!("/connectors/{id}"), body).await?)
+        }
+        ConnectorsCmd::Delete { id } => {
+            ctx.api.delete(&format!("/connectors/{id}")).await?;
+            println!("connector deleted");
+            Ok(())
+        }
+        ConnectorsCmd::RotateToken { id } => ctx.print(
+            &ctx.api
+                .post_empty(&format!("/connectors/{id}/rotate-token"))
+                .await?,
+        ),
+        ConnectorsCmd::Trigger { id } => ctx.print(
+            &ctx.api
+                .post_empty(&format!("/connectors/{id}/trigger"))
+                .await?,
+        ),
     }
 }
 

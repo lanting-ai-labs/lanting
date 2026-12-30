@@ -139,6 +139,10 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0077_workspace_plugin_manifest.sql"),
     "\n",
     include_str!("../migrations/0078_model_configs.sql"),
+    "\n",
+    include_str!("../migrations/0079_gitlab_connections.sql"),
+    "\n",
+    include_str!("../migrations/0080_connectors.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
@@ -185,6 +189,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "session_read_cursors",
     "mcp_user_oauth_accounts",
     "github_connections",
+    "gitlab_connections",
     "agent_hooks",
     "service_accounts",
     "environment_profiles",
@@ -436,7 +441,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 75, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 76, "unexpected extra table in the migration");
 }
 
 #[test]

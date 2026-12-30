@@ -635,30 +635,6 @@ export function McpSkillPanel() {
         class="m-auto w-[560px] gap-3 rounded-xl bg-background p-5"
       >
         <Text class="text-lg font-semibold text-foreground">导入 MCP</Text>
-        <View class="gap-2 rounded-(--radius) border border-border bg-muted/40 p-3">
-          <Text class="text-sm font-medium text-foreground">JSON 一键导入</Text>
-          <Text class="text-xs text-muted-foreground">
-            支持 mcpServers 对象、HTTP URL、Authorization Header 和 stdio command
-          </Text>
-          <Input
-            testID="mcp-json-input"
-            value={mcpJson()}
-            onChange={({ value }) => mcpJson.set(value)}
-            placeholder={'{"mcpServers":{"docs":{"url":"https://mcp.example.com/mcp"}}}'}
-            multiline
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={{ ...fieldStyle, minHeight: 110 }}
-          />
-          <Button
-            testID="mcp-json-import"
-            disabled={busy() || !mcpJson().trim()}
-            onPress={() => { void importMcpJson(); }}
-            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
-          >
-            <Text class="text-sm text-primary-foreground">一键导入 JSON</Text>
-          </Button>
-        </View>
         <Text class="text-xs font-medium text-muted-foreground">或手动填写单个服务</Text>
         <Input testID="mcp-name-input" value={name()} onChange={({ value }) => name.set(value)} placeholder="名称" style={fieldStyle} />
         <View class="flex-row gap-2">
@@ -673,9 +649,59 @@ export function McpSkillPanel() {
           <View class="gap-2">
             <Input testID="mcp-command-input" value={command()} onChange={({ value }) => command.set(value)} placeholder="命令" style={fieldStyle} />
             <Input testID="mcp-args-input" value={args()} onChange={({ value }) => args.set(value)} placeholder="参数（空格分隔）" style={fieldStyle} />
+            <View class="gap-2 rounded-(--radius) border border-border bg-muted/40 p-3">
+              <Text class="text-sm font-medium text-foreground">stdio JSON 一键导入</Text>
+              <Text class="text-xs text-muted-foreground">
+                支持 mcpServers 对象与 command / args 配置
+              </Text>
+              <Input
+                testID="mcp-stdio-json-input"
+                value={mcpJson()}
+                onChange={({ value }) => mcpJson.set(value)}
+                placeholder={'{"mcpServers":{"local":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem"]}}}'}
+                multiline
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, minHeight: 92 }}
+              />
+              <Button
+                testID="mcp-stdio-json-import"
+                disabled={busy() || !mcpJson().trim()}
+                onPress={() => { void importMcpJson(); }}
+                class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">一键导入 JSON</Text>
+              </Button>
+            </View>
           </View>
         }>
-          <Input testID="mcp-endpoint-input" value={endpoint()} onChange={({ value }) => endpoint.set(value)} placeholder="https://mcp.example.com/mcp" style={fieldStyle} />
+          <View class="gap-2">
+            <Input testID="mcp-endpoint-input" value={endpoint()} onChange={({ value }) => endpoint.set(value)} placeholder="https://mcp.example.com/mcp" style={fieldStyle} />
+            <View class="gap-2 rounded-(--radius) border border-border bg-muted/40 p-3">
+              <Text class="text-sm font-medium text-foreground">HTTP JSON 一键导入</Text>
+              <Text class="text-xs text-muted-foreground">
+                支持 mcpServers 对象、HTTP URL 和 Authorization Header
+              </Text>
+              <Input
+                testID="mcp-json-input"
+                value={mcpJson()}
+                onChange={({ value }) => mcpJson.set(value)}
+                placeholder={'{"mcpServers":{"docs":{"url":"https://mcp.example.com/mcp"}}}'}
+                multiline
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ ...fieldStyle, minHeight: 92 }}
+              />
+              <Button
+                testID="mcp-json-import"
+                disabled={busy() || !mcpJson().trim()}
+                onPress={() => { void importMcpJson(); }}
+                class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-sm text-primary-foreground">一键导入 JSON</Text>
+              </Button>
+            </View>
+          </View>
         </If>
         <Input testID="mcp-bearer-input" value={bearer()} onChange={({ value }) => bearer.set(value)} placeholder="Bearer Token（可选）" masked style={fieldStyle} />
         <If when={transport() === "http"}>

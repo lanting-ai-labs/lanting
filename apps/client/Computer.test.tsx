@@ -293,3 +293,57 @@ test("桌面按钮用 WebView 打开同一个串流播放页", async () => {
   expect(app.shows("id:computer-desktop-webview")).toBe(true);
   expect(app.texts().some((text) => text.includes("桌面串流"))).toBe(true);
 });
+
+test("浏览器控制面板可以打开页面、点击、输入并查看截图", async () => {
+  const actions: Array<Record<string, unknown>> = [];
+  const app = await openComputers({
+    [`POST ${BASE}/computers/${COMPUTER_ID}/browser`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as Record<string, unknown>;
+      actions.push(body);
+      return {
+        body: {
+          action: body.action,
+          url: "https://example.com/",
+          title: "Example Domain",
+          text: "Example Domain body",
+          elements: [
+            {
+              ref: "1",
+              tag: "a",
+              text: "More information",
+              href: "https://iana.org/domains/example",
+            },
+          ],
+          screenshot_png_base64:
+            body.action === "screenshot" ? "QUJD" : undefined,
+        },
+      };
+    },
+  });
+  await app.waitFor(`id:computer-browser-${COMPUTER_ID}`);
+  await app.press(`id:computer-browser-${COMPUTER_ID}`);
+  await app.waitFor("id:computer-browser-panel");
+
+  await app.type("id:computer-browser-url", "https://example.com");
+  await app.press("id:computer-browser-open");
+  await app.waitFor("id:computer-browser-title");
+  expect(app.texts()).toContain("Example Domain");
+  await app.waitFor("id:computer-browser-element-1");
+  await app.press("id:computer-browser-element-1");
+  await app.press("id:computer-browser-click");
+  await app.type("id:computer-browser-text", "hello");
+  await app.press("id:computer-browser-type");
+  await app.press("id:computer-browser-screenshot");
+  await app.waitFor("id:computer-browser-screenshot-image");
+
+  expect(actions.map((item) => item.action)).toEqual([
+    "open",
+    "click",
+    "type",
+    "screenshot",
+  ]);
+  expect(actions[0]).toEqual({ action: "open", url: "https://example.com" });
+  expect(actions[1]).toEqual({ action: "click", ref: "1" });
+  expect(actions[2]).toEqual({ action: "type", ref: "1", text: "hello" });
+  expect(actions[3]).toEqual({ action: "screenshot", full_page: true });
+});

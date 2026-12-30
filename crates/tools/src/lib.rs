@@ -1838,11 +1838,13 @@ impl Tool for ScheduleTaskTool {
                 space_id: ctx.space_id,
                 project_id: session.project_id,
                 session_id: None,
+                agent_id: None,
                 user_id: Some(user_id),
                 name: &parsed.name,
                 prompt: &parsed.prompt,
                 model: parsed.model.as_deref(),
                 schedule: parsed.schedule,
+                source_kind: "task",
                 enabled: true,
             },
         )
@@ -2061,6 +2063,7 @@ impl Tool for ManageTaskTool {
                         name: patch.name.as_deref(),
                         prompt: patch.prompt.as_deref(),
                         model: patch.model.as_ref().map(|value| value.as_deref()),
+                        agent_id: None,
                         schedule_kind: patch.schedule_kind.as_deref(),
                         interval_minutes: patch.interval_minutes,
                         timezone: patch.timezone.as_deref(),
@@ -2736,11 +2739,8 @@ impl Tool for SkillLoadTool {
             .ok_or_else(|| ToolError::InvalidArguments(format!("unknown skill: {name}")))?;
         Ok(ToolOutput {
             content: format!(
-                "{}\n\nscripts={:?}\nassets={:?}\nui_package={:?}",
-                skill.body,
-                skill.metadata.scripts,
-                skill.metadata.assets,
-                skill.metadata.ui_package
+                "{}\n\nscripts={:?}\nassets={:?}",
+                skill.body, skill.metadata.scripts, skill.metadata.assets
             ),
             is_error: false,
             image_urls: Vec::new(),

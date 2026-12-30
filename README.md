@@ -34,22 +34,27 @@ using tools, and preserving traceable results in one place. See
 - **Command line client**: `lanting-cli` shares the desktop client's server config
   and OS credential store, supports streaming chat, sessions, spaces, models,
   projects, agents, knowledge, files, tasks, artifacts, MCP/Skills, plugins,
-  team policy, computers, audit, and a generic `api` escape hatch for every route.
+  connectors, team policy, computers and browser control, audit, and a generic
+  `api` escape hatch for every route.
 - **Agents and tools**: custom agents, version history, Agent Store, MCP, Skills,
   HTTP Actions, lifecycle Hooks, sub-agent teams, budgets, and cascading
-  cancellation. Runs support request approval, automatic approval, and full access.
+  cancellation. Custom Webhook connectors let external data sources trigger a
+  bound Agent with a JSON payload. Runs support request approval, automatic
+  approval, and full access.
 - **Model configuration**: team and personal providers configured with a base URL
   and token. Users can fetch available models, choose the models to enable, and
   edit context size, output limit, multimodal input, tool use, and reasoning
-  capabilities. Every model picker reads from the configured model list.
+  capabilities. Platform credentials choose from the server's supported provider
+  catalogue, and every model picker reads from the configured model list.
 - **Plugin extensions**: team-distributed plugins, custom JSON manifests and
   composer commands, signed `.nshpkg` extensions, and configurable plugin markets.
 - **Knowledge and memory**: object storage uploads, document parsing,
   structure-aware chunking, pgvector and full-text hybrid retrieval, citations,
   and traceable user, space, and project memories.
 - **Remote computers**: Docker and Firecracker runtimes, terminal and file tools,
-  browser operation, outbound proxies, environment templates, personal secrets,
-  and VPN boundaries. Self-hosted deployments can connect a local `computerd`.
+  direct browser control, outbound proxies, environment templates, personal
+  secrets, and VPN boundaries. Self-hosted deployments can connect a local
+  `computerd`.
 - **Files and content creation**: personal file libraries, document and media
   understanding, image and video generation, artifacts, presentations,
   collaboration, and public Sites.

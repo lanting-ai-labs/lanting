@@ -16,7 +16,6 @@ import {
   installExtension,
   listInstalledExtensions,
   uninstallExtension,
-  updateSkillExtension,
 } from "../extensions";
 import { describeError } from "../format";
 import { workspacePluginCommands } from "../plugins";
@@ -217,25 +216,6 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
     }
   };
 
-  const checkMarketplaceUpdate = async (): Promise<void> => {
-    error.set(null);
-    message.set(null);
-    busy.set(true);
-    try {
-      const update = await updateSkillExtension(marketplaceUrl().trim() || undefined);
-      message.set(
-        update
-          ? `已下载扩展 ${update.version} (${update.build})，下次启动生效`
-          : "当前没有可用更新",
-      );
-      refreshExtensions();
-    } catch (err) {
-      error.set(describeError(err));
-    } finally {
-      busy.set(false);
-    }
-  };
-
   const installLocalExtension = async (): Promise<void> => {
     error.set(null);
     message.set(null);
@@ -314,7 +294,7 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-semibold text-foreground">插件市场</Text>
         <Text class="text-xs text-muted-foreground">
-          配置签名扩展的更新源，并管理本机已安装的 NSH 扩展包。
+          配置插件市场地址，并管理本机已安装的插件扩展包。
         </Text>
         <Input
           testID="plugin-market-url"
@@ -334,16 +314,6 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
             class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
           >
             <Text class="text-xs text-primary-foreground">保存市场地址</Text>
-          </Button>
-          <Button
-            testID="plugin-market-check"
-            disabled={busy()}
-            onPress={() => {
-              void checkMarketplaceUpdate();
-            }}
-            class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
-          >
-            <Text class="text-xs text-foreground">检查更新</Text>
           </Button>
           <Button
             testID="plugin-extension-install"

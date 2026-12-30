@@ -5,7 +5,7 @@ use lanting_types::{ProjectId, RunId, SessionId, SpaceId, UserId};
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
-use crate::models::ScheduledTaskRow;
+use crate::models::{AgentId, ScheduledTaskRow};
 use crate::schedule::{ScheduleKind, ScheduleSpec, next_run_after, validate_schedule};
 use crate::tx::TenantTx;
 
@@ -18,6 +18,8 @@ pub struct NewTask<'a> {
     pub project_id: Option<ProjectId>,
     /// Optional existing session to append runs to.
     pub session_id: Option<SessionId>,
+    /// Optional Agent bound to connector-triggered runs.
+    pub agent_id: Option<AgentId>,
     /// User whose custom instructions apply.
     pub user_id: Option<UserId>,
     /// Human-readable name.
@@ -28,6 +30,8 @@ pub struct NewTask<'a> {
     pub model: Option<&'a str>,
     /// Validated schedule specification.
     pub schedule: ScheduleSpec,
+    /// `task` or `connector`.
+    pub source_kind: &'a str,
     /// Whether the task is active.
     pub enabled: bool,
 }
@@ -41,6 +45,8 @@ pub struct TaskPatch<'a> {
     pub prompt: Option<&'a str>,
     /// New model; `Some(None)` clears it.
     pub model: Option<Option<&'a str>>,
+    /// New Agent binding; `Some(None)` clears it.
+    pub agent_id: Option<Option<AgentId>>,
     /// New schedule kind.
     pub schedule_kind: Option<&'a str>,
     /// New interval in minutes.
@@ -105,11 +111,12 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewTask<'_>) -> Result<Scheduled
     let weekdays = db_weekdays(&new.schedule.weekdays);
     let row = sqlx::query_as::<_, ScheduledTaskRow>(
         "INSERT INTO scheduled_tasks
-             (id, tenant_id, space_id, project_id, session_id, user_id,
+             (id, tenant_id, space_id, project_id, session_id, agent_id, user_id,
               name, prompt, model, interval_minutes, schedule_kind, timezone,
-              run_time, weekdays, day_of_month, run_at, enabled, next_run_at)
+              run_time, weekdays, day_of_month, run_at, enabled, next_run_at,
+              source_kind)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                 $13, $14, $15, $16, $17, $18)
+                 $13, $14, $15, $16, $17, $18, $19, $20)
          RETURNING *",
     )
     .bind(id)
@@ -117,6 +124,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewTask<'_>) -> Result<Scheduled
     .bind(new.space_id.into_inner())
     .bind(new.project_id.map(ProjectId::into_inner))
     .bind(new.session_id.map(SessionId::into_inner))
+    .bind(new.agent_id.map(AgentId::into_inner))
     .bind(new.user_id.map(UserId::into_inner))
     .bind(new.name)
     .bind(new.prompt)
@@ -130,6 +138,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewTask<'_>) -> Result<Scheduled
     .bind(new.schedule.run_at)
     .bind(new.enabled)
     .bind(next_run_at)
+    .bind(new.source_kind)
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
@@ -191,6 +200,10 @@ pub async fn update(
         Some(value) => (true, value),
         None => (false, None),
     };
+    let (set_agent_id, agent_id) = match patch.agent_id {
+        Some(value) => (true, value),
+        None => (false, None),
+    };
     let weekdays = db_weekdays(&schedule.weekdays);
     let row = sqlx::query_as::<_, ScheduledTaskRow>(
         "UPDATE scheduled_tasks
@@ -206,6 +219,7 @@ pub async fn update(
                 run_at = $13,
                 enabled = $14,
                 next_run_at = $15,
+                agent_id = CASE WHEN $16 THEN $17 ELSE agent_id END,
                 updated_at = now()
           WHERE tenant_id = $1 AND id = $2
          RETURNING *",
@@ -225,6 +239,8 @@ pub async fn update(
     .bind(schedule.run_at)
     .bind(enabled)
     .bind(next_run_at)
+    .bind(set_agent_id)
+    .bind(agent_id.map(AgentId::into_inner))
     .fetch_optional(tx.conn())
     .await?;
     row.ok_or_else(|| StoreError::not_found("scheduled_task", id))

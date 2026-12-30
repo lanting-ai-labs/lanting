@@ -550,7 +550,7 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                     runs::NewRun {
                         session_id,
                         parent_run_id: None,
-                        agent_id: None,
+                        agent_id: task.agent_id,
                         created_by_user_id: task.user_id,
                         model: &model,
                         budget: None,
@@ -3425,7 +3425,6 @@ async fn load_persisted_skills(
                 path: row.source_url.unwrap_or_default(),
                 scripts: row.scripts,
                 assets: row.assets,
-                ui_package: row.ui_package,
             },
             body: row.body,
         };
@@ -5597,6 +5596,7 @@ mod tests {
                 space_id: space.id,
                 project_id: None,
                 session_id: Some(session.id),
+                agent_id: None,
                 user_id: Some(user.id),
                 name: "Project model task",
                 prompt: "Use the bound session project",
@@ -5610,6 +5610,7 @@ mod tests {
                     day_of_month: None,
                     run_at: Some(chrono::Utc::now() + chrono::Duration::milliseconds(200)),
                 },
+                source_kind: "task",
                 enabled: true,
             },
         )

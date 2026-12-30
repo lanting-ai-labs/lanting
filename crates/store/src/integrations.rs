@@ -867,8 +867,6 @@ pub struct NewSkill<'a> {
     pub scripts: &'a [String],
     /// Asset files relative to the skill root.
     pub assets: &'a [String],
-    /// Optional signed NSH extension package reference.
-    pub ui_package: Option<&'a str>,
     /// Repository the skill was imported from.
     pub source_url: Option<&'a str>,
 }
@@ -895,8 +893,8 @@ pub async fn create_skill(tx: &mut TenantTx<'_>, new: NewSkill<'_>) -> Result<Sk
     sqlx::query(
         "INSERT INTO skills
              (id, tenant_id, space_id, name, description, version, body, scripts,
-              assets, ui_package, source_url)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+              assets, source_url)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id.into_inner())
     .bind(tenant_id.into_inner())
@@ -907,7 +905,6 @@ pub async fn create_skill(tx: &mut TenantTx<'_>, new: NewSkill<'_>) -> Result<Sk
     .bind(new.body)
     .bind(new.scripts)
     .bind(new.assets)
-    .bind(new.ui_package)
     .bind(new.source_url)
     .execute(tx.conn())
     .await?;

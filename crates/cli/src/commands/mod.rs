@@ -77,6 +77,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Media(args) => resources::media(&ctx, args).await,
         Command::Memories(args) => resources::memories(&ctx, args).await,
         Command::Tasks(args) => resources::tasks(&ctx, args).await,
+        Command::Connectors(args) => resources::connectors(&ctx, args).await,
         Command::Artifacts(args) => resources::artifacts(&ctx, args).await,
         Command::Sites(args) => resources::sites(&ctx, args).await,
         Command::Prompts(args) => resources::prompts(&ctx, args).await,

@@ -362,6 +362,11 @@ export interface ModelInfo {
   config_name?: string;
 }
 
+export interface ModelProviderOption {
+  id: string;
+  name: string;
+}
+
 export type ModelConfigScope = "team" | "personal";
 
 export interface ModelConfigModel {
@@ -896,7 +901,6 @@ export interface Skill {
   body: string;
   scripts: string[];
   assets: string[];
-  ui_package?: string | null;
   source_url?: string | null;
   enabled: boolean;
   created_at?: string;
@@ -1126,6 +1130,8 @@ export interface ScheduledTask {
   model?: string | null;
   project_id?: string | null;
   session_id?: string | null;
+  agent_id?: string | null;
+  source_kind?: "task" | "connector";
   schedule_kind:
     | "once"
     | "interval"
@@ -1207,6 +1213,20 @@ export interface CreateScheduledTaskInput {
   project_id?: string | null;
   session_id?: string | null;
   enabled?: boolean;
+}
+
+export interface ConnectorInput {
+  name: string;
+  prompt: string;
+  agent_id?: string | null;
+  model?: string | null;
+  project_id?: string | null;
+  enabled?: boolean;
+}
+
+export interface CreatedConnector {
+  connector: ScheduledTask;
+  webhook: CreatedTaskWebhook;
 }
 
 export interface UpdateScheduledTaskInput {
@@ -3008,6 +3028,19 @@ export async function listModels(options: ModelListOptions = {}): Promise<ModelI
   return data?.models ?? [];
 }
 
+/** List provider adapters accepted by platform model credentials (`GET /providers`). */
+export async function listModelProviders(
+  options: ApiOptions = {},
+): Promise<ModelProviderOption[]> {
+  const data = await request<ModelProviderOption[] | { providers?: ModelProviderOption[] }>(
+    "GET",
+    "/providers",
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.providers ?? []);
+}
+
 /** List team and personal model configurations (`GET /model-configs`). */
 export async function listModelConfigs(
   scope?: ModelConfigScope,
@@ -3407,6 +3440,87 @@ export function triggerTask(taskId: string, options: ApiOptions = {}): Promise<S
   return request<ScheduledTask>(
     "POST",
     `/tasks/${encodeURIComponent(taskId)}/run-now`,
+    {},
+    options,
+  );
+}
+
+/** List custom data-source connectors in the active space. */
+export function listConnectors(options: ApiOptions = {}): Promise<ScheduledTask[]> {
+  return request<ScheduledTask[]>("GET", "/connectors", undefined, options);
+}
+
+/** Create a webhook connector bound to an Agent. */
+export function createConnector(
+  input: ConnectorInput,
+  options: ApiOptions = {},
+): Promise<CreatedConnector> {
+  return request<CreatedConnector>(
+    "POST",
+    "/connectors",
+    definedFields({
+      name: input.name,
+      prompt: input.prompt,
+      agent_id: input.agent_id,
+      model: input.model,
+      project_id: input.project_id ?? undefined,
+      enabled: input.enabled,
+    }),
+    options,
+  );
+}
+
+/** Update a connector's name, prompt, Agent binding or enabled state. */
+export function updateConnector(
+  connectorId: string,
+  patch: Partial<ConnectorInput>,
+  options: ApiOptions = {},
+): Promise<ScheduledTask> {
+  return request<ScheduledTask>(
+    "PATCH",
+    `/connectors/${encodeURIComponent(connectorId)}`,
+    definedFields({
+      name: patch.name,
+      prompt: patch.prompt,
+      agent_id: patch.agent_id,
+      model: patch.model,
+      enabled: patch.enabled,
+    }),
+    options,
+  );
+}
+
+/** Delete one connector. */
+export function deleteConnector(connectorId: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/connectors/${encodeURIComponent(connectorId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Rotate the connector webhook token; the plaintext path is returned once. */
+export function rotateConnectorToken(
+  connectorId: string,
+  options: ApiOptions = {},
+): Promise<CreatedTaskWebhook> {
+  return request<CreatedTaskWebhook>(
+    "POST",
+    `/connectors/${encodeURIComponent(connectorId)}/rotate-token`,
+    {},
+    options,
+  );
+}
+
+/** Queue one connector run immediately. */
+export function triggerConnector(
+  connectorId: string,
+  options: ApiOptions = {},
+): Promise<ScheduledTask> {
+  return request<ScheduledTask>(
+    "POST",
+    `/connectors/${encodeURIComponent(connectorId)}/trigger`,
     {},
     options,
   );
@@ -4100,6 +4214,60 @@ export function execComputerCommand(
     "POST",
     `/computers/${encodeURIComponent(computerId)}/exec`,
     { command, cwd },
+    options,
+  );
+}
+
+export interface ComputerBrowserRequest {
+  action:
+    | "open"
+    | "snapshot"
+    | "click"
+    | "type"
+    | "key"
+    | "scroll"
+    | "back"
+    | "forward"
+    | "screenshot";
+  url?: string;
+  ref?: string;
+  selector?: string;
+  text?: string;
+  key?: string;
+  amount?: number;
+  full_page?: boolean;
+}
+
+export interface ComputerBrowserElement {
+  ref: string;
+  tag: string;
+  input_type?: string;
+  role?: string;
+  text: string;
+  href?: string;
+  placeholder?: string;
+  value?: string;
+}
+
+export interface ComputerBrowserResult {
+  action: string;
+  url: string;
+  title: string;
+  text: string;
+  elements: ComputerBrowserElement[];
+  screenshot_png_base64?: string | null;
+}
+
+/** Control the headless browser inside a cloud computer. */
+export function controlComputerBrowser(
+  computerId: string,
+  input: ComputerBrowserRequest,
+  options: ApiOptions = {},
+): Promise<ComputerBrowserResult> {
+  return request<ComputerBrowserResult>(
+    "POST",
+    `/computers/${encodeURIComponent(computerId)}/browser`,
+    definedFields(input),
     options,
   );
 }

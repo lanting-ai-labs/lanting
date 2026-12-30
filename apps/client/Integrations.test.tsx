@@ -165,6 +165,58 @@ test("MCP JSON 配置可以一键导入多个服务", async () => {
   });
 });
 
+test("stdio 位置提供 MCP JSON 一键导入", async () => {
+  const app = await openIntegrations({
+    [`POST ${BASE}/mcp-servers`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          id: "mcp-stdio-json",
+          ...body,
+          has_bearer: false,
+          oauth_connected: false,
+          enabled: true,
+        },
+      };
+    },
+  });
+  await app.press("id:mcp-transport-stdio");
+  await app.waitFor("id:mcp-stdio-json-input");
+  await app.type(
+    "id:mcp-stdio-json-input",
+    JSON.stringify({
+      mcpServers: {
+        filesystem: {
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+        },
+      },
+    }),
+  );
+  await app.press("id:mcp-stdio-json-import");
+  await app.waitFor("id:mcp-row-mcp-stdio-json");
+  const post = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/mcp-servers`,
+    );
+  expect(JSON.parse(post?.body ?? "{}")).toMatchObject({
+    name: "filesystem",
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+  });
+});
+
+test("扩展配置不再展示 Skill UI 扩展入口", async () => {
+  const app = await openIntegrations({}, "advanced");
+  expect(app.shows("id:extension-feed-input")).toBe(false);
+  expect(app.shows("id:extension-check")).toBe(false);
+  expect(app.texts()).not.toContain("Skill UI 扩展");
+});
+
 test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async () => {
   let server = {
     id: "mcp-oauth",

@@ -16,6 +16,7 @@ import type {
   ModelConfigScope,
 } from "../api";
 import { describeError } from "../format";
+import { UiIcon } from "./UiIcon";
 
 const providerItems: SelectItem[] = [
   { value: "openai-compat", title: "OpenAI 兼容接口" },
@@ -353,7 +354,6 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
           style={fieldStyle}
         />
         <Select
-          testID="model-config-provider"
           items={providerItems}
           value={provider()}
           onChange={({ value }) => {
@@ -363,6 +363,21 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
           popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
           backdropClass="bg-black/30"
           itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+          trigger={
+            <View
+              testID="model-config-provider"
+              class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2.5 py-2 active:bg-accent"
+            >
+              <Text class="text-sm text-foreground">
+                {providerItems.find((item) => item.value === provider())?.title ??
+                  provider()}
+              </Text>
+              <UiIcon
+                name="chevron-down"
+                size={13}
+              />
+            </View>
+          }
         />
         <Input
           testID="model-config-base-url"

@@ -1750,6 +1750,8 @@ pub struct ScheduledTaskRow {
     pub project_id: Option<ProjectId>,
     /// Optional existing session to append runs to.
     pub session_id: Option<SessionId>,
+    /// Optional Agent bound to connector-triggered runs.
+    pub agent_id: Option<AgentId>,
     /// User who created the task and whose custom instructions apply.
     pub user_id: Option<UserId>,
     /// Human-readable task name.
@@ -1762,6 +1764,8 @@ pub struct ScheduledTaskRow {
     pub interval_minutes: Option<i32>,
     /// Recurrence kind.
     pub schedule_kind: String,
+    /// `task` for scheduled prompts, `connector` for custom data sources.
+    pub source_kind: String,
     /// IANA timezone used for wall-clock schedules.
     pub timezone: String,
     /// Local run time for recurring schedules.
@@ -1794,12 +1798,14 @@ pg_row!(ScheduledTaskRow, |row| {
     session_id: row
         .try_get::<Option<Uuid>, _>("session_id")?
         .map(SessionId::new),
+    agent_id: row.try_get::<Option<Uuid>, _>("agent_id")?.map(AgentId::new),
     user_id: row.try_get::<Option<Uuid>, _>("user_id")?.map(UserId::new),
     name: row.try_get("name")?,
     prompt: row.try_get("prompt")?,
     model: row.try_get("model")?,
     interval_minutes: row.try_get("interval_minutes")?,
     schedule_kind: row.try_get("schedule_kind")?,
+    source_kind: row.try_get("source_kind")?,
     timezone: row.try_get("timezone")?,
     run_time: row.try_get("run_time")?,
     weekdays: row.try_get("weekdays")?,
@@ -2778,8 +2784,6 @@ pub struct SkillRow {
     pub scripts: Vec<String>,
     /// Asset files relative to the skill root.
     pub assets: Vec<String>,
-    /// Optional signed NSH extension package reference.
-    pub ui_package: Option<String>,
     /// Repository the skill was imported from.
     pub source_url: Option<String>,
     /// Enabled flag.
@@ -2800,7 +2804,6 @@ pg_row!(SkillRow, |row| {
     body: row.try_get("body")?,
     scripts: row.try_get("scripts")?,
     assets: row.try_get("assets")?,
-    ui_package: row.try_get("ui_package")?,
     source_url: row.try_get("source_url")?,
     enabled: row.try_get("enabled")?,
     created_at: row.try_get("created_at")?,

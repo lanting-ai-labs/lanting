@@ -563,10 +563,14 @@ pub struct ScheduledTaskView {
     pub project_id: Option<ProjectId>,
     /// Optional existing session to append runs to.
     pub session_id: Option<SessionId>,
+    /// Optional Agent bound to connector-triggered runs.
+    pub agent_id: Option<AgentId>,
     /// Recurrence interval in minutes for interval schedules.
     pub interval_minutes: Option<i32>,
     /// Schedule kind.
     pub schedule_kind: String,
+    /// `task` for scheduled prompts, `connector` for custom data sources.
+    pub source_kind: String,
     /// IANA timezone.
     pub timezone: String,
     /// Local wall-clock time in `HH:MM` format.
@@ -689,8 +693,12 @@ pub struct NewTaskInput {
     pub project_id: Option<ProjectId>,
     /// Optional existing session.
     pub session_id: Option<SessionId>,
+    /// Optional Agent bound to connector-triggered runs.
+    pub agent_id: Option<AgentId>,
     /// Schedule kind.
     pub schedule_kind: String,
+    /// `task` or `connector`.
+    pub source_kind: String,
     /// Recurrence interval in minutes.
     pub interval_minutes: Option<i32>,
     /// IANA timezone.
@@ -716,6 +724,8 @@ pub struct TaskPatch {
     pub prompt: Option<String>,
     /// New model; `Some(None)` clears it.
     pub model: Option<Option<String>>,
+    /// New Agent binding; `Some(None)` clears it.
+    pub agent_id: Option<Option<AgentId>>,
     /// New schedule kind.
     pub schedule_kind: Option<String>,
     /// New interval.
@@ -1995,7 +2005,6 @@ pub struct SkillView {
     pub body: String,
     pub scripts: Vec<String>,
     pub assets: Vec<String>,
-    pub ui_package: Option<String>,
     pub source_url: Option<String>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -2011,7 +2020,6 @@ pub struct NewSkillInput {
     pub body: String,
     pub scripts: Vec<String>,
     pub assets: Vec<String>,
-    pub ui_package: Option<String>,
     pub source_url: Option<String>,
 }
 
@@ -6273,6 +6281,11 @@ fn task_webhook_prompt(prompt: &str, payload: &serde_json::Value) -> String {
         serde_json::Value::String(value) => value.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| "{}".to_owned()),
     };
+    if prompt.contains("{{payload}}") || prompt.contains("{{data}}") {
+        return prompt
+            .replace("{{payload}}", &rendered)
+            .replace("{{data}}", &rendered);
+    }
     format!("{prompt}\n\nWebhook payload:\n{rendered}")
 }
 
@@ -6287,8 +6300,10 @@ fn task_view(
         model: row.model,
         project_id: row.project_id,
         session_id: row.session_id,
+        agent_id: row.agent_id,
         interval_minutes: row.interval_minutes,
         schedule_kind: row.schedule_kind,
+        source_kind: row.source_kind,
         timezone: row.timezone,
         run_time: row.run_time.map(|time| time.format("%H:%M").to_string()),
         weekdays: row
@@ -7539,7 +7554,6 @@ pub(crate) fn skill_view(row: SkillRow) -> SkillView {
         body: row.body,
         scripts: row.scripts,
         assets: row.assets,
-        ui_package: row.ui_package,
         source_url: row.source_url,
         enabled: row.enabled,
         created_at: row.created_at,
@@ -8978,6 +8992,7 @@ impl Backend for PgBackend {
                 space_id,
                 project_id: input.project_id,
                 session_id: input.session_id,
+                agent_id: input.agent_id,
                 user_id: Some(user_id),
                 name: &input.name,
                 prompt: &input.prompt,
@@ -8998,6 +9013,7 @@ impl Backend for PgBackend {
                     day_of_month: input.day_of_month,
                     run_at: input.run_at,
                 },
+                source_kind: &input.source_kind,
                 enabled: input.enabled,
             },
         )
@@ -9025,6 +9041,7 @@ impl Backend for PgBackend {
                 name: patch.name.as_deref(),
                 prompt: patch.prompt.as_deref(),
                 model: patch.model.as_ref().map(|value| value.as_deref()),
+                agent_id: patch.agent_id,
                 schedule_kind: patch.schedule_kind.as_deref(),
                 interval_minutes: patch.interval_minutes,
                 timezone: patch.timezone.as_deref(),
@@ -9443,10 +9460,10 @@ impl Backend for PgBackend {
                 effective_project_id,
                 RunOptions {
                     model: task.model.clone(),
-                    agent_id: None,
+                    agent_id: task.agent_id,
                     budget: Some(serde_json::json!({
                         "task_id": task.id.to_string(),
-                        "trigger": "webhook"
+                        "trigger": if task.source_kind == "connector" { "connector" } else { "webhook" }
                     })),
                     actor_user_id: task.user_id,
                 },
@@ -9649,11 +9666,13 @@ impl Backend for PgBackend {
                 space_id,
                 project_id: None,
                 session_id: None,
+                agent_id: None,
                 user_id: Some(user_id),
                 name: &task.name,
                 prompt: &task.prompt,
                 model: model.as_deref(),
                 schedule,
+                source_kind: "task",
                 enabled,
             },
         )
@@ -13268,7 +13287,6 @@ impl Backend for PgBackend {
                     body: &input.body,
                     scripts: &input.scripts,
                     assets: &input.assets,
-                    ui_package: input.ui_package.as_deref(),
                     source_url: input.source_url.as_deref(),
                 },
             )
@@ -14461,7 +14479,6 @@ impl Backend for PgBackend {
                     body: skill.body.trim(),
                     scripts: &[],
                     assets: &[],
-                    ui_package: None,
                     source_url: None,
                 },
             )
@@ -15129,6 +15146,23 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_prompts_inject_webhook_payloads() {
+        let payload = serde_json::json!({"issue": 42});
+        assert_eq!(
+            task_webhook_prompt("Triage {{payload}}", &payload),
+            "Triage {\n  \"issue\": 42\n}"
+        );
+        assert_eq!(
+            task_webhook_prompt("Read {{data}}", &payload),
+            "Read {\n  \"issue\": 42\n}"
+        );
+        assert!(
+            task_webhook_prompt("Handle the event", &payload)
+                .ends_with("Webhook payload:\n{\n  \"issue\": 42\n}")
+        );
+    }
 
     #[test]
     fn model_allowlist_handles_provider_prefixes_and_model_tags() {

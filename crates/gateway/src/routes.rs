@@ -86,6 +86,7 @@ use lanting_computer::{
     ComputerState, CreateComputer, DEFAULT_CPU_LIMIT, DEFAULT_IMAGE, DEFAULT_MEMORY_MB,
     DEFAULT_NAME,
 };
+use lanting_computerd::browser::{BrowserRequest, BrowserResponse};
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_knowledge::{DEFAULT_PRESIGN_TTL, DEFAULT_TOP_K, MAX_TOP_K};
 use lanting_store::{
@@ -4595,11 +4596,15 @@ pub async fn list_tasks(
     Auth(principal): Auth,
 ) -> Result<Json<Vec<ScheduledTaskView>>, ApiError> {
     authorize(&state, principal, Action::ReadSession)?;
+    let tasks = state
+        .backend
+        .list_tasks(principal.tenant_id, principal.space_id)
+        .await?;
     Ok(Json(
-        state
-            .backend
-            .list_tasks(principal.tenant_id, principal.space_id)
-            .await?,
+        tasks
+            .into_iter()
+            .filter(|task| task.source_kind != "connector")
+            .collect(),
     ))
 }
 
@@ -4761,7 +4766,9 @@ pub async fn create_task(
                 model,
                 project_id: body.project_id,
                 session_id: body.session_id,
+                agent_id: None,
                 schedule_kind: schedule_kind.as_db().to_owned(),
+                source_kind: "task".to_owned(),
                 interval_minutes: body.interval_minutes,
                 timezone: schedule.timezone,
                 run_time: schedule.run_time,
@@ -4850,6 +4857,7 @@ pub async fn update_task(
                 name: body.name.map(|value| value.trim().to_owned()),
                 prompt: body.prompt.map(|value| value.trim().to_owned()),
                 model,
+                agent_id: None,
                 schedule_kind: body.schedule_kind,
                 interval_minutes: body.interval_minutes,
                 timezone: body.timezone,
@@ -4975,6 +4983,292 @@ pub async fn trigger_task_webhook(
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"accepted": true})),
+    ))
+}
+
+/// Request body of `POST /connectors`.
+#[derive(Debug, Deserialize)]
+pub struct CreateConnectorRequest {
+    /// Connector display name.
+    pub name: String,
+    /// Prompt template sent to the bound Agent.
+    pub prompt: String,
+    /// Optional Agent to run; omitted uses the space default.
+    #[serde(default)]
+    pub agent_id: Option<AgentId>,
+    /// Optional model override.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional project for generated sessions.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// Whether the connector accepts triggers.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Request body of `PATCH /connectors/{id}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateConnectorRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub agent_id: Option<Option<AgentId>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub model: Option<Option<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// A connector plus its one-time webhook token.
+#[derive(Debug, Serialize)]
+pub struct CreatedConnectorView {
+    pub connector: ScheduledTaskView,
+    pub webhook: CreatedTaskWebhookView,
+}
+
+fn connector_webhook_token() -> (String, String) {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let hash = hash_share_token(&token);
+    (token, hash)
+}
+
+async fn find_connector(
+    state: &AppState,
+    principal: Principal,
+    connector_id: Uuid,
+) -> Result<ScheduledTaskView, ApiError> {
+    state
+        .backend
+        .list_tasks(principal.tenant_id, principal.space_id)
+        .await?
+        .into_iter()
+        .find(|task| task.id == connector_id && task.source_kind == "connector")
+        .ok_or_else(|| ApiError::not_found("connector not found"))
+}
+
+async fn validate_connector_agent(
+    state: &AppState,
+    principal: Principal,
+    agent_id: Option<AgentId>,
+) -> Result<(), ApiError> {
+    let Some(agent_id) = agent_id else {
+        return Ok(());
+    };
+    let agents = state
+        .backend
+        .list_agents(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    let agent = agents
+        .into_iter()
+        .find(|agent| agent.id == agent_id)
+        .ok_or_else(|| ApiError::not_found(format!("agent {agent_id} not found")))?;
+    if !agent.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            format!("agent {} is disabled", agent.name),
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /connectors` — custom data-source connectors of the active space.
+pub async fn list_connectors(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ScheduledTaskView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let tasks = state
+        .backend
+        .list_tasks(principal.tenant_id, principal.space_id)
+        .await?;
+    Ok(Json(
+        tasks
+            .into_iter()
+            .filter(|task| task.source_kind == "connector")
+            .collect(),
+    ))
+}
+
+/// `POST /connectors` — create a webhook connector bound to an Agent.
+pub async fn create_connector(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<CreateConnectorRequest>,
+) -> Result<(StatusCode, Json<CreatedConnectorView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    validate_task_fields(Some(&body.name), Some(&body.prompt))?;
+    validate_connector_agent(&state, principal, body.agent_id).await?;
+    let model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
+    let schedule = lanting_store::schedule::ScheduleSpec {
+        kind: lanting_store::schedule::ScheduleKind::Webhook,
+        timezone: "UTC".to_owned(),
+        interval_minutes: None,
+        run_time: None,
+        weekdays: Vec::new(),
+        day_of_month: None,
+        run_at: None,
+    };
+    let connector = state
+        .backend
+        .create_task(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            NewTaskInput {
+                name: body.name.trim().to_owned(),
+                prompt: body.prompt.trim().to_owned(),
+                model,
+                project_id: body.project_id,
+                session_id: None,
+                agent_id: body.agent_id,
+                schedule_kind: "webhook".to_owned(),
+                source_kind: "connector".to_owned(),
+                interval_minutes: None,
+                timezone: schedule.timezone,
+                run_time: None,
+                weekdays: Vec::new(),
+                day_of_month: None,
+                run_at: None,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    let (token, token_hash) = connector_webhook_token();
+    let webhook = state
+        .backend
+        .create_task_webhook(
+            principal.tenant_id,
+            principal.space_id,
+            connector.id,
+            principal.user_id,
+            &token_hash,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedConnectorView {
+            connector,
+            webhook: CreatedTaskWebhookView {
+                webhook,
+                path: format!("/connector-webhooks/{token}"),
+                token,
+            },
+        }),
+    ))
+}
+
+/// `PATCH /connectors/{id}` — update connector metadata and Agent binding.
+pub async fn update_connector(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(connector_id): Path<Uuid>,
+    Json(body): Json<UpdateConnectorRequest>,
+) -> Result<Json<ScheduledTaskView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    find_connector(&state, principal, connector_id).await?;
+    validate_task_fields(body.name.as_deref(), body.prompt.as_deref())?;
+    let model = match body.model {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => Some(resolve_run_model(&state, principal, Some(&raw)).await?),
+    };
+    if let Some(Some(agent_id)) = body.agent_id {
+        validate_connector_agent(&state, principal, Some(agent_id)).await?;
+    }
+    let updated = state
+        .backend
+        .update_task(
+            principal.tenant_id,
+            principal.space_id,
+            connector_id,
+            TaskPatch {
+                name: body.name.map(|value| value.trim().to_owned()),
+                prompt: body.prompt.map(|value| value.trim().to_owned()),
+                model,
+                agent_id: body.agent_id,
+                schedule_kind: None,
+                interval_minutes: None,
+                timezone: None,
+                run_time: None,
+                weekdays: None,
+                day_of_month: None,
+                run_at: None,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
+/// `DELETE /connectors/{id}` — delete one connector.
+pub async fn delete_connector(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(connector_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    find_connector(&state, principal, connector_id).await?;
+    state
+        .backend
+        .delete_task(principal.tenant_id, principal.space_id, connector_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /connectors/{id}/rotate-token` — rotate a connector webhook URL.
+pub async fn rotate_connector_token(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(connector_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<CreatedTaskWebhookView>), ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    find_connector(&state, principal, connector_id).await?;
+    let (token, token_hash) = connector_webhook_token();
+    let webhook = state
+        .backend
+        .create_task_webhook(
+            principal.tenant_id,
+            principal.space_id,
+            connector_id,
+            principal.user_id,
+            &token_hash,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedTaskWebhookView {
+            webhook,
+            path: format!("/connector-webhooks/{token}"),
+            token,
+        }),
+    ))
+}
+
+/// `POST /connectors/{id}/trigger` — queue one connector run immediately.
+pub async fn trigger_connector(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(connector_id): Path<Uuid>,
+) -> Result<Json<ScheduledTaskView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let connector = find_connector(&state, principal, connector_id).await?;
+    if !connector.enabled {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "connector_disabled",
+            "enable the connector before triggering it",
+        ));
+    }
+    Ok(Json(
+        state
+            .backend
+            .trigger_task(principal.tenant_id, principal.space_id, connector_id)
+            .await?,
     ))
 }
 
@@ -8355,6 +8649,42 @@ pub async fn list_models(
     Ok(Json(models))
 }
 
+/// One model provider the gateway can invoke.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderView {
+    /// Canonical provider identifier stored with credentials and configs.
+    pub id: &'static str,
+    /// Human-readable provider name.
+    pub name: &'static str,
+}
+
+fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "gemini" => "Gemini",
+        "openai-compat" => "OpenAI-compatible",
+        _ => "Unknown provider",
+    }
+}
+
+/// `GET /providers` — providers supported by the platform credential store.
+pub async fn list_providers(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<Vec<ProviderView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        lanting_provider::SUPPORTED_PROVIDERS
+            .into_iter()
+            .map(|id| ProviderView {
+                id,
+                name: provider_display_name(id),
+            })
+            .collect(),
+    ))
+}
+
 async fn allowed_models_for_space(
     state: &AppState,
     principal: Principal,
@@ -8956,11 +9286,21 @@ pub async fn create_credential(
         ));
     }
 
-    let provider = body.provider.trim();
-    if provider.is_empty() {
+    let raw_provider = body.provider.trim();
+    if raw_provider.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_credential",
             "provider is empty",
+        ));
+    }
+    let provider = lanting_provider::canonical_provider_name(raw_provider);
+    if !lanting_provider::SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+        return Err(ApiError::bad_request(
+            "unsupported_provider",
+            format!(
+                "unsupported provider {raw_provider}; use {}",
+                lanting_provider::SUPPORTED_PROVIDERS.join(", ")
+            ),
         ));
     }
     let api_key = body.api_key.trim();
@@ -8977,7 +9317,7 @@ pub async fn create_credential(
         .create_credential(
             principal.tenant_id,
             principal.space_id,
-            provider,
+            &provider,
             label.trim(),
             api_key,
         )
@@ -12936,7 +13276,6 @@ fn skill_to_input(skill: lanting_skills::Skill, source_url: Option<String>) -> N
         body: skill.body,
         scripts: skill.metadata.scripts,
         assets: skill.metadata.assets,
-        ui_package: skill.metadata.ui_package,
         source_url,
     }
 }
@@ -15358,6 +15697,23 @@ pub async fn computer_exec(
     state
         .computer_ops
         .exec(computer_id, request)
+        .await
+        .map(Json)
+        .map_err(map_computer_ops_error)
+}
+
+/// `POST /computers/{id}/browser` — controls the computer's headless browser.
+pub async fn computer_browser(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(computer_id): Path<ComputerId>,
+    Json(request): Json<BrowserRequest>,
+) -> Result<Json<BrowserResponse>, ApiError> {
+    authorize(&state, principal, Action::WriteComputer)?;
+    ensure_live_computer(&state, principal, computer_id).await?;
+    state
+        .computer_ops
+        .browser(computer_id, request)
         .await
         .map(Json)
         .map_err(map_computer_ops_error)

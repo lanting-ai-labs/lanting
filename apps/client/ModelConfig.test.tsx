@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { StubRequest, StubResponse } from "nsh/test";
 
-import { MODELS, USAGE_SUMMARY } from "./src/api-fixtures";
+import { CREDENTIAL_ID, MODELS, USAGE_SUMMARY } from "./src/api-fixtures";
 import type { ModelInfo } from "./src/api";
 
 const BASE = "https://api.lanting.example";
@@ -159,4 +159,54 @@ test("可以拉取并保存团队模型配置，随后在模型选择器中使�
   await app.waitFor("text:团队 · 公司模型");
   await app.waitFor("text:Team A");
   expect(app.texts()).toContain("团队");
+});
+
+test("平台模型服务凭据从服务端 provider 目录中选择并提交规范名称", async () => {
+  let submitted: Record<string, unknown> | null = null;
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/providers`]: {
+        body: [
+          { id: "openai", name: "OpenAI" },
+          { id: "anthropic", name: "Anthropic" },
+          { id: "gemini", name: "Gemini" },
+          { id: "openai-compat", name: "OpenAI-compatible" },
+        ],
+      },
+      [`POST ${BASE}/credentials`]: (request) => {
+        submitted = JSON.parse(request.body ?? "{}") as Record<string, unknown>;
+        return {
+          status: 201,
+          body: {
+            id: CREDENTIAL_ID,
+            provider: submitted.provider,
+            label: submitted.label,
+            created_at: "2026-01-01T00:00:00Z",
+          },
+        };
+      },
+    }),
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:credential-provider");
+  await app.press("id:credential-provider");
+  await app.waitFor("text:Anthropic");
+  await app.press("text:Anthropic");
+  await app.type("id:credential-label", "团队主账号");
+  await app.type("id:credential-key", "placeholder-key");
+  await app.press("id:credential-add");
+  await app.waitUntil(() => submitted !== null);
+  expect(submitted).toEqual({
+    provider: "anthropic",
+    label: "团队主账号",
+    api_key: "placeholder-key",
+  });
 });

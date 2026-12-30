@@ -14,6 +14,9 @@ use crate::openai::OpenAiProvider;
 use crate::openai_compat::{CapabilitiesProfile, OpenAiCompatProvider};
 use crate::{ModelCapabilities, ModelProvider, ProviderError};
 
+/// Canonical provider identifiers accepted by [`build_provider`].
+pub const SUPPORTED_PROVIDERS: [&str; 4] = ["openai", "anthropic", "gemini", "openai-compat"];
+
 /// Builds the adapter for `provider`.
 ///
 /// | `provider` | adapter | default `base_url` |
@@ -71,7 +74,7 @@ pub fn build_provider_with_capabilities(
 }
 
 /// Maps aliases onto the canonical provider name used as the cache key.
-fn canonical_provider_name(provider: &str) -> String {
+pub fn canonical_provider_name(provider: &str) -> String {
     let name = provider.trim().to_ascii_lowercase();
     match name.as_str() {
         "claude" => "anthropic".to_owned(),

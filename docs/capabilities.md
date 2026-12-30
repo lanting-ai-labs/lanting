@@ -26,8 +26,8 @@
 - **版本历史**：每次修订保存不可变版本，可恢复旧版本；分享和安装时剥离密钥与 OAuth 连接。
 - **Agent 团队**：`spawn_agent` 与 `handoff` 创建子 run，展示运行树，继承预算并支持级联取消。
 - **Agent Store**：跨空间目录、分类、标签、搜索、排序、收藏、安装量、运行量、发布者资料与公开页面。
-- **MCP**：stdio 与 Streamable HTTP 客户端、工具/资源/提示词发现、OAuth 多账号、默认账号与逐 run 选择。
-- **Skills**：`SKILL.md` 解析、仓库导入、渐进披露、可视化编辑与签名扩展包。
+- **MCP**：stdio 与 Streamable HTTP 客户端、工具/资源/提示词发现、OAuth 多账号、默认账号与逐 run 选择；HTTP 与 stdio 配置区都支持粘贴 `mcpServers` JSON 一键导入。
+- **Skills**：`SKILL.md` 解析、仓库、URL 与 ZIP 导入、渐进披露和可视化编辑。
 - **Managed Hooks**：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`，
   支持 MCP Tool 与远程电脑 Command handler。
 - **HTTP Actions**：OpenAPI 参数映射、Bearer/API Key/OAuth 2.1、静态密钥加密与写操作审批。
@@ -56,12 +56,18 @@
 - **语音**：语音转写、输入框听写、助手朗读、实时语音对话与连续监听。
 - **Canvas**：持久化文档/代码/演示文稿画布，支持版本恢复、分享、多人协作、公开 Sites 与 Remix。
 - **定时任务**：一次性、间隔、每日、工作日、每周与每月调度，支持 IANA 时区、Webhook、分享与立即运行。
+- **数据源连接器**：为外部 Webhook 数据源配置名称、触发提示词、模型覆盖与绑定 Agent；
+  创建/轮换一次性展示的 Webhook URL，支持立即触发、启停、编辑与删除，请求体 JSON
+  通过 `{{payload}}` / `{{data}}` 注入提示词，运行结果进入普通会话与活动记录。
 - **Pulse、通知与活动**：每日摘要、站内/系统通知、未读角标与跨运行活动聚合。
 
 ## 5. 远程电脑与执行安全
 
 - **运行时**：Docker 与 Firecracker 边界，支持资源配额、到期回收、挂起与持久卷。
-- **终端与文件**：WebSocket PTY、受限文件读写、命令执行、浏览器自动化与桌面串流回退。
+- **电脑与浏览器控制**：WebSocket PTY、受限文件读写、命令执行、桌面串流回退，以及
+  客户端内直接打开页面、刷新元素快照、点击、输入、按键、滚动、前进后退和整页截图的
+  无头浏览器控制面板；同一能力也作为 `computer_exec` / `computer_fs` / `browser`
+  工具提供给 Agent。
 - **环境模板**：镜像、CPU/内存、install/start script、非敏感环境变量、必需密钥、代理代换与出站白名单。
 - **个人密钥库**：加密保存环境密钥，接口只返回名称和元数据，不返回密文或明文。
 - **命令规则**：工作区规则支持 `allow` / `prompt` / `forbidden`、正则与示例自检。
@@ -90,6 +96,7 @@
   查看关于与退出登录；检查更新位于「关于 Lanting」弹窗内。
 - **命令行客户端**：`lanting-cli` 复用桌面端服务端配置与系统凭据库，覆盖认证、流式
   对话、会话、空间、模型配置、项目、Agent、知识库、文件、任务、画布、MCP/Skill、
-  插件、团队治理、云电脑、审计，并提供通用 `api` 子命令调用全部网关路由。
+  插件、数据源连接器、团队治理、云电脑与浏览器控制、审计，并提供通用 `api` 子命令
+  调用全部网关路由。
 - **构建发布**：Linux、macOS、Windows、Web、iOS 与 Android 安装包，签名包、OTA 清单与校验和。
 - **本地验证**：`nsh check`、NSH 测试、Rust workspace 测试、Clippy、真实 PostgreSQL/RLS 测试。

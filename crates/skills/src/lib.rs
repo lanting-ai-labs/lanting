@@ -42,9 +42,6 @@ pub struct SkillMetadata {
     /// Available assets under `assets/`.
     #[serde(default)]
     pub assets: Vec<String>,
-    /// Optional NSH extension package path.
-    #[serde(default)]
-    pub ui_package: Option<String>,
 }
 
 /// A loaded skill including its full instruction body.
@@ -106,7 +103,6 @@ impl SkillRegistry {
                 path: String::new(),
                 scripts: Vec::new(),
                 assets: Vec::new(),
-                ui_package: None,
             })
             .collect();
         catalog.sort_by(|a, b| a.name.cmp(&b.name));
@@ -151,16 +147,6 @@ pub fn parse_repository(root: impl AsRef<Path>) -> Result<Vec<Skill>, SkillError
             .into_owned();
         skill.metadata.scripts = list_files(directory.join("scripts"));
         skill.metadata.assets = list_files(directory.join("assets"));
-        if directory.join("ui.nshpkg").is_file() {
-            skill.metadata.ui_package = Some(
-                directory
-                    .strip_prefix(root)
-                    .unwrap_or(directory)
-                    .join("ui.nshpkg")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
         skills.push(skill);
     }
     Ok(skills)
@@ -209,7 +195,6 @@ pub fn parse_skill_md(markdown: &str) -> Result<Skill, SkillError> {
             path: String::new(),
             scripts: Vec::new(),
             assets: Vec::new(),
-            ui_package: None,
         },
         body,
     })
@@ -274,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_import_discovers_scripts_assets_and_ui_package() {
+    fn repository_import_discovers_scripts_and_assets() {
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join("demo");
         std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
@@ -286,13 +271,11 @@ mod tests {
         .unwrap();
         std::fs::write(skill_dir.join("scripts/run.sh"), "echo ok").unwrap();
         std::fs::write(skill_dir.join("assets/data.txt"), "data").unwrap();
-        std::fs::write(skill_dir.join("ui.nshpkg"), "placeholder").unwrap();
 
         let mut registry = SkillRegistry::new();
         assert_eq!(registry.import_repository(dir.path()).unwrap(), 1);
         let skill = registry.load("repo-demo").unwrap();
         assert_eq!(skill.metadata.scripts, vec!["run.sh"]);
         assert_eq!(skill.metadata.assets, vec!["data.txt"]);
-        assert!(skill.metadata.ui_package.is_some());
     }
 }

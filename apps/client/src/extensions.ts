@@ -1,14 +1,5 @@
 import { Extensions } from "nsh/extensions";
-import { checkForExtension, downloadExtension, installedExtensions } from "nsh/updater";
-
-export const SKILL_EXTENSION_ID = "ai.lanting.skill-ui";
-
-export interface ExtensionUpdateResult {
-  id: string;
-  version: string;
-  build: number;
-  restartRequired: boolean;
-}
+import { installedExtensions } from "nsh/updater";
 
 /** Installed signed extension packages visible to the running launcher. */
 export function listInstalledExtensions() {
@@ -34,19 +25,4 @@ export function installExtension(bytes: Uint8Array | ArrayBuffer) {
 /** Deactivates an extension, runs its cleanup, and removes its package. */
 export function uninstallExtension(id: string) {
   return Extensions.uninstall(id);
-}
-
-/** Checks the signed extension feed and stages a newer package if present. */
-export async function updateSkillExtension(
-  url?: string,
-): Promise<ExtensionUpdateResult | null> {
-  const available = await checkForExtension(SKILL_EXTENSION_ID, url ? { url } : undefined);
-  if (!available) return null;
-  await downloadExtension(available);
-  return {
-    id: available.id,
-    version: available.version,
-    build: available.build,
-    restartRequired: true,
-  };
 }

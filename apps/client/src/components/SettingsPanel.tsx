@@ -1,14 +1,14 @@
 import { Scroll, signal, Text, token, View, windowSize } from "nsh";
 import type { Accessor } from "nsh";
 import { AlertDialog, Button, Input, Select } from "nsh/base";
-import type { SelectItem } from "nsh/base";
 
 import {
   createCredential,
   deleteCredential,
   listCredentials,
+  listModelProviders,
 } from "../api";
-import type { Credential } from "../api";
+import type { Credential, ModelProviderOption } from "../api";
 import {
   beginOidcLogin,
   beginSamlLogin,
@@ -18,6 +18,7 @@ import {
 } from "../auth";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
+import { ConnectorsPanel } from "./ConnectorsPanel";
 import { ExtensionConfigPanel } from "./IntegrationsPanel";
 import { AgentsPanel } from "./AgentsPanel";
 import { ApiKeysPanel } from "./ApiKeysPanel";
@@ -50,6 +51,7 @@ export type SettingsTab =
   | "computers"
   | "memories"
   | "agents"
+  | "connectors"
   | "integrations"
   | "extensionConfig"
   | "plugins"
@@ -101,6 +103,7 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "memories", label: "记忆", icon: "sparkles", group: "资源" },
   { id: "computers", label: "云电脑", icon: "monitor", group: "扩展" },
   { id: "agents", label: "Agents", icon: "bot", group: "扩展" },
+  { id: "connectors", label: "连接器", icon: "share", group: "扩展" },
   { id: "integrations", label: "MCP / Skill", icon: "plug", group: "扩展" },
   { id: "extensionConfig", label: "扩展配置", icon: "settings", group: "扩展" },
   { id: "plugins", label: "插件市场", icon: "sparkles", group: "扩展" },
@@ -117,15 +120,16 @@ const fieldStyle = () => ({
   borderRadius: 8,
 });
 
-const credentialProviderItems: SelectItem[] = [
-  { value: "openai", title: "OpenAI" },
-  { value: "anthropic", title: "Anthropic" },
-  { value: "gemini", title: "Gemini" },
-  { value: "openai-compat", title: "OpenAI 兼容接口" },
+const fallbackCredentialProviders: ModelProviderOption[] = [
+  { id: "openai", name: "OpenAI" },
+  { id: "anthropic", name: "Anthropic" },
+  { id: "gemini", name: "Gemini" },
+  { id: "openai-compat", name: "OpenAI-compatible" },
 ];
 
 export function SettingsPanel(props: SettingsPanelProps) {
   const credentials = signal<Credential[]>([]);
+  const credentialProviders = signal<ModelProviderOption[]>(fallbackCredentialProviders);
   const provider = signal("openai");
   const label = signal("");
   const apiKey = signal("");
@@ -199,6 +203,20 @@ export function SettingsPanel(props: SettingsPanelProps) {
     }
   };
 
+  const loadCredentialProviders = async (): Promise<void> => {
+    try {
+      const providers = await listModelProviders();
+      if (providers.length > 0) {
+        credentialProviders.set(providers);
+        if (!providers.some((item) => item.id === provider())) {
+          provider.set(providers[0].id);
+        }
+      }
+    } catch {
+      // Older gateways may not expose /providers; keep the built-in catalogue.
+    }
+  };
+
   const addCredential = async (): Promise<void> => {
     const providerValue = provider().trim();
     const keyValue = apiKey().trim();
@@ -245,6 +263,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   };
 
   void loadCredentials();
+  void loadCredentialProviders();
   void loadOidc();
 
   const narrow = (): boolean => windowSize().width < 720;
@@ -448,6 +467,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       <If when={(props.experimental ?? true) && tab() === "agents"}>
         <AgentsPanel />
       </If>
+      <If when={tab() === "connectors"}>
+        <ConnectorsPanel />
+      </If>
       <If when={tab() === "integrations"}>
         <McpSkillPanel />
       </If>
@@ -577,8 +599,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
               )}
             </If>
             <Select
-              testID="credential-provider"
-              items={credentialProviderItems}
+              items={credentialProviders().map((item) => ({
+                value: item.id,
+                title: item.name,
+              }))}
               value={provider()}
               onChange={({ value }) => {
                 if (typeof value === "string") provider.set(value);
@@ -587,6 +611,22 @@ export function SettingsPanel(props: SettingsPanelProps) {
               popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
               backdropClass="bg-black/30"
               itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+              trigger={
+                <View
+                  testID="credential-provider"
+                  class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2.5 py-2 active:bg-accent"
+                >
+                  <Text class="text-sm text-foreground">
+                    {credentialProviders().find((item) => item.id === provider())?.name ??
+                      provider()}
+                  </Text>
+                  <UiIcon
+                    name="chevron-down"
+                    size={13}
+                    color={token("muted-foreground")}
+                  />
+                </View>
+              }
             />
             <Input
               testID="credential-label"

@@ -77,14 +77,14 @@ lanting-cli runs tree <run-id>
 | --- | --- |
 | 会话 | `sessions list/create/messages/rename/pin/archive/delete/bulk/export/share/draft-get/draft-set/lock/unlock/feedback` |
 | 空间与团队 | `spaces`、`workspace config/members/invitations/domains/audit-webhook/policy-get/policy-update/audit/audit-export/compliance-export` |
-| 模型 | `models list`、`models configs/config-create/config-update/config-delete/fetch` |
+| 模型 | `models list/providers`、`models configs/config-create/config-update/config-delete/fetch` |
 | 项目与 Agent | `projects`、`agents list/create/update/delete/draft/versions/restore/store-*/share/import-share/templates/actions-import` |
 | 知识与文件 | `knowledge collections/documents/document-add/search/chunk`、`files list/upload/download/export/delete`、`media list` |
-| 记忆与任务 | `memories`、`tasks list/create/update/delete/run-now/webhook-*/share/import` |
+| 记忆、任务与连接器 | `memories`、`tasks list/create/update/delete/run-now/webhook-*/share/import`、`connectors list/create/update/delete/rotate-token/trigger` |
 | 画布与站点 | `artifacts list/create/get/update/delete/versions/restore/export/share/comments/site-*`、`sites list/remix` |
 | 扩展 | `mcp`、`skills`、`plugins`、`hooks`、`integrations github/gitlab` |
 | 凭据与治理 | `credentials`、`api-keys`、`service-accounts`、`me`、`usage`、`notifications`、`activity`、`pulse`、`search`、`prompts`、`imports` |
-| 云电脑 | `computers list/create/exec/fs-list/fs-read/fs-write/delete`、`environments`、`secrets` |
+| 云电脑 | `computers list/create/exec/fs-list/fs-read/fs-write/browser/delete`、`environments`、`secrets` |
 
 复杂字段使用 `--data '<JSON>'` 或 `--data @file.json` 传入，CLI 会与常用参数合并：
 
@@ -93,6 +93,10 @@ lanting-cli agents create --name reviewer --model openai:gpt-4o \
   --data '{"tools":["computer_exec"],"budget":{"max_steps":32}}'
 lanting-cli tasks create --name daily --prompt "整理昨日变更" \
   --schedule-kind daily --run-time 09:00 --timezone Asia/Shanghai
+lanting-cli connectors create --name "GitHub issue" \
+  --agent-id <agent-id> --prompt "分诊 {{payload}}"
+lanting-cli computers browser <computer-id> --action open \
+  --url https://example.com
 ```
 
 ## 通用 API 通道

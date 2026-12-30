@@ -349,6 +349,37 @@ pub async fn computers(ctx: &Ctx, args: ComputersArgs) -> Result<()> {
             println!("file written");
             Ok(())
         }
+        ComputersCmd::Browser {
+            id,
+            action,
+            url,
+            element_ref,
+            selector,
+            text,
+            key,
+            amount,
+            full_page,
+            data,
+        } => {
+            let body = merge_data(
+                json!({
+                    "action": action,
+                    "url": url,
+                    "ref": element_ref,
+                    "selector": selector,
+                    "text": text,
+                    "key": key,
+                    "amount": amount,
+                    "full_page": full_page.then_some(true),
+                }),
+                data.as_deref(),
+            )?;
+            ctx.print(
+                &ctx.api
+                    .post(&format!("/computers/{id}/browser"), body)
+                    .await?,
+            )
+        }
     }
 }
 

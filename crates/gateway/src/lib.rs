@@ -563,6 +563,23 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/task-webhooks/{token}", post(routes::trigger_task_webhook))
         .route(
+            "/connectors",
+            get(routes::list_connectors).post(routes::create_connector),
+        )
+        .route(
+            "/connectors/{id}",
+            patch(routes::update_connector).delete(routes::delete_connector),
+        )
+        .route(
+            "/connectors/{id}/rotate-token",
+            post(routes::rotate_connector_token),
+        )
+        .route("/connectors/{id}/trigger", post(routes::trigger_connector))
+        .route(
+            "/connector-webhooks/{token}",
+            post(routes::trigger_task_webhook),
+        )
+        .route(
             "/tasks/{id}/shares",
             get(routes::list_task_shares).post(routes::create_task_share),
         )
@@ -680,6 +697,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs/{id}/approvals", get(routes::list_run_approvals))
         .route("/approvals/{id}", post(routes::decide_approval))
         .route("/models", get(routes::list_models))
+        .route("/providers", get(routes::list_providers))
         .route(
             "/model-configs",
             get(routes::list_model_configs).post(routes::create_model_config),
@@ -949,6 +967,7 @@ pub fn build_router(state: AppState) -> Router {
                 get(routes::computer_desktop_page),
             )
             .route("/computers/{id}/exec", post(routes::computer_exec))
+            .route("/computers/{id}/browser", post(routes::computer_browser))
             .route("/computers/{id}/fs", get(routes::computer_fs_list))
             .route("/computers/{id}/fs/read", get(routes::computer_fs_read))
             .route("/computers/{id}/fs/write", put(routes::computer_fs_write));

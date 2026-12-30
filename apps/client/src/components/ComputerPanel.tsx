@@ -1,10 +1,11 @@
-import { cleanup, Scroll, signal, Text, token, View, WebView } from "nsh";
+import { cleanup, Image, Scroll, signal, Text, token, View, WebView } from "nsh";
 import { AlertDialog, Button, Checkbox, Editor, Input, Terminal } from "nsh/base";
 import type { TerminalRef } from "nsh/base";
 
 import {
   createComputer,
   createEnvironmentProfile,
+  controlComputerBrowser,
   deleteComputer,
   deleteEnvironmentProfile,
   deleteEnvironmentSecret,
@@ -22,6 +23,7 @@ import {
 } from "../api";
 import type {
   Computer,
+  ComputerBrowserResult,
   ComputerState,
   ComputerTerminalConnection,
   EnvironmentProfile,
@@ -238,6 +240,14 @@ export function ComputerPanel() {
   const desktopUrl = signal<string | null>(null);
   const desktopMode = signal<StreamingMode>("jpeg");
   const desktopMessage = signal<string | null>(null);
+  const browserId = signal<string | null>(null);
+  const browserUrlInput = signal("");
+  const browserRefInput = signal("");
+  const browserTextInput = signal("");
+  const browserKeyInput = signal("Enter");
+  const browserResult = signal<ComputerBrowserResult | null>(null);
+  const browserMessage = signal<string | null>(null);
+  const browserBusy = signal(false);
 
   let term: TerminalRef | undefined;
   let socket: ComputerTerminalConnection | null = null;
@@ -733,6 +743,59 @@ export function ComputerPanel() {
     }
   };
 
+  const openBrowser = (computer: Computer): void => {
+    browserId.set(computer.id);
+    browserUrlInput.set("");
+    browserRefInput.set("");
+    browserTextInput.set("");
+    browserKeyInput.set("Enter");
+    browserResult.set(null);
+    browserMessage.set(null);
+  };
+
+  const runBrowserAction = async (
+    action:
+      | "open"
+      | "snapshot"
+      | "click"
+      | "type"
+      | "key"
+      | "scroll"
+      | "back"
+      | "forward"
+      | "screenshot",
+    fields: {
+      url?: string;
+      ref?: string;
+      text?: string;
+      key?: string;
+      amount?: number;
+      full_page?: boolean;
+    } = {},
+  ): Promise<void> => {
+    const computerId = browserId();
+    if (!computerId) return;
+    browserMessage.set(null);
+    browserBusy.set(true);
+    try {
+      const result = await controlComputerBrowser(computerId, {
+        action,
+        ...fields,
+      });
+      browserResult.set(result);
+      if (result.url) browserUrlInput.set(result.url);
+    } catch (error) {
+      browserMessage.set(describeError(error));
+    } finally {
+      browserBusy.set(false);
+    }
+  };
+
+  const browserName = (): string => {
+    const id = browserId();
+    return computers().find((item) => item.id === id)?.name ?? id ?? "";
+  };
+
   const selectedName = (): string => {
     const id = selectedId();
     const found = computers().find((item) => item.id === id);
@@ -1209,7 +1272,7 @@ export function ComputerPanel() {
                           }}
                           class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
                         >
-                          <Text class="text-xs text-primary">文件</Text>
+                          <Text class="text-xs text-primary">控制</Text>
                         </Button>
                         <Button
                           testID={`computer-desktop-${computer().id}`}
@@ -1219,6 +1282,13 @@ export function ComputerPanel() {
                           class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
                         >
                           <Text class="text-xs text-primary">桌面</Text>
+                        </Button>
+                        <Button
+                          testID={`computer-browser-${computer().id}`}
+                          onPress={() => openBrowser(computer())}
+                          class="rounded-(--radius) bg-primary/10 px-2 py-1 active:bg-primary/20"
+                        >
+                          <Text class="text-xs text-primary">浏览器</Text>
                         </Button>
                         <Button
                           testID={`computer-delete-${computer().id}`}
@@ -1250,7 +1320,7 @@ export function ComputerPanel() {
                 class="flex-1 text-sm font-medium text-foreground"
                 style={{ numberOfLines: 1 }}
               >
-                文件 · {fsPath()}
+                电脑控制 · {fsPath()}
               </Text>
               <Button
                 testID="computer-files-refresh"
@@ -1371,6 +1441,280 @@ export function ComputerPanel() {
           </View>
         </If>
 
+        <If when={browserId()}>
+          <View
+            testID="computer-browser-panel"
+            class="gap-2 rounded-(--radius) border border-border p-3"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text
+                class="flex-1 text-sm font-medium text-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                浏览器控制 · {browserName()}
+              </Text>
+              <Button
+                testID="computer-browser-close"
+                onPress={() => {
+                  browserId.set(null);
+                  browserResult.set(null);
+                  browserMessage.set(null);
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">关闭</Text>
+              </Button>
+            </View>
+
+            <If when={browserMessage()}>
+              {(text) => (
+                <Text testID="computer-browser-error" class="text-xs text-destructive">
+                  {text()}
+                </Text>
+              )}
+            </If>
+
+            <View class="flex-row items-center gap-1">
+              <Input
+                testID="computer-browser-url"
+                value={browserUrlInput()}
+                onChange={({ value }) => browserUrlInput.set(value)}
+                placeholder="https://example.com"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ flex: 1, ...fieldStyle }}
+              />
+              <Button
+                testID="computer-browser-open"
+                disabled={browserBusy() || browserUrlInput().trim().length === 0}
+                onPress={() => {
+                  void runBrowserAction("open", { url: browserUrlInput().trim() });
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-xs text-primary-foreground">打开</Text>
+              </Button>
+            </View>
+
+            <View class="flex-row flex-wrap items-center gap-1">
+              <Button
+                testID="computer-browser-back"
+                disabled={browserBusy()}
+                onPress={() => {
+                  void runBrowserAction("back");
+                }}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-xs text-foreground">后退</Text>
+              </Button>
+              <Button
+                testID="computer-browser-forward"
+                disabled={browserBusy()}
+                onPress={() => {
+                  void runBrowserAction("forward");
+                }}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-xs text-foreground">前进</Text>
+              </Button>
+              <Button
+                testID="computer-browser-snapshot"
+                disabled={browserBusy()}
+                onPress={() => {
+                  void runBrowserAction("snapshot");
+                }}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-xs text-foreground">刷新快照</Text>
+              </Button>
+              <Button
+                testID="computer-browser-screenshot"
+                disabled={browserBusy()}
+                onPress={() => {
+                  void runBrowserAction("screenshot", { full_page: true });
+                }}
+                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted disabled:opacity-50"
+              >
+                <Text class="text-xs text-foreground">整页截图</Text>
+              </Button>
+            </View>
+
+            <If when={browserResult()}>
+              {(result) => (
+                <View class="gap-2 border-t border-border pt-2">
+                  <Text
+                    testID="computer-browser-title"
+                    class="text-xs font-medium text-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {result().title || "未命名页面"}
+                  </Text>
+                  <Text
+                    testID="computer-browser-current-url"
+                    class="text-[11px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {result().url}
+                  </Text>
+
+                  <If when={result().elements.length > 0}>
+                    <View class="gap-1">
+                      <Text class="text-xs font-medium text-foreground">
+                        可交互元素 · 点击选择 ref
+                      </Text>
+                      <Each of={result().elements} key={(element) => element.ref}>
+                        {(element) => (
+                          <Button
+                            testID={`computer-browser-element-${element().ref}`}
+                            onPress={() => browserRefInput.set(element().ref)}
+                            class={
+                              browserRefInput() === element().ref
+                                ? "flex-row items-center gap-2 rounded-(--radius) bg-primary/10 px-2 py-1"
+                                : "flex-row items-center gap-2 rounded-(--radius) px-2 py-1 active:bg-muted"
+                            }
+                          >
+                            <Text class="w-8 text-[11px] text-primary">
+                              #{element().ref}
+                            </Text>
+                            <Text
+                              class="flex-1 text-xs text-foreground"
+                              style={{ numberOfLines: 1 }}
+                            >
+                              {element().text || element().placeholder || element().tag}
+                            </Text>
+                            <Text class="text-[10px] text-muted-foreground">
+                              {element().tag}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Input
+                      testID="computer-browser-ref"
+                      value={browserRefInput()}
+                      onChange={({ value }) => browserRefInput.set(value)}
+                      placeholder="元素 ref"
+                      style={{ flex: 1, ...fieldStyle }}
+                    />
+                    <Button
+                      testID="computer-browser-click"
+                      disabled={browserBusy() || browserRefInput().trim().length === 0}
+                      onPress={() => {
+                        void runBrowserAction("click", {
+                          ref: browserRefInput().trim(),
+                        });
+                      }}
+                      class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-primary-foreground">点击</Text>
+                    </Button>
+                  </View>
+
+                  <View class="flex-row items-center gap-1">
+                    <Input
+                      testID="computer-browser-text"
+                      value={browserTextInput()}
+                      onChange={({ value }) => browserTextInput.set(value)}
+                      placeholder="输入内容"
+                      style={{ flex: 1, ...fieldStyle }}
+                    />
+                    <Button
+                      testID="computer-browser-type"
+                      disabled={browserBusy() || browserRefInput().trim().length === 0}
+                      onPress={() => {
+                        void runBrowserAction("type", {
+                          ref: browserRefInput().trim(),
+                          text: browserTextInput(),
+                        });
+                      }}
+                      class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">输入</Text>
+                    </Button>
+                  </View>
+
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Input
+                      testID="computer-browser-key"
+                      value={browserKeyInput()}
+                      onChange={({ value }) => browserKeyInput.set(value)}
+                      placeholder="Enter"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={{ flex: 1, ...fieldStyle }}
+                    />
+                    <Button
+                      testID="computer-browser-key-send"
+                      disabled={browserBusy() || browserKeyInput().trim().length === 0}
+                      onPress={() => {
+                        void runBrowserAction("key", {
+                          key: browserKeyInput().trim(),
+                        });
+                      }}
+                      class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">按键</Text>
+                    </Button>
+                    <Button
+                      testID="computer-browser-scroll-up"
+                      disabled={browserBusy()}
+                      onPress={() => {
+                        void runBrowserAction("scroll", { amount: -600 });
+                      }}
+                      class="rounded-(--radius) border border-border px-2 py-2 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">上滚</Text>
+                    </Button>
+                    <Button
+                      testID="computer-browser-scroll-down"
+                      disabled={browserBusy()}
+                      onPress={() => {
+                        void runBrowserAction("scroll", { amount: 600 });
+                      }}
+                      class="rounded-(--radius) border border-border px-2 py-2 active:bg-muted disabled:opacity-50"
+                    >
+                      <Text class="text-xs text-foreground">下滚</Text>
+                    </Button>
+                  </View>
+
+                  <If when={result().screenshot_png_base64}>
+                    {(shot) => (
+                      <View
+                        style={{ height: 260 }}
+                        class="overflow-hidden rounded-(--radius) border border-border bg-muted"
+                      >
+                        <Image
+                          testID="computer-browser-screenshot-image"
+                          src={`data:image/png;base64,${shot()}`}
+                          style={{ flex: 1 }}
+                        />
+                      </View>
+                    )}
+                  </If>
+
+                  <If when={result().text.trim().length > 0}>
+                    <Scroll
+                      style={{ maxHeight: 180 }}
+                      contentStyle={{ padding: 10 }}
+                      class="rounded-(--radius) bg-muted/50"
+                    >
+                      <Text
+                        testID="computer-browser-text-output"
+                        class="text-xs text-foreground"
+                      >
+                        {result().text}
+                      </Text>
+                    </Scroll>
+                  </If>
+                </View>
+              )}
+            </If>
+          </View>
+        </If>
+
         <If when={selectedId()}>
           <View
             testID="computer-terminal-panel"
@@ -1484,7 +1828,8 @@ export function ComputerPanel() {
 
         <Text class="text-xs text-muted-foreground">
           终端通过 GET /computers/&#123;id&#125;/terminal 的 WebSocket 与 computerd
-          透传 JSON 帧（stdin / stdout / resize / exit），字节字段为 base64。
+          透传 JSON 帧（stdin / stdout / resize / exit），字节字段为 base64；浏览器控制通过
+          POST /computers/&#123;id&#125;/browser 调用无头 Chromium，并在快照中返回可操作的 ref。
         </Text>
       </Scroll>
     </View>

@@ -2495,8 +2495,10 @@ impl Backend for MockBackend {
             model: input.model,
             project_id: input.project_id,
             session_id: input.session_id,
+            agent_id: input.agent_id,
             interval_minutes: input.interval_minutes,
             schedule_kind: input.schedule_kind.clone(),
+            source_kind: input.source_kind,
             timezone: input.timezone,
             run_time: input.run_time.map(|time| time.format("%H:%M").to_string()),
             weekdays: input.weekdays,
@@ -2544,6 +2546,9 @@ impl Backend for MockBackend {
         }
         if let Some(model) = patch.model {
             task.model = model;
+        }
+        if let Some(agent_id) = patch.agent_id {
+            task.agent_id = agent_id;
         }
         if let Some(kind) = patch.schedule_kind {
             task.schedule_kind = kind;
@@ -3146,8 +3151,10 @@ impl Backend for MockBackend {
             model: source.model,
             project_id: None,
             session_id: None,
+            agent_id: None,
             interval_minutes: source.interval_minutes,
             schedule_kind: source.schedule_kind.clone(),
+            source_kind: "task".to_owned(),
             timezone: source.timezone,
             run_time: source.run_time,
             weekdays: source.weekdays,
@@ -6734,7 +6741,6 @@ impl Backend for MockBackend {
                 body: input.body,
                 scripts: input.scripts,
                 assets: input.assets,
-                ui_package: input.ui_package,
                 source_url: input.source_url,
                 enabled: true,
                 created_at: timestamp(),
@@ -8000,7 +8006,6 @@ impl Backend for MockBackend {
                 body: skill.body.trim().to_owned(),
                 scripts: Vec::new(),
                 assets: Vec::new(),
-                ui_package: None,
                 source_url: None,
             });
         }
@@ -8532,6 +8537,7 @@ impl BuilderDomainVerifier for FixedBuilderVerifier {
 #[derive(Clone, Default)]
 struct RecordingComputerOps {
     commands: Arc<Mutex<Vec<String>>>,
+    browser_requests: Arc<Mutex<Vec<lanting_computerd::browser::BrowserRequest>>>,
 }
 
 #[async_trait]
@@ -8593,6 +8599,30 @@ impl ComputerOps for RecordingComputerOps {
             status: 503,
             code: "computer_daemon_unavailable".to_owned(),
             message: "not used".to_owned(),
+        })
+    }
+
+    async fn browser(
+        &self,
+        _computer_id: ComputerId,
+        request: lanting_computerd::browser::BrowserRequest,
+    ) -> Result<lanting_computerd::browser::BrowserResponse, ComputerOpsError> {
+        self.browser_requests.lock().unwrap().push(request.clone());
+        Ok(lanting_computerd::browser::BrowserResponse {
+            action: request.action,
+            url: request
+                .url
+                .unwrap_or_else(|| "https://example.com/".to_owned()),
+            title: "Example Domain".to_owned(),
+            text: "Example Domain".to_owned(),
+            elements: vec![lanting_computerd::browser::BrowserElement {
+                ref_id: "1".to_owned(),
+                tag: "a".to_owned(),
+                text: "More information".to_owned(),
+                href: Some("https://iana.org/domains/example".to_owned()),
+                ..lanting_computerd::browser::BrowserElement::default()
+            }],
+            screenshot_png_base64: None,
         })
     }
 }
@@ -11673,6 +11703,26 @@ async fn the_model_catalogue_is_served() {
 }
 
 #[tokio::test]
+async fn the_supported_provider_catalogue_is_served() {
+    let app = router(Role::Viewer, MockBackend::default());
+    let response = app
+        .oneshot(request("GET", "/providers", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let providers = body_json(response).await;
+    let ids: Vec<_> = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|provider| provider["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["openai", "anthropic", "gemini", "openai-compat"]);
+    assert_eq!(providers[0]["name"], json!("OpenAI"));
+    assert_eq!(providers[3]["name"], json!("OpenAI-compatible"));
+}
+
+#[tokio::test]
 async fn model_catalogue_all_query_returns_models_outside_the_allowlist() {
     let app = router(Role::Owner, MockBackend::default());
     let response = app
@@ -11901,6 +11951,46 @@ async fn credentials_are_created_redacted_listed_and_revoked() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn credentials_require_a_supported_provider_and_store_aliases_canonically() {
+    let app = router(Role::Owner, MockBackend::default());
+    let unsupported = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({
+                "provider": "unknown-provider",
+                "label": "x",
+                "api_key": "placeholder-api-key"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(unsupported).await["code"],
+        json!("unsupported_provider")
+    );
+
+    let alias = app
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({
+                "provider": "Claude",
+                "label": "team",
+                "api_key": "placeholder-api-key"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(alias.status(), StatusCode::CREATED);
+    assert_eq!(body_json(alias).await["provider"], json!("anthropic"));
 }
 
 #[tokio::test]
@@ -14724,6 +14814,58 @@ async fn computers_list_create_get_delete_roundtrip() {
         .await
         .unwrap();
     assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn computer_browser_route_controls_the_daemon_and_requires_write_access() {
+    let ops = Arc::new(RecordingComputerOps::default());
+    let app = build_router(
+        state(
+            Role::Owner,
+            MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+        )
+        .0
+        .with_computer_ops(ops.clone()),
+    );
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/computers/{}/browser", computer_id()),
+            Some(TOKEN),
+            Some(json!({"action": "open", "url": "https://example.com"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["action"], json!("open"));
+    assert_eq!(body["url"], json!("https://example.com"));
+    assert_eq!(body["title"], json!("Example Domain"));
+    assert_eq!(body["elements"][0]["ref"], json!("1"));
+    let recorded = ops.browser_requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].action, "open");
+    assert_eq!(recorded[0].url.as_deref(), Some("https://example.com"));
+
+    let viewer = build_router(
+        state(
+            Role::Viewer,
+            MockBackend::default().with_computer(computer_id(), "seeded", ComputerState::Ready),
+        )
+        .0
+        .with_computer_ops(ops),
+    );
+    let denied = viewer
+        .oneshot(request(
+            "POST",
+            &format!("/computers/{}/browser", computer_id()),
+            Some(TOKEN),
+            Some(json!({"action": "snapshot"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -19223,6 +19365,205 @@ async fn webhook_tasks_create_rotate_trigger_and_revoke() {
 }
 
 #[tokio::test]
+async fn connectors_bind_agents_rotate_webhooks_and_stay_out_of_tasks() {
+    let app = router(Role::Owner, MockBackend::default());
+    let agent = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/agents",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Issue triage",
+                "description": "Triage incoming issues",
+                "model": "openai:gpt-4o",
+                "system_prompt": "Summarize each issue and suggest an owner."
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(agent.status(), StatusCode::CREATED);
+    let agent_id = body_json(agent).await["id"].as_str().unwrap().to_owned();
+
+    let created = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/connectors",
+            Some(TOKEN),
+            Some(json!({
+                "name": "GitHub issue",
+                "prompt": "Triage this payload: {{payload}}",
+                "agent_id": agent_id
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body_json(created).await;
+    assert_eq!(created["connector"]["source_kind"], json!("connector"));
+    assert_eq!(created["connector"]["agent_id"], json!(agent_id));
+    assert_eq!(created["connector"]["schedule_kind"], json!("webhook"));
+    let connector_id = created["connector"]["id"].as_str().unwrap().to_owned();
+    let token = created["webhook"]["token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created["webhook"]["path"],
+        json!(format!("/connector-webhooks/{token}"))
+    );
+
+    let tasks = app
+        .clone()
+        .oneshot(request("GET", "/tasks", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(tasks).await, json!([]));
+    let connectors = app
+        .clone()
+        .oneshot(request("GET", "/connectors", Some(TOKEN), None))
+        .await
+        .unwrap();
+    let connectors = body_json(connectors).await;
+    assert_eq!(connectors.as_array().unwrap().len(), 1);
+    assert_eq!(connectors[0]["id"], json!(connector_id));
+
+    let triggered = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/connector-webhooks/{token}"),
+            None,
+            Some(json!({"issue": 42, "title": "Broken build"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(triggered.status(), StatusCode::ACCEPTED);
+
+    let updated = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/connectors/{connector_id}"),
+            Some(TOKEN),
+            Some(json!({"agent_id": null, "model": ""})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated = body_json(updated).await;
+    assert!(updated["agent_id"].is_null());
+    assert!(updated["model"].is_null());
+
+    let rotated = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/connectors/{connector_id}/rotate-token"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), StatusCode::CREATED);
+    let new_token = body_json(rotated).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_token, token);
+
+    let old = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/connector-webhooks/{token}"),
+            None,
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+
+    let invalid_agent = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/connectors/{connector_id}"),
+            Some(TOKEN),
+            Some(json!({"agent_id": Uuid::from_u128(0xdead).to_string()})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_agent.status(), StatusCode::NOT_FOUND);
+
+    let disabled = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/connectors/{connector_id}"),
+            Some(TOKEN),
+            Some(json!({"enabled": false})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let rejected = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/connectors/{connector_id}/trigger"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(rejected).await["code"],
+        json!("connector_disabled")
+    );
+    let enabled = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/connectors/{connector_id}"),
+            Some(TOKEN),
+            Some(json!({"enabled": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(enabled.status(), StatusCode::OK);
+
+    let manual = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/connectors/{connector_id}/trigger"),
+            Some(TOKEN),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(manual.status(), StatusCode::OK);
+    assert!(body_json(manual).await["next_run_at"].is_string());
+
+    let deleted = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            &format!("/connectors/{connector_id}"),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let empty = app
+        .oneshot(request("GET", "/connectors", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(body_json(empty).await, json!([]));
+}
+
+#[tokio::test]
 async fn task_shares_publish_import_and_revoke_a_task_template() {
     let app = router(Role::Owner, MockBackend::default());
     let created = app
@@ -19475,8 +19816,10 @@ async fn activity_groups_runs_tasks_and_notifications() {
         model: None,
         project_id: None,
         session_id: Some(session_id()),
+        agent_id: None,
         interval_minutes: Some(60),
         schedule_kind: "interval".to_owned(),
+        source_kind: "task".to_owned(),
         timezone: "UTC".to_owned(),
         run_time: None,
         weekdays: Vec::new(),

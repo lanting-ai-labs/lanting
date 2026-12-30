@@ -58,7 +58,7 @@ export LANTING_RELEASE_KEYS_DIR="$HOME/.config/lanting-release-keys"
 scripts/bootstrap-release-keys.sh
 ```
 
-The certificate covers `com.lanting.client` and `ai.lanting.skill-ui`. Build
+The certificate covers `com.lanting.client`. Build
 artifacts on each host/toolchain (or use the unified
 `.github/workflows/release.yml`):
 
@@ -89,10 +89,9 @@ release assets as `lanting-<version>-<os>-<arch>.*`, and builds signed
 `lanting-<version>-<build>.nshpkg` + `latest.json` when release keys are
 available. In CI each matrix job sets `LANTING_SKIP_MANIFEST=1`; the
 `finalize-client-release.sh` job then runs once with all platform assets,
-creates the cross-platform `latest.json`/`latest.json.sig`, extension feed zip,
-`SHA256SUMS` and optional `SHA256SUMS.sig`. Secrets are never written into the
-workspace. `scripts/publish-skill-extension.sh` can publish only the extension
-feed. CI passes the public root/release keys to unsigned packaging jobs so
+creates the cross-platform `latest.json`/`latest.json.sig`, `SHA256SUMS` and
+optional `SHA256SUMS.sig`. Secrets are never written into the workspace. CI
+passes the public root/release keys to unsigned packaging jobs so
 desktop and mobile bundles still embed updater trust roots without exposing the
 release secret key.
 
@@ -106,7 +105,7 @@ Pushing a tag matching `vMAJOR.MINOR.PATCH[-prerelease]` builds and publishes:
 - `ghcr.io/lanting-ai-labs/lanting` images tagged with the complete tag and
   version. Stable releases also update `latest`.
 - Web, Linux, Windows, macOS, iOS, and Android client artifacts, OTA metadata,
-  extension packages, and signatures when signing secrets are configured.
+  and signatures when signing secrets are configured.
 - A combined `SHA256SUMS`, optional `SHA256SUMS.sig`, and generated GitHub
   Release notes.
 
@@ -134,8 +133,8 @@ runner capacity.
 Required/optional secrets:
 
 - `LANTING_NSH_RELEASE_KEY`, `LANTING_NSH_RELEASE_CERT`,
-  `LANTING_NSH_ROOT_PUBLIC_KEY`, `LANTING_NSH_PUBLIC_KEY` for signed OTA and
-  extension packages.
+  `LANTING_NSH_ROOT_PUBLIC_KEY`, `LANTING_NSH_PUBLIC_KEY` for signed OTA
+  packages.
 - `LANTING_APPLE_P12_BASE64`, `LANTING_APPLE_P12_PASSWORD`,
   `LANTING_MACOS_SIGN_ID`, `LANTING_MACOS_PROFILE`, `LANTING_IOS_SIGN_ID`,
   `LANTING_IOS_PROFILE` for macOS/iOS signing.
@@ -152,8 +151,8 @@ The publish job uploads `lanting-<version>-server-linux-x86_64.tar.gz`,
 `lanting-<version>-cli-windows-x86_64.zip`, `lanting-<version>-web.zip`,
 `lanting-<version>-linux-*`, `lanting-<version>-macos-*`,
 `lanting-<version>-windows-*`, `lanting-<version>-ios-*`,
-`lanting-<version>-android-*`, the extension feed zip, the signed app
-`.nshpkg`, `latest.json(.sig)` and `SHA256SUMS(.sig)`.
+`lanting-<version>-android-*`, the signed app `.nshpkg`, `latest.json(.sig)` and
+`SHA256SUMS(.sig)`.
 
 ## Desktop streaming
 

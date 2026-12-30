@@ -361,17 +361,6 @@ if [[ -n "$release_key" && "${LANTING_SKIP_MANIFEST:-0}" != "1" ]]; then
     --app-version "$VERSION" --build "$BUILD" \
     --out "$app_package"
 
-  LANTING_EXTENSION_OUT_DIR="$OUT_DIR/extensions" \
-  LANTING_CLIENT_VERSION="$VERSION" \
-  LANTING_CLIENT_BUILD="$BUILD" \
-  LANTING_NSH_VERSION="$NSH_VERSION" \
-  LANTING_NSH_RELEASE_KEY="$release_key" \
-  LANTING_NSH_RELEASE_CERT="$release_cert" \
-  LANTING_NSH_PUBLIC_KEY="$release_public" \
-  "$ROOT_DIR/scripts/publish-skill-extension.sh"
-  zip_dir_contents "$OUT_DIR/extensions" "$OUT_DIR/lanting-extension-${VERSION}-${BUILD}.zip"
-  find "$OUT_DIR/extensions" -depth -delete
-
   archives=()
   shopt -s nullglob
   for archive in "$OUT_DIR"/lanting-"$VERSION"-*; do

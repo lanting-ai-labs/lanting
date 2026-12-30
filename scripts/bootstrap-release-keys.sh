@@ -5,7 +5,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEYS_DIR="${LANTING_RELEASE_KEYS_DIR:?set LANTING_RELEASE_KEYS_DIR outside the repository}"
 NSH_VERSION="${LANTING_NSH_VERSION:-0.11.1}"
 APP_ID="${LANTING_CLIENT_APP_ID:-com.lanting.client}"
-EXTENSION_ID="${LANTING_SKILL_EXTENSION_ID:-ai.lanting.skill-ui}"
 
 resolved="$(realpath -m "$KEYS_DIR")"
 case "$resolved" in
@@ -37,7 +36,6 @@ run_nsh certify \
   --root "$KEYS_DIR/root.secret" \
   --key "$KEYS_DIR/release.pub" \
   --apps "$APP_ID" \
-  --apps "$EXTENSION_ID" \
   --days "${LANTING_RELEASE_CERT_DAYS:-365}" \
   --out "$KEYS_DIR/release.cert"
 

@@ -47,6 +47,7 @@ pub enum Command {
     Media(MediaArgs),
     Memories(MemoriesArgs),
     Tasks(TasksArgs),
+    Connectors(ConnectorsArgs),
     Artifacts(ArtifactsArgs),
     Sites(SitesArgs),
     Mcp(McpArgs),
@@ -462,6 +463,8 @@ pub enum ModelsCmd {
         #[arg(long)]
         all: bool,
     },
+    /// List provider adapters supported by platform model credentials.
+    Providers,
     Configs {
         #[arg(long)]
         scope: Option<String>,
@@ -494,6 +497,47 @@ pub enum ModelsCmd {
         #[arg(long)]
         config_id: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectorsArgs {
+    #[command(subcommand)]
+    pub cmd: ConnectorsCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConnectorsCmd {
+    /// List custom data-source connectors in the active space.
+    List,
+    /// Create a Webhook connector bound to an Agent.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        agent_id: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        enabled: Option<bool>,
+        #[arg(long)]
+        data: Option<String>,
+    },
+    /// Update a connector with a JSON patch.
+    Update {
+        id: String,
+        #[arg(long)]
+        data: String,
+    },
+    /// Delete one connector and invalidate its Webhook URL.
+    Delete { id: String },
+    /// Rotate a connector's Webhook URL and print the new token once.
+    RotateToken { id: String },
+    /// Queue one connector run immediately.
+    Trigger { id: String },
 }
 
 #[derive(Args, Debug)]
@@ -1277,6 +1321,28 @@ pub enum ComputersCmd {
         content: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
+    },
+    /// Control the headless browser inside a cloud computer.
+    Browser {
+        id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long = "ref")]
+        element_ref: Option<String>,
+        #[arg(long)]
+        selector: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        amount: Option<i32>,
+        #[arg(long)]
+        full_page: bool,
+        #[arg(long)]
+        data: Option<String>,
     },
 }
 

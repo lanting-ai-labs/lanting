@@ -31,11 +31,6 @@ import type {
   Skill,
 } from "../api";
 import { describeError } from "../format";
-import {
-  listInstalledExtensions,
-  updateSkillExtension,
-} from "../extensions";
-import type { ExtensionInfo } from "nsh/extensions";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -94,9 +89,6 @@ export function ExtensionConfigPanel() {
   const oauthAccountLabel = signal("");
   const oauthAccountHint = signal("");
   const busy = signal(false);
-  const extensions = signal<Array<ExtensionInfo & { installed: boolean }>>([]);
-  const extensionFeed = signal("");
-  const extensionMessage = signal<string | null>(null);
   const githubConnection = signal<GitHubConnection>({ connected: false });
   const githubToken = signal("");
   const githubMessage = signal<string | null>(null);
@@ -532,27 +524,7 @@ export function ExtensionConfigPanel() {
     }
   };
 
-  const refreshExtensions = (): void => {
-    extensions.set(listInstalledExtensions());
-  };
-
-  const stageExtensionUpdate = async (): Promise<void> => {
-    extensionMessage.set(null);
-    try {
-      const update = await updateSkillExtension(extensionFeed().trim() || undefined);
-      extensionMessage.set(
-        update
-          ? `已下载 ${update.version} (${update.build})，下次启动生效`
-          : "没有可用更新",
-      );
-      refreshExtensions();
-    } catch (error) {
-      extensionMessage.set(describeError(error));
-    }
-  };
-
   void load();
-  refreshExtensions();
 
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
@@ -834,44 +806,6 @@ export function ExtensionConfigPanel() {
               >
                 <Text class="text-[11px] text-destructive">删除</Text>
               </Button>
-            </View>
-          )}
-        </Each>
-      </View>
-
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">Skill UI 扩展</Text>
-        <Input
-          testID="extension-feed-input"
-          value={extensionFeed()}
-          onChange={({ value }) => extensionFeed.set(value)}
-          placeholder="https://api.lanting.example/extensions/manifest.json"
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={fieldStyle}
-        />
-        <Button
-          testID="extension-check"
-          onPress={() => {
-            void stageExtensionUpdate();
-          }}
-          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90"
-        >
-          <Text class="text-sm text-primary-foreground">检查更新</Text>
-        </Button>
-        <If when={extensionMessage()}>
-          {(text) => (
-            <Text testID="extension-message" class="text-xs text-muted-foreground">
-              {text()}
-            </Text>
-          )}
-        </If>
-        <Each of={extensions()} key={(extension) => extension.id}>
-          {(extension) => (
-            <View class="flex-row items-center justify-between gap-2 rounded-(--radius) bg-muted/40 px-2 py-1">
-              <Text class="flex-1 text-xs text-foreground" style={{ numberOfLines: 1 }}>
-                {extension().id} · {extension().version} · {extension().state}
-              </Text>
             </View>
           )}
         </Each>
@@ -1269,9 +1203,6 @@ export function ExtensionConfigPanel() {
               <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 2 }}>
                 {skill().description}
               </Text>
-              <If when={skill().ui_package}>
-                {(ui) => <Text class="text-xs text-primary">UI: {ui()}</Text>}
-              </If>
             </View>
             <Button
               testID={`skill-edit-${skill().id}`}

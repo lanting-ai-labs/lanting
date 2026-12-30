@@ -2,7 +2,7 @@
 
 `apps/client` 是 lanting 的 NSH 客户端。当前覆盖流式会话、项目/会话管理、多模型、
 知识库、云电脑/终端/桌面串流、记忆、Agent 团队、MCP/Skill 管理、space 模型策略、
-OIDC PKCE 登录和签名扩展更新。
+OIDC PKCE 登录和插件扩展管理。
 
 界面采用“青玉冷白”浅色/深色主题：冷白与浅青灰区分导航和内容，青玉色表达主要操作、
 选中与焦点。桌面端提供可收起侧栏、单行顶栏、居中对话流和克制圆角输入器；移动端
@@ -53,13 +53,14 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
 - `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按「内置 / 团队 / 个人」模型列表分组选择模型并配置思考强度，展示上下文、多模态、思考与工具能力徽标；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果统一默认折叠，入口展示 emoji 图标、状态与步骤进度，点击后展开等宽明细日志；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
 - `src/components/ModelSelect.tsx`：统一的模型选择器，从 `GET /models` 读取内置、团队与个人模型列表，供定时任务、Agent、个人默认模型、空间默认模型等位置复用，不再人工输入模型名称。
-- `src/components/ModelConfigPanel.tsx`：模型配置管理面板。支持团队/个人模型配置、Base URL + Token、一键拉取模型、编辑模型上下文窗口/最大输出/多模态/工具调用/思考能力，以及删除配置；保存后立即刷新模型选择器。
+- `src/components/ModelConfigPanel.tsx`：模型配置管理面板。支持团队/个人模型配置、Base URL + Token、下拉选择受支持的 Provider、一键拉取模型、编辑模型上下文窗口/最大输出/多模态/工具调用/思考能力，以及删除配置；保存后立即刷新模型选择器。
 - `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱，负责过滤/分组、精确移除 token 与 ID 去重。
 - `src/components/ComposerContextPicker.tsx`：统一上下文菜单（Agent / 文件 / 知识库 / MCP）与芯片栏；支持加载/空结果/错误、上下键/Enter/Tab/Escape、长名称截断和窄屏换行；Agent 单选、文件库文件多选并复用附件上限、知识集合多选、MCP 每个 Server 单选，MCP 菜单内可打开现有账号管理面板。
 - `src/components/McpAccountPanel.tsx`：OAuth MCP 账号管理面板，从 Composer 的 `@` 菜单「管理连接器」打开，也可在设置 → 工具中管理；列出当前用户已连接账号，可设置本次 run 的账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「模型配置」「导入」「团队」「服务端」「API 密钥」「知识库」「媒体库」「文件库」「用量」「云电脑」「记忆」「Agents」「MCP / Skill」「插件市场」「策略」「审计」等页签；「团队」页合并原团队管理与团队配置；「模型配置」页包含团队/个人模型配置与内置模型服务密钥；「服务端」页包含服务端地址与登录方式。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「模型配置」「导入」「团队」「服务端」「个人授权」「知识库」「媒体库」「文件库」「用量」「云电脑」「记忆」「Agents」「连接器」「MCP / Skill」「扩展配置」「插件市场」「策略」「审计」等页签；「团队」页合并原团队管理与团队配置；「模型配置」页包含团队/个人模型配置与平台模型服务凭据，Provider 从 `GET /providers` 读取下拉选项；「服务端」页包含服务端地址与登录方式。
+- `src/components/ConnectorsPanel.tsx`：数据源连接器配置。列出当前空间的 Webhook 连接器，支持绑定 Agent、覆盖模型、编辑提示词与启停、创建/轮换一次性 Webhook URL、复制地址、立即触发和删除确认。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
-- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
+- `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；电脑控制区可浏览工作区目录、读写文件并运行命令；浏览器控制区可打开 URL、刷新可交互元素快照、点击/输入/按键/滚动/前进后退并查看整页截图。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（优先使用模型配置 selector，否则 `provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
@@ -70,7 +71,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/components/TeamConfigPanel.tsx`：嵌入设置 → 团队页，展示服务端下发的有效模型、MCP、Skill、插件、默认模型、工作区指令与父空间继承关系。
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
-- `src/extensions.ts`：签名扩展的列表、激活、运行时 `.nshpkg` 安装/卸载和更新检查；App 向扩展提供 `registerComposerCommand` API。
+- `src/extensions.ts`：签名扩展的列表、激活与运行时 `.nshpkg` 安装/卸载；App 向扩展提供 `registerComposerCommand` API。
 - `src/plugins.ts` / `src/components/PluginsPanel.tsx`：解析自定义插件清单中的 `commands`，把启用插件的命令集成到输入框 `+` 菜单；设置页支持自定义插件 CRUD、启停、清单编辑、市场地址保存和签名扩展管理。
 - `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、工作区默认模型/统一指令、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
@@ -81,7 +82,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/terminal-frames.ts`：`stdin` / `stdout` / `resize` / `exit` JSON 文本帧的编解码，字节字段使用 base64。
 - `src/streaming.ts`：WebCodecs 能力探测、JPEG 回退选择与同源串流 WebSocket URL。
 - `src/gateway-frames.ts`：网关真实下发的 SSE 帧（取自 `crates/gateway/src/tests.rs` 钉死的三帧，`run_id` / `seq` / `kind` / `created_at` 信封）。
-- 测试：App、Computer、Knowledge、Management、Mobile、Memory、Integrations、auth PKCE、SSE、streaming 与终端帧覆盖，`nsh test apps/client` 运行全部用例。
+- 测试：App、Computer、Connectors、Knowledge、Management、Mobile、Memory、Integrations、auth PKCE、SSE、streaming 与终端帧覆盖，`nsh test apps/client` 运行全部用例。
 
 ## capabilities 白名单
 
@@ -134,6 +135,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `POST /project-shares/{token}/import` → 201 导入后的 `Project`
   - `DELETE /project-shares/{id}` → 200 已撤销的分享记录
   - `GET /models` → `ModelInfo[]` = `{id,provider,display_name,capabilities}`，`capabilities` = `{tools,vision,reasoning,prompt_cache,max_context_tokens,max_output_tokens}`
+  - `GET /providers` → `{id,name}[]`，列出平台模型服务凭据支持的 Provider
   - `GET /usage?from=&to=`（RFC3339）→ `{input_tokens, output_tokens, runs}`
   - `GET /usage/breakdown?from=&to=` → `{total, by_model, by_day, by_member}`，按模型/UTC 日期/成员拆分用量
   - `POST /credentials` `{provider,label,api_key}` → 201（未配置主密钥时返回 `503 {"code":"byok_disabled"}`）
@@ -184,6 +186,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /computers/{id}/stream?token=<token>` → 鉴权后的 Selkies WebSocket 代理
   - `GET /runs/{id}/tree` → 根 run 与全部子 run
   - `POST /computers/{id}/exec` `{command, cwd?, timeout_ms?}` → `{stdout, stderr, exit_code, stdout_truncated, stderr_truncated}`
+  - `POST /computers/{id}/browser` `{action,url?,ref?,selector?,text?,key?,amount?,full_page?}` → 页面 URL、标题、正文、可交互元素 ref 与可选 PNG 截图
   - `GET /computers/{id}/fs?path=` → `{path, entries}`
   - `GET /computers/{id}/fs/read?path=` → `{path, content, size}`
   - `PUT /computers/{id}/fs/write` `{path, content}` → 204
@@ -203,6 +206,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /sessions/{id}/feedback`、`PUT /messages/{id}/feedback` → 消息赞踩
   - `GET/POST /sessions/{id}/shares`、`DELETE /shares/{id}`、`POST /shares/{token}/fork` → 只读分享链接管理与导入继续对话
   - `GET/POST /tasks`、`PATCH/DELETE /tasks/{id}`、`POST /tasks/{id}/run-now` → 支持一次性、间隔、每日、工作日、每周与每月 IANA 时区调度
+  - `GET/POST /connectors`、`PATCH/DELETE /connectors/{id}`、`POST /connectors/{id}/rotate-token|trigger`、`POST /connector-webhooks/{token}` → 自定义数据源连接器、绑定 Agent、一次性 Webhook URL 与公开触发
   - `GET/POST /sessions/{id}/artifacts`、`GET/PATCH/DELETE /artifacts/{id}` → 持久化画布
   - 画布 `kind=presentation` → 结构化幻灯片 `{slides:[{title,body}]}`，支持幻灯片切换、添加、删除与标题/正文编辑
   - `GET/POST /artifacts/{id}/comments`、`PATCH/DELETE /artifacts/{id}/comments/{comment_id}` → 画布评论、解决/重开与 `@ChatGPT` 修改请求
@@ -337,7 +341,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.131），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.131 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
 - 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
 - 本机自托管安装：`LANTING_API_BASE_URL=http://127.0.0.1:8080 scripts/install-client-linux.sh` 会安装桌面入口和命令行包装脚本，默认连接本机网关；不设置该变量时保留生产占位地址。
-- 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、扩展 feed zip、`SHA256SUMS` 并发布 GitHub Release。
+- 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、`SHA256SUMS` 并发布 GitHub Release。
 - 商店提交可在 GitHub Release 完成后用 `nsh publish ios|macos|android|windows` 对同一份签名包执行；商店凭据不进入仓库。
 
 ## SSE 设计要点

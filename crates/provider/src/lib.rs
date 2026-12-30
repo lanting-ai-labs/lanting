@@ -46,7 +46,10 @@ pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedTurn};
 pub use openai::OpenAiProvider;
 pub use openai_compat::{CapabilitiesProfile, CompatOptions, OpenAiCompatProvider};
-pub use registry::{ProviderRegistry, build_provider, build_provider_with_capabilities};
+pub use registry::{
+    ProviderRegistry, SUPPORTED_PROVIDERS, build_provider, build_provider_with_capabilities,
+    canonical_provider_name,
+};
 pub use sse::{SseFrame, SseParser};
 
 /// What a model can do, as far as the runtime is concerned.

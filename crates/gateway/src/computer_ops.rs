@@ -1,6 +1,7 @@
 //! HTTP client for `computerd` command and filesystem operations.
 
 use async_trait::async_trait;
+use lanting_computerd::browser::{BrowserRequest, BrowserResponse};
 use lanting_computerd::ops::{ExecRequest, ExecResponse, FsContent, FsListing, FsWriteRequest};
 use lanting_store::ComputerId;
 use serde::Deserialize;
@@ -69,6 +70,13 @@ pub trait ComputerOps: Send + Sync {
         computer_id: ComputerId,
         request: FsWriteRequest,
     ) -> Result<(), ComputerOpsError>;
+
+    /// Controls the headless browser inside a computer.
+    async fn browser(
+        &self,
+        computer_id: ComputerId,
+        request: BrowserRequest,
+    ) -> Result<BrowserResponse, ComputerOpsError>;
 }
 
 /// HTTP implementation of [`ComputerOps`].
@@ -224,6 +232,19 @@ impl ComputerOps for HttpComputerOps {
             code: parsed.code,
             message: parsed.message,
         })
+    }
+
+    async fn browser(
+        &self,
+        computer_id: ComputerId,
+        request: BrowserRequest,
+    ) -> Result<BrowserResponse, ComputerOpsError> {
+        self.send_json(
+            self.client
+                .post(self.url(computer_id, "/browser"))
+                .json(&request),
+        )
+        .await
     }
 }
 

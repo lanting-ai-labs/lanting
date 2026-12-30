@@ -125,17 +125,6 @@ PY
     --app-version "$VERSION" --build "$BUILD" \
     --out "$app_package"
 
-  extension_dir="$stage/extensions"
-  LANTING_EXTENSION_OUT_DIR="$extension_dir" \
-  LANTING_CLIENT_VERSION="$VERSION" \
-  LANTING_CLIENT_BUILD="$BUILD" \
-  LANTING_NSH_VERSION="$NSH_VERSION" \
-  LANTING_NSH_RELEASE_KEY="$release_key" \
-  LANTING_NSH_RELEASE_CERT="$release_cert" \
-  LANTING_NSH_PUBLIC_KEY="$release_public" \
-  "$ROOT_DIR/scripts/publish-skill-extension.sh"
-  zip_dir_contents "$extension_dir" "$OUT_DIR/lanting-extension-${VERSION}-${BUILD}.zip"
-
   archives=()
   shopt -s nullglob
   for archive in "$OUT_DIR"/lanting-"$VERSION"-*; do
