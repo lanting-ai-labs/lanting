@@ -338,7 +338,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 ## 桌面端/手机端构建与发布
 
 - 本地单目标打包：`scripts/build-client-release.sh linux web`、`macos ios`、`windows` 或 `android`；可设置 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖 `nsh.json` 的版本与 build。输出统一为 `lanting-<version>-<os>-<arch>.*`。
-- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.129），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.129 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
+- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.131），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.131 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
 - 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
 - 本机自托管安装：`LANTING_API_BASE_URL=http://127.0.0.1:8080 scripts/install-client-linux.sh` 会安装桌面入口和命令行包装脚本，默认连接本机网关；不设置该变量时保留生产占位地址。
 - 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、`SHA256SUMS` 并发布 GitHub Release。
