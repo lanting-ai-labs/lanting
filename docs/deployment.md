@@ -147,7 +147,9 @@ Required/optional secrets:
   `SHA256SUMS.sig`.
 
 The publish job uploads `lanting-<version>-server-linux-x86_64.tar.gz`,
-`lanting-<version>-web.zip`,
+`lanting-<version>-cli-linux-x86_64.tar.gz`,
+`lanting-<version>-cli-macos-universal.tar.gz`,
+`lanting-<version>-cli-windows-x86_64.zip`, `lanting-<version>-web.zip`,
 `lanting-<version>-linux-*`, `lanting-<version>-macos-*`,
 `lanting-<version>-windows-*`, `lanting-<version>-ios-*`,
 `lanting-<version>-android-*`, the extension feed zip, the signed app

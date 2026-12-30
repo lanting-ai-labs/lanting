@@ -18,7 +18,12 @@ using tools, and preserving traceable results in one place. See
 - **Conversation and collaboration**: streaming responses, stop and queue,
   multi-model selection, branches, message feedback, persistent drafts, session
   export, and inline `@agent` selection. Model and reasoning effort are configured
-  together, while tool execution and reasoning traces remain collapsed by default.
+  together, while reasoning and tool interactions stay collapsed behind an emoji
+  entry showing status and step progress; expanding reveals the detailed log.
+- **Command line client**: `lanting-cli` shares the desktop client's server config
+  and OS credential store, supports streaming chat, sessions, spaces, models,
+  projects, agents, knowledge, files, tasks, artifacts, MCP/Skills, plugins,
+  team policy, computers, audit, and a generic `api` escape hatch for every route.
 - **Agents and tools**: custom agents, version history, Agent Store, MCP, Skills,
   HTTP Actions, lifecycle Hooks, sub-agent teams, budgets, and cascading
   cancellation. Runs support request approval, automatic approval, and full access.
@@ -181,9 +186,10 @@ scripts/install-client-linux.sh
 ```
 
 Pushing a tag matching `vMAJOR.MINOR.PATCH[-prerelease]` starts the unified
-release workflow. It builds the server bundle, GHCR image, desktop, web, and
-mobile clients, generates OTA metadata and checksums, and publishes a GitHub
-Release. Stable versions update the container `latest` tag; prerelease tags and
+release workflow. It builds the server bundle, GHCR image, standalone
+`lanting-cli` archives for Linux, macOS and Windows, desktop, web, and mobile
+clients, generates OTA metadata and checksums, and publishes a GitHub Release.
+Stable versions update the container `latest` tag; prerelease tags and
 incomplete product bundles do not. See
 [`docs/deployment.md`](docs/deployment.md) for signing secrets and manual reruns.
 
@@ -250,6 +256,7 @@ deployment.
 
 - [`docs/brand.md`](docs/brand.md): name, meaning, visual system, product principles
 - [`docs/capabilities.md`](docs/capabilities.md): complete capability reference
+- [`docs/cli.md`](docs/cli.md): CLI installation, commands, streaming chat and scripting
 - [`docs/architecture.md`](docs/architecture.md): architecture, data model, APIs
 - [`docs/selfhosting.md`](docs/selfhosting.md): single-node and team self-hosting
 - [`docs/deployment.md`](docs/deployment.md): production deployment and releases

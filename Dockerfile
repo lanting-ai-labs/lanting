@@ -14,7 +14,7 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release --locked -p lanting-server -p lanting-worker
+RUN cargo build --release --locked -p lanting-server -p lanting-worker -p lanting-cli
 RUN mkdir -p /out/web \
     && if ! /root/.local/share/mise/installs/nsh/0.11.1/bin/nsh package apps/client --target web --out /out/web 2>&1 | tee /tmp/nsh-web.log; then \
         tail -80 /tmp/nsh-web.log | sed 's/^/::error::/'; \
@@ -32,6 +32,7 @@ COPY --from=build /src/target/release/lanting-server /usr/local/bin/lanting-serv
 COPY --from=build /src/target/release/lanting-worker /usr/local/bin/lanting-worker
 COPY --from=build /src/target/release/lanting-migrate /usr/local/bin/lanting-migrate
 COPY --from=build /src/target/release/lanting-bootstrap /usr/local/bin/lanting-bootstrap
+COPY --from=build /src/target/release/lanting-cli /usr/local/bin/lanting-cli
 COPY --from=build /out/web/client /usr/share/lanting/web
 
 ENV LANTING_WEB_DIR=/usr/share/lanting/web

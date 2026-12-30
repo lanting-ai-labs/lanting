@@ -152,6 +152,19 @@ jobs:
           curl -fsS -H 'Authorization: Bearer smoke-token' \
             http://127.0.0.1:18080/spaces | grep -q '00000000-0000-0000-0000-000000000202'
 
+          cargo build -p lanting-cli
+          target/debug/lanting-cli --help >/dev/null
+          target/debug/lanting-cli \
+            --server http://127.0.0.1:18080 \
+            --token smoke-token \
+            --space 00000000-0000-0000-0000-000000000202 \
+            spaces list | grep -q '00000000-0000-0000-0000-000000000202'
+          target/debug/lanting-cli \
+            --server http://127.0.0.1:18080 \
+            --token smoke-token \
+            --space 00000000-0000-0000-0000-000000000202 \
+            sessions list | grep -q '^\[\]$'
+
           LANTING_BOOTSTRAP_TENANT_ID=00000000-0000-0000-0000-000000000404 \
           LANTING_BOOTSTRAP_OWNER_EMAIL=owner@example.invalid \
           LANTING_BOOTSTRAP_SPACE_NAME=General \

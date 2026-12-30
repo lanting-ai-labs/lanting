@@ -88,5 +88,8 @@
 - **三端适配**：桌面 Keychain、移动 TabBar/软键盘、Web 同源登录与响应式布局。
 - **多账号**：本地保存多个账号并按账号隔离令牌，侧栏左下角账号菜单可切换账号、
   查看关于与退出登录；检查更新位于「关于 Lanting」弹窗内。
+- **命令行客户端**：`lanting-cli` 复用桌面端服务端配置与系统凭据库，覆盖认证、流式
+  对话、会话、空间、模型配置、项目、Agent、知识库、文件、任务、画布、MCP/Skill、
+  插件、团队治理、云电脑、审计，并提供通用 `api` 子命令调用全部网关路由。
 - **构建发布**：Linux、macOS、Windows、Web、iOS 与 Android 安装包，签名包、OTA 清单与校验和。
 - **本地验证**：`nsh check`、NSH 测试、Rust workspace 测试、Clippy、真实 PostgreSQL/RLS 测试。

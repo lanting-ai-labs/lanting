@@ -562,6 +562,8 @@ export function ChatPanel(props: ChatPanelProps) {
         {(message) => (
           <MessageRow
             message={message}
+            messages={props.messages}
+            running={props.running}
             feedback={props.feedback}
             onToggleTool={props.onToggleTool}
             onCopyMessage={props.onCopyMessage}
@@ -1403,6 +1405,8 @@ function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {
 
 function MessageRow(props: {
   message: () => ChatMessage;
+  messages: Accessor<ChatMessage[]>;
+  running: Accessor<boolean>;
   feedback: Accessor<Record<string, FeedbackRating>>;
   onToggleTool: (id: string) => void;
   onCopyMessage?: (message: ChatMessage) => void;
@@ -1668,7 +1672,14 @@ function MessageRow(props: {
       >
         <If
           when={(props.message().sources?.length ?? 0) > 0}
-          else={<ToolRow message={props.message} onToggle={props.onToggleTool} />}
+          else={
+            <ToolRow
+              message={props.message}
+              messages={props.messages}
+              running={props.running}
+              onToggle={props.onToggleTool}
+            />
+          }
         >
           <SourcesRow message={props.message} />
         </If>
@@ -1683,10 +1694,129 @@ function toolDisplayTitle(message: ChatMessage): string {
   return title;
 }
 
-function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => void }) {
+function toolEmoji(message: ChatMessage): string {
+  const title = message.title ?? "";
+  if (title === "reasoning") return "🧠";
+  if (title.startsWith("tool.call")) {
+    const lower = title.toLowerCase();
+    if (lower.includes("web_search") || lower.includes("deep_research")) return "🔍";
+    if (lower.includes("computer_exec") || lower.includes("computer_fs")) return "💻";
+    if (lower.includes("browser")) return "🌐";
+    if (lower.includes("generate_image") || lower.includes("edit_image")) return "🎨";
+    if (lower.includes("generate_video") || lower.includes("edit_video")) return "🎬";
+    if (lower.includes("knowledge")) return "📚";
+    if (lower.includes("memory")) return "🧩";
+    if (lower.includes("mcp")) return "🔌";
+    return "🛠️";
+  }
+  if (title.startsWith("tool.result")) {
+    return title.includes("失败") ? "⚠️" : "✅";
+  }
+  if (title.startsWith("sources")) return "🔍";
+  if (title.startsWith("subrun")) return "🤖";
+  if (title.startsWith("image")) return "🖼️";
+  if (title.startsWith("video")) return "🎬";
+  if (title.startsWith("file") || title.startsWith("attachment")) return "📎";
+  return "🧩";
+}
+
+function interactionStep(
+  message: ChatMessage,
+  messages: ChatMessage[],
+): { index: number; total: number } {
+  const position = messages.findIndex((item) => item.id === message.id);
+  if (position < 0) return { index: 1, total: 1 };
+  const sameProcess = (item: ChatMessage): boolean =>
+    item.role === "tool" &&
+    (!message.messageId || item.messageId === message.messageId);
+  let start = position;
+  while (start > 0 && sameProcess(messages[start - 1])) start -= 1;
+  let end = position;
+  while (end + 1 < messages.length && sameProcess(messages[end + 1])) end += 1;
+  return { index: position - start + 1, total: end - start + 1 };
+}
+
+function interactionStatus(
+  message: ChatMessage,
+  messages: ChatMessage[],
+  running: boolean,
+): { label: string; tone: "active" | "success" | "error" | "idle" } {
+  const title = message.title ?? "";
+  if (title === "reasoning") {
+    const live = running && message.id.startsWith("reasoning-");
+    return live
+      ? { label: "思考中", tone: "active" }
+      : { label: "已完成", tone: "success" };
+  }
+  if (title.startsWith("tool.call")) {
+    const callId = title.includes(" · ")
+      ? title.split(" · ").pop() ?? ""
+      : message.id.startsWith("tool-call-")
+        ? message.id.slice("tool-call-".length)
+        : "";
+    const result = callId
+      ? messages.find(
+          (item) =>
+            item.title?.startsWith("tool.result") &&
+            (item.id.includes(callId) || item.title.includes(callId)),
+        )
+      : undefined;
+    if (result) {
+      return result.title?.includes("失败")
+        ? { label: "失败", tone: "error" }
+        : { label: "已完成", tone: "success" };
+    }
+    return running
+      ? { label: "调用中", tone: "active" }
+      : { label: "待返回", tone: "idle" };
+  }
+  if (title.startsWith("tool.result")) {
+    return title.includes("失败")
+      ? { label: "失败", tone: "error" }
+      : { label: "已完成", tone: "success" };
+  }
+  if (title.startsWith("subrun.started")) {
+    const child = title.split(" · ").pop() ?? "";
+    const finished = messages.some(
+      (item) =>
+        item.title?.startsWith("subrun.finished") &&
+        (!child || item.title.includes(child)),
+    );
+    if (finished) return { label: "已完成", tone: "success" };
+    return running
+      ? { label: "运行中", tone: "active" }
+      : { label: "已排队", tone: "idle" };
+  }
+  if (title.startsWith("subrun.finished")) {
+    return title.includes("failed")
+      ? { label: "失败", tone: "error" }
+      : { label: "已完成", tone: "success" };
+  }
+  return { label: "已完成", tone: "success" };
+}
+
+function interactionDetailLabel(message: ChatMessage): string {
+  const title = message.title ?? "";
+  if (title === "reasoning") return "思考日志";
+  if (title.startsWith("tool.call")) return "调用参数";
+  if (title.startsWith("tool.result")) return "返回日志";
+  if (title.startsWith("subrun")) return "子任务日志";
+  return "明细日志";
+}
+
+function ToolRow(props: {
+  message: () => ChatMessage;
+  messages: Accessor<ChatMessage[]>;
+  running: Accessor<boolean>;
+  onToggle: (id: string) => void;
+}) {
   const appMessage = signal<string | null>(null);
   let webView: WebViewRef | null = null;
   const collapsed = (): boolean => props.message().collapsed !== false;
+  const step = (): { index: number; total: number } =>
+    interactionStep(props.message(), props.messages());
+  const status = (): { label: string; tone: "active" | "success" | "error" | "idle" } =>
+    interactionStatus(props.message(), props.messages(), props.running());
 
   const respondApp = (
     id: string,
@@ -1827,31 +1957,77 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
   };
 
   return (
-    <View class="rounded-(--radius) border border-border bg-muted/40">
+    <View class="rounded-(--radius) border border-border bg-muted/35">
       <Button
         testID={`tool-toggle-${props.message().id}`}
         onPress={() => props.onToggle(props.message().id)}
         accessibilityState={{ expanded: !collapsed() }}
-        class="w-full flex-row items-center gap-2 px-3 py-2 text-left active:bg-muted"
+        class="w-full flex-row items-center gap-2.5 px-3 py-2.5 text-left active:bg-muted"
       >
-        <UiIcon
-          name={props.message().title === "reasoning" ? "brain" : "terminal"}
-          size={14}
-          color={token("muted-foreground")}
-        />
-        <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+        <Text class="text-[15px]">{toolEmoji(props.message())}</Text>
+        <Text
+          class="min-w-0 flex-1 text-xs font-medium text-foreground"
+          style={{ numberOfLines: 1 }}
+        >
           {toolDisplayTitle(props.message())}
+        </Text>
+        <View
+          class={
+            status().tone === "active"
+              ? "rounded-full bg-primary/10 px-2 py-0.5"
+              : status().tone === "error"
+                ? "rounded-full bg-destructive/10 px-2 py-0.5"
+                : "rounded-full bg-background px-2 py-0.5"
+          }
+        >
+          <Text
+            testID={`tool-status-${props.message().id}`}
+            class={
+              status().tone === "active"
+                ? "text-[10px] font-medium text-primary"
+                : status().tone === "error"
+                  ? "text-[10px] font-medium text-destructive"
+                  : "text-[10px] text-muted-foreground"
+            }
+          >
+            {status().label}
+          </Text>
+        </View>
+        <Text
+          testID={`tool-progress-${props.message().id}`}
+          class="text-[10px] text-muted-foreground"
+        >
+          步骤 {step().index}/{step().total}
         </Text>
         <Text class="text-xs text-muted-foreground">
           {collapsed() ? "▸" : "▾"}
         </Text>
       </Button>
       <If when={!collapsed()}>
-        <View class="gap-2 border-t border-border px-3 py-2">
-          <If when={Boolean(props.message().detail)}>
-            <Text class="text-xs text-foreground">
-              {props.message().detail ?? ""}
+        <View class="gap-2 border-t border-border px-3 py-3">
+          <View class="flex-row items-center gap-2">
+            <Text class="text-[11px] font-medium text-muted-foreground">
+              {interactionDetailLabel(props.message())}
             </Text>
+            <View class="flex-1" />
+            <Text class="text-[10px] text-muted-foreground">
+              {status().label} · 步骤 {step().index}/{step().total}
+            </Text>
+          </View>
+          <If
+            when={Boolean(props.message().detail)}
+            else={
+              <Text class="text-[11px] text-muted-foreground">暂无明细日志</Text>
+            }
+          >
+            <View class="rounded-[6px] border border-border bg-background p-2.5">
+              <Text
+                testID={`tool-detail-${props.message().id}`}
+                class="font-mono text-[11px] leading-relaxed text-foreground"
+              >
+                {props.message().detail ?? ""}
+              </Text>
+            </View>
           </If>
           <If when={Boolean(props.message().app?.ui?.html)}>
             <View

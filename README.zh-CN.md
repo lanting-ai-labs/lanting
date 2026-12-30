@@ -14,7 +14,11 @@ Agent、工具审批、远程电脑与审计治理。
 
 - **对话与协作**：流式输出、停止生成、多模型选择、分支会话、消息反馈、草稿持久化、
   生成中队列、会话导出；输入框内置 `@智能体`、模型、思考强度和权限模式选择；模型与
-  思考强度在同一选择器中展示和配置，执行过程默认折叠。
+  思考强度在同一选择器中展示和配置；思考与工具调用统一默认折叠，入口展示 emoji
+  图标、状态与步骤进度，点击后展开明细日志。
+- **命令行客户端**：`lanting-cli` 复用桌面端的服务端配置与系统凭据库，支持流式对话、
+  会话、空间、模型、项目、Agent、知识库、文件、任务、画布、MCP/Skill、插件、团队策略、
+  云电脑、审计，以及覆盖全部网关路由的通用 `api` 子命令。
 - **Agent 与工具**：自定义 Agent、版本历史、Agent Store、MCP、Skill、HTTP Actions、
   生命周期 Hooks、子 Agent 团队、预算与级联取消；支持请求批准、帮我批准和完全访问
   三种运行级权限模式。完全访问模式配合本机 `computerd` 可直接操作宿主机工作区。
@@ -166,7 +170,8 @@ scripts/install-client-linux.sh
 ```
 
 推送符合 `vMAJOR.MINOR.PATCH[-prerelease]` 的 tag 会触发统一发布流程，自动构建服务端
-工具包、GHCR 镜像、桌面、Web 与移动端安装包，生成 OTA 清单、校验文件和 GitHub Release。
+工具包、GHCR 镜像、Linux/macOS/Windows 独立 `lanting-cli` 归档、桌面、Web 与移动端
+安装包，生成 OTA 清单、校验文件和 GitHub Release。
 完整流程与手动重跑方式见 [`docs/deployment.md`](docs/deployment.md)。
 
 ## 自托管
@@ -220,6 +225,7 @@ Podman 需要通过 `host.containers.internal` 访问宿主机。请用防火墙
 
 - [`docs/brand.md`](docs/brand.md)：Lanting 名称、含义与设计原则
 - [`docs/capabilities.md`](docs/capabilities.md)：完整能力手册
+- [`docs/cli.md`](docs/cli.md)：CLI 安装、命令、流式对话与脚本化用法
 - [`docs/architecture.md`](docs/architecture.md)：系统架构、数据模型与 API
 - [`docs/selfhosting.md`](docs/selfhosting.md)：单机与团队自托管
 - [`docs/deployment.md`](docs/deployment.md)：生产部署与升级

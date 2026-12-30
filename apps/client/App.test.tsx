@@ -258,8 +258,13 @@ test("思考过程与工具调用默认折叠，点击后展开", async () => {
   });
 
   await app.waitFor("text:思考过程");
+  expect(app.texts()).toContain("🧠");
+  expect(app.texts()).toContain("已完成");
+  await app.waitFor("text:步骤 1/3");
   expect(app.shows("text:先分析风险")).toBe(false);
   expect(app.shows("text:/workspace")).toBe(false);
   await app.press("id:tool-toggle-assistant-1:reasoning:0");
+  await app.waitFor("text:思考日志");
   await app.waitFor("text:先分析风险");
+  expect(app.shows("id:tool-detail-assistant-1:reasoning:0")).toBe(true);
 });

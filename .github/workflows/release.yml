@@ -70,7 +70,8 @@ jobs:
           cargo build --release --locked --bins \
             -p lanting-server \
             -p lanting-worker \
-            -p lanting-computerd
+            -p lanting-computerd \
+            -p lanting-cli
       - name: Package server bundle
         shell: bash
         env:
@@ -79,7 +80,7 @@ jobs:
           set -euo pipefail
           name="lanting-${VERSION}-server-linux-x86_64"
           mkdir -p "dist/${name}/bin"
-          for binary in lanting-server lanting-worker lanting-migrate lanting-bootstrap computerd; do
+          for binary in lanting-server lanting-worker lanting-migrate lanting-bootstrap lanting-cli computerd; do
             install -m 0755 "target/release/${binary}" "dist/${name}/bin/${binary}"
           done
           cp README.md LICENSE "dist/${name}/"
@@ -91,6 +92,55 @@ jobs:
         with:
           name: release-server
           path: dist/lanting-*-server-linux-x86_64.tar.gz
+
+  cli:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-universal
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI
+        run: cargo build --release --locked -p lanting-cli
+      - name: Package CLI archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          install -m 0755 target/release/lanting-cli dist/cli/lanting-cli
+          tar -C dist/cli -czf "dist/cli/lanting-${VERSION}-cli-${TARGET}.tar.gz" lanting-cli
+      - name: Package CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/cli | Out-Null
+          Copy-Item target/release/lanting-cli.exe dist/cli/lanting-cli.exe
+          Compress-Archive -Path dist/cli/lanting-cli.exe -DestinationPath "dist/cli/lanting-$env:VERSION-cli-$env:TARGET.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.target }}
+          path: dist/cli/lanting-*
 
   container:
     needs: prepare
@@ -145,9 +195,10 @@ jobs:
     secrets: inherit
 
   publish:
-    needs: [prepare, server, container, client]
+    needs: [prepare, server, cli, container, client]
     if: >-
       needs.server.result == 'success' &&
+      needs.cli.result == 'success' &&
       needs.container.result == 'success' &&
       needs.client.result == 'success'
     runs-on: ubuntu-latest
@@ -166,12 +217,18 @@ jobs:
         with:
           name: lanting-client-finalized
           path: dist/client
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-cli-*
+          path: dist/cli
+          merge-multiple: true
       - name: Assemble release assets
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/release
           cp dist/server/lanting-* dist/release/
+          cp dist/cli/lanting-* dist/release/
           find dist/client -maxdepth 1 -type f \
             ! -name 'SHA256SUMS' \
             ! -name 'SHA256SUMS.sig' \
@@ -206,6 +263,7 @@ jobs:
           stable=true
           [[ "$TAG_PRERELEASE" == "true" ]] && stable=false
           [[ -f dist/release/latest.json ]] || stable=false
+          compgen -G "dist/release/lanting-${VERSION}-cli-*" >/dev/null || stable=false
           compgen -G "dist/release/lanting-${VERSION}-ios-*.ipa" >/dev/null || stable=false
           compgen -G "dist/release/lanting-${VERSION}-android-universal.aab" >/dev/null || stable=false
           echo "stable=$stable" >>"$GITHUB_OUTPUT"
@@ -239,6 +297,7 @@ jobs:
           set -euo pipefail
           prerelease="$TAG_PRERELEASE"
           [[ -f dist/release/latest.json ]] || prerelease=true
+          compgen -G "dist/release/lanting-${VERSION}-cli-*" >/dev/null || prerelease=true
           compgen -G "dist/release/lanting-${VERSION}-ios-*.ipa" >/dev/null || prerelease=true
           compgen -G "dist/release/lanting-${VERSION}-android-universal.aab" >/dev/null || prerelease=true
 

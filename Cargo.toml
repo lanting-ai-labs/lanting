@@ -17,6 +17,7 @@ members = [
     "crates/gateway",
     "crates/server",
     "crates/worker",
+    "crates/cli",
 ]
 
 [workspace.package]
@@ -45,6 +46,8 @@ axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+keyring = { version = "4.2.0", default-features = false, features = ["v1"] }
 regex = "1"
 bytes = "1"
 sqlx = { version = "0.8", default-features = false, features = [
