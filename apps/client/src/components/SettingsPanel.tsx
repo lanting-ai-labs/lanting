@@ -226,6 +226,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const removeCredential = async (id: string): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除模型服务密钥？",
       description: "删除后需要重新录入 API Key。",
       actions: [

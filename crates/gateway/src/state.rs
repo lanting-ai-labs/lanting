@@ -52,11 +52,11 @@ use lanting_store::{
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     audit_webhooks, builder_profiles, collections, compliance, computers, credentials, documents,
     environment_profiles, environment_secrets, events, feedback, file_exports, github_connections,
-    group_chat, hooks, identities, integrations, invitations, local_auth, locked_chat, media,
-    memberships, memories, messages, notifications, pats, project_members, project_shares,
-    projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users, service_accounts,
-    session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks, tasks, usage,
-    user_files, users, workspace_domains,
+    gitlab_connections, group_chat, hooks, identities, integrations, invitations, local_auth,
+    locked_chat, media, memberships, memories, messages, notifications, pats, project_members,
+    project_shares, projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users,
+    service_accounts, session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks,
+    tasks, usage, user_files, users, workspace_domains,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -82,6 +82,9 @@ use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::github::{
     GitHubConnectionError, GitHubConnectionView, fetch_github_profile, github_api_url_from_env,
+};
+use crate::gitlab::{
+    GitLabConnectionError, GitLabConnectionView, fetch_gitlab_profile, gitlab_api_url_from_env,
 };
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
@@ -4729,6 +4732,31 @@ pub trait Backend: Send + Sync {
         user_id: UserId,
     ) -> Result<GitHubConnectionView, StoreError>;
 
+    /// Loads the caller's redacted GitLab connection.
+    async fn get_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError>;
+
+    /// Validates, encrypts, and stores a personal GitLab token.
+    async fn connect_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<GitLabConnectionView, GitLabConnectionError>;
+
+    /// Deletes the caller's GitLab connection.
+    async fn disconnect_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError>;
+
     /// Lists managed lifecycle hooks in a space.
     async fn list_agent_hooks(
         &self,
@@ -5289,6 +5317,7 @@ pub struct PgBackend {
     embedding_model: String,
     computers: Arc<ComputerManager>,
     github_api_url: String,
+    gitlab_api_url: String,
 }
 
 impl PgBackend {
@@ -5404,6 +5433,7 @@ impl PgBackend {
             embedding_model: lanting_knowledge::embedding_model(),
             computers,
             github_api_url: github_api_url_from_env(),
+            gitlab_api_url: gitlab_api_url_from_env(),
         }
     }
 
@@ -5429,6 +5459,12 @@ impl PgBackend {
     /// Replaces the GitHub REST API base URL.
     pub fn with_github_api_url(mut self, api_base_url: impl Into<String>) -> Self {
         self.github_api_url = api_base_url.into().trim_end_matches('/').to_owned();
+        self
+    }
+
+    /// Replaces the GitLab REST API base URL.
+    pub fn with_gitlab_api_url(mut self, api_base_url: impl Into<String>) -> Self {
+        self.gitlab_api_url = api_base_url.into().trim_end_matches('/').to_owned();
         self
     }
 
@@ -13063,6 +13099,67 @@ impl Backend for PgBackend {
         github_connections::delete(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
         Ok(GitHubConnectionView::disconnected())
+    }
+
+    async fn get_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let row = gitlab_connections::get(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(row
+            .map(GitLabConnectionView::from_row)
+            .unwrap_or_else(GitLabConnectionView::disconnected))
+    }
+
+    async fn connect_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        token: &str,
+    ) -> Result<GitLabConnectionView, GitLabConnectionError> {
+        let token = token.trim();
+        let profile = fetch_gitlab_profile(&self.gitlab_api_url, token).await?;
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            GitLabConnectionError::Config(
+                "LANTING_MASTER_KEY is required to store GitLab tokens".to_owned(),
+            )
+        })?;
+        let (ciphertext, nonce) = cipher
+            .encrypt(token.as_bytes())
+            .map_err(|err| GitLabConnectionError::Config(err.to_string()))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let row = gitlab_connections::upsert(
+            &mut tx,
+            gitlab_connections::NewGitLabConnection {
+                space_id,
+                user_id,
+                login: &profile.login,
+                display_name: &profile.display_name,
+                avatar_url: &profile.avatar_url,
+                ciphertext: &ciphertext,
+                nonce: &nonce,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(GitLabConnectionView::from_row(row))
+    }
+
+    async fn disconnect_gitlab_connection(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        gitlab_connections::delete(&mut tx, space_id, user_id).await?;
+        tx.commit().await?;
+        Ok(GitLabConnectionView::disconnected())
     }
 
     async fn list_agent_hooks(

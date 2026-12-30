@@ -32,7 +32,7 @@ export function NotificationsPanel(props: NotificationsPanelProps) {
   };
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="notifications-dialog"
       open={true}
       onOpenChange={({ open }) => {

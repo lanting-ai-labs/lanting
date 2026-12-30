@@ -3,13 +3,16 @@ import { AlertDialog, Button, Input } from "nsh/base";
 
 import {
   connectGitHub,
+  connectGitLab,
   createApiKey,
   deleteApiKey,
   disconnectGitHub,
+  disconnectGitLab,
   getGitHubConnection,
+  getGitLabConnection,
   listApiKeys,
 } from "../api";
-import type { GitHubConnection, Pat } from "../api";
+import type { GitHubConnection, GitLabConnection, Pat } from "../api";
 import { describeError } from "../format";
 import { ServiceAccountsPanel } from "./ServiceAccountsPanel";
 
@@ -34,6 +37,10 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
   const githubToken = signal("");
   const githubMessage = signal<string | null>(null);
   const githubBusy = signal(false);
+  const gitlabConnection = signal<GitLabConnection>({ connected: false });
+  const gitlabToken = signal("");
+  const gitlabMessage = signal<string | null>(null);
+  const gitlabBusy = signal(false);
 
   const load = async (): Promise<void> => {
     try {
@@ -67,6 +74,7 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
   };
   const removeGitHub = async (): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "断开 GitHub？",
       description: githubConnection().login ?? "",
       actions: [
@@ -80,6 +88,47 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
       githubMessage.set("已断开 GitHub");
     } catch (error) {
       githubMessage.set(describeError(error));
+    }
+  };
+  const loadGitLab = async (): Promise<void> => {
+    try {
+      gitlabConnection.set(await getGitLabConnection());
+    } catch {
+      gitlabConnection.set({ connected: false });
+    }
+  };
+  const saveGitLab = async (): Promise<void> => {
+    const value = gitlabToken().trim();
+    if (!value) return;
+    gitlabMessage.set(null);
+    gitlabBusy.set(true);
+    try {
+      const connection = await connectGitLab(value);
+      gitlabConnection.set(connection);
+      gitlabToken.set("");
+      gitlabMessage.set(`已连接 @${connection.login ?? "gitlab"}`);
+    } catch (error) {
+      gitlabMessage.set(describeError(error));
+    } finally {
+      gitlabBusy.set(false);
+    }
+  };
+  const removeGitLab = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
+      title: "断开 GitLab？",
+      description: gitlabConnection().login ?? "",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "断开", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    try {
+      gitlabConnection.set(await disconnectGitLab());
+      gitlabMessage.set("已断开 GitLab");
+    } catch (error) {
+      gitlabMessage.set(describeError(error));
     }
   };
 
@@ -107,6 +156,7 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
 
   const revoke = async (key: Pat): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销 API 密钥？",
       description: `“${key.name}” 撤销后，使用该密钥的客户端会立即失去访问权限。`,
       actions: [
@@ -132,6 +182,7 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
 
   void load();
   void loadGitHub();
+  void loadGitLab();
 
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
@@ -165,6 +216,39 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
         </If>
         <If when={githubMessage()}>
           {(text) => <Text testID="github-message" class="text-xs text-muted-foreground">{text()}</Text>}
+        </If>
+      </View>
+
+      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
+        <View class="flex-row items-center justify-between">
+          <View>
+            <Text class="text-sm font-semibold text-foreground">GitLab 授权</Text>
+            <Text class="text-xs text-muted-foreground">用于访问代码仓库、Merge Request 与流水线</Text>
+          </View>
+          <Button onPress={() => { void loadGitLab(); }} class="rounded-(--radius) border border-border px-3 py-1.5">
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
+        <If when={gitlabConnection().connected} else={
+          <View class="gap-2">
+            <Input testID="gitlab-token-input" value={gitlabToken()} onChange={({ value }) => gitlabToken.set(value)} placeholder="GitLab Personal Access Token" masked style={fieldStyle} />
+            <Button testID="gitlab-connect" disabled={gitlabBusy() || !gitlabToken().trim()} onPress={() => { void saveGitLab(); }} class="items-center rounded-(--radius) bg-primary px-3 py-2.5">
+              <Text class="text-sm text-primary-foreground">连接 GitLab</Text>
+            </Button>
+          </View>
+        }>
+          <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
+            <View class="flex-1">
+              <Text testID="gitlab-connected-account" class="text-sm text-foreground">@{gitlabConnection().login}</Text>
+              <Text class="text-xs text-muted-foreground">{gitlabConnection().display_name || "GitLab 已授权"}</Text>
+            </View>
+            <Button testID="gitlab-disconnect" onPress={() => { void removeGitLab(); }} class="px-3 py-1.5">
+              <Text class="text-xs text-destructive">断开</Text>
+            </Button>
+          </View>
+        </If>
+        <If when={gitlabMessage()}>
+          {(text) => <Text testID="gitlab-message" class="text-xs text-muted-foreground">{text()}</Text>}
         </If>
       </View>
 

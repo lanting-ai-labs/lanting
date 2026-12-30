@@ -326,6 +326,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
 
   const deleteAccount = async (): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除账号？",
       description: "账号删除后无法恢复，个人会话、记忆、提示词与通知将被清理。",
       actions: [
@@ -347,6 +348,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
 
   const archiveAllSessions = async (): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "归档全部会话？",
       description: "当前空间内由你创建的普通会话会移入归档箱，可随时取消归档。",
       actions: [
@@ -384,6 +386,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
 
   const deleteAllSessions = async (): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "永久删除全部会话？",
       description: "当前空间内由你创建的普通会话及其消息、运行记录会被永久删除，此操作不可撤销。",
       actions: [

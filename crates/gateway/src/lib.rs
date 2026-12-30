@@ -17,6 +17,7 @@ pub mod collab;
 pub mod computer_ops;
 pub mod error;
 pub mod github;
+pub mod gitlab;
 pub mod mcp_app;
 pub mod mcp_oauth;
 pub mod network_policy;
@@ -44,6 +45,9 @@ pub use computer_ops::{
 pub use error::ApiError;
 pub use github::{
     DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubConnectionError, GitHubConnectionView,
+};
+pub use gitlab::{
+    DEFAULT_GITLAB_API_URL, ENV_GITLAB_API_URL, GitLabConnectionError, GitLabConnectionView,
 };
 pub use mcp_app::McpAppCallError;
 pub use mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
@@ -224,6 +228,9 @@ async fn scope_request_actor(
 /// GET    /github/connection
 /// PUT    /github/connection
 /// DELETE /github/connection
+/// GET    /gitlab/connection
+/// PUT    /gitlab/connection
+/// DELETE /gitlab/connection
 /// GET    /hooks
 /// POST   /hooks
 /// PUT    /hooks/{id}
@@ -761,6 +768,12 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_github_connection)
                 .put(routes::connect_github_connection)
                 .delete(routes::disconnect_github_connection),
+        )
+        .route(
+            "/gitlab/connection",
+            get(routes::get_gitlab_connection)
+                .put(routes::connect_gitlab_connection)
+                .delete(routes::disconnect_gitlab_connection),
         )
         .route(
             "/hooks",

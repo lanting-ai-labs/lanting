@@ -162,6 +162,7 @@ export function ExtensionConfigPanel() {
 
   const removeGitHub = async (): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "断开 GitHub？",
       description: githubConnection().login ?? "",
       actions: [
@@ -270,6 +271,7 @@ export function ExtensionConfigPanel() {
 
   const removeHook = async (hook: AgentHook): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 Hook？",
       description: hook.name,
       actions: [
@@ -337,6 +339,7 @@ export function ExtensionConfigPanel() {
 
   const removeServer = async (server: McpServer): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 MCP server？",
       description: server.name,
       actions: [
@@ -459,6 +462,7 @@ export function ExtensionConfigPanel() {
 
   const removeSkill = async (skill: Skill): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 Skill？",
       description: skill.name,
       actions: [
@@ -1292,7 +1296,7 @@ export function ExtensionConfigPanel() {
 
       <If when={oauthDialogServer()}>
         {(server) => (
-          <Dialog
+          <Dialog closeOnBackdropPress={true}
             testID="mcp-oauth-account-dialog"
             open={true}
             onOpenChange={({ open }) => {

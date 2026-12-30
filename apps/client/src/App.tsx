@@ -2482,6 +2482,7 @@ export function App() {
     const project = projectShareTarget();
     if (!project) return;
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销项目分享链接？",
       description: "撤销后，其他用户将无法查看或导入这个项目模板。",
       actions: [
@@ -2572,6 +2573,7 @@ export function App() {
     const project = projectMembersTarget();
     if (!project) return;
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "移除项目协作者？",
       description: `${member.display_name || member.email} 将失去这个项目的访问权限。`,
       actions: [
@@ -3035,6 +3037,7 @@ export function App() {
     const artifactId = artifactShareTargetId();
     if (!artifactId) return;
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销画布分享链接？",
       description: "撤销后，其他用户将无法查看或导入这个画布。",
       actions: [
@@ -3230,6 +3233,7 @@ export function App() {
     const id = activeArtifactId();
     if (!id) return;
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除画布？",
       description: "删除后无法恢复。",
       actions: [
@@ -4116,6 +4120,7 @@ export function App() {
 
   const confirmDeleteSession = async (session: Session): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除会话？",
       description: `“${session.title || session.id}” 删除后无法恢复。`,
       actions: [
@@ -4391,6 +4396,7 @@ export function App() {
 
   const deleteProjectAction = async (project: Project): Promise<boolean> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除项目？",
       description: `“${project.name}” 删除后，其中的会话会保留并移到“全部项目”。`,
       actions: [
@@ -4844,7 +4850,7 @@ export function App() {
       </View>
 
       <If when={settingsOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="settings-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -4905,7 +4911,7 @@ export function App() {
       </If>
 
       <If when={exportOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="export-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -4982,7 +4988,7 @@ export function App() {
       </If>
 
       <If when={editMessage()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="edit-message-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -5034,7 +5040,7 @@ export function App() {
       </If>
 
       <If when={shareOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="share-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -5130,7 +5136,7 @@ export function App() {
       </If>
 
       <If when={projectShareOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="project-share-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -5234,7 +5240,7 @@ export function App() {
       </If>
 
       <If when={projectMembersOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="project-members-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -5404,7 +5410,7 @@ export function App() {
       </If>
 
       <If when={canvasOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="canvas-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -5901,7 +5907,7 @@ export function App() {
       </If>
 
       <If when={artifactShareOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="artifact-share-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -6015,7 +6021,7 @@ export function App() {
       </If>
 
       <If when={artifactHistoryOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="artifact-history-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -6108,7 +6114,7 @@ export function App() {
       </If>
 
       <If when={promptOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="prompt-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -6212,7 +6218,7 @@ export function App() {
       </If>
 
       <If when={voiceOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="voice-dialog"
           open={true}
           onOpenChange={({ open }) => {

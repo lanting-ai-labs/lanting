@@ -84,6 +84,7 @@ export function FileLibraryPanel(props: FileLibraryPanelProps) {
 
   const remove = async (file: UserFile): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除文件？",
       description: `${file.name} 将从文件库和对象存储中删除。`,
       actions: [

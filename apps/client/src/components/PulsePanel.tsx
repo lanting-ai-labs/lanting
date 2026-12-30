@@ -62,7 +62,7 @@ export function PulsePanel(props: PulsePanelProps) {
   void load();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="pulse-dialog"
       open={true}
       onOpenChange={({ open }) => {

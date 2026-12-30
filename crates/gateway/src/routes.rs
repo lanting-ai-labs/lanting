@@ -106,6 +106,7 @@ use crate::agent_builder::AgentDraftView;
 use crate::builder_profile::{normalize_builder_website, normalize_domain};
 use crate::error::ApiError;
 use crate::github::GitHubConnectionView;
+use crate::gitlab::GitLabConnectionView;
 use crate::mcp_oauth::McpOAuthStartInput;
 use crate::network_policy::normalize_ip_allowlist;
 use crate::predictions::PredictionView;
@@ -12258,6 +12259,77 @@ pub async fn disconnect_github_connection(
             principal.space_id,
             principal.user_id,
             "github.disconnect",
+        )
+        .await;
+    Ok(Json(connection))
+}
+
+/// `GET /gitlab/connection` — returns the caller's GitLab connection state.
+pub async fn get_gitlab_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<GitLabConnectionView>, ApiError> {
+    authorize(&state, principal, Action::ReadTooling)?;
+    Ok(Json(
+        state
+            .backend
+            .get_gitlab_connection(principal.tenant_id, principal.space_id, principal.user_id)
+            .await?,
+    ))
+}
+
+/// Request body of `PUT /gitlab/connection`.
+#[derive(Debug, Deserialize)]
+pub struct ConnectGitLabRequest {
+    /// GitLab personal, project, or OAuth access token.
+    pub token: String,
+}
+
+/// `PUT /gitlab/connection` — validates and stores the caller's GitLab token.
+pub async fn connect_gitlab_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ConnectGitLabRequest>,
+) -> Result<Json<GitLabConnectionView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let connection = state
+        .backend
+        .connect_gitlab_connection(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            &body.token,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "gitlab.connect",
+        )
+        .await;
+    Ok(Json(connection))
+}
+
+/// `DELETE /gitlab/connection` — removes the caller's stored GitLab token.
+pub async fn disconnect_gitlab_connection(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+) -> Result<Json<GitLabConnectionView>, ApiError> {
+    authorize(&state, principal, Action::WriteTooling)?;
+    let connection = state
+        .backend
+        .disconnect_gitlab_connection(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "gitlab.disconnect",
         )
         .await;
     Ok(Json(connection))

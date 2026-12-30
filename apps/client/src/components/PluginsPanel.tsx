@@ -185,6 +185,7 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
 
   const removePlugin = async (plugin: WorkspacePlugin): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除插件？",
       description: plugin.name,
       actions: [
@@ -271,6 +272,7 @@ export function PluginsPanel(props: PluginsPanelProps = {}) {
     extension: ExtensionInfo & { installed: boolean },
   ): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "卸载扩展？",
       description: `${extension.id} · ${extension.version}`,
       actions: [

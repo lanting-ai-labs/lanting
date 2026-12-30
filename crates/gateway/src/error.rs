@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::agent_builder::AgentDraftError;
 use crate::agent_oauth::AgentActionOAuthError;
 use crate::github::GitHubConnectionError;
+use crate::gitlab::GitLabConnectionError;
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::McpOAuthError;
 use crate::predictions::PredictionError;
@@ -215,6 +216,23 @@ impl From<GitHubConnectionError> for ApiError {
             }
             GitHubConnectionError::Protocol(message) => {
                 Self::new(StatusCode::BAD_GATEWAY, "github_unavailable", message)
+            }
+        }
+    }
+}
+
+impl From<GitLabConnectionError> for ApiError {
+    fn from(err: GitLabConnectionError) -> Self {
+        match err {
+            GitLabConnectionError::Store(store_err) => Self::from(store_err),
+            GitLabConnectionError::Config(message) => {
+                Self::new(StatusCode::CONFLICT, "gitlab_unavailable", message)
+            }
+            GitLabConnectionError::Unauthorized(message) => {
+                Self::bad_request("gitlab_token_rejected", message)
+            }
+            GitLabConnectionError::Protocol(message) => {
+                Self::new(StatusCode::BAD_GATEWAY, "gitlab_unavailable", message)
             }
         }
     }

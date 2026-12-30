@@ -76,7 +76,7 @@ export function SpacePanel(props: SpacePanelProps) {
   void loadArtifacts();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="space-dialog"
       open={true}
       onOpenChange={({ open }) => {

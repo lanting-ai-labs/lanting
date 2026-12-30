@@ -158,6 +158,7 @@ export function KnowledgePanel(props: KnowledgePanelProps = {}) {
 
   const removeCollection = async (collection: Collection): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除集合？",
       description: `“${collection.name}” 删除后无法恢复；集合里的文档会保留。`,
       actions: [
@@ -240,6 +241,7 @@ export function KnowledgePanel(props: KnowledgePanelProps = {}) {
 
   const removeDocument = async (document: Document): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除文档？",
       description: `“${document.name}” 及其分块会被删除，无法恢复。`,
       actions: [

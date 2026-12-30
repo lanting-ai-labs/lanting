@@ -16,7 +16,7 @@ export function McpAccountPanel(props: McpAccountPanelProps) {
     props.servers().filter((server) => server.oauth_enabled);
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="mcp-account-panel"
       open={true}
       onOpenChange={({ open }) => {

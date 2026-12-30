@@ -78,6 +78,7 @@ export function LockedChatPanel(props: LockedChatPanelProps) {
       return;
     }
     const confirmed = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "关闭锁定会话？",
       description: "所有锁定会话将恢复显示在历史中，公开链接不会自动恢复。",
       actions: [

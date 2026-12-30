@@ -97,6 +97,7 @@ pub mod events;
 pub mod feedback;
 pub mod file_exports;
 pub mod github_connections;
+pub mod gitlab_connections;
 pub mod group_chat;
 pub mod hooks;
 pub mod identities;
@@ -153,15 +154,16 @@ pub use models::{
     AuditWebhookDeliveryRow, AuditWebhookRow, BuilderProfileRow, ChunkId, CitationRow,
     CollectionId, CollectionRow, ComputerId, ComputerRow, ComputerState, CredentialRow, DocumentId,
     DocumentRow, DocumentStatus, DocumentWithContent, EnvironmentProfileRow, EnvironmentSecretRow,
-    EnvironmentSecretValue, EventRow, GeneratedMediaRow, GitHubConnectionRow, InvitationRow,
-    LockedChatPinRow, McpServerId, McpServerRow, McpUserOAuthAccountRow, MembershipRow, MemoryId,
-    MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow, NotificationRow, OidcIdentityRow,
-    ProjectMemberRow, ProjectRow, ProjectShareRow, PromptTemplateRow, PublicProfileRow,
-    PublicProfileSiteRow, PulseDigestRow, RunRow, SamlAuthCodeRow, SamlAuthRequestRow,
-    ScheduledTaskRow, ScimUserRow, ScoredChunkRow, ServiceAccountRow, ServiceAccountTokenRow,
-    SessionDraftRow, SessionRow, SessionShareRow, SessionSummaryRow, SiteRow, SkillId, SkillRow,
-    SpaceRow, SpaceSettingsRow, StepRow, StepStatus, TaskShareRow, TaskWebhookRow, TenantRow,
-    UsageRecordRow, UserFileId, UserFileRow, UserRow, WorkspaceDomainRow, WorkspacePluginRow,
+    EnvironmentSecretValue, EventRow, GeneratedMediaRow, GitHubConnectionRow, GitLabConnectionRow,
+    InvitationRow, LockedChatPinRow, McpServerId, McpServerRow, McpUserOAuthAccountRow,
+    MembershipRow, MemoryId, MemoryRow, MemoryScope, MessageFeedbackRow, MessageRow,
+    NotificationRow, OidcIdentityRow, ProjectMemberRow, ProjectRow, ProjectShareRow,
+    PromptTemplateRow, PublicProfileRow, PublicProfileSiteRow, PulseDigestRow, RunRow,
+    SamlAuthCodeRow, SamlAuthRequestRow, ScheduledTaskRow, ScimUserRow, ScoredChunkRow,
+    ServiceAccountRow, ServiceAccountTokenRow, SessionDraftRow, SessionRow, SessionShareRow,
+    SessionSummaryRow, SiteRow, SkillId, SkillRow, SpaceRow, SpaceSettingsRow, StepRow, StepStatus,
+    TaskShareRow, TaskWebhookRow, TenantRow, UsageRecordRow, UserFileId, UserFileRow, UserRow,
+    WorkspaceDomainRow, WorkspacePluginRow,
 };
 pub use tx::TenantTx;
 

@@ -697,6 +697,7 @@ export function AgentsPanel() {
 
   const revokeShare = async (share: AgentShare): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销分享链接？",
       description: "撤销后，其他用户将无法查看或安装这个 Agent。",
       actions: [
@@ -736,6 +737,7 @@ export function AgentsPanel() {
 
   const remove = async (agent: Agent): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 Agent？",
       description: agent.name,
       actions: [

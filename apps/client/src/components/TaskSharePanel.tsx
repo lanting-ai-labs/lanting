@@ -80,7 +80,7 @@ export function TaskSharePanel(props: TaskSharePanelProps) {
   void load();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="task-share-dialog"
       open={true}
       onOpenChange={({ open }) => {

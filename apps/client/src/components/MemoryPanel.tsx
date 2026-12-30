@@ -74,6 +74,7 @@ export function MemoryPanel(props: MemoryPanelProps = {}) {
 
   const remove = async (memory: Memory): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除记忆？",
       description: memory.content,
       actions: [

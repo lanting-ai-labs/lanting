@@ -1019,6 +1019,38 @@ pg_row!(GitHubConnectionRow, |row| {
     updated_at: row.try_get("updated_at")?,
 });
 
+/// One user's redacted GitLab connection metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitLabConnectionRow {
+    /// Owning tenant.
+    pub tenant_id: TenantId,
+    /// Space where the connection is available.
+    pub space_id: SpaceId,
+    /// User who owns the token.
+    pub user_id: UserId,
+    /// GitLab username.
+    pub login: String,
+    /// Optional GitLab display name.
+    pub display_name: String,
+    /// Optional GitLab avatar URL.
+    pub avatar_url: String,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(GitLabConnectionRow, |row| {
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    user_id: UserId::new(row.try_get("user_id")?),
+    login: row.try_get("login")?,
+    display_name: row.try_get("display_name")?,
+    avatar_url: row.try_get("avatar_url")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
 /// One non-human workspace identity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceAccountRow {

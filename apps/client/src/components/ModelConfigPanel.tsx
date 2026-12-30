@@ -245,6 +245,7 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
 
   const remove = async (config: ModelConfig): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除模型配置？",
       description: `“${config.name}” 下的模型将不再出现在模型列表中。`,
       actions: [

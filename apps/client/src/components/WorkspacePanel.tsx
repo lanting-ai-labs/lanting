@@ -233,6 +233,7 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
     const id = activeSpace();
     if (!id) return;
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除当前空间？",
       description: "空间内的会话、知识库和成员关系都会被永久删除。",
       actions: [
@@ -267,6 +268,7 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
 
   const remove = async (member: Member): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "移除成员？",
       description: `${member.email} 将立即失去这个空间的访问权限。`,
       actions: [

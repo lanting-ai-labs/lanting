@@ -148,7 +148,7 @@ export function ActivityPanel(props: ActivityPanelProps) {
   void load();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="activity-dialog"
       open={true}
       onOpenChange={({ open }) => {

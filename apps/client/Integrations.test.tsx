@@ -17,7 +17,7 @@ async function openIntegrations(
   const routes = Object.keys(overrides);
   const mode =
     requestedMode ??
-    (routes.some((route) => route.includes("/github/"))
+    (routes.some((route) => route.includes("/github/") || route.includes("/gitlab/"))
       ? "github"
       : routes.some((route) => route.includes("/hooks"))
         ? "advanced"
@@ -379,6 +379,50 @@ test("可以连接、替换并断开 GitHub Token", async () => {
       ),
   );
   await app.waitFor("id:github-token-input");
+});
+
+test("可以连接并断开 GitLab Token", async () => {
+  let connection = {
+    connected: false,
+    login: null as string | null,
+    display_name: null as string | null,
+  };
+  const app = await openIntegrations({
+    [`GET ${BASE}/gitlab/connection`]: () => ({ body: connection }),
+    [`PUT ${BASE}/gitlab/connection`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}");
+      expect(body.token).toBe("placeholder-gitlab-token");
+      connection = {
+        connected: true,
+        login: "gitlab-test",
+        display_name: "GitLab Test",
+      };
+      return { body: connection };
+    },
+    [`DELETE ${BASE}/gitlab/connection`]: () => {
+      connection = { connected: false, login: null, display_name: null };
+      return { body: connection };
+    },
+  });
+
+  await app.waitFor("id:gitlab-token-input");
+  await app.type("id:gitlab-token-input", "placeholder-gitlab-token");
+  await app.press("id:gitlab-connect");
+  await app.waitFor("id:gitlab-connected-account");
+  expect(app.texts()).toContain("@gitlab-test");
+
+  app.onDialog(() => "断开");
+  await app.press("id:gitlab-disconnect");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.url === `${BASE}/gitlab/connection`,
+      ),
+  );
+  await app.waitFor("id:gitlab-token-input");
 });
 
 test("可以创建、停用并删除 Managed MCP Hook", async () => {

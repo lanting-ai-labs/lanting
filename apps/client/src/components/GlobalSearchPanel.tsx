@@ -124,7 +124,7 @@ export function GlobalSearchPanel(props: GlobalSearchPanelProps) {
   });
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="global-search-dialog"
       open={true}
       onOpenChange={({ open }) => {

@@ -325,6 +325,7 @@ export function McpSkillPanel() {
 
   const removeMcp = async (server: McpServer): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 MCP？",
       description: server.name,
       actions: [
@@ -426,6 +427,7 @@ export function McpSkillPanel() {
 
   const removeSkill = async (skill: Skill): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 Skill？",
       description: skill.name,
       actions: [
@@ -626,7 +628,7 @@ export function McpSkillPanel() {
         </If>
       </Scroll>
 
-      <Dialog
+      <Dialog closeOnBackdropPress={true}
         open={mcpOpen()}
         onOpenChange={({ open }) => mcpOpen.set(open)}
         testID="mcp-import-dialog"
@@ -691,7 +693,7 @@ export function McpSkillPanel() {
         </View>
       </Dialog>
 
-      <Dialog
+      <Dialog closeOnBackdropPress={true}
         open={skillOpen()}
         onOpenChange={({ open }) => skillOpen.set(open)}
         testID="skill-import-dialog"
@@ -712,7 +714,7 @@ export function McpSkillPanel() {
         </View>
       </Dialog>
 
-      <Dialog open={editingSkillId() !== null} onOpenChange={({ open }) => { if (!open) editingSkillId.set(null); }} testID="skill-editor" class="m-auto w-[560px] gap-3 rounded-xl bg-background p-5">
+      <Dialog closeOnBackdropPress={true} open={editingSkillId() !== null} onOpenChange={({ open }) => { if (!open) editingSkillId.set(null); }} testID="skill-editor" class="m-auto w-[560px] gap-3 rounded-xl bg-background p-5">
         <Text class="text-lg font-semibold text-foreground">编辑 Skill</Text>
         <Input testID="skill-edit-name" value={skillName()} onChange={({ value }) => skillName.set(value)} placeholder="名称" style={fieldStyle} />
         <Input testID="skill-edit-description" value={skillDescription()} onChange={({ value }) => skillDescription.set(value)} placeholder="描述" style={fieldStyle} />
@@ -729,7 +731,7 @@ export function McpSkillPanel() {
 
       <If when={oauthDialogServer()}>
         {(server) => (
-          <Dialog
+          <Dialog closeOnBackdropPress={true}
             open={true}
             onOpenChange={({ open }) => { if (!open) oauthDialogServer.set(null); }}
             testID="mcp-oauth-account-dialog"

@@ -879,7 +879,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       </View>
 
       <If when={aboutOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="about-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -931,7 +931,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       </If>
 
       <If when={projectDialogOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="project-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -1049,7 +1049,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       </If>
 
       <If when={importDialogOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="import-share-dialog"
           open={true}
           onOpenChange={({ open }) => {
@@ -1096,7 +1096,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
       </If>
 
       <If when={moveDialogOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="session-move-dialog"
           open={true}
           onOpenChange={({ open }) => {

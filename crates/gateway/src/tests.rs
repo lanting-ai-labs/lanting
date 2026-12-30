@@ -253,6 +253,7 @@ pub(crate) struct MockBackend {
     mcp_oauth_connections: Mutex<HashMap<(McpServerId, UserId), Vec<MockMcpOAuthAccount>>>,
     mcp_oauth_pending: Mutex<HashMap<String, MockMcpOAuthPending>>,
     github_connection: Mutex<GitHubConnectionView>,
+    gitlab_connection: Mutex<GitLabConnectionView>,
     agent_hooks: Mutex<Vec<AgentHookView>>,
     skills: Mutex<Vec<SkillView>>,
     space_settings: Mutex<SpaceSettingsView>,
@@ -420,6 +421,7 @@ impl Default for MockBackend {
             mcp_oauth_connections: Mutex::new(HashMap::new()),
             mcp_oauth_pending: Mutex::new(HashMap::new()),
             github_connection: Mutex::new(GitHubConnectionView::disconnected()),
+            gitlab_connection: Mutex::new(GitLabConnectionView::disconnected()),
             agent_hooks: Mutex::new(Vec::new()),
             skills: Mutex::new(Vec::new()),
             space_settings: Mutex::new(SpaceSettingsView {
@@ -6571,6 +6573,56 @@ impl Backend for MockBackend {
     ) -> Result<GitHubConnectionView, StoreError> {
         let view = GitHubConnectionView::disconnected();
         *self.github_connection.lock().unwrap() = view.clone();
+        Ok(view)
+    }
+
+    async fn get_gitlab_connection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError> {
+        Ok(self.gitlab_connection.lock().unwrap().clone())
+    }
+
+    async fn connect_gitlab_connection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        token: &str,
+    ) -> Result<GitLabConnectionView, GitLabConnectionError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(GitLabConnectionError::Config(
+                "GitLab token is empty".to_owned(),
+            ));
+        }
+        if token == "invalid-token" {
+            return Err(GitLabConnectionError::Unauthorized(
+                "GitLab rejected the supplied token".to_owned(),
+            ));
+        }
+        let view = GitLabConnectionView {
+            connected: true,
+            login: Some("mock-gitlab-user".to_owned()),
+            display_name: Some("Mock GitLab User".to_owned()),
+            avatar_url: Some("https://gitlab.example.invalid/mock".to_owned()),
+            created_at: Some(timestamp()),
+            updated_at: Some(timestamp()),
+        };
+        *self.gitlab_connection.lock().unwrap() = view.clone();
+        Ok(view)
+    }
+
+    async fn disconnect_gitlab_connection(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<GitLabConnectionView, StoreError> {
+        let view = GitLabConnectionView::disconnected();
+        *self.gitlab_connection.lock().unwrap() = view.clone();
         Ok(view)
     }
 
@@ -15719,6 +15771,57 @@ async fn github_connection_can_be_validated_replaced_and_disconnected() {
     let disconnected = app
         .clone()
         .oneshot(request("DELETE", "/github/connection", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(disconnected.status(), StatusCode::OK);
+    assert_eq!(body_json(disconnected).await["connected"], json!(false));
+}
+
+#[tokio::test]
+async fn gitlab_connection_can_be_validated_replaced_and_disconnected() {
+    let app = router(Role::Owner, MockBackend::default());
+    let initial = app
+        .clone()
+        .oneshot(request("GET", "/gitlab/connection", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    assert_eq!(body_json(initial).await["connected"], json!(false));
+
+    let rejected = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/gitlab/connection",
+            Some(TOKEN),
+            Some(json!({"token": "invalid-token"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(rejected).await["code"],
+        json!("gitlab_token_rejected")
+    );
+
+    let connected = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/gitlab/connection",
+            Some(TOKEN),
+            Some(json!({"token": "placeholder-gitlab-token"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(connected.status(), StatusCode::OK);
+    let connected = body_json(connected).await;
+    assert_eq!(connected["connected"], json!(true));
+    assert_eq!(connected["login"], json!("mock-gitlab-user"));
+
+    let disconnected = app
+        .clone()
+        .oneshot(request("DELETE", "/gitlab/connection", Some(TOKEN), None))
         .await
         .unwrap();
     assert_eq!(disconnected.status(), StatusCode::OK);

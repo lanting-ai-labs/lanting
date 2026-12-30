@@ -86,6 +86,7 @@ export function ServiceAccountsPanel() {
   const toggleAccount = async (account: ServiceAccount): Promise<void> => {
     if (account.enabled) {
       const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
         title: "停用 Service Account？",
         description: `“${account.name}” 停用后，它的全部访问令牌会立即撤销。`,
         actions: [
@@ -114,6 +115,7 @@ export function ServiceAccountsPanel() {
 
   const removeAccount = async (account: ServiceAccount): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除 Service Account？",
       description: `“${account.name}” 及其全部令牌将被永久删除。`,
       actions: [
@@ -183,6 +185,7 @@ export function ServiceAccountsPanel() {
 
   const revokeToken = async (accountId: string, token: ServiceAccountToken): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销访问令牌？",
       description: `“${token.name}” 撤销后无法恢复。`,
       actions: [

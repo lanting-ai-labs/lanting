@@ -811,6 +811,15 @@ export interface GitHubConnection {
   updated_at?: string | null;
 }
 
+export interface GitLabConnection {
+  connected: boolean;
+  login?: string | null;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export type AgentHookEvent =
   | "SessionStart"
   | "UserPromptSubmit"
@@ -4779,6 +4788,38 @@ export function disconnectGitHub(
   return request<GitHubConnection>(
     "DELETE",
     "/github/connection",
+    undefined,
+    options,
+  );
+}
+
+/** Load the current user's GitLab connection in the active space. */
+export function getGitLabConnection(
+  options: ApiOptions = {},
+): Promise<GitLabConnection> {
+  return request<GitLabConnection>("GET", "/gitlab/connection", undefined, options);
+}
+
+/** Validate and store a personal GitLab access token. */
+export function connectGitLab(
+  token: string,
+  options: ApiOptions = {},
+): Promise<GitLabConnection> {
+  return request<GitLabConnection>(
+    "PUT",
+    "/gitlab/connection",
+    { token },
+    options,
+  );
+}
+
+/** Remove the current user's stored GitLab token. */
+export function disconnectGitLab(
+  options: ApiOptions = {},
+): Promise<GitLabConnection> {
+  return request<GitLabConnection>(
+    "DELETE",
+    "/gitlab/connection",
     undefined,
     options,
   );

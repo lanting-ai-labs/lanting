@@ -97,7 +97,7 @@ export function LockedChatsPanel(props: LockedChatsPanelProps) {
   void load();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="locked-chats-dialog"
       open={true}
       onOpenChange={({ open }) => {

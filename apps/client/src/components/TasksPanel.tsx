@@ -327,6 +327,7 @@ export function TasksPanel() {
 
   const revokeWebhook = async (task: ScheduledTask): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "撤销 Webhook？",
       description: `“${task.name}” 的现有 Webhook URL 将立即失效。`,
       actions: [
@@ -358,6 +359,7 @@ export function TasksPanel() {
 
   const remove = async (task: ScheduledTask): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除定时任务？",
       description: `“${task.name}” 将不再自动运行。`,
       actions: [
@@ -579,7 +581,7 @@ export function TasksPanel() {
       </Scroll>
 
       <If when={formOpen()}>
-        <Dialog
+        <Dialog closeOnBackdropPress={true}
           testID="task-form-dialog"
           open={true}
           onOpenChange={({ open }) => {

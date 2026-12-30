@@ -99,7 +99,7 @@ export function SitePanel(props: SitePanelProps) {
   void load();
 
   return (
-    <Dialog
+    <Dialog closeOnBackdropPress={true}
       testID="site-dialog"
       open={true}
       onOpenChange={({ open }) => {

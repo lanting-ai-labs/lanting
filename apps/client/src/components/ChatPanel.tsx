@@ -398,7 +398,7 @@ export function ChatPanel(props: ChatPanelProps) {
     "rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium";
 
   return (
-    <View class="flex-1 bg-background" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
+    <View class="relative flex-1 bg-background" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
       <View class="h-14 flex-row items-center gap-2 border-b border-border/60 px-4">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text
@@ -775,11 +775,27 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <View class="px-3 pb-4 pt-2">
-        <View class="relative w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm">
+        <View
+          class={
+            toolsOpen() || modelConfigOpen()
+              ? "relative z-50 w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm"
+              : "relative w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm"
+          }
+        >
+          <If when={toolsOpen() || modelConfigOpen()}>
+            <View
+              class="absolute z-40"
+              style={{ top: -2000, bottom: -2000, left: -2000, right: -2000 }}
+              onPress={() => {
+                toolsOpen.set(false);
+                modelConfigOpen.set(false);
+              }}
+            />
+          </If>
           <If when={toolsOpen()}>
             <View
               testID="composer-tools"
-              class="absolute bottom-14 left-2 z-50 w-60 gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-lg"
+              class="absolute bottom-[88px] left-2 z-50 w-60 gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-lg"
               accessibilityLabel="添加到对话"
             >
               <Text class="px-2 pb-1 pt-1 text-[11px] font-medium text-muted-foreground">
@@ -942,8 +958,8 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="model-config-panel"
               class={
                 props.narrow()
-                  ? "absolute bottom-14 right-1 z-50 w-[280px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
-                  : "absolute bottom-14 right-2 z-50 w-[360px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+                  ? "absolute bottom-[88px] right-1 z-50 w-[280px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+                  : "absolute bottom-[88px] right-2 z-50 w-[360px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
               }
               accessibilityLabel="模型与思考强度"
             >
@@ -1076,7 +1092,7 @@ export function ChatPanel(props: ChatPanelProps) {
             </View>
           </If>
 
-          <View class="flex-row items-end gap-1.5">
+          <View class="relative z-50 flex-row items-end gap-1.5">
             <Button
               testID="composer-tools-toggle"
               accessibilityLabel={toolsOpen() ? "收起工具" : "添加文件等"}
@@ -1131,99 +1147,6 @@ export function ChatPanel(props: ChatPanelProps) {
                 backgroundColor: "transparent",
                 color: token("foreground"),
               }}
-            />
-
-            <Button
-              testID="model-trigger"
-              accessibilityLabel="模型与思考强度"
-              accessibilityState={{ expanded: modelConfigOpen() }}
-              onPress={() => {
-                toolsOpen.set(false);
-                modelConfigOpen.update((open) => !open);
-              }}
-              class={
-                props.narrow()
-                  ? "h-10 max-w-[112px] flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
-                  : "h-10 max-w-[230px] flex-row items-center gap-1 rounded-full border border-border px-2.5 active:bg-accent"
-              }
-            >
-              <Text
-                class="min-w-0 flex-1 text-[11px] font-medium text-foreground"
-                style={{ numberOfLines: 1 }}
-              >
-                {selectedModelTitle()}
-              </Text>
-              <If when={reasoningSupported()}>
-                <View class="flex-row items-center gap-1 rounded-full bg-secondary px-1.5 py-0.5">
-                  <UiIcon
-                    name="brain"
-                    size={12}
-                    color={token("muted-foreground")}
-                  />
-                  <Text
-                    class="text-[10px] text-muted-foreground"
-                    style={{ numberOfLines: 1 }}
-                  >
-                    {reasoningTitle()}
-                  </Text>
-                </View>
-              </If>
-              <UiIcon
-                name="chevron-down"
-                size={12}
-                color={token("muted-foreground")}
-              />
-            </Button>
-
-            <Select
-              testID="permission-select"
-              items={permissionItems}
-              value={props.permissionMode()}
-              onChange={({ value }) => {
-                if (
-                  value === "request" ||
-                  value === "approve_for_me" ||
-                  value === "full_access"
-                ) {
-                  props.onSelectPermission(value);
-                }
-              }}
-              accessibilityLabel="工具权限"
-              popupClass={popupClass}
-              backdropClass="bg-black/30"
-              itemClass={itemClass}
-              trigger={
-                <View
-                  testID="permission-trigger"
-                  class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
-                >
-                  <UiIcon
-                    name={
-                      props.permissionMode() === "full_access"
-                        ? "shield"
-                        : "lock"
-                    }
-                    size={14}
-                    color={
-                      props.permissionMode() === "full_access"
-                        ? token("primary")
-                        : token("muted-foreground")
-                    }
-                  />
-                  <Text
-                    class="text-[11px] text-muted-foreground"
-                    style={{ numberOfLines: 1 }}
-                  >
-                    {props.narrow()
-                      ? props.permissionMode() === "request"
-                        ? "批准"
-                        : props.permissionMode() === "approve_for_me"
-                          ? "代批"
-                          : "完全"
-                      : permissionTitle()}
-                  </Text>
-                </View>
-              }
             />
 
             <If when={Boolean(props.onToggleDictation)}>
@@ -1340,6 +1263,101 @@ export function ChatPanel(props: ChatPanelProps) {
                 }
               />
             </Button>
+          </View>
+          <View class="relative z-50 mt-1.5 flex-row items-center justify-between gap-2 border-t border-border/60 px-1 pt-1.5">
+            <Button
+              testID="model-trigger"
+              accessibilityLabel="模型与思考强度"
+              accessibilityState={{ expanded: modelConfigOpen() }}
+              onPress={() => {
+                toolsOpen.set(false);
+                modelConfigOpen.update((open) => !open);
+              }}
+              class="h-7 min-w-0 max-w-[55%] flex-row items-center gap-1 rounded-[6px] px-1.5 active:bg-accent"
+            >
+              <Text
+                class="min-w-0 flex-1 text-[11px] font-medium text-muted-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                {selectedModelTitle()}
+              </Text>
+              <If when={reasoningSupported()}>
+                <View class="flex-row items-center gap-0.5 rounded-full bg-secondary px-1.5 py-0.5">
+                  <UiIcon
+                    name="brain"
+                    size={10}
+                    color={token("muted-foreground")}
+                  />
+                  <Text
+                    class="text-[10px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {reasoningTitle()}
+                  </Text>
+                </View>
+              </If>
+              <UiIcon
+                name="chevron-down"
+                size={11}
+                color={token("muted-foreground")}
+              />
+            </Button>
+
+            <Select
+              testID="permission-select"
+              items={permissionItems}
+              value={props.permissionMode()}
+              onChange={({ value }) => {
+                if (
+                  value === "request" ||
+                  value === "approve_for_me" ||
+                  value === "full_access"
+                ) {
+                  props.onSelectPermission(value);
+                }
+              }}
+              accessibilityLabel="工具权限"
+              popupClass={popupClass}
+              backdropClass="bg-black/30"
+              itemClass={itemClass}
+              trigger={
+                <View
+                  testID="permission-trigger"
+                  class="h-7 flex-row items-center gap-1 rounded-[6px] px-1.5 active:bg-accent"
+                >
+                  <UiIcon
+                    name={
+                      props.permissionMode() === "full_access"
+                        ? "shield"
+                        : "lock"
+                    }
+                    size={12}
+                    color={
+                      props.permissionMode() === "full_access"
+                        ? token("primary")
+                        : token("muted-foreground")
+                    }
+                  />
+                  <Text
+                    class="text-[11px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {props.narrow()
+                      ? props.permissionMode() === "request"
+                        ? "批准"
+                        : props.permissionMode() === "approve_for_me"
+                          ? "代批"
+                          : "完全"
+                      : permissionTitle()}
+                  </Text>
+                  <UiIcon
+                    name="chevron-down"
+                    size={11}
+                    color={token("muted-foreground")}
+                  />
+                </View>
+              }
+            />
           </View>
         </View>
       </View>
@@ -1702,6 +1720,7 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
     let approved = false;
     if (policy === "ask") {
       const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
         title: "允许 Widget 调用工具？",
         description: name,
         actions: [

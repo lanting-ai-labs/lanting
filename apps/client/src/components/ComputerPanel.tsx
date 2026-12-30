@@ -433,6 +433,7 @@ export function ComputerPanel() {
 
   const removeEnvironment = async (profile: EnvironmentProfile): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除环境？",
       description: `“${profile.name}” 删除后无法恢复，已创建的云电脑不受影响。`,
       actions: [
@@ -479,6 +480,7 @@ export function ComputerPanel() {
 
   const removeEnvironmentSecret = async (secret: EnvironmentSecret): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除个人密钥？",
       description: `“${secret.name}” 删除后，需要它的环境将无法创建云电脑。`,
       actions: [
@@ -626,6 +628,7 @@ export function ComputerPanel() {
 
   const removeComputer = async (computer: Computer): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "删除云电脑？",
       description: `“${computer.name}” 及其终端会话会被删除，无法恢复。`,
       actions: [

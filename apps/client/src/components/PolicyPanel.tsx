@@ -215,6 +215,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
 
   const removeDomain = async (item: WorkspaceDomain): Promise<void> => {
     const result = await AlertDialog.show({
+      closeOnBackdropPress: true,
       title: "移除工作区域名？",
       description: `${item.domain} 的新登录将不再自动加入此空间。`,
       actions: [
