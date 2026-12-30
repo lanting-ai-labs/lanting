@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{ApprovalPolicy, Tool, ToolContext, ToolError, ToolFileOutput, ToolOutput};
+use crate::{
+    ApprovalPolicy, Tool, ToolContext, ToolError, ToolFileOutput, ToolOutput, computerd_client,
+};
 
 const MAX_FILE_NAME_CHARS: usize = 200;
 const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -33,7 +35,7 @@ impl FilePublishTool {
             store,
             object_store,
             computerd_url_template: computerd_url_template.into(),
-            client: reqwest::Client::new(),
+            client: computerd_client(),
         }
     }
 }
@@ -58,7 +60,7 @@ impl Tool for FilePublishTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "publish_file".to_owned(),
-            description: "Publish a generated file from the attached cloud computer workspace to the current user's personal file library".to_owned(),
+            description: "Publish a generated file from the attached computer workspace to the current user's personal file library".to_owned(),
             schema: json!({
                 "type": "object",
                 "properties": {

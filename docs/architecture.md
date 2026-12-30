@@ -77,7 +77,7 @@ flowchart LR
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
 | `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、已验证工作区域名与自动加入、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、BYOK、知识库、云电脑/环境 profile/串流、语音合成、画布实时协作（`collab` 房间 hub）、群聊参与者/消息作者归属/纯人类讨论与 `@ChatGPT` 触发/单调已读游标、会话项目迁移与批量会话管理、Pulse 摘要、通知中心、账号数据导出/删除、其他 Agent setup 预览与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub Token 验证/加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
 | `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
-| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑三个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑，在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；run 结束后按 `covered_messages` 之后的下一批最多 24 条消息更新滚动摘要，并按实际摘要数量推进覆盖游标；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；③ 审计外送循环——领取 `audit_webhook_deliveries`，解密工作区签名密钥并 HMAC 签名投递，失败指数退避最多 8 次；另每 10 分钟清理临时会话、保留策略会话和 30 天前完成的审计投递；Ctrl-C 等当前 run、文档和投递收尾再退出 | 已实现：多租户轮询、上下文摘要推进、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 审计外送循环 + 保留策略清理 |
+| `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑三个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider/BYOK、space 级 MCP/Skill 与 ready 电脑（未找到且启用 `LANTING_LOCAL_COMPUTER_ENABLED` 时回退到内置本机 computer id），在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；run 结束后按 `covered_messages` 之后的下一批最多 24 条消息更新滚动摘要，并按实际摘要数量推进覆盖游标；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；③ 审计外送循环——领取 `audit_webhook_deliveries`，解密工作区签名密钥并 HMAC 签名投递，失败指数退避最多 8 次；另每 10 分钟清理临时会话、保留策略会话和 30 天前完成的审计投递；Ctrl-C 等当前 run、文档和投递收尾再退出 | 已实现：多租户轮询、上下文摘要推进、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 审计外送循环 + 保留策略清理 |
 
 上表与 `Cargo.toml` 的 workspace 成员一一对应。
 
@@ -210,8 +210,10 @@ flowchart LR
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `lanting-computerd` | daemon 监听地址，缺省 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `lanting-gateway`（`WsTerminalConnector`） | 终端代理连接 `computerd` 的 WebSocket URL，缺省 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
-| `LANTING_COMPUTERD_HTTP_URL` | `lanting-gateway`（`HttpComputerOps`）、`lanting-worker`（Command Hooks） | 网关调用 `exec/fs` 与 worker 执行 Command Hook 的 HTTP URL，默认 `http://127.0.0.1:7777`，支持 `{computer_id}` |
-| `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机调试回退当前目录 |
+| `LANTING_COMPUTERD_HTTP_URL` | `lanting-gateway`（`HttpComputerOps`）、`lanting-worker`（工具、Command Hooks、项目文档） | 网关与 worker 调用 `computerd` 的 `exec/fs` HTTP URL，默认 `http://127.0.0.1:7777`，支持 `{computer_id}`；自托管 Podman/Docker 指向 `http://host.containers.internal:7777` |
+| `LANTING_COMPUTERD_TOKEN` | `lanting-computerd`、`lanting-gateway`、`lanting-worker`、`lanting-tools` | 可选 bearer token；设置后除 `/healthz` 外所有 `computerd` 接口都要求 `Authorization: Bearer` 或 `x-lanting-computer-token`。自托管安装脚本自动生成并同步到 server/worker |
+| `LANTING_LOCAL_COMPUTER_ENABLED` | `lanting-worker` | 设为 `true` 时，如果 space 没有 ready 电脑，run 自动挂载内置本机 computer id，使 `computer_exec` / `computer_fs` / `browser` 可经 `LANTING_COMPUTERD_HTTP_URL` 操作宿主机工作区 |
+| `LANTING_COMPUTERD_WORKSPACE` | `lanting-computerd` | 工作区根目录；容器默认 `/workspace`，本机安装脚本默认 `$HOME`，本机调试回退当前目录 |
 | `LANTING_PROJECT_DOC_FALLBACK_FILENAMES` | `lanting-worker` | 逗号分隔的仓库指令备用文件名，位于 `AGENTS.override.md` / `AGENTS.md` 之后；最多 16 项，拒绝路径分隔符与 `..` |
 | `LANTING_PROJECT_DOC_MAX_BYTES` | `lanting-worker` | 仓库指令最大字节数，默认 `32768`，允许 `1–262144`，超长内容按 UTF-8 边界截断 |
 | `LANTING_SKILLS_DIR` | `lanting-worker` | 导入 `SKILL.md` 的本地仓库目录 |
@@ -426,7 +428,7 @@ sequenceDiagram
     C->>G: GET /computers/{id}/terminal（Authorization: Bearer 或 ?token=）
     G->>G: auth → authz::can(role, Action::WriteComputer)
     G->>P: 租户上下文内 SELECT computers（RLS 下查不到即 404）
-    G->>D: WebSocket 连接 LANTING_COMPUTERD_URL（代理 LANTING_COMPUTERD_ADDR）
+    G->>D: WebSocket 连接 LANTING_COMPUTERD_URL（代理 LANTING_COMPUTERD_ADDR，可带 LANTING_COMPUTERD_TOKEN）
     D->>D: spawn($SHELL 或 /bin/sh, cols, rows)，portable-pty
     C<->>G: {"type":"stdin"/"resize", ...} 文本帧
     G<->>D: 原样透传文本帧
@@ -674,8 +676,15 @@ WebSocket 升级）。鉴权失败为 `401 unauthorized`，OIDC/JWKS 暂时不�
 docker compose -f deploy/docker-compose.yml up -d   # postgres + redis + minio
 cargo run -p lanting-server                         # 需要另一个终端再起 worker
 cargo run -p lanting-worker
-cargo run -p lanting-computerd                      # 远程电脑内的 PTY daemon（本机调试终端）
+cargo run -p lanting-computerd                      # 远程电脑 / 本机执行 daemon
 ```
+
+本机完整执行链路需要三个进程共享同一个 `LANTING_COMPUTERD_TOKEN`（可留空仅用于本地调试）：
+worker 设置 `LANTING_COMPUTERD_HTTP_URL=http://127.0.0.1:7777` 与
+`LANTING_LOCAL_COMPUTER_ENABLED=true`，gateway/server 设置同一 HTTP URL 与
+`LANTING_COMPUTERD_URL=ws://127.0.0.1:7777/terminal`。启用后，“完全访问”模式会把
+`computer_exec` / `computer_fs` / `browser` 路由到该 daemon；未启用且数据库里没有 ready
+电脑时，工具返回 `no computer is attached to this run`。
 
 `images/computer/Dockerfile` 的 `ENTRYPOINT` 是 `computerd`：构建镜像前先在仓库
 根目录 `cargo build -p lanting-computerd --release`，把

@@ -69,6 +69,8 @@ const ENV_OPENAI_BASE_URL: &str = "LANTING_OPENAI_BASE_URL";
 const DEFAULT_OPENAI_BASE_URL: &str = OpenAiProvider::DEFAULT_BASE_URL;
 const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
 const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
+const ENV_LOCAL_COMPUTER_ENABLED: &str = "LANTING_LOCAL_COMPUTER_ENABLED";
+const LOCAL_COMPUTER_ID: &str = "00000000-0000-0000-0000-6c6f63616c63";
 const ENV_PROJECT_DOC_FALLBACK_FILENAMES: &str = "LANTING_PROJECT_DOC_FALLBACK_FILENAMES";
 const ENV_PROJECT_DOC_MAX_BYTES: &str = "LANTING_PROJECT_DOC_MAX_BYTES";
 const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
@@ -1481,10 +1483,10 @@ struct CommandRuleLoader {
 
 impl CommandRuleLoader {
     fn new(computerd_url: String) -> Self {
-        let http = reqwest::Client::builder()
+        let http = lanting_tools::computerd_client_builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| lanting_tools::computerd_client());
         Self {
             computerd_url,
             http,
@@ -1756,7 +1758,8 @@ impl ToolExecutor for SpaceScopedTools {
 
     async fn context_for(&self, mut ctx: ToolContext) -> ToolContext {
         if ctx.computer_id.is_none() {
-            ctx.computer_id = find_ready_computer(&self.store, ctx.tenant_id, ctx.space_id).await;
+            ctx.computer_id =
+                find_attached_computer(&self.store, ctx.tenant_id, ctx.space_id).await;
         }
         ctx
     }
@@ -1866,10 +1869,10 @@ impl ComputerProjectDocs {
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|value| (1..=MAX_PROJECT_DOC_MAX_BYTES).contains(value))
             .unwrap_or(DEFAULT_PROJECT_DOC_MAX_BYTES);
-        let http = reqwest::Client::builder()
+        let http = lanting_tools::computerd_client_builder()
             .timeout(Duration::from_secs(5))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| lanting_tools::computerd_client());
         Self {
             store,
             computerd_url,
@@ -1884,7 +1887,7 @@ impl ComputerProjectDocs {
 impl ProjectDocProvider for ComputerProjectDocs {
     async fn load(&self, context: &ProjectDocContext) -> Result<Vec<ProjectDoc>, String> {
         let Some(computer_id) =
-            find_ready_computer(&self.store, context.tenant_id, context.space_id).await
+            find_attached_computer(&self.store, context.tenant_id, context.space_id).await
         else {
             return Ok(Vec::new());
         };
@@ -2012,7 +2015,7 @@ impl WorkspaceHooks {
         Self {
             store,
             computerd_url,
-            http: reqwest::Client::new(),
+            http: lanting_tools::computerd_client(),
         }
     }
 }
@@ -3936,6 +3939,37 @@ async fn mark_failed(
     )
     .await?;
     tx.commit().await
+}
+
+fn local_computer_enabled() -> bool {
+    matches!(
+        std::env::var(ENV_LOCAL_COMPUTER_ENABLED)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn local_computer_id() -> ComputerId {
+    ComputerId::new(
+        LOCAL_COMPUTER_ID
+            .parse()
+            .expect("the built-in local computer id is a valid UUID"),
+    )
+}
+
+async fn find_attached_computer(
+    store: &Store,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+) -> Option<ComputerId> {
+    match find_ready_computer(store, tenant_id, space_id).await {
+        Some(computer_id) => Some(computer_id),
+        None if local_computer_enabled() => Some(local_computer_id()),
+        None => None,
+    }
 }
 
 async fn find_ready_computer(

@@ -961,6 +961,9 @@ test("模型选择器按 provider 分组并记住选择", async () => {
   expect(texts).toContain("Claude Sonnet 4.5");
 
   await app.press("text:Claude Sonnet 4.5");
+  await app.waitFor("id:reasoning-option-high");
+  expect(app.texts().some((text) => text.includes("Claude Sonnet 4.5"))).toBe(true);
+  expect(app.texts()).toContain("默认");
   await app.waitUntil(() => app.storage()["ui.model"] === "anthropic:claude-sonnet-4-5");
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
 });
@@ -1009,6 +1012,7 @@ test("创建 run 时发送选中的模型", async () => {
   await app.waitFor("id:model-trigger");
   await app.press("id:model-trigger");
   await app.press("text:Claude Sonnet 4.5");
+  await app.press("id:model-config-close");
   await app.type("id:message-input", "hello");
   await app.press("id:send-message");
   await app.waitUntil(() =>
@@ -1080,10 +1084,12 @@ test("选择自定义助手和推理强度并随 run 发送", async () => {
   await app.waitUntil(() => app.storage()["ui.agent"] === AGENT_ID);
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
 
-  await app.waitFor("id:reasoning-trigger");
-  await app.press("id:reasoning-trigger");
-  await app.press("text:高");
+  await app.waitFor("id:model-trigger");
+  await app.press("id:model-trigger");
+  await app.waitFor("id:model-config-panel");
+  await app.press("id:reasoning-option-high");
   await app.waitUntil(() => app.storage()["ui.reasoning_effort"] === "high");
+  await app.press("id:model-config-close");
 
   await app.type("id:message-input", "compare async runtimes");
   await app.press("id:send-message");

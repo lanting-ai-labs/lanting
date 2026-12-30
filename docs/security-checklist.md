@@ -69,6 +69,16 @@ Use this list before exposing a lanting deployment to untrusted users.
   `ask` policies to auto approval; `full_access` also bypasses policy-level
   `deny`, but never overrides an Agent tool allowlist or a hard PreToolUse hook
   block.
+- `full_access` does not create a computer by itself. Host execution is enabled
+  only when the worker has `LANTING_LOCAL_COMPUTER_ENABLED=true` and a reachable
+  local `computerd`; otherwise tools fail with `no computer is attached to this
+  run`. Treat local computer mode as host-level code execution and enable it
+  only for trusted self-hosted installations.
+- Always set `LANTING_COMPUTERD_TOKEN` when `computerd` binds a non-loopback
+  address. The token is required by `exec`, `fs`, `browser` and `terminal`;
+  `/healthz` stays public for probes. Restrict port 7777 with a firewall to the
+  container bridge and localhost, rotate the token if it leaks, and prefer a
+  narrow `LANTING_COMPUTERD_WORKSPACE` over `$HOME` or `/`.
 - Computer containers use non-root, read-only rootfs, dropped capabilities,
   `no-new-privileges`, cgroup limits and no direct network. Containers are not a
   security boundary for untrusted model code; production must use the

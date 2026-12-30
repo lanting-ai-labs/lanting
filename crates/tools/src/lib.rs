@@ -33,9 +33,32 @@ pub use github::{DEFAULT_GITHUB_API_URL, ENV_GITHUB_API_URL, GitHubReadTool, Git
 pub const ENV_SEARXNG_URL: &str = "LANTING_SEARXNG_URL";
 /// Comma-separated host allowlist enabling `web_fetch`.
 pub const ENV_WEB_FETCH_HOSTS: &str = "LANTING_WEB_FETCH_HOSTS";
+/// Optional bearer token sent to `computerd`.
+pub const ENV_COMPUTERD_TOKEN: &str = "LANTING_COMPUTERD_TOKEN";
 const MAX_FETCH_BYTES: usize = 512 * 1024;
 const MAX_FETCH_CHARS: usize = 20_000;
 const MAX_REDIRECTS: usize = 3;
+
+/// Builds an HTTP client that authenticates to `computerd` when configured.
+pub fn computerd_client_builder() -> reqwest::ClientBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(token) = std::env::var(ENV_COMPUTERD_TOKEN) {
+        let token = token.trim();
+        if !token.is_empty()
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+    }
+    reqwest::Client::builder().default_headers(headers)
+}
+
+/// Builds a standard `computerd` HTTP client.
+pub fn computerd_client() -> reqwest::Client {
+    computerd_client_builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Whether a tool may run automatically or needs human approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +130,7 @@ pub enum ToolError {
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
     /// No computer is attached to the run.
-    #[error("no cloud computer is attached to this run")]
+    #[error("no computer is attached to this run")]
     NoComputer,
     /// Remote daemon failure.
     #[error("computer daemon error: {0}")]
@@ -2764,7 +2787,7 @@ struct ComputerExecTool {
 impl ComputerExecTool {
     fn new(template: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: computerd_client(),
             template,
         }
     }
@@ -2775,7 +2798,8 @@ impl Tool for ComputerExecTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer_exec".to_owned(),
-            description: "Run a shell command in the attached cloud computer workspace".to_owned(),
+            description: "Run a shell command in the attached local or cloud computer workspace"
+                .to_owned(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -2832,7 +2856,7 @@ struct ComputerFsTool {
 impl ComputerFsTool {
     fn new(template: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: computerd_client(),
             template,
         }
     }
@@ -2843,8 +2867,9 @@ impl Tool for ComputerFsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer_fs".to_owned(),
-            description: "List, read, or write files in the attached cloud computer workspace"
-                .to_owned(),
+            description:
+                "List, read, or write files in the attached local or cloud computer workspace"
+                    .to_owned(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -2938,7 +2963,7 @@ struct BrowserTool {
 impl BrowserTool {
     fn new(template: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: computerd_client(),
             template,
         }
     }
@@ -2949,7 +2974,7 @@ impl Tool for BrowserTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser".to_owned(),
-            description: "Control the headless browser inside the attached cloud computer: open a URL, inspect interactive elements with refs, click or type, press keys, scroll, navigate history and capture screenshots".to_owned(),
+            description: "Control the headless browser inside the attached computer: open a URL, inspect interactive elements with refs, click or type, press keys, scroll, navigate history and capture screenshots".to_owned(),
             schema: json!({
                 "type": "object",
                 "properties": {

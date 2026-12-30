@@ -20,6 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use lanting_store::ComputerId;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// Environment variable holding the daemon WebSocket URL.
 pub const ENV_COMPUTERD_URL: &str = "LANTING_COMPUTERD_URL";
@@ -69,18 +70,34 @@ pub trait TerminalConnector: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct WsTerminalConnector {
     url: String,
+    token: Option<String>,
 }
 
 impl WsTerminalConnector {
     /// Uses an explicit URL template.
     pub fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+        Self {
+            url: url.into(),
+            token: None,
+        }
+    }
+
+    /// Attaches a bearer token sent when opening the WebSocket.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        let token = token.trim();
+        self.token = (!token.is_empty()).then(|| token.to_owned());
+        self
     }
 
     /// Reads `LANTING_COMPUTERD_URL`, falling back to
     /// [`DEFAULT_COMPUTERD_URL`].
     pub fn from_env() -> Self {
-        Self::from_env_or(ENV_COMPUTERD_URL, DEFAULT_COMPUTERD_URL)
+        let connector = Self::from_env_or(ENV_COMPUTERD_URL, DEFAULT_COMPUTERD_URL);
+        match std::env::var("LANTING_COMPUTERD_TOKEN") {
+            Ok(token) => connector.with_token(token),
+            Err(_) => connector,
+        }
     }
 
     /// Reads an arbitrary stream URL environment variable.
@@ -97,13 +114,30 @@ impl WsTerminalConnector {
     pub fn url_for(&self, computer_id: ComputerId) -> String {
         self.url.replace("{computer_id}", &computer_id.to_string())
     }
+
+    fn request_for(
+        &self,
+        computer_id: ComputerId,
+    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, TerminalError> {
+        let url = self.url_for(computer_id);
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| TerminalError::Unavailable(err.to_string()))?;
+        if let Some(token) = self.token.as_deref() {
+            let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|err| TerminalError::Unavailable(err.to_string()))?;
+            request.headers_mut().insert("authorization", value);
+        }
+        Ok(request)
+    }
 }
 
 #[async_trait]
 impl TerminalConnector for WsTerminalConnector {
     async fn connect(&self, computer_id: ComputerId) -> Result<TerminalStream, TerminalError> {
-        let url = self.url_for(computer_id);
-        let (socket, _response) = tokio_tungstenite::connect_async(&url)
+        let request = self.request_for(computer_id)?;
+        let (socket, _response) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|err| TerminalError::Unavailable(err.to_string()))?;
 
@@ -214,5 +248,24 @@ mod tests {
 
         let fixed = WsTerminalConnector::new(DEFAULT_COMPUTERD_URL);
         assert_eq!(fixed.url_for(id), DEFAULT_COMPUTERD_URL);
+    }
+
+    #[test]
+    fn the_connector_attaches_an_optional_bearer_token() {
+        let id = ComputerId::new(uuid::Uuid::from_u128(0x1234));
+        let connector =
+            WsTerminalConnector::new(DEFAULT_COMPUTERD_URL).with_token("  secret-token  ");
+        let request = connector.request_for(id).expect("signed request");
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer secret-token")
+        );
+
+        let anonymous = WsTerminalConnector::new(DEFAULT_COMPUTERD_URL);
+        let request = anonymous.request_for(id).expect("anonymous request");
+        assert!(request.headers().get("authorization").is_none());
     }
 }

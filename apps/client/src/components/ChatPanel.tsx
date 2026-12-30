@@ -4,6 +4,7 @@ import {
   List,
   openUrl,
   platform,
+  Scroll,
   signal,
   Text,
   token,
@@ -213,6 +214,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const selectionEnd = signal<number | null>(null);
   const dismissedContextKey = signal<string | null>(null);
   const toolsOpen = signal(false);
+  const modelConfigOpen = signal(false);
   let composerInputRef: InputRef | null = null;
 
   const readReceipt = (): string | null =>
@@ -312,11 +314,13 @@ export function ChatPanel(props: ChatPanelProps) {
 
   const runComposerTool = (action: () => void): void => {
     toolsOpen.set(false);
+    modelConfigOpen.set(false);
     action();
   };
 
   const submitComposer = (): void => {
     toolsOpen.set(false);
+    modelConfigOpen.set(false);
     props.onSend();
   };
 
@@ -337,12 +341,18 @@ export function ChatPanel(props: ChatPanelProps) {
 
   const effectiveModel = (): string | null =>
     props.selectedModel() ?? props.fallbackModel?.() ?? null;
-  const modelItems = (): SelectItem[] =>
-    props.models().map((model) => ({
-      value: modelKey(model),
-      title: model.display_name,
-      group: model.provider,
+  const modelGroups = (): Array<{ provider: string; models: ModelInfo[] }> => {
+    const groups = new Map<string, ModelInfo[]>();
+    for (const model of props.models()) {
+      const current = groups.get(model.provider) ?? [];
+      current.push(model);
+      groups.set(model.provider, current);
+    }
+    return Array.from(groups.entries()).map(([provider, models]) => ({
+      provider,
+      models,
     }));
+  };
   const selectedModelTitle = (): string => {
     const key = effectiveModel();
     if (!key) return "选择模型";
@@ -364,7 +374,7 @@ export function ChatPanel(props: ChatPanelProps) {
   ];
   const reasoningTitle = (): string => {
     const effort = props.reasoningEffort();
-    if (!effort) return "思考";
+    if (!effort) return "默认";
     return reasoningItems().find((item) => item.value === effort)?.title ?? effort;
   };
   const permissionItems: SelectItem[] = [
@@ -921,12 +931,149 @@ export function ChatPanel(props: ChatPanelProps) {
             </View>
           </If>
 
+          <If when={modelConfigOpen()}>
+            <View
+              testID="model-config-panel"
+              class={
+                props.narrow()
+                  ? "absolute bottom-14 right-1 z-50 w-[280px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+                  : "absolute bottom-14 right-2 z-50 w-[360px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+              }
+              accessibilityLabel="模型与思考强度"
+            >
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text class="text-sm font-semibold text-foreground">
+                    模型与思考强度
+                  </Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    在同一个面板内完成模型与推理配置
+                  </Text>
+                </View>
+                <Button
+                  testID="model-config-close"
+                  accessibilityLabel="关闭模型配置"
+                  onPress={() => modelConfigOpen.set(false)}
+                  class="h-7 w-7 items-center justify-center rounded-lg active:bg-accent"
+                >
+                  <UiIcon name="x" size={15} color={token("muted-foreground")} />
+                </Button>
+              </View>
+
+              <Scroll style={{ maxHeight: 250 }} contentStyle={{ gap: 6 }}>
+                <Each of={modelGroups()} key={(group) => group.provider}>
+                  {(group) => (
+                    <View class="gap-1">
+                      <Text class="px-1 text-[11px] font-medium text-muted-foreground">
+                        {group().provider}
+                      </Text>
+                      <Each of={group().models} key={(model) => model.id}>
+                        {(model) => {
+                          const selected = (): boolean =>
+                            modelKey(model()) === effectiveModel();
+                          return (
+                            <Button
+                              testID={`model-option-${model().provider}-${model().id}`}
+                              onPress={() => props.onSelectModel(modelKey(model()))}
+                              class={
+                                selected()
+                                  ? "w-full flex-row items-center gap-2 rounded-xl bg-primary/10 px-2.5 py-2 text-left active:bg-primary/15"
+                                  : "w-full flex-row items-center gap-2 rounded-xl px-2.5 py-2 text-left active:bg-muted"
+                              }
+                            >
+                              <View class="min-w-0 flex-1">
+                                <Text class="text-sm text-foreground">
+                                  {model().display_name}
+                                </Text>
+                                <Text
+                                  class="text-[11px] text-muted-foreground"
+                                  style={{ numberOfLines: 1 }}
+                                >
+                                  {model().id}
+                                  {model().capabilities.reasoning
+                                    ? " · 支持思考"
+                                    : ""}
+                                </Text>
+                              </View>
+                              <If when={selected()}>
+                                <Text class="text-[11px] text-primary">已选</Text>
+                              </If>
+                            </Button>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  )}
+                </Each>
+              </Scroll>
+
+              <View class="gap-1.5 border-t border-border pt-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <UiIcon
+                      name="brain"
+                      size={14}
+                      color={token("muted-foreground")}
+                    />
+                    <Text class="text-xs font-medium text-foreground">思考强度</Text>
+                  </View>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {reasoningSupported() ? reasoningTitle() : "当前模型不支持"}
+                  </Text>
+                </View>
+                <If when={reasoningSupported()}>
+                  <View class="flex-row flex-wrap gap-1">
+                    <Each of={reasoningItems()} key={(item) => item.value || "default"}>
+                      {(item) => {
+                        const selected = (): boolean =>
+                          (props.reasoningEffort() ?? "") === item().value;
+                        return (
+                          <Button
+                            testID={`reasoning-option-${item().value || "default"}`}
+                            onPress={() => {
+                              const effort =
+                                item().value === "minimal" ||
+                                item().value === "low" ||
+                                item().value === "medium" ||
+                                item().value === "high"
+                                  ? (item().value as ReasoningEffort)
+                                  : null;
+                              props.onSelectReasoning(effort);
+                            }}
+                            class={
+                              selected()
+                                ? "rounded-full bg-primary px-2.5 py-1 active:opacity-90"
+                                : "rounded-full border border-border px-2.5 py-1 active:bg-accent"
+                            }
+                          >
+                            <Text
+                              class={
+                                selected()
+                                  ? "text-[11px] text-primary-foreground"
+                                  : "text-[11px] text-foreground"
+                              }
+                            >
+                              {item().title}
+                            </Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </If>
+              </View>
+            </View>
+          </If>
+
           <View class="flex-row items-end gap-1.5">
             <Button
               testID="composer-tools-toggle"
               accessibilityLabel={toolsOpen() ? "收起工具" : "添加文件等"}
               accessibilityState={{ expanded: toolsOpen() }}
-              onPress={() => toolsOpen.update((open) => !open)}
+              onPress={() => {
+                modelConfigOpen.set(false);
+                toolsOpen.update((open) => !open);
+              }}
               class={
                 toolsOpen()
                   ? "h-10 w-10 items-center justify-center rounded-full bg-accent active:opacity-80"
@@ -975,77 +1122,47 @@ export function ChatPanel(props: ChatPanelProps) {
               }}
             />
 
-            <View class={props.narrow() ? "max-w-[84px]" : "max-w-[140px]"}>
-              <Select
-                testID="model-select"
-                items={modelItems()}
-                value={props.selectedModel()}
-                onChange={({ value }) => props.onSelectModel(value)}
-                accessibilityLabel="模型"
-                popupClass={popupClass}
-                backdropClass="bg-black/30"
-                groupClass="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
-                itemClass={itemClass}
-                trigger={
-                  <View
-                    testID="model-trigger"
-                    class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
+            <Button
+              testID="model-trigger"
+              accessibilityLabel="模型与思考强度"
+              accessibilityState={{ expanded: modelConfigOpen() }}
+              onPress={() => {
+                toolsOpen.set(false);
+                modelConfigOpen.update((open) => !open);
+              }}
+              class={
+                props.narrow()
+                  ? "h-10 max-w-[112px] flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
+                  : "h-10 max-w-[230px] flex-row items-center gap-1 rounded-full border border-border px-2.5 active:bg-accent"
+              }
+            >
+              <Text
+                class="min-w-0 flex-1 text-[11px] font-medium text-foreground"
+                style={{ numberOfLines: 1 }}
+              >
+                {selectedModelTitle()}
+              </Text>
+              <If when={reasoningSupported()}>
+                <View class="flex-row items-center gap-1 rounded-full bg-secondary px-1.5 py-0.5">
+                  <UiIcon
+                    name="brain"
+                    size={12}
+                    color={token("muted-foreground")}
+                  />
+                  <Text
+                    class="text-[10px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
                   >
-                    <Text
-                      class="text-[11px] font-medium text-foreground"
-                      style={{ numberOfLines: 1 }}
-                    >
-                      {selectedModelTitle()}
-                    </Text>
-                    <UiIcon
-                      name="chevron-down"
-                      size={12}
-                      color={token("muted-foreground")}
-                    />
-                  </View>
-                }
+                    {reasoningTitle()}
+                  </Text>
+                </View>
+              </If>
+              <UiIcon
+                name="chevron-down"
+                size={12}
+                color={token("muted-foreground")}
               />
-            </View>
-
-            <If when={reasoningSupported()}>
-              <Select
-                testID="reasoning-select"
-                items={reasoningItems()}
-                value={props.reasoningEffort() ?? ""}
-                onChange={({ value }) => {
-                  const effort =
-                    value === "minimal" ||
-                    value === "low" ||
-                    value === "medium" ||
-                    value === "high"
-                      ? (value as ReasoningEffort)
-                      : null;
-                  props.onSelectReasoning(effort);
-                }}
-                accessibilityLabel="思考强度"
-                popupClass={popupClass}
-                backdropClass="bg-black/30"
-                itemClass={itemClass}
-                trigger={
-                  <View
-                    testID="reasoning-trigger"
-                    class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
-                  >
-                    <UiIcon
-                      name="brain"
-                      size={14}
-                      color={token("muted-foreground")}
-                    />
-                    <Text
-                      class="text-[11px] text-muted-foreground"
-                      style={{ numberOfLines: 1 }}
-                    >
-                      {reasoningTitle()}
-                    </Text>
-                  </View>
-                }
-              />
-            </If>
+            </Button>
 
             <Select
               testID="permission-select"

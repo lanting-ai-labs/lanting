@@ -36,7 +36,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
-- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供模型、默认折叠的思考强度和权限模式选择；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
+- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按 provider 选择模型并配置思考强度；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
 - `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱与群聊 `@ChatGPT`，负责过滤/分组、精确移除 token 与 ID 去重。
 - `src/components/ComposerContextPicker.tsx`：统一上下文菜单（Agent / 文件 / 知识库 / MCP）与芯片栏；支持加载/空结果/错误、上下键/Enter/Tab/Escape、长名称截断和窄屏换行；Agent 单选、文件库文件多选并复用附件上限、知识集合多选、MCP 每个 Server 单选，MCP 菜单内可打开现有账号管理面板。
 - `src/components/McpAccountPanel.tsx`：OAuth MCP 账号管理面板，从 Composer 的 `@` 菜单「管理连接器」打开，也可在设置 → 工具中管理；列出当前用户已连接账号，可设置本次 run 的账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
@@ -91,7 +91,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 - 自定义插件清单支持 `commands: [{name, title?, description?, prompt}]`；启用插件的命令出现在聊天输入框 `+` 下拉菜单，点击后填入提示词。插件通过 `/plugins` 管理，并进入有效团队配置。
 - 插件市场页可保存客户端插件市场地址，检查更新并管理本机签名 `.nshpkg` 扩展；扩展可通过 `registerComposerCommand` 注册输入框命令。
-- 每次 run 可选择 `请求批准`、`帮我批准` 或 `完全访问`。`帮我批准` 自动批准 `ask` 工具，`完全访问` 进一步放行策略性 `deny`，但 Agent 工具白名单与 Hook 强制阻断仍保持生效。
+- 每次 run 可选择 `请求批准`、`帮我批准` 或 `完全访问`。`帮我批准` 自动批准 `ask` 工具，`完全访问` 进一步放行策略性 `deny`，但 Agent 工具白名单与 Hook 强制阻断仍保持生效。`computer_exec` / `computer_fs` / `browser` 需要 Worker 挂载 computer：自托管时启用 `LANTING_LOCAL_COMPUTER_ENABLED=true` 并确保本机 `computerd` 可达，否则完全访问模式也不会获得本机操作能力。
 
 ## 认证与接口约定
 
@@ -252,7 +252,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 会话标题栏“语音”打开语音模式：通过 `nsh-extra` 的 `Speech` 模块实时识别说话内容（macOS/iOS/Android/Windows/Web），结束时自动发送；回复按句流式切分后由 `POST /audio/speech` 合成并交给 `AudioPlayer` 排队朗读。开启“连续对话”后朗读期间保持监听，用户开口立即打断播放并发送新语音；可关闭自动朗读或逐条点击“朗读”。
 - 输入框“听写”使用 `Speech` 把增量结果直接写入当前草稿并保留已有文本：英文自动补空格、中文紧凑衔接；继续手动输入会结束识别并保留编辑，“停止”提交最终结果，“取消”恢复听写前文本，发送或切换会话时自动收尾。设置 → 个人可选择跟随系统或 12 种听写语言，语音模式与输入框听写共用该偏好。
 - 画布打开时自动连接 `GET /artifacts/{id}/collab` WebSocket：显示在线成员与颜色标记，编辑 220ms 防抖后广播并在其他端实时应用；`Editor` 展示协作者光标标签，只读成员不可编辑，断线后仍可离线编辑并通过“保存”提交。
-- 顶部“助手”选择器列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；当模型支持推理时显示“推理”选择器（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id` 与 `reasoning_effort`。
+- 输入框内 `@智能体` 列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；模型与思考强度在输入框右侧的同一个面板内配置（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id`、`model` 与 `reasoning_effort`。
 - 顶部账号选择器与设置 → 团队“已保存账号”列表支持在多个账号间切换；账号令牌按用户隔离保存在 vault（桌面端使用 Keychain 分账号条目），切换后自动刷新工作区数据，登出只移除当前账号。
 - 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
 - Agents 页可生成、复制、查看和撤销 Agent 分享链接，也可粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
@@ -273,7 +273,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 编辑项目时可打开“分享”对话框，生成、复制并撤销可过期的项目模板链接；公开页只展示项目指令、默认模型、会话标题与文件名，不泄露消息正文和文件内容。
 - 新建/编辑项目可选择“空间成员可见”或“仅协作者可见”；编辑私有项目时可管理协作者，设置“可编辑”或“只读”权限并移除成员。
-- 模型选择器按 `provider` 分组渲染 `GET /models`，选择记在 `ui.model`，创建 run 时以 `model: "provider:id"` 发送；服务端按 space 白名单过滤和校验。
+- 模型与思考强度选择器按 `provider` 分组渲染 `GET /models`，模型选择记在 `ui.model`，思考强度记在 `ui.reasoning_effort`；创建 run 时以 `model: "provider:id"` 与 `reasoning_effort` 一并发送，服务端按 space 白名单过滤和校验。
 
 ## 团队与空间
 
@@ -318,7 +318,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 ## 桌面端/手机端构建与发布
 
 - 本地单目标打包：`scripts/build-client-release.sh linux web`、`macos ios`、`windows` 或 `android`；可设置 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖 `nsh.json` 的版本与 build。输出统一为 `lanting-<version>-<os>-<arch>.*`。
-- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.131），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.131 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
+- Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.129），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.129 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
 - 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
 - 本机自托管安装：`LANTING_API_BASE_URL=http://127.0.0.1:8080 scripts/install-client-linux.sh` 会安装桌面入口和命令行包装脚本，默认连接本机网关；不设置该变量时保留生产占位地址。
 - 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、扩展 feed zip、`SHA256SUMS` 并发布 GitHub Release。

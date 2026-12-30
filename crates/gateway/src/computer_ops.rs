@@ -89,8 +89,21 @@ struct DaemonError {
 impl HttpComputerOps {
     /// Builds a client for `url_template`; `{computer_id}` is substituted.
     pub fn new(url_template: impl Into<String>) -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(token) = std::env::var("LANTING_COMPUTERD_TOKEN") {
+            let token = token.trim();
+            if !token.is_empty()
+                && let Ok(value) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+        }
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .default_headers(headers)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             url_template: url_template.into(),
         }
     }

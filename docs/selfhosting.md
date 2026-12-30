@@ -91,6 +91,39 @@ docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
 The migration service must complete before server and worker start. The server
 exposes `/healthz` and `/readyz`; the latter verifies PostgreSQL.
 
+### Local computer daemon (host execution)
+
+`full_access` only bypasses tool approval; the run still needs an attached
+computer. A self-hosted stack can attach the host itself through a local
+`computerd`:
+
+```bash
+cargo build --release -p lanting-computerd
+scripts/install-local-computerd.sh
+```
+
+The script writes `LANTING_COMPUTERD_ADDR=0.0.0.0:7777`,
+`LANTING_COMPUTERD_WORKSPACE=$HOME`, a random `LANTING_COMPUTERD_TOKEN`, and
+the container-facing URLs (`http://host.containers.internal:7777` and
+`ws://host.containers.internal:7777/terminal`) into
+`~/.config/lanting/selfhost.env`, then enables the
+`lanting-computerd.service` user unit. The server and worker must receive the
+same token and URLs; the bundled `deploy/compose.yaml` already forwards these
+variables. Set `LANTING_LOCAL_COMPUTER_ENABLED=true` on the worker to fall back
+to the built-in local computer id when a space has no ready cloud computer.
+
+Rootless Podman reaches the host through `host.containers.internal`, which is
+why the daemon binds a non-loopback address. Restrict TCP port 7777 with the
+host firewall to the container bridge and localhost, or change
+`LANTING_COMPUTERD_ADDR` to a private bridge address. The bearer token is
+required for every endpoint except `/healthz`; keep it out of logs and version
+control. Narrow `LANTING_COMPUTERD_WORKSPACE` if the model should not see the
+entire home directory.
+
+If you do not want host execution, leave `LANTING_LOCAL_COMPUTER_ENABLED=false`
+and do not install the daemon; cloud computers created through the API continue
+to work as before.
+
 ## 3. Bootstrap the first owner
 
 Set the tenant id and owner email in the env file, then run the one-off

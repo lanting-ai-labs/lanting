@@ -12,9 +12,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
+use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -34,6 +36,8 @@ use tracing_subscriber::EnvFilter;
 const ENV_ADDR: &str = "LANTING_COMPUTERD_ADDR";
 /// Environment variable overriding the workspace root.
 const ENV_WORKSPACE: &str = "LANTING_COMPUTERD_WORKSPACE";
+/// Environment variable enabling bearer-token authentication.
+const ENV_TOKEN: &str = "LANTING_COMPUTERD_TOKEN";
 /// Default listen address.
 const DEFAULT_ADDR: &str = "0.0.0.0:7777";
 /// Default terminal size of a fresh session.
@@ -46,6 +50,7 @@ const DEFAULT_ROWS: u16 = 24;
 struct DaemonState {
     workspace: Option<Workspace>,
     browser: BrowserManager,
+    token: Option<String>,
 }
 
 /// One event produced by the PTY reader thread.
@@ -85,19 +90,15 @@ async fn main() -> ExitCode {
         }
     };
 
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/terminal", get(terminal))
-        .route("/exec", post(exec))
-        .route("/fs", get(fs_list))
-        .route("/fs/read", get(fs_read))
-        .route("/fs/read-bytes", get(fs_read_bytes))
-        .route("/fs/write", put(fs_write))
-        .route("/browser", post(browser))
-        .with_state(DaemonState {
-            workspace: Some(workspace),
-            browser: BrowserManager::default(),
-        });
+    let state = DaemonState {
+        workspace: Some(workspace),
+        browser: BrowserManager::default(),
+        token: std::env::var(ENV_TOKEN)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+    };
+    let app = app(state);
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
@@ -118,6 +119,56 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn app(state: DaemonState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/terminal", get(terminal))
+        .route("/exec", post(exec))
+        .route("/fs", get(fs_list))
+        .route("/fs/read", get(fs_read))
+        .route("/fs/read-bytes", get(fs_read_bytes))
+        .route("/fs/write", put(fs_write))
+        .route("/browser", post(browser))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_computer_token,
+        ))
+        .with_state(state)
+}
+
+async fn require_computer_token(
+    State(state): State<DaemonState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    let Some(expected) = state.token.as_deref() else {
+        return next.run(request).await;
+    };
+    let bearer = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let direct = request
+        .headers()
+        .get("x-lanting-computer-token")
+        .and_then(|value| value.to_str().ok());
+    if bearer == Some(expected) || direct == Some(expected) {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "code": "unauthorized",
+            "message": "invalid or missing computer token"
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /healthz` — liveness probe.
@@ -323,5 +374,86 @@ async fn handle_terminal(socket: WebSocket) {
 async fn shutdown_signal() {
     if let Err(err) = tokio::signal::ctrl_c().await {
         tracing::warn!(error = %err, "could not listen for Ctrl-C");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    async fn spawn_daemon(token: Option<&str>) -> (String, TempDir) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let workspace = Workspace::new(dir.path()).await.expect("workspace");
+        let state = DaemonState {
+            workspace: Some(workspace),
+            browser: BrowserManager::default(),
+            token: token.map(str::to_owned),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("listener address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app(state)).await;
+        });
+        (format!("http://{addr}"), dir)
+    }
+
+    #[tokio::test]
+    async fn healthz_is_public_but_exec_requires_the_bearer_token() {
+        let (base, _dir) = spawn_daemon(Some("secret-token")).await;
+        let client = reqwest::Client::new();
+
+        let health = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .expect("healthz response");
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+        let denied = client
+            .post(format!("{base}/exec"))
+            .json(&json!({ "command": "printf denied" }))
+            .send()
+            .await
+            .expect("unauthenticated exec response");
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong = client
+            .post(format!("{base}/exec"))
+            .bearer_auth("wrong-token")
+            .json(&json!({ "command": "printf wrong" }))
+            .send()
+            .await
+            .expect("wrong-token exec response");
+        assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let allowed = client
+            .post(format!("{base}/exec"))
+            .bearer_auth("secret-token")
+            .json(&json!({ "command": "printf allowed" }))
+            .send()
+            .await
+            .expect("authenticated exec response");
+        assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+        let body: ExecResponse = allowed.json().await.expect("exec payload");
+        assert_eq!(body.exit_code, Some(0));
+        assert_eq!(body.stdout, "allowed");
+    }
+
+    #[tokio::test]
+    async fn direct_computer_token_header_is_accepted() {
+        let (base, _dir) = spawn_daemon(Some("secret-token")).await;
+        let response = reqwest::Client::new()
+            .post(format!("{base}/exec"))
+            .header("x-lanting-computer-token", "secret-token")
+            .json(&json!({ "command": "printf direct" }))
+            .send()
+            .await
+            .expect("direct-header exec response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: ExecResponse = response.json().await.expect("exec payload");
+        assert_eq!(body.stdout, "direct");
     }
 }

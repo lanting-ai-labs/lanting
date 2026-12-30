@@ -12,16 +12,17 @@ Agent、工具审批、远程电脑与审计治理。
 
 - **对话与协作**：流式输出、停止生成、多模型选择、分支会话、消息反馈、临时会话、群聊、
   已读游标、草稿持久化、生成中队列、会话搜索与导出；输入框内置 `@智能体`、模型、
-  思考强度和权限模式选择，执行过程默认折叠。
+  思考强度和权限模式选择；模型与思考强度在同一选择器中展示和配置，执行过程默认折叠。
 - **Agent 与工具**：自定义 Agent、版本历史、Agent Store、MCP、Skill、HTTP Actions、
   生命周期 Hooks、子 Agent 团队、预算与级联取消；支持请求批准、帮我批准和完全访问
-  三种运行级权限模式。
+  三种运行级权限模式。完全访问模式配合本机 `computerd` 可直接操作宿主机工作区。
 - **插件扩展**：服务端下发的团队插件、用户自定义 JSON 清单与输入框命令、签名 `.nshpkg`
   扩展包的安装/更新/卸载，以及插件市场地址配置。
 - **知识库与记忆**：对象存储上传、文档解析、结构感知分块、pgvector 与全文 RRF 检索、
   引用回链、用户/空间/项目记忆及来源追溯。
 - **远程电脑**：Docker 与 Firecracker 运行时、PTY 终端、文件与命令执行、浏览器操作、
-  出口代理、环境模板、个人密钥库和 VPN 边界。
+  出口代理、环境模板、个人密钥库和 VPN 边界；自托管部署也可通过本机 `computerd`
+  挂载宿主机工作区。
 - **文件与内容生产**：个人文件库、PDF/Office/音视频理解、图片/视频生成、助手文件产物、
   短期下载票据、可版本化画布、演示文稿、多人协作和公开 Sites。
 - **团队治理**：OIDC、SAML、SCIM、PAT、Service Accounts、RBAC、PostgreSQL RLS、
@@ -182,6 +183,19 @@ docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml \
 初始密码并完成工作区初始化；桌面客户端的服务端地址保存在独立的
 `~/.config/lanting/client.json`（macOS/Windows 使用各自的应用配置目录），可在登录页或
 设置 → 服务端中随时修改，无需重新编译。
+
+若希望“完全访问”模式直接操作宿主机，在运行 Podman/Docker 栈之前先构建并安装本机
+`computerd`：
+
+```bash
+cargo build --release -p lanting-computerd
+scripts/install-local-computerd.sh
+```
+
+安装脚本会生成 bearer token、写入 `~/.config/lanting/selfhost.env`，并以 systemd 用户服务
+启动 `lanting-computerd`。daemon 默认监听 `0.0.0.0:7777`、工作区为 `$HOME`，因为 rootless
+Podman 需要通过 `host.containers.internal` 访问宿主机。请用防火墙限制 7777 端口只对容器
+网桥或本机开放；`LANTING_COMPUTERD_WORKSPACE` 可收紧可访问目录。
 
 ## 安全与合规
 
