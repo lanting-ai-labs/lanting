@@ -1,0 +1,27 @@
+Dockerfile
+  s_7f3f06130eb688::t_858aa4374a0082 12
+apps/client/README.md
+  s_7f3f06130eb688::t_858aa4374a0082 336
+docs/deployment.md
+  s_7f3f06130eb688::t_858aa4374a0082 83
+.github/workflows/release-client.yml
+  s_7f3f06130eb688::t_858aa4374a0082 134
+scripts/build-client-release.sh
+  s_7f3f06130eb688::t_858aa4374a0082 298,302-303
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "bf9a5b745688be4f82b70a780abc3f56e764b8f2",
+  "prompts": {},
+  "sessions": {
+    "s_7f3f06130eb688": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b154-31f1-7270-aa96-3f6219eadba6",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
