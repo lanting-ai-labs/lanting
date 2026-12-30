@@ -100,7 +100,14 @@
     "notifications": true,
     "network": {
       "hosts": [
-        "api.lanting.example"
+        "api.lanting.example",
+        "127.0.0.1",
+        "localhost"
+      ]
+    },
+    "process": {
+      "env": [
+        "LANTING_API_BASE_URL"
       ]
     },
     "openUrl": {
@@ -111,7 +118,9 @@
     },
     "webview": {
       "hosts": [
-        "api.lanting.example"
+        "api.lanting.example",
+        "127.0.0.1",
+        "localhost"
       ]
     }
   }

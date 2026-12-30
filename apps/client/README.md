@@ -45,7 +45,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
-- `src/config.ts`：占位 API 地址 `https://api.lanting.example`、OIDC 默认配置、token 过期键与模型键。
+- `src/config.ts`：Web 同源优先，原生端可用 `LANTING_API_BASE_URL` 指定自托管网关，默认占位地址 `https://api.lanting.example`；同时保存 OIDC 默认配置、token 过期键与模型键。
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
@@ -62,13 +62,16 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ## capabilities 白名单
 
-`nsh.json` 的 `capabilities.network.hosts` 只列了 `api.lanting.example`：
+`nsh.json` 的 `capabilities.network.hosts` 只列出允许的网关主机：
 
 ```json
-"capabilities": { "network": { "hosts": ["api.lanting.example"] } }
+"capabilities": {
+  "network": { "hosts": ["api.lanting.example", "127.0.0.1", "localhost"] },
+  "process": { "env": ["LANTING_API_BASE_URL"] }
+}
 ```
 
-声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
+声明 `capabilities` 后，NSH 在应用代码之外强制白名单：只有列出的主机可达，未列出的一律拒绝，`fetch` 抛出 `code === "ERR_ACCESS_DENIED"` 的 `TypeError`（错误消息会提示需要添加的主机名）；重定向的每一跳也会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。这演示最小权限：客户端只能访问网关，不能被诱导访问任意主机。新增后端域名时必须显式加入列表，不要写 `"*"`。`127.0.0.1`/`localhost` 用于本机自托管部署；原生端通过 `LANTING_API_BASE_URL` 环境变量选择网关，Web 端始终使用同源地址。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
 
 ## 认证与接口约定
 
@@ -296,6 +299,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 本地单目标打包：`scripts/build-client-release.sh linux web`、`macos ios`、`windows` 或 `android`；可设置 `LANTING_CLIENT_VERSION` / `LANTING_CLIENT_BUILD` 覆盖 `nsh.json` 的版本与 build。输出统一为 `lanting-<version>-<os>-<arch>.*`。
 - Web 目标依赖 `nsh-extra` 的 `speech` 模块（wasm-bindgen 0.2.131），打包前需安装匹配版本的 `cargo install wasm-bindgen-cli --version 0.2.131 --locked`；Dockerfile 与 Release Client 的 web job 已内置该步骤。
 - 无签名本地验证：设置 `LANTING_ALLOW_UNSIGNED=1`；macOS 使用 ad-hoc 签名，iOS 构建 simulator `.app`，Android 使用 debug key。正式 tag 发布默认要求签名。
+- 本机自托管安装：`LANTING_API_BASE_URL=http://127.0.0.1:8080 scripts/install-client-linux.sh` 会安装桌面入口和命令行包装脚本，默认连接本机网关；不设置该变量时保留生产占位地址。
 - 多平台发布：`.github/workflows/release-client.yml` 的 `prepare → web/desktop/apple/mobile → finalize` 任务链；macOS 与 iOS 共用串行 Apple runner，`finalize` 汇总跨平台 OTA `latest.json(.sig)`、应用 `.nshpkg`、扩展 feed zip、`SHA256SUMS` 并发布 GitHub Release。
 - 商店提交可在 GitHub Release 完成后用 `nsh publish ios|macos|android|windows` 对同一份签名包执行；商店凭据不进入仓库。
 

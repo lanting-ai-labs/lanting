@@ -7,6 +7,7 @@ DIST_DIR="${LANTING_RELEASE_OUT_DIR:-$ROOT_DIR/dist/client}"
 APP_ID="com.lanting.client"
 APP_DIR="$PREFIX/lib/$APP_ID"
 ARCHIVE="${LANTING_CLIENT_LINUX_ARCHIVE:-}"
+API_BASE_URL="${LANTING_API_BASE_URL:-}"
 
 if [[ -z "$ARCHIVE" ]]; then
   shopt -s nullglob
@@ -53,13 +54,27 @@ install -m 0644 \
   "$payload/$APP_ID.metainfo.xml" \
   "$PREFIX/share/metainfo/$APP_ID.metainfo.xml"
 
-sed "s|^Exec=Lanting|Exec=$APP_DIR/Lanting|" \
+exec_target="$APP_DIR/Lanting"
+if [[ -n "$API_BASE_URL" ]]; then
+  wrapper="$(mktemp "$stage/lanting-wrapper.XXXXXX")"
+  cat >"$wrapper" <<EOF
+#!/usr/bin/env bash
+export LANTING_API_BASE_URL="\${LANTING_API_BASE_URL:-$API_BASE_URL}"
+exec "$APP_DIR/Lanting" "\$@"
+EOF
+  chmod 0755 "$wrapper"
+  unlink "$PREFIX/bin/lanting" 2>/dev/null || true
+  install -m 0755 "$wrapper" "$PREFIX/bin/lanting"
+  exec_target="$PREFIX/bin/lanting"
+else
+  ln -sfn "$APP_DIR/Lanting" "$PREFIX/bin/lanting"
+fi
+ln -sfn "$APP_DIR/Lanting" "$PREFIX/bin/Lanting"
+
+sed "s|^Exec=Lanting|Exec=$exec_target|" \
   "$payload/$APP_ID.desktop" \
   > "$PREFIX/share/applications/$APP_ID.desktop"
 chmod 0644 "$PREFIX/share/applications/$APP_ID.desktop"
-
-ln -sfn "$APP_DIR/Lanting" "$PREFIX/bin/Lanting"
-ln -sfn "$APP_DIR/Lanting" "$PREFIX/bin/lanting"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true

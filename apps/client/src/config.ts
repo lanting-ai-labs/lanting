@@ -56,14 +56,30 @@ export function resolveRuntimeLocation(): RuntimeLocation | undefined {
 
 export const RUNTIME_ORIGIN = resolveRuntimeOrigin();
 
+function envApiBaseUrl(): string | undefined {
+  try {
+    const value = (
+      globalThis as {
+        process?: { env?: Record<string, string | undefined> };
+      }
+    ).process?.env?.LANTING_API_BASE_URL?.trim();
+    if (value && /^https?:\/\//.test(value)) {
+      return value.replace(/\/+$/, "");
+    }
+  } catch {
+    // `process.env` is unavailable in some embeddings; keep the default.
+  }
+  return undefined;
+}
+
 /**
- * Same-origin when served by the Rust gateway as a Web app; native builds keep
- * the placeholder until configured for their self-hosted domain.
+ * Same-origin when served by the Rust gateway as a Web app; native builds read
+ * `LANTING_API_BASE_URL` so a desktop install can target a self-hosted server.
  */
 export const API_BASE_URL =
   RUNTIME_ORIGIN && /^https?:\/\//.test(RUNTIME_ORIGIN)
     ? RUNTIME_ORIGIN
-    : "https://api.lanting.example";
+    : envApiBaseUrl() ?? "https://api.lanting.example";
 
 /** Storage key holding the bearer token sent as `Authorization: Bearer <token>`. */
 export const TOKEN_STORAGE_KEY = "auth.token";
