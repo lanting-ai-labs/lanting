@@ -12,7 +12,7 @@ Lanting brings multi-model chat, agents, MCP, knowledge, memory, remote computer
 and audit governance into one deployable workspace. The Rust server and one NSH
 TSX client cover desktop, web, and mobile.
 
-[Quick Start](#local-development) · [Self-hosting](docs/selfhosting.md) · [Documentation](#documentation) · [Releases](https://github.com/lanting-ai-labs/lanting/releases)
+[Website](https://lanting-ai-labs.github.io/lanting/) · [Quick Start](#local-development) · [Self-hosting](docs/selfhosting.md) · [Documentation](#documentation) · [Releases](https://github.com/lanting-ai-labs/lanting/releases)
 
 [![Latest release](https://img.shields.io/github/v/release/lanting-ai-labs/lanting?display_name=tag&sort=semver)](https://github.com/lanting-ai-labs/lanting/releases/latest)
 [![CI](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml/badge.svg)](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml)

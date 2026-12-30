@@ -11,7 +11,7 @@
 Lanting 将多模型对话、Agent、MCP、知识库、长期记忆、远程电脑与审计治理整合到一个
 可部署的工作空间中。Rust 服务端与一份 NSH TSX 客户端覆盖桌面、Web 与移动端。
 
-[快速开始](#本地开发) · [自托管](docs/selfhosting.md) · [文档](#文档) · [发布版本](https://github.com/lanting-ai-labs/lanting/releases)
+[官网](https://lanting-ai-labs.github.io/lanting/) · [快速开始](#本地开发) · [自托管](docs/selfhosting.md) · [文档](#文档) · [发布版本](https://github.com/lanting-ai-labs/lanting/releases)
 
 [![最新版本](https://img.shields.io/github/v/release/lanting-ai-labs/lanting?display_name=tag&sort=semver)](https://github.com/lanting-ai-labs/lanting/releases/latest)
 [![CI](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml/badge.svg)](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml)
