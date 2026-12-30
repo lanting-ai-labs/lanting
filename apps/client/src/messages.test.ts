@@ -35,7 +35,9 @@ test("持久化消息按 parts 还原为聊天气泡与工具卡片", () => {
   expect(rows[0].text).toBe("查一下状态");
   expect(rows[1].title).toBe("reasoning");
   expect(rows[1].detail).toBe("先检查");
+  expect(rows[1].collapsed).toBe(true);
   expect(rows[2].title).toContain("computer_exec");
+  expect(rows[2].collapsed).toBe(true);
   expect(rows[3].title).toContain("tool.result");
   expect(rows[3].detail).toBe("/workspace");
   expect(rows[4].text).toBe("当前目录是 /workspace");

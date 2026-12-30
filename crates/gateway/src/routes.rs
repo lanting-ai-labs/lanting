@@ -1751,6 +1751,8 @@ pub struct WorkspacePluginRequest {
     #[serde(default)]
     pub manifest_url: Option<String>,
     #[serde(default)]
+    pub manifest: Option<serde_json::Value>,
+    #[serde(default)]
     pub enabled: Option<bool>,
 }
 
@@ -1763,6 +1765,28 @@ fn validate_plugin_text(value: &str, field: &str, max: usize) -> Result<String, 
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+fn validate_plugin_manifest(value: &serde_json::Value) -> Result<(), ApiError> {
+    if !value.is_object() {
+        return Err(ApiError::bad_request(
+            "invalid_plugin_manifest",
+            "plugin manifest must be a JSON object",
+        ));
+    }
+    let encoded = serde_json::to_vec(value).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_plugin_manifest",
+            "plugin manifest is not valid JSON",
+        )
+    })?;
+    if encoded.len() > 65_536 {
+        return Err(ApiError::bad_request(
+            "invalid_plugin_manifest",
+            "plugin manifest must be at most 64 KB",
+        ));
+    }
+    Ok(())
 }
 
 /// `GET /plugins` — plugin descriptors owned by the active space.
@@ -1802,6 +1826,8 @@ pub async fn create_plugin(
     let name = validate_plugin_text(&body.name, "name", 160)?;
     let version = body.version.unwrap_or_default();
     let description = body.description.unwrap_or_default();
+    let manifest = body.manifest.unwrap_or_else(|| serde_json::json!({}));
+    validate_plugin_manifest(&manifest)?;
     let mut tx = store.begin_tenant(principal.tenant_id).await?;
     let row = workspace_plugins::create(
         &mut tx,
@@ -1812,6 +1838,7 @@ pub async fn create_plugin(
             version: &version,
             description: &description,
             manifest_url: body.manifest_url.as_deref(),
+            manifest: &manifest,
             enabled: body.enabled.unwrap_or(true),
         },
     )
@@ -1843,6 +1870,8 @@ pub struct WorkspacePluginPatchRequest {
     #[serde(default, deserialize_with = "double_option")]
     pub manifest_url: Option<Option<String>>,
     #[serde(default)]
+    pub manifest: Option<serde_json::Value>,
+    #[serde(default)]
     pub enabled: Option<bool>,
 }
 
@@ -1867,6 +1896,9 @@ pub async fn update_plugin(
             .map(|raw| raw.trim().to_owned())
             .filter(|raw| !raw.is_empty())
     });
+    if let Some(manifest) = body.manifest.as_ref() {
+        validate_plugin_manifest(manifest)?;
+    }
     let row = workspace_plugins::update(
         &mut tx,
         principal.space_id,
@@ -1877,6 +1909,7 @@ pub async fn update_plugin(
             version: body.version.as_deref(),
             description: body.description.as_deref(),
             manifest_url: manifest_url.as_ref().map(|value| value.as_deref()),
+            manifest: body.manifest.as_ref(),
             enabled: body.enabled,
         },
     )
@@ -3271,6 +3304,7 @@ pub async fn create_session_message(
         let budget = parse_run_budget(
             body.reasoning_effort.as_deref(),
             body.mode.as_deref(),
+            body.permission_mode.as_deref(),
             &body.mcp_accounts,
             &body.knowledge_collection_ids,
         )?;
@@ -6236,6 +6270,9 @@ pub struct CreateRunRequest {
     /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Approval policy for this run: `request`, `approve_for_me` or `full_access`.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     /// Optional run mode (`chat` or `search`).
     #[serde(default)]
     pub mode: Option<String>,
@@ -6276,6 +6313,9 @@ pub struct CreateBranchRequest {
     /// Optional reasoning effort (`minimal`, `low`, `medium`, `high`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Approval policy for this run: `request`, `approve_for_me` or `full_access`.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     /// Optional run mode (`chat` or `search`).
     #[serde(default)]
     pub mode: Option<String>,
@@ -6908,6 +6948,7 @@ pub async fn create_run(
     let budget = parse_run_budget(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
+        body.permission_mode.as_deref(),
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -6950,6 +6991,7 @@ pub async fn create_branch(
     let budget = parse_run_budget(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
+        body.permission_mode.as_deref(),
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -6976,6 +7018,7 @@ pub async fn create_branch(
 fn parse_run_budget(
     reasoning_effort: Option<&str>,
     mode: Option<&str>,
+    permission_mode: Option<&str>,
     mcp_accounts: &[McpAccountSelection],
     knowledge_collection_ids: &[CollectionId],
 ) -> Result<Option<serde_json::Value>, ApiError> {
@@ -6993,6 +7036,25 @@ fn parse_run_budget(
         budget.insert(
             "reasoning_effort".to_owned(),
             serde_json::json!(effort.as_str()),
+        );
+    }
+    if let Some(raw) = permission_mode
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let permission_mode = raw.to_ascii_lowercase();
+        if !matches!(
+            permission_mode.as_str(),
+            "request" | "approve_for_me" | "full_access"
+        ) {
+            return Err(ApiError::bad_request(
+                "invalid_permission_mode",
+                "permission_mode must be request, approve_for_me or full_access",
+            ));
+        }
+        budget.insert(
+            "permission_mode".to_owned(),
+            serde_json::json!(permission_mode),
         );
     }
     if let Some(raw) = mode.map(str::trim).filter(|value| !value.is_empty()) {

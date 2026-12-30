@@ -6,6 +6,8 @@ OIDC PKCE 登录和签名扩展更新。
 
 界面采用中性浅色/深色主题：桌面端提供可收起侧栏、单行顶栏、居中对话流和圆角输入器；
 移动端使用会话抽屉；输入框空白时提供语音入口，输入内容或选择上下文后切换为发送。
+桌面窗口默认 `1120×660`、最小 `900×600` 并在当前屏幕居中；关闭最后窗口或点击左下角
+“退出”都会结束桌面进程。
 
 ## 运行与检查
 
@@ -23,35 +25,36 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ## 目录说明
 
-- `nsh.json`：应用清单与 `capabilities` 白名单（M1/M2/M3 均未新增 capability）。
+- `nsh.json`：应用清单、窗口默认尺寸/居中设置、`application.quitMode = lastWindowClosed` 与 `capabilities` 白名单。
 - `icon.svg`：Lanting 应用图标（桌面/移动打包通过 `--icon` 使用）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
-- `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）。
+- `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）；左下角固定账号切换、设置与退出入口。
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；Space 面板的“网站”页签列出已发布站点。
 - `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
-- `src/components/TopBar.tsx`：顶栏。模型选择器（数据来自 `GET /models`，按 provider 分组，选择记在 Storage 的 `ui.model`）；用量徽标（`GET /usage`，显示 input/output tokens 与 runs）；桌面设置入口。
-- `src/components/ChatPanel.tsx`：消息流（`List` + `TextView` 流式 Markdown + 可折叠 `tool.call` / `tool.result`）与底部输入框/发送/停止；窄屏显示当前会话标题；底部用 `env(keyboard-inset-height)` 避开软键盘；输入框上方挂载统一的 `@` 上下文菜单和芯片栏，保留本地文件/图片/音频/视频附件按钮；输入框为空且刚收到助手回复时显示下一条消息预测条，桌面/Web 可按 `Tab`、手机按空格或点击填入；输入框“视频文件”入口支持选择 ≤25 MB 视频并随消息发送。
+- `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
+- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供模型、默认折叠的思考强度和权限模式选择；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
 - `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱与群聊 `@ChatGPT`，负责过滤/分组、精确移除 token 与 ID 去重。
 - `src/components/ComposerContextPicker.tsx`：统一上下文菜单（Agent / 文件 / 知识库 / MCP）与芯片栏；支持加载/空结果/错误、上下键/Enter/Tab/Escape、长名称截断和窄屏换行；Agent 单选、文件库文件多选并复用附件上限、知识集合多选、MCP 每个 Server 单选，MCP 菜单内可打开现有账号管理面板。
 - `src/components/McpAccountPanel.tsx`：OAuth MCP 账号管理面板，从 Composer 的 `@` 菜单「管理连接器」打开，也可在设置 → 工具中管理；列出当前用户已连接账号，可设置本次 run 的账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「API 密钥」「知识库」「媒体库」「用量」「云电脑」「记忆」「Agents」「工具」「策略」「审计」页签；个人页编辑显示名称/偏好并支持数据导出、批量归档/删除会话与账号删除，凭据页含 OIDC 与 BYOK，用量页展示按模型/成员/日期拆分，Agents 页支持创建/编辑/删除（描述、开场白、知识集合、提示、模型、工具/Skill、预算、启用状态）、版本历史恢复和团队模板，工具页管理 GitHub/MCP/Skill/扩展，策略页管理模型白名单、工作区 IP 允许列表、Agent Store 访问与发布策略、审计日志外送、空间与成员每日 run 配额、会话保留天数、已验证工作区域名与应用更新。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「团队配置」「服务端」「MCP / Skill」「插件市场」「API 密钥」「知识库」「媒体库」「文件库」「用量」「云电脑」「记忆」「Agents」「策略」「审计」等页签；MCP / Skill 页管理 GitHub、MCP、Skill、Hooks 与扩展，插件市场页管理市场地址、签名扩展和自定义插件。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
 - `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
-- `src/config.ts`：运行时服务端配置。Web 端优先使用同源地址；桌面端把服务端地址与显示名保存在自己的配置文件 `~/.config/lanting/client.json`（macOS 为 `~/Library/Application Support/lanting/client.json`，Windows 为 `%APPDATA%\lanting\client.json`），不再需要为切换服务端重新编译。`LANTING_API_BASE_URL` 仅作为未写入配置文件时的回退。默认占位地址仍为 `https://api.lanting.example`。
+- `src/config.ts`：运行时服务端配置。Web 端优先使用同源地址；桌面端把服务端地址、显示名与插件市场地址保存在自己的配置文件 `~/.config/lanting/client.json`（macOS 为 `~/Library/Application Support/lanting/client.json`，Windows 为 `%APPDATA%\lanting\client.json`），不再需要为切换服务端重新编译。`LANTING_API_BASE_URL` 仅作为未写入配置文件时的回退。默认占位地址仍为 `https://api.lanting.example`。
 - `src/components/AccessGate.tsx`：未登录或服务端未配置时的访问入口。支持服务端配置与连通性测试、账号密码登录、开发令牌登录、OIDC/SAML 登录；自部署管理员首次登录会依次进入修改初始密码与工作区初始化向导。
 - `src/components/ServerPanel.tsx`：设置页的“服务端”页签，可随时修改并保存服务端地址，保存后重新登录生效。
 - `src/components/TeamConfigPanel.tsx`：设置页的“团队配置”页签，展示服务端下发的有效模型、MCP、Skill、插件、默认模型、工作区指令与父空间继承关系。
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
-- `src/extensions.ts`：签名 Skill UI 扩展的列表、激活、检查更新与下次启动生效。
+- `src/extensions.ts`：签名扩展的列表、激活、运行时 `.nshpkg` 安装/卸载和更新检查；App 向扩展提供 `registerComposerCommand` API。
+- `src/plugins.ts` / `src/components/PluginsPanel.tsx`：解析自定义插件清单中的 `commands`，把启用插件的命令集成到输入框 `+` 菜单；设置页支持自定义插件 CRUD、启停、清单编辑、市场地址保存和签名扩展管理。
 - `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、工作区默认模型/统一指令、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
 - `src/components/ImportPanel.tsx`：设置 → 导入页，支持来源选择、JSON bundle 编辑、非写入预览、正式导入、冲突/跳过/待配置结果展示。
@@ -69,6 +72,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ```json
 "capabilities": {
+  "application": true,
   "network": { "hosts": ["*"] },
   "process": { "env": ["LANTING_API_BASE_URL"] }
 }
@@ -82,6 +86,12 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 子空间默认继承父空间的模型白名单/默认模型、工作区指令、MCP、Skill 与插件；同名 MCP/Skill 或同 `plugin_id` 的子空间条目覆盖父空间条目。关闭继承后，该空间从自身配置重新开始。
 - `POST /spaces` / `PATCH /spaces/{id}` 支持 `description`、`parent_space_id`、`inherit_from_parent`、`default_model`、`allowed_models`、`workspace_instructions`，客户端“团队”页创建空间时可直接完成基础信息初始化。
 - 工作区“团队配置”页只读展示服务端下发的有效配置；Worker 执行 run 时也使用同一套继承后的 MCP/Skill/模型设置。
+
+## 插件与权限模式
+
+- 自定义插件清单支持 `commands: [{name, title?, description?, prompt}]`；启用插件的命令出现在聊天输入框 `+` 下拉菜单，点击后填入提示词。插件通过 `/plugins` 管理，并进入有效团队配置。
+- 插件市场页可保存客户端插件市场地址，检查更新并管理本机签名 `.nshpkg` 扩展；扩展可通过 `registerComposerCommand` 注册输入框命令。
+- 每次 run 可选择 `请求批准`、`帮我批准` 或 `完全访问`。`帮我批准` 自动批准 `ask` 工具，`完全访问` 进一步放行策略性 `deny`，但 Agent 工具白名单与 Hook 强制阻断仍保持生效。
 
 ## 认证与接口约定
 
@@ -112,7 +122,8 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `POST /credentials` `{provider,label,api_key}` → 201（BYOK 关闭时 `503 {"code":"byok_disabled"}`）
   - `GET /credentials` → `Credential[]`（无明文）
   - `DELETE /credentials/{id}` → 204
-  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids? }` → 201 `Run`；`knowledge_collection_ids` 仅在非空时发送，空数组不发送；超配额 `429 {"code":"quota_exceeded"}`
+  - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids? }` → 201 `Run`；`permission_mode` 为 `request` / `approve_for_me` / `full_access`，默认 `request` 不发送；`knowledge_collection_ids` 仅在非空时发送；超配额 `429 {"code":"quota_exceeded"}`
+  - `GET/POST /plugins`、`PATCH/DELETE /plugins/{id}` → 当前空间自定义插件与清单（含 `commands`），启用后随 `GET /workspace/config` 下发并支持子空间继承
   - `POST /runs/{runId}/cancel` → `Run`
   - `GET /runs/{runId}/events?from_seq=<seq>` → `text/event-stream`
   - `GET /collections` → `Collection[]` = `{id,name,created_at}`
@@ -279,7 +290,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ## 知识库面板（M2）
 
-- 入口：桌面端点右上角「设置」打开 Dialog，切到「知识库」页签；窄屏切到「设置」标签后同样切到「知识库」页签（`SettingsPanel` 的两个页签在两种布局下共用）。
+- 入口：桌面端左下角账号区的「设置」打开 Dialog，切到「知识库」页签；窄屏在会话侧栏底部进入设置后同样切到「知识库」页签（`SettingsPanel` 的两个实例在两种布局下共用）。
 - 集合：输入名字新建（`POST /collections`，成功后重新 `GET /collections` 刷新列表）；行内“重命名”走 `PATCH /collections/{id}`；删除前用 `AlertDialog` 二次确认（`DELETE /collections/{id}`）；点集合（或「全部集合」）即按 `collection_id` 重新 `GET /documents` 过滤文档。
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。

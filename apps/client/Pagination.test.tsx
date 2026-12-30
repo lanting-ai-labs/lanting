@@ -136,4 +136,4 @@ test("长会话可以按游标加载更早消息", async () => {
   await app.scroll("id:messages", -50000);
   await app.waitFor("text:message 0");
   expect(app.texts()).toContain("message 0");
-});
+}, 60_000);

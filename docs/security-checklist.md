@@ -65,6 +65,10 @@ Use this list before exposing a lanting deployment to untrusted users.
 - MCP tools are namespaced and filtered by per-server allowlists and approval
   policy; `auto` should be reserved for trusted internal servers.
 - `computer_exec` and `computer_fs` default to human approval.
+- Run-level permission modes default to `request`. `approve_for_me` converts
+  `ask` policies to auto approval; `full_access` also bypasses policy-level
+  `deny`, but never overrides an Agent tool allowlist or a hard PreToolUse hook
+  block.
 - Computer containers use non-root, read-only rootfs, dropped capabilities,
   `no-new-privileges`, cgroup limits and no direct network. Containers are not a
   security boundary for untrusted model code; production must use the

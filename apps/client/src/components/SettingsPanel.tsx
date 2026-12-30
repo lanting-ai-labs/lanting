@@ -27,6 +27,7 @@ import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
 import { PolicyPanel } from "./PolicyPanel";
+import { PluginsPanel } from "./PluginsPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { ServerPanel } from "./ServerPanel";
 import { TeamConfigPanel } from "./TeamConfigPanel";
@@ -50,6 +51,7 @@ export type SettingsTab =
   | "agents"
   | "tasks"
   | "integrations"
+  | "plugins"
   | "policy"
   | "workspace"
   | "teamConfig"
@@ -70,6 +72,7 @@ export interface SettingsPanelProps {
   onOpenSession?: (sessionId: string) => void;
   onLogout?: () => void;
   onServerChanged?: () => void;
+  onPluginsChanged?: () => void;
   onClose?: () => void;
   accounts?: Accessor<StoredAccount[]>;
   activeAccountId?: Accessor<string | null>;
@@ -99,7 +102,8 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "memories", label: "记忆", icon: "sparkles" },
   { id: "tasks", label: "定时任务", icon: "clock" },
   { id: "agents", label: "Agents", icon: "bot" },
-  { id: "integrations", label: "工具", icon: "plug" },
+  { id: "integrations", label: "MCP / Skill", icon: "plug" },
+  { id: "plugins", label: "插件市场", icon: "sparkles" },
   { id: "policy", label: "策略", icon: "settings" },
   { id: "audit", label: "审计", icon: "file-text" },
 ];
@@ -373,6 +377,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "integrations"}>
         <IntegrationsPanel />
+      </If>
+      <If when={tab() === "plugins"}>
+        <PluginsPanel onChanged={props.onPluginsChanged} />
       </If>
       <If when={tab() === "policy"}>
         <PolicyPanel

@@ -135,6 +135,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0075_group_chat_reads.sql"),
     "\n",
     include_str!("../migrations/0076_space_hierarchy_local_auth.sql"),
+    "\n",
+    include_str!("../migrations/0077_workspace_plugin_manifest.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");

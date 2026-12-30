@@ -757,10 +757,19 @@ impl RunExecutor {
                         .approval_for_call(&tool_context, &name, &args)
                         .await
                 };
-                if denied_reason.is_none() && approval.reason.is_some() {
+                let policy = effective_tool_policy(
+                    approval.policy,
+                    denied_reason.is_some(),
+                    run.budget
+                        .get("permission_mode")
+                        .and_then(serde_json::Value::as_str),
+                );
+                if policy == ApprovalPolicy::Deny
+                    && denied_reason.is_none()
+                    && approval.reason.is_some()
+                {
                     denied_reason = approval.reason.clone();
                 }
-                let policy = approval.policy;
                 if policy == ApprovalPolicy::Ask {
                     storage
                         .create_approval(
@@ -1576,6 +1585,21 @@ fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> 
     None
 }
 
+fn effective_tool_policy(
+    base: ApprovalPolicy,
+    hard_denied: bool,
+    permission_mode: Option<&str>,
+) -> ApprovalPolicy {
+    if hard_denied {
+        return ApprovalPolicy::Deny;
+    }
+    match permission_mode.unwrap_or("request") {
+        "approve_for_me" if base == ApprovalPolicy::Ask => ApprovalPolicy::Auto,
+        "full_access" if base != ApprovalPolicy::Auto => ApprovalPolicy::Auto,
+        _ => base,
+    }
+}
+
 fn is_terminal(status: RunStatus) -> bool {
     matches!(
         status,
@@ -2146,6 +2170,30 @@ mod tests {
         async fn is_cancelled(&self, _run_id: RunId) -> bool {
             self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.after
         }
+    }
+
+    #[test]
+    fn permission_modes_override_tool_approval_policies() {
+        assert_eq!(
+            effective_tool_policy(ApprovalPolicy::Ask, false, Some("request")),
+            ApprovalPolicy::Ask
+        );
+        assert_eq!(
+            effective_tool_policy(ApprovalPolicy::Ask, false, Some("approve_for_me")),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            effective_tool_policy(ApprovalPolicy::Deny, false, Some("approve_for_me")),
+            ApprovalPolicy::Deny
+        );
+        assert_eq!(
+            effective_tool_policy(ApprovalPolicy::Deny, false, Some("full_access")),
+            ApprovalPolicy::Auto
+        );
+        assert_eq!(
+            effective_tool_policy(ApprovalPolicy::Ask, true, Some("full_access")),
+            ApprovalPolicy::Deny
+        );
     }
 
     #[tokio::test]
@@ -3112,6 +3160,33 @@ mod tests {
             RunEventKind::ToolResult { content, .. } if content == "ran pwd"
         )));
         assert_eq!(storage.inserted_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approve_for_me_runs_ask_tools_without_waiting_for_approval() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "pwd")
+            .with_budget(json!({"permission_mode": "approve_for_me"}));
+        let provider = Arc::new(MockProvider::new(vec![
+            ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})),
+            ScriptedTurn::text("all done"),
+        ]));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(EchoTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .expect("tool loop executes");
+
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(!storage.statuses().contains(&RunStatus::WaitingApproval));
+        assert!(storage.approvals.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

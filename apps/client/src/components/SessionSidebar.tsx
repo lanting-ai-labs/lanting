@@ -2,9 +2,11 @@ import { List, signal, Text, token, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
+import { Application } from "nsh/desktop";
 
 import { listMembers } from "../api";
 import type { Member, Project, Session } from "../api";
+import type { StoredAccount } from "../vault";
 import { UiIcon } from "./UiIcon";
 
 const ALL_PROJECTS = "__all__";
@@ -29,6 +31,8 @@ export interface SessionSidebarProps {
   activeProjectId: Accessor<string | null>;
   showArchived: Accessor<boolean>;
   searchQuery: Accessor<string>;
+  accounts: Accessor<StoredAccount[]>;
+  activeAccountId: Accessor<string | null>;
   narrow: Accessor<boolean>;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
@@ -45,6 +49,9 @@ export interface SessionSidebarProps {
   onMoveSessions: (ids: string[], projectId: string | null) => Promise<boolean>;
   onSearchChange: (query: string) => void;
   onOpenSearch?: () => void;
+  onOpenSettings: () => void;
+  onSwitchAccount: (userId: string) => void;
+  onAddAccount: () => void;
   onToggleArchived: () => void;
   onSelectProject: (projectId: string | null) => void;
   onCreateProject: (
@@ -92,6 +99,24 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const importInput = signal("");
   const importBusy = signal(false);
   const sessionMenuId = signal<string | null>(null);
+
+  const accountItems = (): SelectItem[] => [
+    ...props.accounts().map((account) => ({
+      value: account.user_id,
+      title: `${account.display_name || account.email} · ${account.email}`,
+    })),
+    { value: "__add__", title: "添加账号…" },
+  ];
+  const activeAccountTitle = (): string => {
+    const id = props.activeAccountId();
+    const account = props.accounts().find((item) => item.user_id === id);
+    if (!account) return "添加账号";
+    return account.display_name || account.email;
+  };
+  const accountInitial = (): string => {
+    const title = activeAccountTitle().trim();
+    return title ? title.charAt(0).toUpperCase() : "L";
+  };
 
   const projectItems = (): SelectItem[] => [
     { value: ALL_PROJECTS, title: "全部项目" },
@@ -804,6 +829,79 @@ export function SessionSidebar(props: SessionSidebarProps) {
           </Button>
         </View>
       </If>
+
+      <View
+        testID="sidebar-footer"
+        class="gap-1 border-t border-sidebar-border p-2"
+      >
+        <Select
+          testID="account-select"
+          items={accountItems()}
+          value={props.activeAccountId() ?? ""}
+          onChange={({ value }) => {
+            if (value === "__add__") {
+              props.onAddAccount();
+              return;
+            }
+            if (typeof value === "string" && value) {
+              props.onSwitchAccount(value);
+            }
+          }}
+          accessibilityLabel="账号"
+          popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+          backdropClass="bg-black/30"
+          itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+          trigger={
+            <View
+              testID="account-trigger"
+              class="flex-row items-center gap-2 rounded-[10px] px-2 py-1.5 active:bg-sidebar-accent"
+            >
+              <View class="h-8 w-8 items-center justify-center rounded-full bg-primary">
+                <Text class="text-xs font-semibold text-primary-foreground">
+                  {accountInitial()}
+                </Text>
+              </View>
+              <View class="min-w-0 flex-1">
+                <Text
+                  class="text-xs font-medium text-sidebar-foreground"
+                  style={{ numberOfLines: 1 }}
+                >
+                  账号：{activeAccountTitle()}
+                </Text>
+                <Text class="text-[10px] text-muted-foreground">
+                  {props.accounts().find((item) => item.user_id === props.activeAccountId())
+                    ?.email ?? "当前账号"}
+                </Text>
+              </View>
+              <UiIcon
+                name="chevron-down"
+                size={13}
+                color={token("muted-foreground")}
+              />
+            </View>
+          }
+        />
+        <View class="flex-row items-center gap-1">
+          <Button
+            testID="settings-button"
+            accessibilityLabel="设置"
+            onPress={props.onOpenSettings}
+            class="h-9 flex-1 flex-row items-center justify-center gap-2 rounded-[10px] active:bg-sidebar-accent"
+          >
+            <UiIcon name="settings" size={16} color={token("sidebar-foreground")} />
+            <Text class="text-xs text-sidebar-foreground">设置</Text>
+          </Button>
+          <Button
+            testID="quit-app-button"
+            accessibilityLabel="退出应用"
+            onPress={() => Application.quit()}
+            class="h-9 flex-row items-center justify-center gap-1.5 rounded-[10px] px-3 active:bg-sidebar-accent"
+          >
+            <UiIcon name="power" size={15} color={token("muted-foreground")} />
+            <Text class="text-xs text-muted-foreground">退出</Text>
+          </Button>
+        </View>
+      </View>
 
       <If when={projectDialogOpen()}>
         <Dialog

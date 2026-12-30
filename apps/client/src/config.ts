@@ -62,6 +62,7 @@ export const RUNTIME_ORIGIN = resolveRuntimeOrigin();
 export interface ClientConfigData {
   serverUrl?: string;
   serverName?: string;
+  pluginMarketUrl?: string;
 }
 
 const CLIENT_CONFIG_STORAGE_KEY = "client.config";
@@ -177,6 +178,7 @@ export function loadClientConfig(): Promise<ClientConfigData> {
               typeof parsed.serverName === "string"
                 ? parsed.serverName.trim()
                 : undefined,
+            pluginMarketUrl: normalizeServerUrl(parsed.pluginMarketUrl),
           };
         }
       } catch {
@@ -206,6 +208,11 @@ export async function saveClientConfig(
       patch.serverName !== undefined
         ? patch.serverName.trim() || undefined
         : clientConfig.serverName,
+    pluginMarketUrl: normalizeServerUrl(
+      patch.pluginMarketUrl !== undefined
+        ? patch.pluginMarketUrl
+        : clientConfig.pluginMarketUrl,
+    ),
   };
   clientConfig = next;
   clientConfigLoaded = true;
@@ -270,6 +277,8 @@ export const AGENT_STORAGE_KEY = "ui.agent";
 
 /** Storage key holding the reasoning effort (`minimal`..`high`). */
 export const REASONING_STORAGE_KEY = "ui.reasoning_effort";
+/** Storage key holding the run-level tool permission mode. */
+export const PERMISSION_MODE_STORAGE_KEY = "ui.permission_mode";
 /** OIDC defaults. They share the API host so the network capability stays narrow. */
 export const OIDC_ISSUER_STORAGE_KEY = "auth.oidc.issuer";
 export const OIDC_CLIENT_ID_STORAGE_KEY = "auth.oidc.client_id";

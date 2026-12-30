@@ -1023,6 +1023,29 @@ test("创建 run 时发送选中的模型", async () => {
   });
 });
 
+test("工具权限模式选择会随 run 发送", async () => {
+  const runUrl = `${BASE}/sessions/${SESSION_ALPHA_ID}/runs`;
+  const app = await openDesktop({
+    [CREATE_RUN_URL]: { status: 201, body: { id: "run-permission", status: "queued" } },
+  });
+  await app.waitFor("id:permission-trigger");
+  expect(app.texts()).toContain("请求批准");
+  await app.press("id:permission-trigger");
+  await app.press("text:帮我批准");
+  await app.waitUntil(() => app.storage()["ui.permission_mode"] === "approve_for_me");
+  expect(app.storage()["ui.permission_mode"]).toBe("approve_for_me");
+
+  await app.type("id:message-input", "run the tool");
+  await app.press("id:send-message");
+  await app.waitUntil(() =>
+    app.requests().some((request) => request.method === "POST" && request.url === runUrl),
+  );
+  const request = app
+    .requests()
+    .find((item) => item.method === "POST" && item.url === runUrl);
+  expect(JSON.parse(request?.body ?? "{}").permission_mode).toBe("approve_for_me");
+});
+
 test("选择自定义助手和推理强度并随 run 发送", async () => {
   const AGENT_ID = "00000000-0000-0000-0000-0000000009a1";
   const app = await openDesktop({
@@ -1051,10 +1074,9 @@ test("选择自定义助手和推理强度并随 run 发送", async () => {
     },
   });
 
-  await app.waitFor("id:agent-trigger");
-  await app.press("id:agent-trigger");
-  await app.waitFor("text:Deep Researcher");
-  await app.press("text:Deep Researcher");
+  await app.type("id:message-input", "@Deep");
+  await app.waitFor(`id:composer-context-option-agent-${AGENT_ID}`);
+  await app.press(`id:composer-context-option-agent-${AGENT_ID}`);
   await app.waitUntil(() => app.storage()["ui.agent"] === AGENT_ID);
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
 
@@ -1105,10 +1127,9 @@ test("选择 Agent 后可以从对话开场白直接发送", async () => {
     },
   });
 
-  await app.waitFor("id:agent-trigger");
-  await app.press("id:agent-trigger");
-  await app.waitFor("text:Research Coach");
-  await app.press("text:Research Coach");
+  await app.type("id:message-input", "@Research");
+  await app.waitFor(`id:composer-context-option-agent-${AGENT_ID}`);
+  await app.press(`id:composer-context-option-agent-${AGENT_ID}`);
   await app.waitFor("text:Summarize the latest report");
   await app.press("text:Summarize the latest report");
   await app.waitUntil(() =>

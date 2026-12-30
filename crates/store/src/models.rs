@@ -521,6 +521,8 @@ pub struct WorkspacePluginRow {
     pub description: String,
     /// Signed extension manifest/feed URL.
     pub manifest_url: Option<String>,
+    /// Declarative custom plugin manifest, including composer commands.
+    pub manifest: Value,
     /// Whether the plugin is enabled.
     pub enabled: bool,
     /// Creation timestamp.
@@ -538,6 +540,7 @@ pg_row!(WorkspacePluginRow, |row| {
     version: row.try_get("version")?,
     description: row.try_get("description")?,
     manifest_url: row.try_get("manifest_url")?,
+    manifest: row.try_get("manifest")?,
     enabled: row.try_get("enabled")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,

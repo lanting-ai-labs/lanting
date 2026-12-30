@@ -1,6 +1,7 @@
 //! CRUD for server-delivered workspace plugin descriptors.
 
 use lanting_types::SpaceId;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
@@ -9,7 +10,7 @@ use crate::tx::TenantTx;
 
 const COLUMNS: &str = "
     id, tenant_id, space_id, plugin_id, name, version, description,
-    manifest_url, enabled, created_at, updated_at
+    manifest_url, manifest, enabled, created_at, updated_at
 ";
 
 /// Lists plugins owned by one space.
@@ -50,6 +51,7 @@ pub struct NewWorkspacePlugin<'a> {
     pub version: &'a str,
     pub description: &'a str,
     pub manifest_url: Option<&'a str>,
+    pub manifest: &'a Value,
     pub enabled: bool,
 }
 
@@ -64,8 +66,8 @@ pub async fn create(
     let row = sqlx::query_as::<_, WorkspacePluginRow>(&format!(
         "INSERT INTO workspace_plugins
              (id, tenant_id, space_id, plugin_id, name, version, description,
-              manifest_url, enabled)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+              manifest_url, manifest, enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -81,6 +83,7 @@ pub async fn create(
             .map(str::trim)
             .filter(|value| !value.is_empty()),
     )
+    .bind(input.manifest)
     .bind(input.enabled)
     .fetch_one(tx.conn())
     .await?;
@@ -95,6 +98,7 @@ pub struct WorkspacePluginPatch<'a> {
     pub version: Option<&'a str>,
     pub description: Option<&'a str>,
     pub manifest_url: Option<Option<&'a str>>,
+    pub manifest: Option<&'a Value>,
     pub enabled: Option<bool>,
 }
 
@@ -114,6 +118,7 @@ pub async fn update(
         Some(value) => value.map(str::trim).filter(|value| !value.is_empty()),
         None => current.manifest_url.as_deref(),
     };
+    let manifest = patch.manifest.unwrap_or(&current.manifest);
     let row = sqlx::query_as::<_, WorkspacePluginRow>(&format!(
         "UPDATE workspace_plugins
             SET plugin_id = $4,
@@ -121,7 +126,8 @@ pub async fn update(
                 version = $6,
                 description = $7,
                 manifest_url = $8,
-                enabled = $9,
+                manifest = $9,
+                enabled = $10,
                 updated_at = now()
           WHERE tenant_id = $1 AND space_id = $2 AND id = $3
          RETURNING {COLUMNS}"
@@ -139,6 +145,7 @@ pub async fn update(
             .unwrap_or(&current.description),
     )
     .bind(manifest_url)
+    .bind(manifest)
     .bind(patch.enabled.unwrap_or(current.enabled))
     .fetch_one(tx.conn())
     .await?;

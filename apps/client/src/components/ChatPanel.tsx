@@ -12,13 +12,17 @@ import {
   WebView,
 } from "nsh";
 import type { Accessor, InputRef, WebViewRef } from "nsh";
-import { AlertDialog, Button, Input, TextView } from "nsh/base";
+import { AlertDialog, Button, Input, Select, TextView } from "nsh/base";
+import type { SelectItem } from "nsh/base";
 
 import { callMcpAppTool } from "../api";
 import type {
   Agent,
   Approval,
   FeedbackRating,
+  ModelInfo,
+  PermissionMode,
+  ReasoningEffort,
   RunTreeNode,
   SessionParticipant,
   SessionReadCursor,
@@ -31,9 +35,10 @@ import type {
   ComposerContextMention,
   ComposerContextOption,
 } from "../composer-context";
-import { describeError, formatDetail, truncateText } from "../format";
+import { describeError, formatDetail, modelKey, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
 import { mcpAppDocument } from "../mcp-app";
+import type { PluginCommand } from "../plugins";
 import {
   ComposerContextChips,
   ComposerContextPicker,
@@ -67,6 +72,12 @@ export interface ChatPanelProps {
   running: Accessor<boolean>;
   approvals: Accessor<Approval[]>;
   runTree: Accessor<RunTreeNode[]>;
+  models: Accessor<ModelInfo[]>;
+  selectedModel: Accessor<string | null>;
+  fallbackModel?: Accessor<string | null>;
+  reasoningEffort: Accessor<ReasoningEffort | null>;
+  permissionMode: Accessor<PermissionMode>;
+  pluginCommands?: Accessor<PluginCommand[]>;
   pendingAttachments: Accessor<ChatAttachment[]>;
   queuedMessages: Accessor<QueuedChatMessage[]>;
   feedback: Accessor<Record<string, FeedbackRating>>;
@@ -83,6 +94,10 @@ export interface ChatPanelProps {
   onBranchNext?: () => void;
   onLoadMoreMessages?: () => void;
   onDraftChange: (value: string) => void;
+  onSelectModel: (value: string | null) => void;
+  onSelectReasoning: (value: ReasoningEffort | null) => void;
+  onSelectPermission: (value: PermissionMode) => void;
+  onUsePluginCommand?: (command: PluginCommand) => void;
   onAcceptPrediction?: () => void;
   onSend: () => void;
   onSendSearch?: () => void;
@@ -318,7 +333,53 @@ export function ChatPanel(props: ChatPanelProps) {
     Boolean(props.onToggleVoice);
 
   const toolButtonClass =
-    "h-9 flex-row items-center gap-2 rounded-full bg-secondary px-3 active:bg-accent disabled:opacity-40";
+    "h-9 w-full flex-row items-center gap-2 rounded-xl px-2.5 text-left active:bg-accent disabled:opacity-40";
+
+  const effectiveModel = (): string | null =>
+    props.selectedModel() ?? props.fallbackModel?.() ?? null;
+  const modelItems = (): SelectItem[] =>
+    props.models().map((model) => ({
+      value: modelKey(model),
+      title: model.display_name,
+      group: model.provider,
+    }));
+  const selectedModelTitle = (): string => {
+    const key = effectiveModel();
+    if (!key) return "选择模型";
+    const found = props.models().find((model) => modelKey(model) === key);
+    return found ? found.display_name : key;
+  };
+  const reasoningSupported = (): boolean => {
+    const key = effectiveModel();
+    if (!key) return false;
+    const found = props.models().find((model) => modelKey(model) === key);
+    return Boolean(found?.capabilities.reasoning);
+  };
+  const reasoningItems = (): SelectItem[] => [
+    { value: "", title: "默认思考" },
+    { value: "minimal", title: "极低" },
+    { value: "low", title: "低" },
+    { value: "medium", title: "中" },
+    { value: "high", title: "高" },
+  ];
+  const reasoningTitle = (): string => {
+    const effort = props.reasoningEffort();
+    if (!effort) return "思考";
+    return reasoningItems().find((item) => item.value === effort)?.title ?? effort;
+  };
+  const permissionItems: SelectItem[] = [
+    { value: "request", title: "请求批准" },
+    { value: "approve_for_me", title: "帮我批准" },
+    { value: "full_access", title: "完全访问" },
+  ];
+  const permissionTitle = (): string =>
+    permissionItems.find((item) => item.value === props.permissionMode())?.title ??
+    "请求批准";
+  const pluginCommands = (): PluginCommand[] => props.pluginCommands?.() ?? [];
+  const popupClass =
+    "rounded-xl border border-border bg-popover p-1.5 shadow-lg";
+  const itemClass =
+    "rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium";
 
   return (
     <View class="flex-1 bg-background" style={{ paddingBottom: "env(keyboard-inset-height)" }}>
@@ -698,12 +759,16 @@ export function ChatPanel(props: ChatPanelProps) {
       </If>
 
       <View class="px-3 pb-4 pt-2">
-        <View class="w-full max-w-[768px] self-center rounded-[28px] border border-border bg-background px-2.5 pb-2.5 pt-2 shadow-sm">
+        <View class="relative w-full max-w-[768px] self-center rounded-[28px] border border-border bg-background px-2.5 pb-2.5 pt-2 shadow-sm">
           <If when={toolsOpen()}>
             <View
               testID="composer-tools"
-              class="mb-2 flex-row flex-wrap items-center gap-2 border-b border-border/70 px-1 pb-2.5"
+              class="absolute bottom-14 left-2 z-50 w-60 gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-lg"
+              accessibilityLabel="添加到对话"
             >
+              <Text class="px-2 pb-1 pt-1 text-[11px] font-medium text-muted-foreground">
+                添加到对话
+              </Text>
               <Button
                 testID="attach-file"
                 onPress={() => runComposerTool(props.onPickFiles)}
@@ -817,6 +882,42 @@ export function ChatPanel(props: ChatPanelProps) {
                   <Text class="text-xs text-foreground">视频</Text>
                 </Button>
               </If>
+              <If when={pluginCommands().length > 0}>
+                <View class="my-1 h-px bg-border" />
+                <Text class="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                  插件命令
+                </Text>
+                <Each
+                  of={pluginCommands()}
+                  key={(command) => command.id}
+                >
+                  {(command) => (
+                    <Button
+                      testID={`composer-plugin-command-${command().id}`}
+                      onPress={() =>
+                        runComposerTool(() =>
+                          props.onUsePluginCommand?.(command()),
+                        )
+                      }
+                      class={toolButtonClass}
+                    >
+                      <UiIcon name="plug" size={15} color={token("foreground")} />
+                      <View class="min-w-0 flex-1">
+                        <Text class="text-xs text-foreground">
+                          {command().title}
+                        </Text>
+                        <Text
+                          class="text-[10px] text-muted-foreground"
+                          style={{ numberOfLines: 1 }}
+                        >
+                          {command().pluginName}
+                          {command().description ? ` · ${command().description}` : ""}
+                        </Text>
+                      </View>
+                    </Button>
+                  )}
+                </Each>
+              </If>
             </View>
           </If>
 
@@ -857,7 +958,9 @@ export function ChatPanel(props: ChatPanelProps) {
               }
               onSubmit={() => submitComposer()}
               placeholder={
-                props.running() ? "输入消息并排队" : "询问 Lanting"
+                props.running()
+                  ? "输入消息并排队，@ 可调用智能体"
+                  : "输入消息，@ 调用智能体、文件或知识库"
               }
               returnKeyType={returnKeyType}
               submitBehavior="submit"
@@ -870,6 +973,129 @@ export function ChatPanel(props: ChatPanelProps) {
                 backgroundColor: "transparent",
                 color: token("foreground"),
               }}
+            />
+
+            <View class={props.narrow() ? "max-w-[84px]" : "max-w-[140px]"}>
+              <Select
+                testID="model-select"
+                items={modelItems()}
+                value={props.selectedModel()}
+                onChange={({ value }) => props.onSelectModel(value)}
+                accessibilityLabel="模型"
+                popupClass={popupClass}
+                backdropClass="bg-black/30"
+                groupClass="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
+                itemClass={itemClass}
+                trigger={
+                  <View
+                    testID="model-trigger"
+                    class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
+                  >
+                    <Text
+                      class="text-[11px] font-medium text-foreground"
+                      style={{ numberOfLines: 1 }}
+                    >
+                      {selectedModelTitle()}
+                    </Text>
+                    <UiIcon
+                      name="chevron-down"
+                      size={12}
+                      color={token("muted-foreground")}
+                    />
+                  </View>
+                }
+              />
+            </View>
+
+            <If when={reasoningSupported()}>
+              <Select
+                testID="reasoning-select"
+                items={reasoningItems()}
+                value={props.reasoningEffort() ?? ""}
+                onChange={({ value }) => {
+                  const effort =
+                    value === "minimal" ||
+                    value === "low" ||
+                    value === "medium" ||
+                    value === "high"
+                      ? (value as ReasoningEffort)
+                      : null;
+                  props.onSelectReasoning(effort);
+                }}
+                accessibilityLabel="思考强度"
+                popupClass={popupClass}
+                backdropClass="bg-black/30"
+                itemClass={itemClass}
+                trigger={
+                  <View
+                    testID="reasoning-trigger"
+                    class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
+                  >
+                    <UiIcon
+                      name="brain"
+                      size={14}
+                      color={token("muted-foreground")}
+                    />
+                    <Text
+                      class="text-[11px] text-muted-foreground"
+                      style={{ numberOfLines: 1 }}
+                    >
+                      {reasoningTitle()}
+                    </Text>
+                  </View>
+                }
+              />
+            </If>
+
+            <Select
+              testID="permission-select"
+              items={permissionItems}
+              value={props.permissionMode()}
+              onChange={({ value }) => {
+                if (
+                  value === "request" ||
+                  value === "approve_for_me" ||
+                  value === "full_access"
+                ) {
+                  props.onSelectPermission(value);
+                }
+              }}
+              accessibilityLabel="工具权限"
+              popupClass={popupClass}
+              backdropClass="bg-black/30"
+              itemClass={itemClass}
+              trigger={
+                <View
+                  testID="permission-trigger"
+                  class="h-10 flex-row items-center gap-1 rounded-full border border-border px-2 active:bg-accent"
+                >
+                  <UiIcon
+                    name={
+                      props.permissionMode() === "full_access"
+                        ? "shield"
+                        : "lock"
+                    }
+                    size={14}
+                    color={
+                      props.permissionMode() === "full_access"
+                        ? token("primary")
+                        : token("muted-foreground")
+                    }
+                  />
+                  <Text
+                    class="text-[11px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {props.narrow()
+                      ? props.permissionMode() === "request"
+                        ? "批准"
+                        : props.permissionMode() === "approve_for_me"
+                          ? "代批"
+                          : "完全"
+                      : permissionTitle()}
+                  </Text>
+                </View>
+              }
             />
 
             <If when={Boolean(props.onToggleDictation)}>
@@ -1139,7 +1365,7 @@ function MessageRow(props: {
               }
             />
             <If when={Boolean(props.message().messageId && !props.message().streaming)}>
-              <View class="mt-2 flex-row flex-wrap items-center gap-0.5">
+              <View class="mt-2 flex-row flex-wrap items-center gap-1 border-t border-border/60 pt-2">
                 <If when={Boolean(props.message().text)}>
                   <Button
                     testID={`copy-message-${props.message().messageId ?? props.message().id}`}
@@ -1208,30 +1434,88 @@ function MessageRow(props: {
                     Boolean(props.onFeedback)
                   }
                 >
-                  <Button
-                    testID={`feedback-up-${props.message().messageId ?? props.message().id}`}
-                    onPress={() => props.onFeedback?.(props.message(), "up")}
-                    class={
-                      currentRating() === "up"
-                        ? "h-7 rounded-lg bg-primary/10 px-2 active:bg-primary/20"
-                        : "h-7 rounded-lg px-2 active:bg-accent"
-                    }
+                  <View class="flex-1" />
+                  <View
+                    testID={`feedback-group-${props.message().messageId ?? props.message().id}`}
+                    class="flex-row items-center gap-0.5 rounded-full border border-border bg-background p-0.5"
                   >
-                    <Text class="text-[11px] text-muted-foreground">赞</Text>
-                  </Button>
-                  <Button
-                    testID={`feedback-down-${props.message().messageId ?? props.message().id}`}
-                    onPress={() => props.onFeedback?.(props.message(), "down")}
-                    class={
-                      currentRating() === "down"
-                        ? "h-7 rounded-lg bg-destructive/10 px-2 active:bg-destructive/20"
-                        : "h-7 rounded-lg px-2 active:bg-accent"
-                    }
-                  >
-                    <Text class="text-[11px] text-muted-foreground">踩</Text>
-                  </Button>
+                    <Button
+                      testID={`feedback-up-${props.message().messageId ?? props.message().id}`}
+                      accessibilityLabel="这个回复有帮助"
+                      accessibilityState={{ selected: currentRating() === "up" }}
+                      onPress={() => props.onFeedback?.(props.message(), "up")}
+                      class={
+                        currentRating() === "up"
+                          ? "h-7 flex-row items-center gap-1 rounded-full bg-primary px-2 active:opacity-90"
+                          : "h-7 flex-row items-center gap-1 rounded-full px-2 active:bg-accent"
+                      }
+                    >
+                      <UiIcon
+                        name="thumbs-up"
+                        size={13}
+                        color={
+                          currentRating() === "up"
+                            ? token("primary-foreground")
+                            : token("muted-foreground")
+                        }
+                      />
+                      <Text
+                        class={
+                          currentRating() === "up"
+                            ? "text-[11px] text-primary-foreground"
+                            : "text-[11px] text-muted-foreground"
+                        }
+                      >
+                        {currentRating() === "up" ? "已赞" : "有帮助"}
+                      </Text>
+                    </Button>
+                    <Button
+                      testID={`feedback-down-${props.message().messageId ?? props.message().id}`}
+                      accessibilityLabel="这个回复需要改进"
+                      accessibilityState={{ selected: currentRating() === "down" }}
+                      onPress={() => props.onFeedback?.(props.message(), "down")}
+                      class={
+                        currentRating() === "down"
+                          ? "h-7 flex-row items-center gap-1 rounded-full bg-destructive px-2 active:opacity-90"
+                          : "h-7 flex-row items-center gap-1 rounded-full px-2 active:bg-destructive/10"
+                      }
+                    >
+                      <UiIcon
+                        name="thumbs-down"
+                        size={13}
+                        color={
+                          currentRating() === "down"
+                            ? "#ffffff"
+                            : token("muted-foreground")
+                        }
+                      />
+                      <Text
+                        class={
+                          currentRating() === "down"
+                            ? "text-[11px] text-white"
+                            : "text-[11px] text-muted-foreground"
+                        }
+                      >
+                        {currentRating() === "down" ? "已踩" : "需改进"}
+                      </Text>
+                    </Button>
+                  </View>
                 </If>
               </View>
+              <If when={Boolean(currentRating())}>
+                <Text
+                  testID={`feedback-status-${props.message().messageId ?? props.message().id}`}
+                  class={
+                    currentRating() === "down"
+                      ? "mt-1.5 text-[11px] text-destructive"
+                      : "mt-1.5 text-[11px] text-muted-foreground"
+                  }
+                >
+                  {currentRating() === "down"
+                    ? "已记录反馈：这个回复需要改进"
+                    : "已记录反馈：这个回复有帮助"}
+                </Text>
+              </If>
             </If>
             </View>
           </View>
@@ -1248,9 +1532,16 @@ function MessageRow(props: {
   );
 }
 
+function toolDisplayTitle(message: ChatMessage): string {
+  const title = message.title ?? "执行过程";
+  if (title === "reasoning") return "思考过程";
+  return title;
+}
+
 function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => void }) {
   const appMessage = signal<string | null>(null);
   let webView: WebViewRef | null = null;
+  const collapsed = (): boolean => props.message().collapsed !== false;
 
   const respondApp = (
     id: string,
@@ -1391,19 +1682,30 @@ function ToolRow(props: { message: () => ChatMessage; onToggle: (id: string) => 
 
   return (
     <View class="rounded-(--radius) border border-border bg-muted/40">
-      <View
+      <Button
+        testID={`tool-toggle-${props.message().id}`}
         onPress={() => props.onToggle(props.message().id)}
-        class="flex-row items-center gap-2 px-3 py-2 active:bg-muted"
+        accessibilityState={{ expanded: !collapsed() }}
+        class="w-full flex-row items-center gap-2 px-3 py-2 text-left active:bg-muted"
       >
-        <Text class="text-xs text-muted-foreground">{props.message().collapsed ? "▸" : "▾"}</Text>
+        <UiIcon
+          name={props.message().title === "reasoning" ? "brain" : "terminal"}
+          size={14}
+          color={token("muted-foreground")}
+        />
         <Text class="flex-1 text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
-          {props.message().title ?? ""}
+          {toolDisplayTitle(props.message())}
         </Text>
-      </View>
-      <If when={!props.message().collapsed}>
+        <Text class="text-xs text-muted-foreground">
+          {collapsed() ? "▸" : "▾"}
+        </Text>
+      </Button>
+      <If when={!collapsed()}>
         <View class="gap-2 border-t border-border px-3 py-2">
           <If when={Boolean(props.message().detail)}>
-            <Text class="text-xs text-foreground">{props.message().detail ?? ""}</Text>
+            <Text class="text-xs text-foreground">
+              {props.message().detail ?? ""}
+            </Text>
           </If>
           <If when={Boolean(props.message().app?.ui?.html)}>
             <View

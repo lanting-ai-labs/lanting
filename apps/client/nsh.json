@@ -3,6 +3,21 @@
   "id": "com.lanting.client",
   "version": "1.0.0",
   "build": 1,
+  "window": {
+    "defaultSize": {
+      "width": 1120,
+      "height": 660
+    },
+    "minSize": {
+      "width": 900,
+      "height": 600
+    },
+    "defaultPosition": "center",
+    "restoreBounds": false
+  },
+  "application": {
+    "quitMode": "lastWindowClosed"
+  },
   "schemes": [
     "lanting"
   ],
@@ -93,6 +108,7 @@
     }
   },
   "capabilities": {
+    "application": true,
     "clipboard": true,
     "picker": true,
     "speech": true,

@@ -72,3 +72,16 @@ test("窄屏通过菜单打开会话边栏并可返回对话", async () => {
   await app.waitFor("id:chat-title");
   expect(app.shows(`id:session-row-${SESSION_ALPHA.id}`)).toBe(false);
 });
+
+test("左下角退出按钮会请求应用退出", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: { "auth.token": "test-token" },
+    network: routes(),
+  });
+  await app.waitFor("id:quit-app-button");
+  await app.press("id:quit-app-button");
+  await app.waitUntil(() => app.quit());
+});

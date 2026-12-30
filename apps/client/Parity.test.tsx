@@ -171,6 +171,8 @@ test("消息可以复制、点赞并写入反馈接口", async () => {
           request.url === `${BASE}/messages/${ASSISTANT_MESSAGE_ID}/feedback`,
       ),
   );
+  await app.waitFor(`text:已赞`);
+  await app.waitFor(`text:已记录反馈：这个回复有帮助`);
   const feedback = app
     .requests()
     .find((request) => request.method === "PUT");

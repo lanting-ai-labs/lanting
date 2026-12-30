@@ -30,6 +30,8 @@
 - **Managed Hooks**：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`，
   支持 MCP Tool 与远程电脑 Command handler。
 - **HTTP Actions**：OpenAPI 参数映射、Bearer/API Key/OAuth 2.1、静态密钥加密与写操作审批。
+- **插件扩展**：自定义插件清单与输入框命令、服务端团队插件继承、插件市场地址、
+  签名 `.nshpkg` 扩展运行时安装/更新/卸载。
 - **运行治理**：步数、token、wall time、工具调用数与成员/空间配额硬约束。
 
 ## 3. 知识库与记忆
@@ -60,7 +62,8 @@
 - **环境模板**：镜像、CPU/内存、install/start script、非敏感环境变量、必需密钥、代理代换与出站白名单。
 - **个人密钥库**：加密保存环境密钥，接口只返回名称和元数据，不返回密文或明文。
 - **命令规则**：工作区规则支持 `allow` / `prompt` / `forbidden`、正则与示例自检。
-- **审批策略**：写操作、危险命令与外部写工具按工具规范进入人工审批。
+- **审批策略**：支持请求批准、帮我批准、完全访问三种 run 级权限模式；Agent 工具白名单
+  与 Hook 强制阻断始终生效。
 
 ## 6. 工作区与治理
 

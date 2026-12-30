@@ -223,3 +223,43 @@ test("助手文件卡片可申请短期下载并打开网关附件地址", async
     ),
   ).toBe(true);
 });
+
+test("思考过程与工具调用默认折叠，点击后展开", async () => {
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: {
+      [SESSIONS_URL]: { body: [{ id: SESSION_ID, title: "已有会话" }] },
+      [`GET https://api.lanting.example/sessions/${SESSION_ID}/messages?limit=200`]: {
+        body: [
+          {
+            id: "assistant-1",
+            session_id: SESSION_ID,
+            role: "assistant",
+            parts: [
+              { type: "reasoning", text: "先分析风险" },
+              {
+                type: "tool_call",
+                id: "call-1",
+                name: "computer_exec",
+                args: { command: "pwd" },
+              },
+              {
+                type: "tool_result",
+                id: "call-1",
+                content: "/workspace",
+                is_error: false,
+              },
+              { type: "text", text: "完成" },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  await app.waitFor("text:思考过程");
+  expect(app.shows("text:先分析风险")).toBe(false);
+  expect(app.shows("text:/workspace")).toBe(false);
+  await app.press("id:tool-toggle-assistant-1:reasoning:0");
+  await app.waitFor("text:先分析风险");
+});

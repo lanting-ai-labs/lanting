@@ -16,6 +16,7 @@ import {
   windowSize,
 } from "nsh";
 import { AlertDialog, Button, Dialog, Editor, Input, Select, TextView } from "nsh/base";
+import { Application } from "nsh/desktop";
 
 import {
   ApiError,
@@ -121,6 +122,7 @@ import type {
   ProjectMember,
   ProjectShare,
   PromptTemplate,
+  PermissionMode,
   ReasoningEffort,
   Run,
   RunAttachment,
@@ -132,6 +134,7 @@ import type {
   SessionShare,
   UsageSummary,
   UserFile,
+  WorkspacePlugin,
 } from "./api";
 import {
   clearOidcSession,
@@ -142,6 +145,7 @@ import {
 import {
   AGENT_STORAGE_KEY,
   MODEL_STORAGE_KEY,
+  PERMISSION_MODE_STORAGE_KEY,
   REASONING_STORAGE_KEY,
   apiBaseUrl,
   ensureClientConfigLoaded,
@@ -158,6 +162,9 @@ import { describeError, formatDetail, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
 import { audioMime, documentMime, isDocumentMime, videoMime } from "./file-types";
 import { storedMessagesToChat } from "./messages";
+import { activateExtensions } from "./extensions";
+import { workspacePluginCommands } from "./plugins";
+import type { PluginCommand } from "./plugins";
 import {
   mergeDictation,
   speakableText,
@@ -209,6 +216,7 @@ interface QueuedMessage extends QueuedChatMessage {
   model: string | null;
   agentId: string | null;
   reasoningEffort: ReasoningEffort | null;
+  permissionMode: PermissionMode;
   mcpAccounts: Array<{ server_id: string; connection_id: string }>;
   knowledgeCollectionIds: string[];
 }
@@ -371,6 +379,12 @@ function artifactKindLabel(kind: "auto" | Artifact["kind"]): string {
 }
 
 export function App() {
+  Application.setQuitMode("lastWindowClosed");
+  cleanup(
+    Application.on("lastWindowClosed", () => {
+      Application.quit();
+    }),
+  );
   const sessions = signal<Session[]>([]);
   const lockedSessions = signal<Session[]>([]);
   const lockedChatsOpen = signal(false);
@@ -396,6 +410,8 @@ export function App() {
   const searchQuery = signal("");
   const models = signal<ModelInfo[]>([]);
   const mcpServers = signal<McpServer[]>([]);
+  const teamPlugins = signal<WorkspacePlugin[]>([]);
+  const extensionCommands = signal<PluginCommand[]>([]);
   const selectedMcpAccounts = signal<Record<string, string>>({});
   const selectedKnowledgeCollectionIds = signal<string[]>([]);
   const composerCollections = signal<Collection[]>([]);
@@ -414,6 +430,35 @@ export function App() {
   const agents = signal<Agent[]>([]);
   const selectedAgentId = signal<string | null>(null);
   const reasoningEffort = signal<ReasoningEffort | null>(null);
+  const permissionMode = signal<PermissionMode>("request");
+  const pluginExtensionApi = {
+    version: "1.0",
+    registerComposerCommand(input: {
+      id: string;
+      title?: string;
+      description?: string;
+      prompt: string;
+      pluginName?: string;
+    }): () => void {
+      const id = `extension:${input.id}`;
+      const command: PluginCommand = {
+        id,
+        pluginId: input.id,
+        pluginName: input.pluginName?.trim() || "扩展",
+        name: input.id,
+        title: input.title?.trim() || input.id,
+        description: input.description?.trim() || "",
+        prompt: input.prompt,
+      };
+      extensionCommands.update((rows) => [
+        ...rows.filter((row) => row.id !== id),
+        command,
+      ]);
+      return () => {
+        extensionCommands.update((rows) => rows.filter((row) => row.id !== id));
+      };
+    },
+  };
   const usage = signal<UsageSummary | null>(null);
   const accounts = signal<StoredAccount[]>([]);
   const activeAccountId = signal<string | null>(null);
@@ -844,6 +889,7 @@ export function App() {
       model: selectedModel(),
       agentId: selectedAgentId(),
       reasoningEffort: selectedReasoningEffort(),
+      permissionMode: permissionMode(),
       mcpAccounts: selectedMcpAccountOverrides(),
       knowledgeCollectionIds: [...selectedKnowledgeCollectionIds()],
     };
@@ -1670,6 +1716,27 @@ export function App() {
           }
         });
         break;
+      case "reasoning.delta":
+        if (typeof event.text === "string" && event.text.length > 0) {
+          const id = `reasoning-${event.messageId ?? currentRunId() ?? "live"}`;
+          if (messages().some((message) => message.id === id)) {
+            updateMessage(id, (message) => ({
+              ...message,
+              detail: `${message.detail ?? ""}${event.text}`,
+            }));
+          } else {
+            appendMessage({
+              id,
+              role: "tool",
+              text: "",
+              streaming: false,
+              title: "reasoning",
+              detail: event.text,
+              collapsed: true,
+            });
+          }
+        }
+        break;
       case "tool.call":
         appendMessage({
           id: `tool-call-${event.id ?? localId("call")}`,
@@ -1810,7 +1877,12 @@ export function App() {
     attachments: ChatAttachment[],
     snapshot?: Pick<
       QueuedMessage,
-      "model" | "agentId" | "reasoningEffort" | "mcpAccounts" | "knowledgeCollectionIds"
+      | "model"
+      | "agentId"
+      | "reasoningEffort"
+      | "permissionMode"
+      | "mcpAccounts"
+      | "knowledgeCollectionIds"
     >,
   ): Promise<DispatchResult> => {
     const text = rawText.trim();
@@ -1821,6 +1893,9 @@ export function App() {
     const reasoning = snapshot
       ? snapshot.reasoningEffort
       : selectedReasoningEffort();
+    const permission = snapshot
+      ? snapshot.permissionMode
+      : permissionMode();
     const mcpAccounts = snapshot
       ? snapshot.mcpAccounts
       : selectedMcpAccountOverrides();
@@ -1878,6 +1953,7 @@ export function App() {
         attachments: attachments.map(toRunAttachment),
         agentId,
         reasoningEffort: reasoning,
+        permissionMode: permission,
         mcpAccounts,
         knowledgeCollectionIds,
         mode:
@@ -2015,6 +2091,7 @@ export function App() {
         attachments: attachments.map(toRunAttachment),
         agentId: selectedAgentId(),
         reasoningEffort: selectedReasoningEffort(),
+        permissionMode: permissionMode(),
         mcpAccounts: selectedMcpAccountOverrides(),
         knowledgeCollectionIds: selectedKnowledgeCollectionIds(),
       });
@@ -3326,10 +3403,9 @@ export function App() {
 
   const loadMcpServers = async (): Promise<void> => {
     try {
-      const rows =
-        (await getTeamConfig()
-          .then((config) => config.mcp_servers)
-          .catch(() => null)) ?? (await listMcpServers());
+      const config = await getTeamConfig().catch(() => null);
+      const rows = config?.mcp_servers ?? (await listMcpServers());
+      teamPlugins.set(config?.plugins ?? []);
       mcpServers.set(rows);
       selectedMcpAccounts.update((current) => {
         const next: Record<string, string> = {};
@@ -3432,9 +3508,10 @@ export function App() {
 
   const loadStoredRunOptions = async (): Promise<void> => {
     try {
-      const [storedAgent, storedReasoning] = await Promise.all([
+      const [storedAgent, storedReasoning, storedPermission] = await Promise.all([
         Storage.getItem(AGENT_STORAGE_KEY),
         Storage.getItem(REASONING_STORAGE_KEY),
+        Storage.getItem(PERMISSION_MODE_STORAGE_KEY),
       ]);
       if (storedAgent) selectedAgentId.set(storedAgent);
       if (
@@ -3444,6 +3521,13 @@ export function App() {
         storedReasoning === "high"
       ) {
         reasoningEffort.set(storedReasoning);
+      }
+      if (
+        storedPermission === "request" ||
+        storedPermission === "approve_for_me" ||
+        storedPermission === "full_access"
+      ) {
+        permissionMode.set(storedPermission);
       }
     } catch (error) {
       console.warn("read run options failed:", describeError(error));
@@ -3680,6 +3764,7 @@ export function App() {
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
     mcpServers.set([]);
+    teamPlugins.set([]);
     selectedMcpAccounts.set({});
     clearComposerContextData();
     mcpAccountsOpen.set(false);
@@ -3709,6 +3794,7 @@ export function App() {
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
     mcpServers.set([]);
+    teamPlugins.set([]);
     selectedMcpAccounts.set({});
     clearComposerContextData();
     mcpAccountsOpen.set(false);
@@ -3785,6 +3871,7 @@ export function App() {
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
     mcpServers.set([]);
+    teamPlugins.set([]);
     selectedMcpAccounts.set({});
     clearComposerContextData();
     mcpAccountsOpen.set(false);
@@ -3896,6 +3983,13 @@ export function App() {
         console.warn("clear reasoning effort failed:", describeError(error)),
       );
     }
+  };
+
+  const selectPermissionMode = (value: PermissionMode): void => {
+    permissionMode.set(value);
+    void Storage.setItem(PERMISSION_MODE_STORAGE_KEY, value).catch((error) =>
+      console.warn("save permission mode failed:", describeError(error)),
+    );
   };
 
   const selectedReasoningEffort = (): ReasoningEffort | null => {
@@ -4376,7 +4470,10 @@ export function App() {
   };
 
   const toggleTool = (id: string): void => {
-    updateMessage(id, (message) => ({ ...message, collapsed: !message.collapsed }));
+    updateMessage(id, (message) => ({
+      ...message,
+      collapsed: !(message.collapsed ?? true),
+    }));
   };
 
   const showSidebar = (): boolean =>
@@ -4388,6 +4485,13 @@ export function App() {
     await ensureClientConfigLoaded();
     await refreshWorkspace();
   })();
+  try {
+    void activateExtensions(pluginExtensionApi).catch((error) =>
+      console.warn("activate extensions failed:", describeError(error)),
+    );
+  } catch (error) {
+    console.warn("activate extensions failed:", describeError(error));
+  }
   void loadStoredModel();
   void loadStoredRunOptions();
   void refreshSystemNotificationPermission();
@@ -4522,6 +4626,8 @@ export function App() {
             activeProjectId={activeProjectId}
             showArchived={showArchived}
             searchQuery={searchQuery}
+            accounts={accounts}
+            activeAccountId={activeAccountId}
             narrow={narrow}
             onSelectSession={selectSession}
             onNewSession={() => {
@@ -4545,6 +4651,14 @@ export function App() {
             onMoveSessions={moveSessionsAction}
             onSearchChange={handleSearchChange}
             onOpenSearch={() => searchOpen.set(true)}
+            onOpenSettings={() => {
+              settingsInitialTab.set("credentials");
+              settingsOpen.set(true);
+            }}
+            onSwitchAccount={(userId) => {
+              void switchAccount(userId);
+            }}
+            onAddAccount={addAccount}
             onToggleArchived={toggleArchived}
             onSelectProject={selectProject}
             onCreateProject={createProjectAction}
@@ -4564,17 +4678,8 @@ export function App() {
         <If when={showMain()}>
           <View class="flex-1">
             <TopBar
-              models={models}
-              agents={agents}
               spaces={spaces}
               activeSpace={activeSpace}
-              selectedModel={selectedModel}
-              fallbackModel={workspaceDefaultModel}
-              selectedAgent={selectedAgentId}
-              reasoningEffort={reasoningEffort}
-              usage={usage}
-              accounts={accounts}
-              activeAccountId={activeAccountId}
               unreadNotifications={() =>
                 notifications().filter((item) => !item.read_at).length
               }
@@ -4587,9 +4692,6 @@ export function App() {
                   sidebarCollapsed.update((value) => !value);
                 }
               }}
-              onSelectModel={selectModel}
-              onSelectAgent={selectAgent}
-              onSelectReasoning={selectReasoning}
               onSelectSpace={selectSpace}
               onOpenPulse={() => pulseOpen.set(true)}
               onOpenActivity={() => activityOpen.set(true)}
@@ -4597,14 +4699,6 @@ export function App() {
                 notificationsOpen.set(true);
                 void loadNotifications();
               }}
-              onOpenSettings={() => {
-                settingsInitialTab.set("credentials");
-                settingsOpen.set(true);
-              }}
-              onSwitchAccount={(userId) => {
-                void switchAccount(userId);
-              }}
-              onAddAccount={addAccount}
             />
             <ChatPanel
               title={currentSessionTitle}
@@ -4615,6 +4709,15 @@ export function App() {
               running={running}
               approvals={approvals}
               runTree={runTree}
+              models={models}
+              selectedModel={selectedModel}
+              fallbackModel={workspaceDefaultModel}
+              reasoningEffort={reasoningEffort}
+              permissionMode={permissionMode}
+              pluginCommands={() => [
+                ...workspacePluginCommands(teamPlugins()),
+                ...extensionCommands(),
+              ]}
               pendingAttachments={pendingAttachments}
               queuedMessages={queuedMessages}
               feedback={feedback}
@@ -4637,6 +4740,13 @@ export function App() {
                 void loadOlderMessages();
               }}
               onDraftChange={updateComposerDraft}
+              onSelectModel={selectModel}
+              onSelectReasoning={selectReasoning}
+              onSelectPermission={selectPermissionMode}
+              onUsePluginCommand={(command) => {
+                updateDraft(command.prompt);
+                statusText.set(`已填入插件命令：${command.title}`);
+              }}
               onAcceptPrediction={acceptPrediction}
               onRemoveQueued={removeQueuedMessage}
               onResumeQueue={() => {
@@ -4753,6 +4863,7 @@ export function App() {
               }}
               onLogout={() => void logout()}
               onServerChanged={() => void logout()}
+              onPluginsChanged={() => void loadMcpServers()}
             />
           </View>
         </If>
@@ -4806,6 +4917,9 @@ export function App() {
               }}
               onServerChanged={() => {
                 void logout();
+              }}
+              onPluginsChanged={() => {
+                void loadMcpServers();
               }}
               onClose={() => settingsOpen.set(false)}
             />

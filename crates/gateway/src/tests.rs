@@ -18234,6 +18234,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
                 "input": {"type": "text", "text": "hello"},
                 "agent_id": agent_id,
                 "reasoning_effort": "high",
+                "permission_mode": "approve_for_me",
                 "mode": "search",
             })),
         ))
@@ -18244,7 +18245,11 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(options.agent_id, Some(AgentId::new(agent_id)));
     assert_eq!(
         options.budget,
-        Some(json!({"reasoning_effort": "high", "mode": "search"}))
+        Some(json!({
+            "reasoning_effort": "high",
+            "permission_mode": "approve_for_me",
+            "mode": "search"
+        }))
     );
 
     let invalid = app
@@ -18283,6 +18288,25 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(
         body_json(invalid_mode).await["code"],
         json!("invalid_run_mode")
+    );
+
+    let invalid_permission = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "permission_mode": "unrestricted",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_permission.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_permission).await["code"],
+        json!("invalid_permission_mode")
     );
 
     let study = app

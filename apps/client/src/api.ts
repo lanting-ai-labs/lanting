@@ -853,6 +853,7 @@ export interface WorkspacePlugin {
   version: string;
   description: string;
   manifest_url?: string | null;
+  manifest?: Record<string, unknown>;
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
@@ -1002,6 +1003,7 @@ export interface PromptTemplate {
 }
 
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
+export type PermissionMode = "request" | "approve_for_me" | "full_access";
 
 export interface CreateRunOptions extends ApiOptions {
   /** `provider:id` or plain model id; omitted uses the project/server default. */
@@ -1012,6 +1014,8 @@ export interface CreateRunOptions extends ApiOptions {
   agentId?: string | null;
   /** How much reasoning effort a reasoning model should spend. */
   reasoningEffort?: ReasoningEffort | null;
+  /** Run-level approval mode for tool calls. */
+  permissionMode?: PermissionMode | null;
   /** `search` forces web search; `study` tutors; `code` codes; `shopping` compares products. */
   mode?: "chat" | "search" | "study" | "code" | "shopping" | null;
   /** Per-run MCP OAuth account overrides. */
@@ -2058,6 +2062,53 @@ export function getTeamConfig(options: ApiOptions = {}): Promise<TeamConfig> {
   return request<TeamConfig>("GET", "/workspace/config", undefined, options);
 }
 
+export interface WorkspacePluginInput {
+  plugin_id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  manifest_url?: string | null;
+  manifest?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+/** List plugins owned by the active space. */
+export function listPlugins(options: ApiOptions = {}): Promise<WorkspacePlugin[]> {
+  return request<WorkspacePlugin[]>("GET", "/plugins", undefined, options);
+}
+
+/** Register a custom plugin in the active space. */
+export function createPlugin(
+  input: WorkspacePluginInput,
+  options: ApiOptions = {},
+): Promise<WorkspacePlugin> {
+  return request<WorkspacePlugin>("POST", "/plugins", input, options);
+}
+
+/** Update a custom plugin in the active space. */
+export function updatePlugin(
+  id: string,
+  input: Partial<WorkspacePluginInput>,
+  options: ApiOptions = {},
+): Promise<WorkspacePlugin> {
+  return request<WorkspacePlugin>(
+    "PATCH",
+    `/plugins/${encodeURIComponent(id)}`,
+    input,
+    options,
+  );
+}
+
+/** Delete a custom plugin from the active space. */
+export function deletePlugin(id: string, options: ApiOptions = {}): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/plugins/${encodeURIComponent(id)}`,
+    undefined,
+    options,
+  );
+}
+
 /** Delete the selected space. */
 export function deleteSpace(id: string, options: ApiOptions = {}): Promise<void> {
   return request<void>("DELETE", `/spaces/${encodeURIComponent(id)}`, undefined, options);
@@ -3079,6 +3130,10 @@ function runOptionsBody(
     attachments: options.attachments?.length ? options.attachments : undefined,
     agent_id: options.agentId ?? undefined,
     reasoning_effort: options.reasoningEffort ?? undefined,
+    permission_mode:
+      options.permissionMode && options.permissionMode !== "request"
+        ? options.permissionMode
+        : undefined,
     mode: options.mode ?? undefined,
     mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
     knowledge_collection_ids:

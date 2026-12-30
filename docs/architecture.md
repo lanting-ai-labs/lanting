@@ -160,6 +160,8 @@ flowchart LR
 | `0073_workspace_defaults.sql` | `space_settings.default_model` / `workspace_instructions`：工作区默认模型与最多 8,000 字符的统一指令；默认模型在请求、Agent、项目之后作为 run 与定时任务的回退值 |
 | `0074_file_exports.sql` | 全局 `file_export_tokens`：个人文件短期下载票据，仅存 token SHA-256，按 tenant/file 建索引并随文件删除级联失效 |
 | `0075_group_chat_reads.sql` | RLS 保护的 `session_read_cursors`：每个群聊参与者一个单调已读位置，按 tenant/session/user 唯一，受会话所属项目限制性 ACL 约束并随消息、会话或用户删除级联清理 |
+| `0076_space_hierarchy_local_auth.sql` | 空间父子关系与配置继承、自部署管理员本地密码凭据/会话、工作区插件描述与租户隔离 |
+| `0077_workspace_plugin_manifest.sql` | `workspace_plugins.manifest jsonb`：自定义插件声明式清单（如输入框 `commands`），仅允许 JSON 对象 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -519,7 +521,7 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/messages` | `GET`：`?limit=&before=<message_id>`；`POST`：与 run 相同的 `input` / `attachments` / 模型与模式字段 | `GET`：最近一页或锚点之前的 `Message[]`；`POST`：`{message, run}`，普通群聊消息只保存，显式 `@ChatGPT` 才创建 run（201） | `ReadSession` / `WriteSession`（触发 run 时另需 `CreateRun`） |
 | `GET` / `POST` | `/sessions/{id}/reads` | `POST`：`{message_id}` | 群聊参与者已读游标列表 / 当前用户推进后的游标 | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
-| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids?}`；attachments 支持 `text` / `image` / `document` / `audio` / `video` / `file` | `Run`（201）／`429 quota_exceeded`；知识集合按空间、项目 ACL 与 Agent 绑定校验 | `CreateRun` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids?}`；`permission_mode` 为 `request` / `approve_for_me` / `full_access`；attachments 支持 `text` / `image` / `document` / `audio` / `video` / `file` | `Run`（201）／`429 quota_exceeded`；知识集合按空间、项目 ACL 与 Agent 绑定校验；权限模式写入 run budget 并由 Worker 工具审批链路执行 | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids?}` | `{session, run}`（201） | `CreateRun` |
 | `GET` | `/sessions/{id}/family` | — | 根会话与全部隐藏分支（`SessionFamilyView[]`，根在前） | `ReadSession` |
 | `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |

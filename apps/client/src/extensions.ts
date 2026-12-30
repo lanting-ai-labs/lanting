@@ -19,12 +19,21 @@ export function listInstalledExtensions() {
 }
 
 /**
- * Activates launcher-installed extensions. NSH 0.10 intentionally exposes no
- * runtime `install()`: a downloaded signed package is staged by the updater
- * and loaded by the launcher on the next start.
+ * Activates launcher-installed extensions and binds the app's plugin API so
+ * later runtime installs can activate without restarting.
  */
 export function activateExtensions(api: unknown) {
   return Extensions.activate(api);
+}
+
+/** Installs or upgrades a signed `.nshpkg` package and activates it at once. */
+export function installExtension(bytes: Uint8Array | ArrayBuffer) {
+  return Extensions.install(bytes);
+}
+
+/** Deactivates an extension, runs its cleanup, and removes its package. */
+export function uninstallExtension(id: string) {
+  return Extensions.uninstall(id);
 }
 
 /** Checks the signed extension feed and stages a newer package if present. */
