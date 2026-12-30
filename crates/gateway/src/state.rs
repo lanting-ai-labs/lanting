@@ -33,7 +33,8 @@ use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenRe
 use lanting_mcp::{HttpMcpClient, McpClient, StdioMcpClient};
 use lanting_provider::{
     EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
-    TranscriptionRequest as ProviderTranscriptionRequest, build_provider, provider_for_model,
+    TranscriptionRequest as ProviderTranscriptionRequest, build_provider,
+    build_provider_with_capabilities, provider_for_model,
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
@@ -1291,6 +1292,110 @@ pub struct CredentialView {
     pub created_at: DateTime<Utc>,
 }
 
+/// A model advertised to clients, optionally backed by a model configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelView {
+    /// Model identifier as sent upstream.
+    pub id: String,
+    /// Provider name or configuration provider.
+    pub provider: String,
+    /// Human readable label.
+    pub display_name: String,
+    /// Capabilities reported for this model.
+    pub capabilities: lanting_provider::ModelCapabilities,
+    /// Selector sent by clients for configured models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    /// `builtin`, `team`, or `personal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Configuration id for configured models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<Uuid>,
+    /// Configuration name for configured models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
+}
+
+impl From<lanting_provider::ModelInfo> for ModelView {
+    fn from(model: lanting_provider::ModelInfo) -> Self {
+        Self {
+            id: model.id,
+            provider: model.provider,
+            display_name: model.display_name,
+            capabilities: model.capabilities,
+            selector: None,
+            source: Some("builtin".to_owned()),
+            config_id: None,
+            config_name: None,
+        }
+    }
+}
+
+/// One model inside a stored model configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelConfigModel {
+    /// Model identifier sent upstream.
+    pub id: String,
+    /// Human readable label.
+    pub display_name: String,
+    /// Capabilities configured for this model.
+    pub capabilities: lanting_provider::ModelCapabilities,
+}
+
+/// A team or personal model configuration as the client sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelConfigView {
+    /// Configuration identifier.
+    pub id: Uuid,
+    /// `team` or `personal`.
+    pub scope: String,
+    /// Human readable configuration name.
+    pub name: String,
+    /// Provider adapter name.
+    pub provider: String,
+    /// Upstream API base URL.
+    pub base_url: String,
+    /// Configured model metadata.
+    pub models: Vec<ModelConfigModel>,
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Last update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Input for creating a model configuration.
+#[derive(Clone, Debug)]
+pub struct NewModelConfigInput {
+    /// `team` or `personal`.
+    pub scope: String,
+    /// Human readable configuration name.
+    pub name: String,
+    /// Provider adapter name.
+    pub provider: String,
+    /// Upstream API base URL.
+    pub base_url: String,
+    /// Plaintext API token; sealed before storage.
+    pub token: String,
+    /// Configured model metadata.
+    pub models: Vec<ModelConfigModel>,
+}
+
+/// Input for updating a model configuration.
+#[derive(Clone, Debug)]
+pub struct ModelConfigPatchInput {
+    /// New configuration name.
+    pub name: String,
+    /// New provider adapter name.
+    pub provider: String,
+    /// New upstream API base URL.
+    pub base_url: String,
+    /// Optional replacement token; `None` keeps the stored token.
+    pub token: Option<String>,
+    /// New model metadata.
+    pub models: Vec<ModelConfigModel>,
+}
+
 /// A run as the client sees it (`apps/client/src/api.ts` `Run`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunView {
@@ -1942,7 +2047,7 @@ pub struct TeamConfigView {
     pub default_model: Option<String>,
     pub allowed_models: Vec<String>,
     pub workspace_instructions: String,
-    pub models: Vec<lanting_provider::ModelInfo>,
+    pub models: Vec<ModelView>,
     pub mcp_servers: Vec<McpServerView>,
     pub skills: Vec<SkillView>,
     pub plugins: Vec<WorkspacePluginView>,
@@ -2250,6 +2355,23 @@ pub struct WorkspaceImportResult {
     pub project_ids: Vec<ProjectId>,
     pub session_ids: Vec<SessionId>,
     pub agent_ids: Vec<AgentId>,
+}
+
+/// One session discovered by the local import scanner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportScanSessionView {
+    /// Opaque key passed back to the import endpoint.
+    pub key: String,
+    /// Human readable session title.
+    pub title: String,
+    /// Source agent label.
+    pub source: String,
+    /// Workspace-relative file path.
+    pub path: String,
+    /// Number of user/assistant messages found.
+    pub message_count: usize,
+    /// Short preview of the first user message.
+    pub preview: String,
 }
 
 /// Result of authenticating a bearer token against the SCIM directory scope.
@@ -3933,6 +4055,67 @@ pub trait Backend: Send + Sync {
         credential_id: Uuid,
     ) -> Result<(), StoreError>;
 
+    /// Lists team and personal model configurations visible in one space.
+    async fn list_model_configs(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+    ) -> Result<Vec<ModelConfigView>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Creates a team or personal model configuration.
+    async fn create_model_config(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _input: NewModelConfigInput,
+    ) -> Result<ModelConfigView, StoreError> {
+        Err(StoreError::Conflict(
+            "model configurations are unavailable".to_owned(),
+        ))
+    }
+
+    /// Updates a model configuration owned by the current space or user.
+    async fn update_model_config(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _config_id: Uuid,
+        _input: ModelConfigPatchInput,
+    ) -> Result<ModelConfigView, StoreError> {
+        Err(StoreError::Conflict(
+            "model configurations are unavailable".to_owned(),
+        ))
+    }
+
+    /// Revokes a model configuration owned by the current space or user.
+    async fn delete_model_config(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _config_id: Uuid,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Conflict(
+            "model configurations are unavailable".to_owned(),
+        ))
+    }
+
+    /// Returns the decrypted token of an accessible configuration.
+    async fn model_config_token(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _config_id: Uuid,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
+
     /// Lists the collections of one space, newest first.
     async fn list_collections(
         &self,
@@ -5304,7 +5487,19 @@ impl PgBackend {
             settings.default_model.clone(),
             &self.model,
         );
-        if !model_is_allowed(&settings.allowed_models, &selected_model) {
+        if let Some((config_id, _)) = lanting_provider::parse_model_config_selector(&selected_model)
+        {
+            let config_id = config_id.parse::<Uuid>().map_err(|_| {
+                StoreError::Conflict("invalid model configuration selector".to_owned())
+            })?;
+            if !lanting_store::model_configs::is_accessible(tx, config_id, space_id, actor_user_id)
+                .await?
+            {
+                return Err(StoreError::Conflict(
+                    "model configuration is not accessible in this space".to_owned(),
+                ));
+            }
+        } else if !model_is_allowed(&settings.allowed_models, &selected_model) {
             return Err(StoreError::Conflict(format!(
                 "model {selected_model} is not allowed in this space"
             )));
@@ -5358,6 +5553,60 @@ impl PgBackend {
         space_id: SpaceId,
         selector: &str,
     ) -> Result<Arc<dyn ModelProvider>, AgentDraftError> {
+        if let Some((config_id, model_id)) = lanting_provider::parse_model_config_selector(selector)
+        {
+            let config_id = config_id.parse::<Uuid>().map_err(|_| {
+                AgentDraftError::InvalidInput("invalid model configuration selector".to_owned())
+            })?;
+            let mut tx = self.begin(tenant_id).await?;
+            let actor_user_id = current_actor()
+                .filter(|actor| actor.tenant_id == tenant_id)
+                .map(|actor| actor.user_id);
+            if !lanting_store::model_configs::is_accessible(
+                &mut tx,
+                config_id,
+                space_id,
+                actor_user_id,
+            )
+            .await?
+            {
+                return Err(AgentDraftError::InvalidInput(
+                    "model configuration is not accessible in this space".to_owned(),
+                ));
+            }
+            let secret = lanting_store::model_configs::get_secret(&mut tx, config_id).await?;
+            tx.commit().await?;
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                AgentDraftError::Credential(
+                    "model configuration requires LANTING_MASTER_KEY".to_owned(),
+                )
+            })?;
+            let plaintext = cipher
+                .decrypt(&secret.ciphertext, &secret.nonce)
+                .map_err(|err| {
+                    AgentDraftError::Credential(format!(
+                        "could not decrypt model configuration token: {err}"
+                    ))
+                })?;
+            let token = String::from_utf8(plaintext).map_err(|_| {
+                AgentDraftError::Credential(
+                    "decrypted model configuration token is not UTF-8".to_owned(),
+                )
+            })?;
+            let models = serde_json::from_value::<Vec<ModelConfigModel>>(secret.row.models)
+                .unwrap_or_default();
+            let capabilities = models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| model.capabilities);
+            return build_provider_with_capabilities(
+                &secret.row.provider,
+                token,
+                Some(secret.row.base_url),
+                capabilities,
+            )
+            .map_err(|err| AgentDraftError::NotConfigured(err.to_string()));
+        }
         let provider = match provider_for_model(selector) {
             Some(provider) => normalize_draft_provider(provider),
             None => std::env::var(ENV_DEFAULT_PROVIDER)
@@ -6220,6 +6469,20 @@ fn credential_view(row: lanting_store::CredentialRow) -> CredentialView {
         provider: row.provider,
         label: row.label,
         created_at: row.created_at,
+    }
+}
+
+fn model_config_view(row: lanting_store::ModelConfigRow) -> ModelConfigView {
+    let models = serde_json::from_value::<Vec<ModelConfigModel>>(row.models).unwrap_or_default();
+    ModelConfigView {
+        id: row.id,
+        scope: row.scope,
+        name: row.name,
+        provider: row.provider,
+        base_url: row.base_url,
+        models,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
 }
 
@@ -10605,6 +10868,162 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn list_model_configs(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+    ) -> Result<Vec<ModelConfigView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let space_ids =
+            lanting_store::model_configs::effective_space_ids(&mut tx, space_id).await?;
+        let mut rows =
+            lanting_store::model_configs::list_team_for_spaces(&mut tx, &space_ids).await?;
+        rows.extend(lanting_store::model_configs::list_personal(&mut tx, space_id, user_id).await?);
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
+        tx.commit().await?;
+        Ok(rows.into_iter().map(model_config_view).collect())
+    }
+
+    async fn create_model_config(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        input: NewModelConfigInput,
+    ) -> Result<ModelConfigView, StoreError> {
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            StoreError::Conflict(
+                "model configuration storage is disabled: LANTING_MASTER_KEY is not set".to_owned(),
+            )
+        })?;
+        let (ciphertext, nonce) = cipher
+            .encrypt(input.token.as_bytes())
+            .map_err(|err| StoreError::Crypto(err.to_string()))?;
+        let models = serde_json::to_value(&input.models)?;
+        let personal = input.scope == "personal";
+        let mut tx = self.begin(tenant_id).await?;
+        let row = lanting_store::model_configs::insert(
+            &mut tx,
+            lanting_store::model_configs::NewModelConfig {
+                space_id,
+                user_id: personal.then_some(user_id),
+                scope: &input.scope,
+                name: &input.name,
+                provider: &input.provider,
+                base_url: &input.base_url,
+                ciphertext: &ciphertext,
+                nonce: &nonce,
+                models: &models,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(model_config_view(row))
+    }
+
+    async fn update_model_config(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        config_id: Uuid,
+        input: ModelConfigPatchInput,
+    ) -> Result<ModelConfigView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = lanting_store::model_configs::get(&mut tx, config_id).await?;
+        let owns = existing.space_id == space_id
+            && ((existing.scope == "team" && existing.user_id.is_none())
+                || (existing.scope == "personal" && existing.user_id == Some(user_id)));
+        if !owns {
+            return Err(StoreError::not_found("model_config", config_id));
+        }
+        let sealed = match input
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(token) => {
+                let cipher = self.cipher.as_ref().ok_or_else(|| {
+                    StoreError::Conflict(
+                        "model configuration storage is disabled: LANTING_MASTER_KEY is not set"
+                            .to_owned(),
+                    )
+                })?;
+                let (ciphertext, nonce) = cipher
+                    .encrypt(token.as_bytes())
+                    .map_err(|err| StoreError::Crypto(err.to_string()))?;
+                Some((ciphertext, nonce))
+            }
+            None => None,
+        };
+        let models = serde_json::to_value(&input.models)?;
+        let row = lanting_store::model_configs::update(
+            &mut tx,
+            config_id,
+            lanting_store::model_configs::ModelConfigUpdate {
+                name: &input.name,
+                provider: &input.provider,
+                base_url: &input.base_url,
+                models: &models,
+                ciphertext: sealed.as_ref().map(|(ciphertext, _)| ciphertext.as_slice()),
+                nonce: sealed.as_ref().map(|(_, nonce)| nonce.as_slice()),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(model_config_view(row))
+    }
+
+    async fn delete_model_config(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        config_id: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let existing = lanting_store::model_configs::get(&mut tx, config_id).await?;
+        let owns = existing.space_id == space_id
+            && ((existing.scope == "team" && existing.user_id.is_none())
+                || (existing.scope == "personal" && existing.user_id == Some(user_id)));
+        if !owns {
+            return Err(StoreError::not_found("model_config", config_id));
+        }
+        lanting_store::model_configs::revoke(&mut tx, config_id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn model_config_token(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        config_id: Uuid,
+    ) -> Result<Option<String>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        if !lanting_store::model_configs::is_accessible(&mut tx, config_id, space_id, Some(user_id))
+            .await?
+        {
+            return Err(StoreError::not_found("model_config", config_id));
+        }
+        let secret = lanting_store::model_configs::get_secret(&mut tx, config_id).await?;
+        tx.commit().await?;
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            StoreError::Conflict(
+                "model configuration storage is disabled: LANTING_MASTER_KEY is not set".to_owned(),
+            )
+        })?;
+        let plaintext = cipher
+            .decrypt(&secret.ciphertext, &secret.nonce)
+            .map_err(|err| StoreError::Crypto(err.to_string()))?;
+        Ok(Some(String::from_utf8(plaintext).map_err(|_| {
+            StoreError::Crypto("decrypted model configuration token is not UTF-8".to_owned())
+        })?))
     }
 
     async fn list_collections(

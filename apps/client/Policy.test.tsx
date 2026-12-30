@@ -37,6 +37,7 @@ function workspace(overrides: Routes = {}): Routes {
     [`GET ${BASE}/sessions/${SESSION_ALPHA.id}/messages?limit=200`]: { body: [] },
     [`GET ${BASE}/projects`]: { body: [PROJECT_ALPHA] },
     [`GET ${BASE}/models`]: { body: MODELS },
+    [`GET ${BASE}/models?all=true`]: { body: MODELS },
     [`GET ${BASE}/usage`]: { body: USAGE_SUMMARY },
     [`GET ${BASE}/space/audit-webhook`]: {
       body: {

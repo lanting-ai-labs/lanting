@@ -231,9 +231,24 @@ pub fn provider_for_model(model: &str) -> Option<&'static str> {
 /// `llama3.1` is not a provider name.
 pub fn upstream_model_id(model: &str) -> &str {
     let model = model.trim();
+    if let Some((_, model_id)) = parse_model_config_selector(model) {
+        return model_id;
+    }
     split_model_selector(model)
         .map(|(_, model_id)| model_id)
         .unwrap_or(model)
+}
+
+/// Builds a selector that routes a model through a stored model configuration.
+pub fn model_config_selector(config_id: &str, model_id: &str) -> String {
+    format!("config:{config_id}:{model_id}")
+}
+
+/// Splits `config:<uuid>:<model>` into its configuration id and model id.
+pub fn parse_model_config_selector(model: &str) -> Option<(&str, &str)> {
+    let rest = model.trim().strip_prefix("config:")?;
+    let (config_id, model_id) = rest.split_once(':')?;
+    (!config_id.is_empty() && !model_id.is_empty()).then_some((config_id, model_id))
 }
 
 fn split_model_selector(model: &str) -> Option<(&'static str, &str)> {
@@ -742,5 +757,15 @@ mod tests {
         assert!(value["id"].is_string());
         assert!(value["provider"].is_string());
         assert!(value["capabilities"]["max_context_tokens"].is_number());
+    }
+
+    #[test]
+    fn model_config_selector_roundtrips_and_strips_upstream_id() {
+        let selector = model_config_selector("00000000-0000-0000-0000-000000000001", "llama3.1:8b");
+        assert_eq!(
+            parse_model_config_selector(&selector),
+            Some(("00000000-0000-0000-0000-000000000001", "llama3.1:8b"))
+        );
+        assert_eq!(upstream_model_id(&selector), "llama3.1:8b");
     }
 }

@@ -28,36 +28,38 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `nsh.json`：应用清单、窗口默认尺寸/居中设置、`application.quitMode = lastWindowClosed` 与 `capabilities` 白名单。
 - `icon.svg`：Lanting 应用图标（桌面/移动打包通过 `--icon` 使用）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
-- `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、搜索、错误条/状态条、运行订阅与清理；按窗口宽度在桌面双栏与移动三栏之间切换。
-- `src/components/SessionSidebar.tsx`：侧栏。顶部项目选择器（全部项目 / 某个项目）与新建项目对话框（名称 + 可选 instructions）；搜索框（输入即调 `/sessions/search?q=&project_id=`，清空恢复列表）；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认、新建会话）；左下角固定账号切换、设置与退出入口。
+- `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、错误条/状态条、运行订阅与清理；支持首页定时任务主视图；按窗口宽度在桌面双栏与移动三栏之间切换。
+- `src/components/SessionSidebar.tsx`：侧栏。顶部「新会话」、Space、「定时任务」与「导入分享」入口（定时任务位于导入分享上方）；项目选择器与新建项目对话框；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认）；底部为左右分布的账号与设置入口，点击账号弹出切换账号、添加账号、关于 Lanting、检查更新、退出登录和退出应用操作列表。
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；Space 面板的“网站”页签列出已发布站点。
 - `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
-- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按 provider 选择模型并配置思考强度；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
-- `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱与群聊 `@ChatGPT`，负责过滤/分组、精确移除 token 与 ID 去重。
+- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按「内置 / 团队 / 个人」模型列表分组选择模型并配置思考强度，展示上下文、多模态、思考与工具能力徽标；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
+- `src/components/ModelSelect.tsx`：统一的模型选择器，从 `GET /models` 读取内置、团队与个人模型列表，供定时任务、Agent、个人默认模型、空间默认模型等位置复用，不再人工输入模型名称。
+- `src/components/ModelConfigPanel.tsx`：模型配置管理面板。支持团队/个人模型配置、Base URL + Token、一键拉取模型、编辑模型上下文窗口/最大输出/多模态/工具调用/思考能力，以及删除配置；保存后立即刷新模型选择器。
+- `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱，负责过滤/分组、精确移除 token 与 ID 去重。
 - `src/components/ComposerContextPicker.tsx`：统一上下文菜单（Agent / 文件 / 知识库 / MCP）与芯片栏；支持加载/空结果/错误、上下键/Enter/Tab/Escape、长名称截断和窄屏换行；Agent 单选、文件库文件多选并复用附件上限、知识集合多选、MCP 每个 Server 单选，MCP 菜单内可打开现有账号管理面板。
 - `src/components/McpAccountPanel.tsx`：OAuth MCP 账号管理面板，从 Composer 的 `@` 菜单「管理连接器」打开，也可在设置 → 工具中管理；列出当前用户已连接账号，可设置本次 run 的账号或恢复“跟随默认”，选择随 run/branch 的 `mcp_accounts` 发送。
-- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「凭据」「导入」「团队」「团队配置」「服务端」「MCP / Skill」「插件市场」「API 密钥」「知识库」「媒体库」「文件库」「用量」「云电脑」「记忆」「Agents」「策略」「审计」等页签；MCP / Skill 页管理 GitHub、MCP、Skill、Hooks 与扩展，插件市场页管理市场地址、签名扩展和自定义插件。
+- `src/components/SettingsPanel.tsx`：设置面板，分「个人」「模型配置」「导入」「团队」「服务端」「API 密钥」「知识库」「媒体库」「文件库」「用量」「云电脑」「记忆」「Agents」「MCP / Skill」「插件市场」「策略」「审计」等页签；「团队」页合并原团队管理与团队配置；「模型配置」页包含团队/个人模型配置与内置模型服务密钥；「服务端」页包含服务端地址与登录方式。
 - `src/components/KnowledgePanel.tsx`：知识库面板。集合列表（新建、删除二次确认、选中即按 `collection_id` 过滤文档）；文档列表（名称、MIME、大小、`pending` / `indexing` / `ready` / `failed` 状态徽标、`failed` 显示 `error` 摘要、删除二次确认）；上传（多行文本 + 名称 + MIME 选择，默认 `text/markdown`）；检索（query + 可选集合 + `top_k` 默认 10，命中列表显示文档名、页码/偏移、片段与两位小数的 `score`）。
 - `src/components/ComputerPanel.tsx`：云电脑面板。列出名称、状态、规格与到期时间；创建时可选填名称、镜像、vCPU 与内存，也可选择环境 profile；环境区支持创建/编辑/发布/删除镜像、资源、install/start script、每行 `KEY=VALUE` 的非敏感环境变量、必需密钥名、代理代换密钥、VPN WireGuard 密钥名、出站域名白名单与 private/space 可见范围；个人密钥库只显示密钥名并支持加密保存、覆盖和删除；删除前二次确认；终端使用 `Terminal` 组件挂载 PTY 字节流，断开后提供重连按钮；文件区可浏览工作区目录、读写文件并在当前目录运行命令。
 - `src/components/MobileTabs.tsx`：窄屏「会话 / 对话 / 设置」三栏切换。iOS/Android 用 `nsh/mobile` 的 `TabBar`；其他窄屏（如手机浏览器或窄桌面窗口）没有系统 TabBar，用同布局按钮条兜底。
 - `src/api.ts`：REST 与 WebSocket 封装。访问令牌经 `vault.ts` 读取，REST 请求带 `Authorization: Bearer <token>`；`ApiError` 保留 HTTP `status` 与网关 `code`。覆盖 M0–M7 的管理 API。
-- `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（`provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
+- `src/format.ts`：错误文案（400/401/403/404/409/429/503 分别提示，400 透出 `unsupported_mime` 等码，409 透出 `computer_quota_exceeded`，429 透出 `quota_exceeded`）、`sortSessions`（pinned 优先的稳定排序）、`modelKey`（优先使用模型配置 selector，否则 `provider:id`）、`formatBytes`、`formatScore`（两位小数）与 `truncateText` 等。
 - `src/sse.ts`：SSE 客户端。`SseParser` 解析 `id:` / `event:` / `data:`；`subscribeRun` 负责 `from_seq` 续传、`AbortController` 取消、指数退避重连（上限 30 s）、`DeltaBuffer` 约 16 ms 合并一次 delta 再交给 UI。
 - `src/config.ts`：运行时服务端配置。Web 端优先使用同源地址；桌面端把服务端地址、显示名与插件市场地址保存在自己的配置文件 `~/.config/lanting/client.json`（macOS 为 `~/Library/Application Support/lanting/client.json`，Windows 为 `%APPDATA%\lanting\client.json`），不再需要为切换服务端重新编译。`LANTING_API_BASE_URL` 仅作为未写入配置文件时的回退。默认占位地址仍为 `https://api.lanting.example`。
-- `src/components/AccessGate.tsx`：未登录或服务端未配置时的访问入口。支持服务端配置与连通性测试、账号密码登录、开发令牌登录、OIDC/SAML 登录；自部署管理员首次登录会依次进入修改初始密码与工作区初始化向导。
-- `src/components/ServerPanel.tsx`：设置页的“服务端”页签，可随时修改并保存服务端地址，保存后重新登录生效。
-- `src/components/TeamConfigPanel.tsx`：设置页的“团队配置”页签，展示服务端下发的有效模型、MCP、Skill、插件、默认模型、工作区指令与父空间继承关系。
+- `src/components/AccessGate.tsx`：未登录或服务端未配置时的访问入口。优化后的登录页同时支持平台账号密码登录与 OIDC/SAML/自定义 OAuth 登录，邮箱占位为 `name@example.com`；自部署管理员首次登录会依次进入修改初始密码与工作区初始化向导。
+- `src/components/ServerPanel.tsx`：设置页的“服务端”页签，可随时修改并保存服务端地址，并管理 OIDC / SAML 登录方式，保存后重新登录生效。
+- `src/components/TeamConfigPanel.tsx`：嵌入设置 → 团队页，展示服务端下发的有效模型、MCP、Skill、插件、默认模型、工作区指令与父空间继承关系。
 - `src/auth.ts`：Authorization Code + PKCE（S256）、state/nonce 校验、桌面 RFC 8252 loopback、移动/Web app scheme 回调。
 - `src/vault.ts` + `ext/client-native/`：macOS Keychain、Windows Credential Manager、Linux Secret Service 和 loopback listener 的薄 Rust nshm。
 - `src/extensions.ts`：签名扩展的列表、激活、运行时 `.nshpkg` 安装/卸载和更新检查；App 向扩展提供 `registerComposerCommand` API。
 - `src/plugins.ts` / `src/components/PluginsPanel.tsx`：解析自定义插件清单中的 `commands`，把启用插件的命令集成到输入框 `+` 菜单；设置页支持自定义插件 CRUD、启停、清单编辑、市场地址保存和签名扩展管理。
 - `src/components/IntegrationsPanel.tsx` / `PolicyPanel.tsx`：GitHub、Managed Hooks、MCP、Skill、扩展、工作区默认模型/统一指令、模型策略与数据保留策略管理面；GitHub 卡片可校验并加密保存 PAT、显示登录账号和断开连接；Agent Hooks 卡片可配置事件、matcher、`mcp_tool` / `command` handler、目标或命令、参数模板、超时、启停和删除；MCP OAuth 支持连接多个账号、设置默认账号、单独断开和刷新状态。
 - `src/components/ServiceAccountsPanel.tsx`：API 密钥页内的 Service Accounts 管理面，可创建并分配角色、启停、删除账号，选择账号创建带 scopes/有效期的 access token，明文仅显示一次，并可逐令牌撤销。
-- `src/components/ImportPanel.tsx`：设置 → 导入页，支持来源选择、JSON bundle 编辑、非写入预览、正式导入、冲突/跳过/待配置结果展示。
+- `src/components/ImportPanel.tsx`：设置 → 导入页，支持选择指定 Agent 来源后一键扫描本机会话，人工勾选后仅导入所选会话；同时保留 JSON bundle 编辑、预览与正式导入。
 - `src/api-fixtures.ts`：M1 真实载荷夹具（`Session` / `Project` / `ModelInfo` / `UsageSummary`、`429 quota_exceeded` 与 `503 byok_disabled` 错误体），字段与 `crates/gateway/src/routes.rs`、`crates/types`、`crates/provider/src/capabilities.rs` 对齐。
 - `src/knowledge-fixtures.ts`：M2 真实载荷夹具（`Collection` / `Document` / `SearchHit`、`400 unsupported_mime` 与 `empty_query` 错误体），字段与 `crates/gateway/src/state.rs`、`crates/gateway/src/tests.rs` 对齐。
 - `src/computer-fixtures.ts`：M3 云电脑与终端帧夹具，使用零 UUID 与占位名称，不对应真实租户、设备或用户。
@@ -78,14 +80,14 @@ mise x nsh@0.11.1 -- nsh build apps/client
 }
 ```
 
-声明 `capabilities` 后，NSH 在应用代码之外强制网络能力边界；客户端只把请求发往当前配置的服务端地址（`apiBaseUrl()`），重定向的每一跳仍会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。M1 的会话管理、模型、用量与 BYOK，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
+声明 `capabilities` 后，NSH 在应用代码之外强制网络能力边界；客户端只把请求发往当前配置的服务端地址（`apiBaseUrl()`），重定向的每一跳仍会重新校验，跨源跳转会去掉 `Authorization` 等凭据头。M1 的会话管理、模型、模型配置、用量与模型服务密钥，M2 的集合、文档与知识库检索，以及 M3 的云电脑 REST/WebSocket，全部走同一个网关；`clipboard: true` 仅用于会话导出对话框的“复制”按钮。
 
 ## 团队配置与空间继承
 
 - `GET /workspace/config` 返回当前空间的有效团队配置：`models`、`default_model`、`allowed_models`、`workspace_instructions`、`mcp_servers`、`skills`、`plugins`、`ancestors`、`parent_space_id` 与 `inherit_from_parent`。
 - 子空间默认继承父空间的模型白名单/默认模型、工作区指令、MCP、Skill 与插件；同名 MCP/Skill 或同 `plugin_id` 的子空间条目覆盖父空间条目。关闭继承后，该空间从自身配置重新开始。
 - `POST /spaces` / `PATCH /spaces/{id}` 支持 `description`、`parent_space_id`、`inherit_from_parent`、`default_model`、`allowed_models`、`workspace_instructions`，客户端“团队”页创建空间时可直接完成基础信息初始化。
-- 工作区“团队配置”页只读展示服务端下发的有效配置；Worker 执行 run 时也使用同一套继承后的 MCP/Skill/模型设置。
+- 设置 → 团队页在同一页签中同时提供团队/空间管理、邀请成员与只读团队配置展示；Worker 执行 run 时也使用同一套继承后的 MCP/Skill/模型设置。
 
 ## 插件与权限模式
 
@@ -95,7 +97,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 
 ## 认证与接口约定
 
-- 登录：设置页填写 OIDC issuer/client_id；桌面使用系统浏览器 + loopback + 系统凭据库，移动/Web 使用 `lanting://auth/callback`。旧 `Storage.auth.token` 仍兼容读取。
+- 登录：登录页可同时展示平台账号密码登录与 OIDC/SAML/自定义 OAuth 登录；桌面使用系统浏览器 + loopback + 系统凭据库，移动/Web 使用 `lanting://auth/callback`。旧 `Storage.auth.token` 仍兼容读取。
 - SAML SSO：`GET /auth/config` 返回 `saml` 时设置页显示“使用 SAML SSO 登录”；桌面使用 loopback、Web 使用同源 `/auth/callback`、移动使用自定义 scheme，回调中的一次性 `saml_code` 经 `/auth/saml/exchange` 换成 Lanting 会话令牌。
 - 接口（占位基址 `https://api.lanting.example`）：
   - `GET /sessions`（可选 `?project_id=&archived=`）→ `Session[]` = `{id,title,pinned,archived,project_id,created_at,updated_at}`；不带 query 时只返回未归档会话
@@ -119,7 +121,9 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /models` → `ModelInfo[]` = `{id,provider,display_name,capabilities}`，`capabilities` = `{tools,vision,reasoning,prompt_cache,max_context_tokens,max_output_tokens}`
   - `GET /usage?from=&to=`（RFC3339）→ `{input_tokens, output_tokens, runs}`
   - `GET /usage/breakdown?from=&to=` → `{total, by_model, by_day, by_member}`，按模型/UTC 日期/成员拆分用量
-  - `POST /credentials` `{provider,label,api_key}` → 201（BYOK 关闭时 `503 {"code":"byok_disabled"}`）
+  - `POST /credentials` `{provider,label,api_key}` → 201（未配置主密钥时返回 `503 {"code":"byok_disabled"}`）
+  - `GET/POST /model-configs`、`PATCH/DELETE /model-configs/{id}` → 团队/个人模型配置 CRUD（Token 只写不读）
+  - `POST /model-configs/fetch-models` `{base_url, token?, config_id?}` → 从 OpenAI 兼容接口拉取模型列表
   - `GET /credentials` → `Credential[]`（无明文）
   - `DELETE /credentials/{id}` → 204
   - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids? }` → 201 `Run`；`permission_mode` 为 `request` / `approve_for_me` / `full_access`，默认 `request` 不发送；`knowledge_collection_ids` 仅在非空时发送；超配额 `429 {"code":"quota_exceeded"}`
@@ -170,14 +174,13 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `PUT /computers/{id}/fs/write` `{path, content}` → 204
   - `GET /runs/{id}/approvals` → `Approval[]`
   - `POST /approvals/{id}` `{decision: "approved"|"denied"}` → `Approval`
-  - `GET /auth/config` → `{mode, oidc?}`（公开的客户端登录引导配置）
+  - `GET /auth/config` → `{mode, password_login, oidc?, saml?, features}`（公开的客户端登录引导配置）
   - `GET /auth/saml/metadata`、`GET /auth/saml/login?redirect_uri=&state=`、`POST /auth/saml/acs`、`POST /auth/saml/exchange` → SAML 2.0 SP 登录与一次性 code 换票
   - `GET/PATCH /me` → `{user_id,email,display_name,tenant_id,memberships,preferences}`（显示名称与偏好）
   - `GET/PUT /me/public-profile`、`PUT/DELETE /me/public-profile/sites/{site_id}`、`GET /profiles/{slug}` → 公开资料、精选 Sites 与公开资料页
   - `GET/PUT/DELETE /me/locked-chat-pin`、`POST /me/locked-chat/unlock`、`GET /sessions/locked`、`POST /sessions/{id}/lock|unlock` → 锁定会话 PIN、15 分钟解锁令牌与锁定列表
   - `GET /sessions/{id}/messages?limit=` → 最近会话消息（`parts` 还原为气泡与工具卡片）
-  - `POST /sessions/{id}/messages` → 群聊普通消息（返回 `{message, run}`；仅正文包含 `@ChatGPT` 时创建 run）
-  - `GET/POST /sessions/{id}/reads` → 群聊参与者已读游标与当前用户推进已读位置
+  - `POST /imports/scan`、`POST /imports/scan/import` → 扫描本机 Agent 会话并导入勾选会话
   - `GET /sessions?limit=&offset=`、`GET /sessions/search?...&limit=&offset=` → 分页
   - `POST /sessions/bulk` → 原子归档、取消归档、置顶、取消置顶、删除或移动（`action: "move"`，`target_project_id` 可为 `null`）选定会话；`all=true` 只覆盖当前用户普通根会话
   - `GET /sessions/{id}/export?format=markdown|json` → 导出会话文本
@@ -203,41 +206,39 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /audit-events/export?format=json|csv&action=&limit=` → 导出审计事件附件（owner/admin）
   - `GET /compliance/conversations?q=&from=&to=&user_id=&session_id=&limit=` → 跨会话合规检索（owner/admin）
   - `GET /compliance/export?format=json|jsonl|csv&q=` → 合规会话证据导出并记录审计（owner/admin）
-- 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示 `byok_disabled` 或运行时不可用。
+- 错误处理：网关错误体为 `{"code","message"}`；`ApiError` 解析并保留 HTTP `status` 与 `code`。`describeError` 对 400 显示 `请求无效（<code>）：...`，对 401/403/404 分别提示，对 409 显示冲突或 `computer_quota_exceeded` 配额提示，对 429 显示 `配额已用完（<code>）：...`，对 503 显示模型服务密钥未配置或运行时不可用。
 - 事件映射：`message.delta` 追加到当前消息文本；`context.compacted` 显示省略消息数与估算 token；`run.completed` 关闭 streaming 并刷新用量；`run.error` 显示错误条；`tool.call` / `tool.result` 渲染成可折叠提示。`normalizeRunEvent` 同时兼容点号事件名与 Rust `RunEvent` 的 `kind.type`（snake_case）信封。
 - 助手文件卡片：助手消息中的 `file` part 还原为附件卡片并解析 `/files/{id}`；点击“下载”先请求 `POST /files/{id}/exports`，再通过系统浏览器打开网关返回的短期 `path`，不把访问令牌拼进公开 URL。
 
 ## 会话管理、项目与模型选择
 
-- 会话列表默认请求 `GET /sessions`（不带 query，服务端默认一页 50 条）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。列表满一页时底部显示“加载更多会话”，用 `limit=50&offset=` 追加下一页。搜索框输入即调用 `GET /sessions/search?q=&project_id=`，结果替换列表并同样支持分页。
-- 侧栏搜索框右侧“全局”按钮打开统一搜索面板：输入关键词后按会话、项目、页面、文件与知识库分组展示结果，可一键打开会话/项目/Canvas，或跳到文件库与知识库。
+- 会话列表默认请求 `GET /sessions`（不带 query，服务端默认一页 50 条）；选择项目后带 `?project_id=`，切到归档箱带 `?archived=true`。列表满一页时底部显示“加载更多会话”，用 `limit=50&offset=` 追加下一页。
+- 侧栏“全局”按钮打开统一搜索面板：输入关键词后按会话、项目、页面、文件与知识库分组展示结果，可一键打开会话/项目/Canvas，或跳到文件库与知识库。
 - 重命名走 inline 输入（保存/取消）；置顶后列表按 `pinned` 优先做稳定排序；归档后会话从默认列表消失，可在归档箱里取消归档；删除前用 `AlertDialog` 二次确认。
-- 普通会话行提供“项目”入口，可移入任一项目或移出到“无项目”；侧栏“批量”进入多选模式，选择多个会话后通过同一对话框移动，临时会话不提供移动入口。
+- 普通会话行提供“项目”入口，可移入任一项目或移出到“无项目”；侧栏“批量”进入多选模式，选择多个会话后通过同一对话框移动。
 - 刷新、切换会话或运行完成后通过 `GET /sessions/{id}/messages` 恢复服务端历史；文本、推理与工具调用/结果按 `parts` 顺序还原。
 - 对话页标题栏“导出”打开导出对话框，可在 Markdown / JSON 间切换并复制当前文本（`Clipboard.writeText`）。
 - 对话页“分享”生成只读公开链接，可复制并在分享面板中撤销；公开页面只包含用户/助手文本，不包含推理、工具调用或账号信息。侧栏“导入”可粘贴会话分享链接或 token，将公开文本复制到当前空间的新会话并继续对话；粘贴 `/project-shares/` 项目链接时则把项目指令与默认模型导入为当前空间的新项目。
 - 消息操作支持复制、用户消息编辑后 fork 新分支、助手消息重新生成，以及赞/踩反馈；原会话历史保持不动。
 - 输入框支持“文件”和“图片”：文本文件读取 UTF-8，PDF/DOCX/PPTX/XLSX（≤8 MB）以 base64 上传并由服务端同步提取，图片经系统选择器压缩后作为视觉输入；每个 run 最多 8 个附件。
 - 设置 → 文件库与 Composer `@文件` 共享当前账号的个人文件：支持上传文本、图片、PDF/Office、音频和视频，删除后同步清理对象存储；从 `@` 菜单选择文件后加入 `pendingAttachments`，只发送 `attachments: [{ type: "file", file_id }]`，不发送文件字节；重复选择同一文件会去重，最多 8 个附件，可跨会话复用。
-- Composer 的统一 `@` 上下文选择器按光标识别开头、空白、标点或中文后的 `@query`，不把邮箱识别为引用；群聊 `@ChatGPT` 始终保留给模型触发，不会被选择器吞掉。菜单按 Agent / 文件 / 知识库 / MCP 分组，支持过滤、加载/空结果/错误状态与上下键、Enter、Tab、Escape；选择后移除精确 `@query` 并显示可移除芯片。请求映射保持现有协议：Agent → `agent_id`，文件 → `attachments[{ type: "file", file_id }]`，MCP → `mcp_accounts[{ server_id, connection_id }]`，知识集合 → `knowledge_collection_ids`（仅非空发送）。原对话页头部“连接器”、底部“知识库检索”和“文件库”按钮已移除，入口统一到 `@` 菜单；设置页的 KnowledgePanel、FileLibraryPanel 与 MCP 管理保留。
-- 会话栏“临时”创建不进入历史、不参与长期记忆且不能分享的临时会话；服务端在 24 小时后清理。
+- Composer 的统一 `@` 上下文选择器按光标识别开头、空白、标点或中文后的 `@query`，不把邮箱识别为引用。菜单按 Agent / 文件 / 知识库 / MCP 分组，支持过滤、加载/空结果/错误状态与上下键、Enter、Tab、Escape；选择后移除精确 `@query` 并显示可移除芯片。请求映射保持现有协议：Agent → `agent_id`，文件 → `attachments[{ type: "file", file_id }]`，MCP → `mcp_accounts[{ server_id, connection_id }]`，知识集合 → `knowledge_collection_ids`（仅非空发送）。原对话页头部“连接器”、底部“知识库检索”和“文件库”按钮已移除，入口统一到 `@` 菜单；设置页的 KnowledgePanel、FileLibraryPanel 与 MCP 管理保留。
 - 普通新会话在首轮回复完成后自动获得主题标题；已有标题不会被自动覆盖，run 完成时侧栏立即刷新。
-- 会话栏“群聊”打开成员选择对话框，提交 `group_chat: true` 与 `participant_user_ids` 创建共享会话；会话头部显示群聊人数、最近消息已读人数与用户消息作者名。普通群聊消息经 `POST /sessions/{id}/messages` 发送，不启动模型也不显示运行态；仅正文包含 `@ChatGPT` 时由服务端创建 run 并进入事件流。群聊每 4 秒刷新消息、参与者、作者与已读游标，加载新消息后自动推进当前用户的已读位置。
 - 设置 → 个人可编辑昵称、职业、更多关于你、回复指令与回复风格；这些资料会按长度校验并注入 system prompt，昵称为空时回退账号显示名称。页面也可分别切换“自动保存长期记忆”“引用已保存的记忆”和“引用历史对话”；自动记忆显示“来源会话”并可跳转原对话，来源删除后链接自动清空。个人记忆仅本人可见，关闭对应开关后不再自动保存或注入记忆/其他会话片段，未知偏好字段保持原样。
 - 设置 → 个人“数据控制”支持导出并复制当前账号数据（不含凭据、PAT、MCP/OAuth 密钥），以及二次确认删除账号；删除成功后复用登出流程清理本地会话。
-- 设置 → 定时任务可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间。
+- 侧栏“定时任务”打开独立主视图，可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间；新建/编辑任务使用结构化弹窗，模型从模型配置列表中选择。
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
-- 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。Composer `@MCP` 可为每个 Server 单选连接账号或打开「管理连接器」，选择随 run/branch/群聊 run 的 `mcp_accounts` 发送。
+- 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。Composer `@MCP` 可为每个 Server 单选连接账号或打开「管理连接器」，选择随 run/branch 的 `mcp_accounts` 发送。
 - 设置 → 工具：GitHub 卡片支持填写 Personal Access Token，网关验证后加密保存并显示 `@login` 与显示名称，可随时替换或断开；连接令牌只供当前用户发起的 run 使用，Coding Agent 可通过 `github_read` 搜索仓库并检查 Issue/PR/源码，并通过需审批的 `github_write` 创建分支、原子提交多文件、创建 PR 或评论。
 - 设置 → 工具：Agent Hooks 卡片支持选择 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` 与 `mcp_tool` / `command` handler，填写正则 matcher、MCP Server/Tool 与 JSON 参数模板，或填写由已连接云电脑执行的 Shell 命令；支持 1–600 秒超时、启停和删除，Hook 由 worker 在对应生命周期并发执行。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
 - TopBar “Pulse” 打开每日摘要面板：列出最近会话、长期记忆与待办任务卡片，支持“生成今日 Pulse”和“标记已读”。
-- TopBar “通知”显示未读数量并打开通知面板：群聊新消息与定时任务运行提醒支持单条已读、全部已读和跳转对应会话。
+- TopBar “通知”显示未读数量并打开通知面板：定时任务运行提醒等通知支持单条已读、全部已读和跳转对应会话。
 - TopBar “活动”打开后台活动面板：分区展示正在执行/已完成的运行、持续关注的定时任务与最近提醒，支持刷新、空状态与打开关联会话。
 - `nsh.json` 声明 `notifications` 能力：客户端每 20 秒轮询新通知，使用 NSH `Notifications.show` 显示系统通知、`setBadge` 更新角标，点击通知（`on("press")`）打开对应会话；通知面板显示系统权限状态并可请求授权，登出时关闭全部系统通知。
-- 设置 → 定时任务支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
-- 设置 → 定时任务可选择“Webhook 触发”创建无日程任务；保存或点击“生成 URL/轮换 URL”后仅展示一次 Webhook URL 并可复制，撤销后旧 URL 立即失效，外部服务可向该 URL POST JSON 触发任务。
-- 设置 → 定时任务支持“分享”生成可撤销的任务模板链接并复制/撤销；侧栏“导入”粘贴 `/task-shares/` 链接后会把任务克隆到当前空间并自动打开定时任务面板。
+- 侧栏“定时任务”支持创建周期提示词、编辑、暂停/启用、立即运行和删除；worker 到期后自动创建普通 run。
+- 定时任务可选择“Webhook 触发”创建无日程任务；保存或点击“生成 URL/轮换 URL”后仅展示一次 Webhook URL 并可复制，撤销后旧 URL 立即失效，外部服务可向该 URL POST JSON 触发任务。
+- 定时任务支持“分享”生成可撤销的任务模板链接并复制/撤销；侧栏“导入”粘贴 `/task-shares/` 链接后会把任务克隆到当前空间并自动打开定时任务主视图。
 - 长会话默认加载最近 200 条消息，顶部“加载更早消息”按最旧消息 id 继续翻页，并保留已经加载的历史页。
 - 助手回复完成后异步请求 `POST /sessions/{id}/prediction`，在输入框为空时显示下一条用户消息预测；桌面/Web 按 `Tab` 或点击、手机按空格或点击填入输入框，继续编辑后发送；切换会话、发送消息或已有输入时自动隐藏。
 - 助手消息可“画布”保存为持久化 Artifact；画布对话框支持切换、新建、编辑、保存版本、查看历史、恢复旧版本、复制、下载、分享、删除，Agent 可通过 `artifact` 工具直接创建或更新。恢复旧版本会生成新的递增版本；下载会为已保存画布申请短期票据并通过系统浏览器打开附件，文件名按语言推导扩展名；画布分享可生成、复制并撤销链接；侧栏“导入”粘贴 `/artifact-shares/` 链接后会创建新会话并打开可编辑副本。
@@ -273,7 +274,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 编辑项目时可打开“分享”对话框，生成、复制并撤销可过期的项目模板链接；公开页只展示项目指令、默认模型、会话标题与文件名，不泄露消息正文和文件内容。
 - 新建/编辑项目可选择“空间成员可见”或“仅协作者可见”；编辑私有项目时可管理协作者，设置“可编辑”或“只读”权限并移除成员。
-- 模型与思考强度选择器按 `provider` 分组渲染 `GET /models`，模型选择记在 `ui.model`，思考强度记在 `ui.reasoning_effort`；创建 run 时以 `model: "provider:id"` 与 `reasoning_effort` 一并发送，服务端按 space 白名单过滤和校验。
+- 模型与思考强度选择器渲染 `GET /models` 返回的内置、团队与个人模型列表，模型选择记在 `ui.model`，思考强度记在 `ui.reasoning_effort`；团队/个人模型通过配置 selector 发送，内置模型以 `provider:id` 发送，服务端按 space 白名单与配置可见性校验。
 
 ## 团队与空间
 
@@ -294,7 +295,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 集合：输入名字新建（`POST /collections`，成功后重新 `GET /collections` 刷新列表）；行内“重命名”走 `PATCH /collections/{id}`；删除前用 `AlertDialog` 二次确认（`DELETE /collections/{id}`）；点集合（或「全部集合」）即按 `collection_id` 重新 `GET /documents` 过滤文档。
 - 文档：显示名称、MIME、`formatBytes` 后的大小与状态徽标（`pending` / `indexing` / `ready` / `failed`）；`failed` 在行内显示 `error` 摘要（超过 80 字符截断）；删除前二次确认。上传是名称 + MIME 选择（默认 `text/markdown`）+ 多行文本内容，`POST /documents` 成功后刷新当前集合的文档列表（选中集合时新文档自动归入该集合）。
 - 检索：输入 query、可选集合与 `top_k`（默认 10），调 `GET /knowledge/search`；命中列表显示 `document_name`、页码/偏移（`第 N 页 · 偏移 M` 或 `偏移 M`）、截断后的 `content` 片段与 `formatScore` 保留两位小数的 `score`。空结果展示「没有命中」，空 query 在本地拦下并提示。
-- 对话页入口：Composer 输入 `@` 或 `@知识` 打开统一上下文菜单，选择集合后显示“知识库 · 集合名”芯片；选择结果通过 `knowledge_collection_ids` 随 run、branch 与群聊 `@ChatGPT` run 发送，切换空间/账号/清空工作区时清空选择。
+- 对话页入口：Composer 输入 `@` 或 `@知识` 打开统一上下文菜单，选择集合后显示“知识库 · 集合名”芯片；选择结果通过 `knowledge_collection_ids` 随 run 与 branch 发送，切换空间/账号/清空工作区时清空选择。
 - 服务端已注册 `search_knowledge` agent 工具，返回 `doc_id/chunk_id/page/offset` 引用；设置 → 知识库保留手动检索，用于管理页快速预览。
 
 ## 云电脑与终端（M3）

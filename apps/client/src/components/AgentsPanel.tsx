@@ -45,6 +45,7 @@ import type {
 } from "../api";
 import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
+import { ModelSelect } from "./ModelSelect";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -855,12 +856,11 @@ export function AgentsPanel() {
           autoCorrect={false}
           style={fieldStyle}
         />
-        <Input
+        <ModelSelect
           testID="agent-model-input"
-          value={model()}
-          onChange={({ value }) => model.set(value)}
-          placeholder="模型"
-          style={fieldStyle}
+          value={model}
+          onChange={(value) => model.set(value)}
+          accessibilityLabel="Agent 模型"
         />
         <Input
           testID="agent-prompt-input"

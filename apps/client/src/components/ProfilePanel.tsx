@@ -30,6 +30,7 @@ import type {
 } from "../personalization";
 import { PublicProfilePanel } from "./PublicProfilePanel";
 import { LockedChatPanel } from "./LockedChatPanel";
+import { ModelSelect } from "./ModelSelect";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -438,15 +439,17 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <Text class="text-sm font-medium text-foreground">偏好设置</Text>
-        <Input
-          testID="profile-default-model"
-          value={defaultModel()}
-          onChange={({ value }) => defaultModel.set(value)}
-          placeholder="默认模型（如 openai:gpt-4o，留空不指定）"
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={fieldStyle}
-        />
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">默认模型</Text>
+          <ModelSelect
+            testID="profile-default-model"
+            value={defaultModel}
+            onChange={(value) => defaultModel.set(value)}
+            allowEmpty
+            emptyLabel="不指定默认模型"
+            accessibilityLabel="默认模型"
+          />
+        </View>
         <View class="gap-1">
           <Text class="text-xs text-muted-foreground">希望如何称呼你</Text>
           <Input

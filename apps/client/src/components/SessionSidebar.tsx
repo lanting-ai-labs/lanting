@@ -3,14 +3,19 @@ import type { Accessor } from "nsh";
 import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 import { Application } from "nsh/desktop";
+import { promptForUpdate, shellInfo } from "nsh/updater";
 
-import { listMembers } from "../api";
-import type { Member, Project, Session } from "../api";
+import type { Project, Session } from "../api";
 import type { StoredAccount } from "../vault";
 import { UiIcon } from "./UiIcon";
 
 const ALL_PROJECTS = "__all__";
 const NO_PROJECT = "__none__";
+const ADD_ACCOUNT = "__add__";
+const ACTION_ABOUT = "__about__";
+const ACTION_UPDATE = "__update__";
+const ACTION_LOGOUT = "__logout__";
+const ACTION_QUIT = "__quit__";
 const projectVisibilityItems: SelectItem[] = [
   { value: "space", title: "空间成员可见" },
   { value: "private", title: "仅协作者可见" },
@@ -30,16 +35,14 @@ export interface SessionSidebarProps {
   projects: Accessor<Project[]>;
   activeProjectId: Accessor<string | null>;
   showArchived: Accessor<boolean>;
-  searchQuery: Accessor<string>;
   accounts: Accessor<StoredAccount[]>;
   activeAccountId: Accessor<string | null>;
   narrow: Accessor<boolean>;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
-  onNewTemporarySession: () => void;
   onOpenSpace?: () => void;
+  onOpenTasks?: () => void;
   onOpenLockedChats: () => void;
-  onCreateGroupChat: (title: string, userIds: string[]) => Promise<boolean>;
   onImportShare: (input: string) => Promise<boolean>;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePin: (session: Session) => Promise<void>;
@@ -47,9 +50,9 @@ export interface SessionSidebarProps {
   onLockSession: (session: Session) => Promise<void>;
   onDeleteSession: (session: Session) => Promise<void>;
   onMoveSessions: (ids: string[], projectId: string | null) => Promise<boolean>;
-  onSearchChange: (query: string) => void;
   onOpenSearch?: () => void;
   onOpenSettings: () => void;
+  onLogout?: () => void;
   onSwitchAccount: (userId: string) => void;
   onAddAccount: () => void;
   onToggleArchived: () => void;
@@ -90,22 +93,25 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const projectName = signal("");
   const projectInstructions = signal("");
   const projectVisibility = signal<"space" | "private">("space");
-  const groupDialogOpen = signal(false);
-  const groupTitle = signal("");
-  const groupMembers = signal<Member[]>([]);
-  const selectedMembers = signal<string[]>([]);
-  const groupBusy = signal(false);
   const importDialogOpen = signal(false);
   const importInput = signal("");
   const importBusy = signal(false);
   const sessionMenuId = signal<string | null>(null);
+  const aboutOpen = signal(false);
+  const updateMessage = signal<string | null>(null);
+  const updateBusy = signal(false);
 
   const accountItems = (): SelectItem[] => [
     ...props.accounts().map((account) => ({
-      value: account.user_id,
-      title: `${account.display_name || account.email} · ${account.email}`,
+      value: `account:${account.user_id}`,
+      title: account.display_name || account.email,
+      group: "切换账号",
     })),
-    { value: "__add__", title: "添加账号…" },
+    { value: ADD_ACCOUNT, title: "添加账号", group: "账号" },
+    { value: ACTION_ABOUT, title: "关于 Lanting", group: "更多" },
+    { value: ACTION_UPDATE, title: "检查更新", group: "更多" },
+    { value: ACTION_LOGOUT, title: "退出登录", group: "更多" },
+    { value: ACTION_QUIT, title: "退出应用", group: "更多" },
   ];
   const activeAccountTitle = (): string => {
     const id = props.activeAccountId();
@@ -116,6 +122,29 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const accountInitial = (): string => {
     const title = activeAccountTitle().trim();
     return title ? title.charAt(0).toUpperCase() : "L";
+  };
+  const activeAccountEmail = (): string =>
+    props.accounts().find((item) => item.user_id === props.activeAccountId())
+      ?.email ?? "当前账号";
+
+  const checkUpdate = async (): Promise<void> => {
+    updateBusy.set(true);
+    updateMessage.set(null);
+    try {
+      await promptForUpdate({ quiet: false });
+      const shell = shellInfo();
+      updateMessage.set(
+        shell.version
+          ? `当前应用 ${shell.version} (${shell.build ?? "?"})`
+          : `NSH ${shell.nshVersion}`,
+      );
+    } catch (error) {
+      updateMessage.set(
+        error instanceof Error ? error.message : "检查更新失败",
+      );
+    } finally {
+      updateBusy.set(false);
+    }
   };
 
   const projectItems = (): SelectItem[] => [
@@ -152,7 +181,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   };
 
   const currentSessionListScope = (): string =>
-    `${props.activeProjectId() ?? ""}\u0000${props.showArchived() ? "1" : "0"}\u0000${props.searchQuery().trim()}`;
+    `${props.activeProjectId() ?? ""}\u0000${props.showArchived() ? "1" : "0"}`;
 
   const batchActive = (): boolean =>
     batchMode() && batchScope() === currentSessionListScope();
@@ -160,10 +189,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const selectedMovableIds = (): string[] => {
     if (!batchActive()) return [];
     const visible = new Set(
-      props
-        .sessions()
-        .filter((session) => !session.temporary)
-        .map((session) => session.id),
+      props.sessions().filter((session) => !session.group_chat).map((session) => session.id),
     );
     return selectedBatchIds().filter((id) => visible.has(id));
   };
@@ -190,7 +216,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
   };
 
   const toggleBatchSelection = (session: Session): void => {
-    if (session.temporary || !batchActive()) return;
+    if (!batchActive()) return;
     selectedBatchIds.update((ids) =>
       ids.includes(session.id)
         ? ids.filter((id) => id !== session.id)
@@ -199,7 +225,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
   };
 
   const openSingleMove = (session: Session): void => {
-    if (session.temporary) return;
     moveSessionIds.set([session.id]);
     moveTargetProjectId.set(session.project_id ?? null);
     moveDialogOpen.set(true);
@@ -325,21 +350,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
     if (ok) closeProjectDialog();
   };
 
-  const openGroupDialog = async (): Promise<void> => {
-    groupDialogOpen.set(true);
-    groupTitle.set("群聊");
-    selectedMembers.set([]);
-    try {
-      groupMembers.set(await listMembers());
-    } catch {
-      groupMembers.set([]);
-    }
-  };
-
-  const closeGroupDialog = (): void => {
-    groupDialogOpen.set(false);
-  };
-
   const openImportDialog = (): void => {
     importInput.set("");
     importDialogOpen.set(true);
@@ -364,20 +374,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
     } finally {
       importBusy.set(false);
     }
-  };
-
-  const toggleGroupMember = (userId: string): void => {
-    selectedMembers.update((list) =>
-      list.includes(userId) ? list.filter((id) => id !== userId) : [...list, userId],
-    );
-  };
-
-  const submitGroupChat = async (): Promise<void> => {
-    if (!groupTitle().trim()) return;
-    groupBusy.set(true);
-    const ok = await props.onCreateGroupChat(groupTitle().trim(), selectedMembers());
-    groupBusy.set(false);
-    if (ok) closeGroupDialog();
   };
 
   return (
@@ -413,29 +409,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
           <Text class="text-sm font-medium text-sidebar-foreground">新会话</Text>
         </Button>
 
-        <View class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent">
-          <UiIcon name="search" size={18} color={token("sidebar-foreground")} />
-          <Input
-            testID="session-search"
-            value={props.searchQuery()}
-            onChange={({ value }) => {
-              closeBatchMode();
-              props.onSearchChange(value);
-            }}
-            placeholder="搜索会话"
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="search"
-            style={{
-              flex: 1,
-              paddingVertical: 0,
-              borderWidth: 0,
-              backgroundColor: "transparent",
-              color: token("sidebar-foreground"),
-            }}
-          />
-        </View>
-
         <If when={Boolean(props.onOpenSpace)}>
           <Button
             testID="open-space"
@@ -447,26 +420,17 @@ export function SessionSidebar(props: SessionSidebarProps) {
             <Text class="text-sm text-sidebar-foreground">Space</Text>
           </Button>
         </If>
-        <Button
-          testID="new-temporary-session"
-          accessibilityLabel="临时会话"
-          onPress={props.onNewTemporarySession}
-          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
-        >
-          <UiIcon name="clock" size={18} color={token("sidebar-foreground")} />
-          <Text class="text-sm text-sidebar-foreground">临时会话</Text>
-        </Button>
-        <Button
-          testID="new-group-chat"
-          accessibilityLabel="群聊"
-          onPress={() => {
-            void openGroupDialog();
-          }}
-          class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
-        >
-          <UiIcon name="users" size={18} color={token("sidebar-foreground")} />
-          <Text class="text-sm text-sidebar-foreground">群聊</Text>
-        </Button>
+        <If when={Boolean(props.onOpenTasks)}>
+          <Button
+            testID="open-tasks"
+            accessibilityLabel="定时任务"
+            onPress={() => props.onOpenTasks?.()}
+            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 active:bg-sidebar-accent"
+          >
+            <UiIcon name="clock" size={18} color={token("sidebar-foreground")} />
+            <Text class="text-sm text-sidebar-foreground">定时任务</Text>
+          </Button>
+        </If>
         <Button
           testID="import-share"
           accessibilityLabel="导入分享"
@@ -619,16 +583,14 @@ export function SessionSidebar(props: SessionSidebarProps) {
 
       <List
         testID="session-list"
-        each={props.sessions()}
+        each={props.sessions().filter((session) => !session.group_chat)}
         keyExtractor={(session) => session.id}
         estimatedItemSize={52}
         style={{ flex: 1 }}
         contentStyle={{ paddingHorizontal: 8, paddingVertical: 4, gap: 2 }}
         empty={
           <View class="px-3 py-2">
-            <Text class="text-sm text-muted-foreground">
-              {props.searchQuery().trim().length > 0 ? "没有匹配的会话" : "暂无会话"}
-            </Text>
+            <Text class="text-sm text-muted-foreground">暂无会话</Text>
           </View>
         }
       >
@@ -646,9 +608,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 <Checkbox
                   testID={`session-batch-checkbox-${session().id}`}
                   checked={selectedMovableIds().includes(session().id)}
-                  disabled={session().temporary}
                   onChange={() => toggleBatchSelection(session())}
-                  class={session().temporary ? "opacity-40" : ""}
                   indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
                   indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
                 />
@@ -673,7 +633,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
                         class="text-sm text-sidebar-foreground"
                         style={{ numberOfLines: 1 }}
                       >
-                        {session().temporary ? "临时 · " : ""}
                         {session().title || session().id}
                       </Text>
                     </View>
@@ -772,20 +731,18 @@ export function SessionSidebar(props: SessionSidebarProps) {
                     {session().archived ? "取消归档" : "归档"}
                   </Text>
                 </Button>
-                <If when={!session().temporary}>
-                  <Button
-                    testID={`session-move-${session().id}`}
-                    onPress={() => {
-                      sessionMenuId.set(null);
-                      openSingleMove(session());
-                    }}
-                    class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
-                  >
-                    <UiIcon name="folder-input" size={14} color={token("popover-foreground")} />
-                    <Text class="text-xs text-popover-foreground">移动到项目</Text>
-                  </Button>
-                </If>
-                <If when={!session().group_chat && !session().temporary}>
+                <Button
+                  testID={`session-move-${session().id}`}
+                  onPress={() => {
+                    sessionMenuId.set(null);
+                    openSingleMove(session());
+                  }}
+                  class="h-8 flex-row items-center gap-2 rounded-lg px-2 active:bg-accent"
+                >
+                  <UiIcon name="folder-input" size={14} color={token("popover-foreground")} />
+                  <Text class="text-xs text-popover-foreground">移动到项目</Text>
+                </Button>
+                <If when={!session().group_chat}>
                   <Button
                     testID={`session-lock-${session().id}`}
                     onPress={() => {
@@ -832,76 +789,141 @@ export function SessionSidebar(props: SessionSidebarProps) {
 
       <View
         testID="sidebar-footer"
-        class="gap-1 border-t border-sidebar-border p-2"
+        class="flex-row items-center gap-1 border-t border-sidebar-border p-2"
       >
-        <Select
-          testID="account-select"
-          items={accountItems()}
-          value={props.activeAccountId() ?? ""}
-          onChange={({ value }) => {
-            if (value === "__add__") {
-              props.onAddAccount();
-              return;
-            }
-            if (typeof value === "string" && value) {
-              props.onSwitchAccount(value);
-            }
-          }}
-          accessibilityLabel="账号"
-          popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
-          backdropClass="bg-black/30"
-          itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-          trigger={
-            <View
-              testID="account-trigger"
-              class="flex-row items-center gap-2 rounded-[10px] px-2 py-1.5 active:bg-sidebar-accent"
-            >
-              <View class="h-8 w-8 items-center justify-center rounded-full bg-primary">
-                <Text class="text-xs font-semibold text-primary-foreground">
-                  {accountInitial()}
-                </Text>
+        <View class="min-w-0 flex-1">
+          <Select
+            testID="account-select"
+            items={accountItems()}
+            value={`account:${props.activeAccountId() ?? ""}`}
+            onChange={({ value }) => {
+              if (typeof value !== "string") return;
+              if (value === ADD_ACCOUNT) {
+                props.onAddAccount();
+                return;
+              }
+              if (value === ACTION_ABOUT) {
+                updateMessage.set(null);
+                aboutOpen.set(true);
+                return;
+              }
+              if (value === ACTION_UPDATE) {
+                aboutOpen.set(true);
+                void checkUpdate();
+                return;
+              }
+              if (value === ACTION_LOGOUT) {
+                props.onLogout?.();
+                return;
+              }
+              if (value === ACTION_QUIT) {
+                Application.quit();
+                return;
+              }
+              if (value.startsWith("account:")) {
+                const userId = value.slice("account:".length);
+                if (userId) props.onSwitchAccount(userId);
+              }
+            }}
+            accessibilityLabel="账号与更多操作"
+            popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+            backdropClass="bg-black/30"
+            groupClass="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground"
+            itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="account-trigger"
+                class="h-10 w-full flex-row items-center gap-2 rounded-[10px] px-2 active:bg-sidebar-accent"
+              >
+                <View class="h-8 w-8 items-center justify-center rounded-full bg-primary">
+                  <Text class="text-xs font-semibold text-primary-foreground">
+                    {accountInitial()}
+                  </Text>
+                </View>
+                <View class="min-w-0 flex-1">
+                  <Text
+                    class="text-xs font-medium text-sidebar-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {activeAccountTitle()}
+                  </Text>
+                  <Text
+                    class="text-[10px] text-muted-foreground"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {activeAccountEmail()}
+                  </Text>
+                </View>
+                <UiIcon
+                  name="chevron-down"
+                  size={13}
+                  color={token("muted-foreground")}
+                />
               </View>
-              <View class="min-w-0 flex-1">
-                <Text
-                  class="text-xs font-medium text-sidebar-foreground"
-                  style={{ numberOfLines: 1 }}
-                >
-                  账号：{activeAccountTitle()}
-                </Text>
-                <Text class="text-[10px] text-muted-foreground">
-                  {props.accounts().find((item) => item.user_id === props.activeAccountId())
-                    ?.email ?? "当前账号"}
-                </Text>
-              </View>
-              <UiIcon
-                name="chevron-down"
-                size={13}
-                color={token("muted-foreground")}
-              />
-            </View>
-          }
-        />
-        <View class="flex-row items-center gap-1">
-          <Button
-            testID="settings-button"
-            accessibilityLabel="设置"
-            onPress={props.onOpenSettings}
-            class="h-9 flex-1 flex-row items-center justify-center gap-2 rounded-[10px] active:bg-sidebar-accent"
-          >
-            <UiIcon name="settings" size={16} color={token("sidebar-foreground")} />
-            <Text class="text-xs text-sidebar-foreground">设置</Text>
-          </Button>
-          <Button
-            testID="quit-app-button"
-            accessibilityLabel="退出应用"
-            onPress={() => Application.quit()}
-            class="h-9 flex-row items-center justify-center gap-1.5 rounded-[10px] px-3 active:bg-sidebar-accent"
-          >
-            <UiIcon name="power" size={15} color={token("muted-foreground")} />
-            <Text class="text-xs text-muted-foreground">退出</Text>
-          </Button>
+            }
+          />
         </View>
+        <Button
+          testID="settings-button"
+          accessibilityLabel="设置"
+          onPress={props.onOpenSettings}
+          class="h-10 w-10 items-center justify-center rounded-[10px] active:bg-sidebar-accent"
+        >
+          <UiIcon name="settings" size={17} color={token("sidebar-foreground")} />
+        </Button>
       </View>
+
+      <If when={aboutOpen()}>
+        <Dialog
+          testID="about-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) aboutOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="关于 Lanting"
+          class="m-auto w-[380px] gap-3 rounded-(--radius) bg-background p-4"
+        >
+          <Text class="text-base font-semibold text-foreground">关于 Lanting</Text>
+          <Text class="text-xs text-muted-foreground">
+            开源 AI 工作空间，由 Rust 服务端与 NSH 客户端组成。
+          </Text>
+          <Text testID="about-version" class="text-xs text-foreground">
+            {shellInfo().version
+              ? `Lanting ${shellInfo().version} (${shellInfo().build ?? "?"}) · NSH ${shellInfo().nshVersion}`
+              : `NSH ${shellInfo().nshVersion}`}
+          </Text>
+          <If when={updateMessage()}>
+            {(value) => (
+              <Text testID="about-update-message" class="text-xs text-primary">
+                {value()}
+              </Text>
+            )}
+          </If>
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="about-check-update"
+              disabled={updateBusy()}
+              onPress={() => {
+                void checkUpdate();
+              }}
+              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+            >
+              <Text class="text-sm text-foreground">
+                {updateBusy() ? "检查中…" : "检查更新"}
+              </Text>
+            </Button>
+            <Button
+              testID="about-close"
+              onPress={() => aboutOpen.set(false)}
+              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
+            >
+              <Text class="text-sm text-primary-foreground">关闭</Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
 
       <If when={projectDialogOpen()}>
         <Dialog
@@ -1017,67 +1039,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 <Text class="text-sm text-primary-foreground">保存</Text>
               </Button>
             </If>
-          </View>
-        </Dialog>
-      </If>
-
-      <If when={groupDialogOpen()}>
-        <Dialog
-          testID="group-chat-dialog"
-          open={true}
-          onOpenChange={({ open }) => {
-            if (!open) closeGroupDialog();
-          }}
-          animation="fade"
-          backdropClass="bg-black/30"
-          accessibilityLabel="新建群聊"
-          class="m-auto w-96 gap-3 rounded-(--radius) bg-background p-4"
-        >
-          <Text class="text-base font-semibold text-foreground">新建群聊</Text>
-          <Input
-            testID="group-chat-title"
-            value={groupTitle()}
-            onChange={({ value }) => groupTitle.set(value)}
-            placeholder="群聊名称"
-            style={fieldStyle()}
-          />
-          <View class="gap-1">
-            <Text class="text-xs text-muted-foreground">选择成员</Text>
-            <Each of={groupMembers()} key={(member) => member.user_id}>
-              {(member) => (
-                <Checkbox
-                  testID={`group-member-${member().user_id}`}
-                  checked={selectedMembers().includes(member().user_id)}
-                  onChange={() => toggleGroupMember(member().user_id)}
-                  class="flex-row items-center gap-2 py-1"
-                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
-                  indicator={<Text class="text-xs text-primary-foreground">✓</Text>}
-                >
-                  <Text class="text-sm text-foreground">
-                    {member().display_name || member().email}
-                  </Text>
-                </Checkbox>
-              )}
-            </Each>
-          </View>
-          <View class="flex-row justify-end gap-2">
-            <Button
-              testID="group-chat-cancel"
-              onPress={closeGroupDialog}
-              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
-            >
-              <Text class="text-sm text-foreground">取消</Text>
-            </Button>
-            <Button
-              testID="group-chat-create"
-              onPress={() => {
-                void submitGroupChat();
-              }}
-              disabled={groupBusy() || groupTitle().trim().length === 0}
-              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
-            >
-              <Text class="text-sm text-primary-foreground">创建群聊</Text>
-            </Button>
           </View>
         </Dialog>
       </If>

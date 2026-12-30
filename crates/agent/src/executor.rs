@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures_util::StreamExt;
-use lanting_provider::{ChatMessage, ModelProvider, capabilities_for, upstream_model_id};
+use lanting_provider::{ChatMessage, ModelProvider, upstream_model_id};
 use lanting_store::{ApprovalStatus, ComputerId, Store};
 use lanting_tools::{ApprovalPolicy, NoTools, ToolContext, ToolExecutor, ToolOutput};
 use lanting_types::{
@@ -268,7 +268,7 @@ impl RunExecutor {
         };
         run.provider = Some(provider.name().to_owned());
         run.model = upstream_model_id(&run.model).to_owned();
-        let model_capabilities = capabilities_for(provider.name(), &run.model);
+        let model_capabilities = provider.capabilities(&run.model);
 
         let tool_context = self
             .tools

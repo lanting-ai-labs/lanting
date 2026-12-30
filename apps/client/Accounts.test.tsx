@@ -82,10 +82,10 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
     network: workspace(),
   });
 
-  await app.waitUntil(() => app.texts().includes("账号：Alice"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("alice@example.invalid"), { timeout: 10000 });
   await app.press("id:account-select");
-  await app.waitFor("text:Bob · bob@example.invalid");
-  await app.press("text:Bob · bob@example.invalid");
+  await app.waitFor("text:Bob");
+  await app.press("text:Bob");
   await app.waitUntil(
     () =>
       app
@@ -98,7 +98,7 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
         ),
     { timeout: 10000 },
   );
-  await app.waitUntil(() => app.texts().includes("账号：Bob"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("bob@example.invalid"), { timeout: 10000 });
   expect(app.storage()["auth.token"]).toBe("token-b");
   expect(app.storage()["auth.active_account"]).toBe(USER_B);
   expect(app.storage()[`auth.token.${USER_A}`]).toBe("token-a");
@@ -113,10 +113,10 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
   expect(app.storage()["auth.active_account"]).toBeUndefined();
 
   await app.press("id:account-select");
-  await app.waitFor("text:Alice · alice@example.invalid");
-  await app.press("text:Alice · alice@example.invalid");
+  await app.waitFor("text:Alice");
+  await app.press("text:Alice");
   await app.waitUntil(() => app.storage()["auth.token"] === "token-a", {
     timeout: 10000,
   });
-  await app.waitUntil(() => app.texts().includes("账号：Alice"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("alice@example.invalid"), { timeout: 10000 });
 });

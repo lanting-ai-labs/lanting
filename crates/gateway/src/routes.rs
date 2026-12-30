@@ -121,22 +121,24 @@ use crate::state::{
     CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
     CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView, CredentialView,
     DocumentView, EnvironmentProfileInput, EnvironmentProfileView, EnvironmentSecretView,
-    FileExportInput, FileExportView, ImportedArtifactShareView, InvitationView,
-    KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView, McpServerPatchInput,
-    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
-    MessageAuthorView, MessageFeedbackView, MyPublicProfileView, NewAgentInput, NewArtifactInput,
-    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewProjectInput, NewSkillInput,
-    NewTaskInput, NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch,
-    ProjectShareView, ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView,
-    PublicProfileView, PublicProjectShareView, PublicSessionShareView, PublicSiteView,
-    PublicTaskShareView, PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView,
-    SamlAuthRequestInput, SamlLoginCompletion, ScheduledTaskView, SearchHitView,
-    ServiceAccountTokenView, ServiceAccountView, SessionBranchView, SessionBulkAction,
-    SessionBulkInput, SessionBulkResultView, SessionDraftView, SessionExportData,
-    SessionFamilyView, SessionFilter, SessionParticipantView, SessionPatch, SessionReadCursorView,
-    SessionShareView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
-    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, TeamConfigView, UsageBreakdownView,
-    UsageView, UserFileView, WorkspaceDomainView, WorkspaceImportInput, WorkspaceImportPreview,
+    FileExportInput, FileExportView, ImportChat, ImportMessage, ImportMessageRole,
+    ImportScanSessionView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
+    LockedChatPinView, LockedChatUnlockView, McpServerPatchInput, McpServerView, MeView,
+    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
+    MessageFeedbackView, ModelConfigModel, ModelConfigPatchInput, ModelConfigView, ModelView,
+    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
+    NewMemoryInput, NewModelConfigInput, NewProjectInput, NewSkillInput, NewTaskInput,
+    NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView,
+    ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileView,
+    PublicProjectShareView, PublicSessionShareView, PublicSiteView, PublicTaskShareView,
+    PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
+    SamlLoginCompletion, ScheduledTaskView, SearchHitView, ServiceAccountTokenView,
+    ServiceAccountView, SessionBranchView, SessionBulkAction, SessionBulkInput,
+    SessionBulkResultView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
+    SessionParticipantView, SessionPatch, SessionReadCursorView, SessionShareView, SessionView,
+    SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView,
+    TaskWebhookView, TeamConfigView, UsageBreakdownView, UsageView, UserFileView,
+    WorkspaceDomainView, WorkspaceImportBundle, WorkspaceImportInput, WorkspaceImportPreview,
     WorkspaceImportResult, WorkspacePluginView, WorkspaceSearchView, mcp_server_view, skill_view,
     space_view, workspace_plugin_view,
 };
@@ -161,6 +163,8 @@ pub async fn readyz(State(state): State<AppState>) -> Result<Json<serde_json::Va
 pub struct AuthConfigView {
     /// `oidc`, `saml`, `password`, or `dev`.
     pub mode: &'static str,
+    /// Whether platform email/password login is available in addition to SSO.
+    pub password_login: bool,
     /// Public OIDC settings when enabled.
     pub oidc: Option<lanting_auth::PublicOidcConfig>,
     /// Public SAML endpoints when enabled.
@@ -190,6 +194,7 @@ pub async fn auth_config(State(state): State<AppState>) -> Json<AuthConfigView> 
         } else {
             "dev"
         },
+        password_login: lanting_auth::local_auth_enabled(),
         oidc,
         saml,
         features: FeatureFlagsView {
@@ -1142,13 +1147,493 @@ pub async fn import_workspace(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
-fn normalize_workspace_import(
-    mut input: WorkspaceImportInput,
-    role: Role,
-) -> Result<(WorkspaceImportInput, Vec<String>), ApiError> {
-    input.source = input.source.trim().to_ascii_lowercase();
+const LOCAL_IMPORT_COMPUTER_ID: &str = "00000000-0000-0000-0000-6c6f63616c63";
+
+/// Request body of `POST /imports/scan`.
+#[derive(Debug, Deserialize)]
+pub struct ImportScanRequest {
+    /// Source agent label.
+    pub source: String,
+    /// Optional workspace-relative directory; defaults to the source's usual path.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Request body of `POST /imports/scan/import`.
+#[derive(Debug, Deserialize)]
+pub struct ImportScanImportRequest {
+    /// Source agent label.
+    pub source: String,
+    /// Session keys returned by `POST /imports/scan`.
+    pub keys: Vec<String>,
+}
+
+/// `POST /imports/scan` — discovers local agent sessions for manual selection.
+pub async fn scan_workspace_import(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ImportScanRequest>,
+) -> Result<Json<Vec<ImportScanSessionView>>, ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let source = normalize_import_source(&body.source)?;
+    let root = body
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_import_path(&source).to_owned());
+    let computer_id = local_import_computer();
+    let files = scan_import_files(&state, computer_id, &root).await?;
+    let mut sessions = Vec::new();
+    for path in files {
+        if sessions.len() >= 300 {
+            break;
+        }
+        let content = state
+            .computer_ops
+            .read(computer_id, &path)
+            .await
+            .map_err(import_computer_error)?;
+        for (index, chat) in parse_import_chats(&source, &path, &content.content)
+            .into_iter()
+            .enumerate()
+        {
+            if chat.messages.is_empty() {
+                continue;
+            }
+            let preview = chat
+                .messages
+                .iter()
+                .find(|message| message.role == ImportMessageRole::User)
+                .or_else(|| chat.messages.first())
+                .map(|message| message.content.chars().take(120).collect::<String>())
+                .unwrap_or_default();
+            sessions.push(ImportScanSessionView {
+                key: format!("{path}#{index}"),
+                title: chat.title,
+                source: source.clone(),
+                path: path.clone(),
+                message_count: chat.messages.len(),
+                preview,
+            });
+            if sessions.len() >= 300 {
+                break;
+            }
+        }
+    }
+    Ok(Json(sessions))
+}
+
+/// `POST /imports/scan/import` — imports only the selected scanned sessions.
+pub async fn import_scanned_sessions(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ImportScanImportRequest>,
+) -> Result<(StatusCode, Json<WorkspaceImportResult>), ApiError> {
+    authorize(&state, principal, Action::WriteProject)?;
+    let source = normalize_import_source(&body.source)?;
+    if body.keys.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_import_selection",
+            "select at least one session to import",
+        ));
+    }
+    let computer_id = local_import_computer();
+    let mut chats = Vec::new();
+    for key in body.keys.iter().take(200) {
+        let (path, index) = parse_scan_key(key)?;
+        if !is_import_file(&path) {
+            return Err(ApiError::bad_request(
+                "invalid_import_selection",
+                "selected path is not an importable session file",
+            ));
+        }
+        let content = state
+            .computer_ops
+            .read(computer_id, &path)
+            .await
+            .map_err(import_computer_error)?;
+        let parsed = parse_import_chats(&source, &path, &content.content);
+        if let Some(chat) = parsed.get(index) {
+            chats.push(chat.clone());
+        }
+    }
+    if chats.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_import_selection",
+            "no selected sessions could be parsed",
+        ));
+    }
+    let input = WorkspaceImportInput {
+        source,
+        payload: WorkspaceImportBundle {
+            chats,
+            ..WorkspaceImportBundle::default()
+        },
+    };
+    let (input, permission_warnings) = normalize_workspace_import(input, principal.role)?;
+    let mut result = state
+        .backend
+        .import_workspace(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            input,
+        )
+        .await?;
+    result.warnings.extend(permission_warnings);
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "workspace.import.scan",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+fn local_import_computer() -> ComputerId {
+    ComputerId::new(
+        LOCAL_IMPORT_COMPUTER_ID
+            .parse()
+            .expect("the local import computer id is a valid UUID"),
+    )
+}
+
+fn import_computer_error(err: crate::computer_ops::ComputerOpsError) -> ApiError {
+    if err.status == 404 {
+        return ApiError::not_found(err.message);
+    }
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "computer_daemon_unavailable",
+        format!("could not access local computer: {}", err.message),
+    )
+}
+
+fn default_import_path(source: &str) -> &'static str {
+    match source {
+        "claude-code" => ".claude/projects",
+        "claude-cowork" => ".claude",
+        "cursor" => ".cursor",
+        "lanting" => "Downloads",
+        _ => ".",
+    }
+}
+
+async fn scan_import_files(
+    state: &AppState,
+    computer_id: ComputerId,
+    root: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut files = Vec::new();
+    let mut pending = vec![(root.to_owned(), 0usize)];
+    while let Some((path, depth)) = pending.pop() {
+        if files.len() >= 300 {
+            break;
+        }
+        let listing = state
+            .computer_ops
+            .list(computer_id, &path)
+            .await
+            .map_err(import_computer_error)?;
+        for entry in listing.entries {
+            if files.len() >= 300 {
+                break;
+            }
+            let child = if path.is_empty() || path == "." {
+                entry.name.clone()
+            } else {
+                format!("{}/{}", path.trim_end_matches('/'), entry.name)
+            };
+            if entry.kind == "directory" {
+                if depth < 4
+                    && !matches!(
+                        entry.name.as_str(),
+                        ".git" | "node_modules" | "target" | "dist" | "build" | "vendor"
+                    )
+                {
+                    pending.push((child, depth + 1));
+                }
+            } else if entry.kind == "file"
+                && entry.size <= 2 * 1024 * 1024
+                && is_import_file(&entry.name)
+            {
+                files.push(child);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn is_import_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".json")
+        || lower.ends_with(".jsonl")
+        || lower.ends_with(".ndjson")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+}
+
+fn parse_scan_key(key: &str) -> Result<(String, usize), ApiError> {
+    let (path, index) = key.rsplit_once('#').unwrap_or((key, "0"));
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_import_selection",
+            "session key is empty",
+        ));
+    }
+    let index = index.parse::<usize>().map_err(|_| {
+        ApiError::bad_request("invalid_import_selection", "session key index is invalid")
+    })?;
+    Ok((path.to_owned(), index))
+}
+
+fn parse_import_chats(source: &str, path: &str, content: &str) -> Vec<ImportChat> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
+        let mut messages = Vec::new();
+        let mut title = None;
+        for line in trimmed.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            if title.is_none() {
+                title = value
+                    .get("summary")
+                    .or_else(|| value.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+            }
+            if let Some(message) = parse_import_message(&value) {
+                messages.push(message);
+            }
+        }
+        if messages.is_empty() {
+            return Vec::new();
+        }
+        return vec![ImportChat {
+            title: title.unwrap_or_else(|| import_fallback_title(path, &messages)),
+            project: None,
+            messages,
+        }];
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let chats = chats_from_json(source, path, &value);
+        if !chats.is_empty() {
+            return chats;
+        }
+    }
+    let messages = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| ImportMessage {
+            role: ImportMessageRole::User,
+            content: line.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    if messages.is_empty() {
+        Vec::new()
+    } else {
+        vec![ImportChat {
+            title: import_fallback_title(path, &messages),
+            project: None,
+            messages,
+        }]
+    }
+}
+
+fn chats_from_json(source: &str, path: &str, value: &serde_json::Value) -> Vec<ImportChat> {
+    let _ = source;
+    if let Some(items) = value
+        .get("chats")
+        .or_else(|| value.get("conversations"))
+        .or_else(|| value.get("sessions"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let chats = items
+            .iter()
+            .filter_map(|item| chat_from_json(path, item))
+            .collect::<Vec<_>>();
+        if !chats.is_empty() {
+            return chats;
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if items.iter().any(|item| {
+            item.get("messages").is_some()
+                || item.get("conversation").is_some()
+                || item.get("turns").is_some()
+        }) {
+            let chats = items
+                .iter()
+                .filter_map(|item| chat_from_json(path, item))
+                .collect::<Vec<_>>();
+            if !chats.is_empty() {
+                return chats;
+            }
+        }
+        let messages = items
+            .iter()
+            .filter_map(parse_import_message)
+            .collect::<Vec<_>>();
+        if !messages.is_empty() {
+            return vec![ImportChat {
+                title: import_fallback_title(path, &messages),
+                project: None,
+                messages,
+            }];
+        }
+    }
+    chat_from_json(path, value).into_iter().collect()
+}
+
+fn chat_from_json(path: &str, value: &serde_json::Value) -> Option<ImportChat> {
+    let message_values = value
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.get("turns").and_then(serde_json::Value::as_array))
+        .or_else(|| {
+            value
+                .get("conversation")
+                .and_then(serde_json::Value::as_array)
+        });
+    let messages = message_values
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_import_message)
+                .collect::<Vec<_>>()
+        })
+        .or_else(|| parse_import_message(value).map(|message| vec![message]))?;
+    if messages.is_empty() {
+        return None;
+    }
+    let title = value
+        .get("title")
+        .or_else(|| value.get("name"))
+        .or_else(|| value.get("summary"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| import_fallback_title(path, &messages));
+    let project = value
+        .get("project")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(ImportChat {
+        title,
+        project,
+        messages,
+    })
+}
+
+fn parse_import_message(value: &serde_json::Value) -> Option<ImportMessage> {
+    let object = value.as_object()?;
+    let nested = object.get("message").and_then(serde_json::Value::as_object);
+    let role_raw = object
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            nested
+                .and_then(|message| message.get("role"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| object.get("type").and_then(serde_json::Value::as_str))?;
+    let role = match role_raw.trim().to_ascii_lowercase().as_str() {
+        "user" | "human" => ImportMessageRole::User,
+        "assistant" | "ai" | "model" => ImportMessageRole::Assistant,
+        _ => return None,
+    };
+    let content = object
+        .get("content")
+        .or_else(|| object.get("text"))
+        .or_else(|| nested.and_then(|message| message.get("content")))
+        .or_else(|| nested.and_then(|message| message.get("text")))
+        .and_then(extract_import_text)?;
+    let content = content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    Some(ImportMessage {
+        role,
+        content: content.to_owned(),
+    })
+}
+
+fn extract_import_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                match item {
+                    serde_json::Value::String(text) => parts.push(text.clone()),
+                    serde_json::Value::Object(object) => {
+                        if let Some(text) = object
+                            .get("text")
+                            .or_else(|| object.get("content"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            parts.push(text.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        serde_json::Value::Object(object) => object
+            .get("text")
+            .or_else(|| object.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn import_fallback_title(path: &str, messages: &[ImportMessage]) -> String {
+    if let Some(message) = messages
+        .iter()
+        .find(|message| message.role == ImportMessageRole::User)
+        .or_else(|| messages.first())
+    {
+        let text = message.content.trim();
+        let title: String = text.chars().take(60).collect();
+        if !title.is_empty() {
+            return title;
+        }
+    }
+    path.rsplit('/')
+        .next()
+        .unwrap_or("Imported chat")
+        .trim_end_matches(".jsonl")
+        .trim_end_matches(".json")
+        .trim_end_matches(".ndjson")
+        .trim_end_matches(".txt")
+        .trim_end_matches(".md")
+        .to_owned()
+}
+
+fn normalize_import_source(raw: &str) -> Result<String, ApiError> {
+    let source = raw.trim().to_ascii_lowercase();
     if !matches!(
-        input.source.as_str(),
+        source.as_str(),
         "claude-code" | "claude-cowork" | "cursor" | "lanting" | "generic"
     ) {
         return Err(ApiError::bad_request(
@@ -1156,6 +1641,14 @@ fn normalize_workspace_import(
             "source must be claude-code, claude-cowork, cursor, lanting or generic",
         ));
     }
+    Ok(source)
+}
+
+fn normalize_workspace_import(
+    mut input: WorkspaceImportInput,
+    role: Role,
+) -> Result<(WorkspaceImportInput, Vec<String>), ApiError> {
+    input.source = normalize_import_source(&input.source)?;
     let mut warnings = Vec::new();
     if !lanting_authz::can(role, Action::WriteTooling) {
         if !input.payload.skills.is_empty() {
@@ -1680,6 +2173,7 @@ pub async fn get_team_config(
     Auth(principal): Auth,
 ) -> Result<Json<TeamConfigView>, ApiError> {
     authorize(&state, principal, Action::ReadWorkspace)?;
+    let models = available_model_views(&state, principal, false, true).await?;
     let store = state.store.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1689,16 +2183,6 @@ pub async fn get_team_config(
     })?;
     let mut tx = store.begin_tenant(principal.tenant_id).await?;
     let effective = space_config::effective_config(&mut tx, principal.space_id).await?;
-    let allowed = &effective.settings.allowed_models;
-    let models = lanting_provider::known_models()
-        .into_iter()
-        .filter(|model| {
-            allowed.is_empty()
-                || allowed.iter().any(|item| {
-                    item == &model.id || item == &format!("{}:{}", model.provider, model.id)
-                })
-        })
-        .collect();
     let mut mcp_servers = Vec::with_capacity(effective.mcp_servers.len());
     for row in effective.mcp_servers {
         let accounts = integrations::list_mcp_user_oauth_accounts_for_server(
@@ -7124,27 +7608,37 @@ async fn resolve_run_model(
     let Some(raw) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let catalogue = lanting_provider::known_models();
-    let selected = catalogue
-        .iter()
-        .find(|model| model.id == raw || format!("{}:{}", model.provider, model.id) == raw)
-        .ok_or_else(|| ApiError::bad_request("unknown_model", format!("unknown model {raw}")))?;
-    let settings = state
-        .backend
-        .get_space_settings(principal.tenant_id, principal.space_id)
-        .await?;
-    if !settings.allowed_models.is_empty()
-        && !settings.allowed_models.iter().any(|allowed| {
-            allowed == &selected.id || allowed == &format!("{}:{}", selected.provider, selected.id)
-        })
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "model_not_allowed",
-            format!("model {} is not allowed in this space", selected.id),
+    let catalogue = available_model_views(state, principal, true, true).await?;
+    let selected = catalogue.iter().find(|model| {
+        model.id == raw
+            || model.selector.as_deref() == Some(raw)
+            || format!("{}:{}", model.provider, model.id) == raw
+    });
+    let Some(selected) = selected else {
+        let all = available_model_views(state, principal, true, false).await?;
+        let exists = all.iter().any(|model| {
+            model.id == raw
+                || model.selector.as_deref() == Some(raw)
+                || format!("{}:{}", model.provider, model.id) == raw
+        });
+        if exists {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "model_not_allowed",
+                format!("model {raw} is not allowed in this space"),
+            ));
+        }
+        return Err(ApiError::bad_request(
+            "unknown_model",
+            format!("unknown model {raw}"),
         ));
-    }
-    Ok(Some(selected.id.clone()))
+    };
+    Ok(Some(
+        selected
+            .selector
+            .clone()
+            .unwrap_or_else(|| selected.id.clone()),
+    ))
 }
 
 /// Refuses the run when the space already used its daily quota.
@@ -7820,30 +8314,503 @@ fn render_public_project_share(profile: &PublicProjectShareView, token: &str) ->
 
 /// `GET /models` — the model catalogue the clients offer in a model picker.
 ///
-/// The data comes from `lanting_provider::known_models()`; every entry carries
-/// `{id, provider, display_name, capabilities}`.
+/// Built-in models are merged with team and personal model configurations.
+#[derive(Debug, Default, Deserialize)]
+pub struct ModelQuery {
+    /// Return every available model, including models outside the space allowlist.
+    #[serde(default)]
+    pub all: Option<bool>,
+}
+
 pub async fn list_models(
     State(state): State<AppState>,
     Auth(principal): Auth,
-) -> Result<Json<Vec<lanting_provider::ModelInfo>>, ApiError> {
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<Vec<ModelView>>, ApiError> {
     // Listing models is a read; every role that may read a session may read
     // the catalogue it picks a model from.
     authorize(&state, principal, Action::ReadSession)?;
+    let models =
+        available_model_views(&state, principal, true, !query.all.unwrap_or(false)).await?;
+    Ok(Json(models))
+}
 
-    let settings = state
+async fn allowed_models_for_space(
+    state: &AppState,
+    principal: Principal,
+) -> Result<Vec<String>, ApiError> {
+    if let Some(store) = state.store.as_ref() {
+        let mut tx = store.begin_tenant(principal.tenant_id).await?;
+        let settings = space_config::effective_space_settings(&mut tx, principal.space_id).await?;
+        tx.commit().await?;
+        return Ok(settings.allowed_models);
+    }
+    Ok(state
         .backend
         .get_space_settings(principal.tenant_id, principal.space_id)
-        .await?;
-    let models = lanting_provider::known_models()
+        .await?
+        .allowed_models)
+}
+
+async fn available_model_views(
+    state: &AppState,
+    principal: Principal,
+    include_personal: bool,
+    apply_allowlist: bool,
+) -> Result<Vec<ModelView>, ApiError> {
+    let allowed = if apply_allowlist {
+        allowed_models_for_space(state, principal).await?
+    } else {
+        Vec::new()
+    };
+    let matches_allowed = |model: &ModelView| {
+        allowed.is_empty()
+            || allowed.iter().any(|entry| {
+                entry == &model.id
+                    || entry == &format!("{}:{}", model.provider, model.id)
+                    || model.selector.as_deref() == Some(entry.as_str())
+            })
+    };
+    let mut models: Vec<ModelView> = lanting_provider::known_models()
         .into_iter()
-        .filter(|model| {
-            settings.allowed_models.is_empty()
-                || settings.allowed_models.iter().any(|allowed| {
-                    allowed == &model.id || allowed == &format!("{}:{}", model.provider, model.id)
-                })
-        })
+        .map(ModelView::from)
+        .filter(|model| !apply_allowlist || matches_allowed(model))
         .collect();
+    let configs = state
+        .backend
+        .list_model_configs(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    for config in configs {
+        if config.scope == "personal" && !include_personal {
+            continue;
+        }
+        for model in config.models {
+            let selector =
+                lanting_provider::model_config_selector(&config.id.to_string(), &model.id);
+            let view = ModelView {
+                id: model.id,
+                provider: config.provider.clone(),
+                display_name: model.display_name,
+                capabilities: model.capabilities,
+                selector: Some(selector),
+                source: Some(config.scope.clone()),
+                config_id: Some(config.id),
+                config_name: Some(config.name.clone()),
+            };
+            models.push(view);
+        }
+    }
+    Ok(models)
+}
+
+/// Query of `GET /model-configs`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ModelConfigQuery {
+    /// Optional `team` or `personal` filter.
+    pub scope: Option<String>,
+}
+
+/// Request body of `POST /model-configs` and `PATCH /model-configs/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct ModelConfigRequest {
+    /// `team` or `personal`; ignored on update.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Human readable configuration name.
+    pub name: String,
+    /// Provider adapter name; defaults to `openai-compat`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Upstream API base URL.
+    pub base_url: String,
+    /// API token; optional on update to keep the stored token.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Model metadata entries.
+    #[serde(default)]
+    pub models: Vec<ModelConfigModel>,
+}
+
+/// `GET /model-configs` — team and personal configurations visible to the caller.
+pub async fn list_model_configs(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Query(query): Query<ModelConfigQuery>,
+) -> Result<Json<Vec<ModelConfigView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let mut configs = state
+        .backend
+        .list_model_configs(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?;
+    if let Some(scope) = query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        configs.retain(|config| config.scope == scope);
+    }
+    Ok(Json(configs))
+}
+
+/// `POST /model-configs` — creates a team or personal model configuration.
+pub async fn create_model_config(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<ModelConfigRequest>,
+) -> Result<(StatusCode, Json<ModelConfigView>), ApiError> {
+    let scope = normalize_model_config_scope(body.scope.as_deref())?;
+    if scope == "team" {
+        authorize(&state, principal, Action::WriteCredential)?;
+    } else {
+        authorize(&state, principal, Action::CreateRun)?;
+    }
+    if !state.backend.byok_enabled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_config_disabled",
+            "model configuration storage is disabled: LANTING_MASTER_KEY is not configured",
+        ));
+    }
+    let token = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("invalid_model_config", "token is required"))?;
+    let input = NewModelConfigInput {
+        scope,
+        name: normalize_model_config_name(&body.name)?,
+        provider: normalize_model_config_provider(body.provider.as_deref())?,
+        base_url: normalize_model_config_base_url(&body.base_url)?,
+        token: token.to_owned(),
+        models: normalize_model_config_models(body.models)?,
+    };
+    let config = state
+        .backend
+        .create_model_config(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            input,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(config)))
+}
+
+/// `PATCH /model-configs/{id}` — updates a configuration owned by the caller.
+pub async fn update_model_config(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(config_id): Path<Uuid>,
+    Json(body): Json<ModelConfigRequest>,
+) -> Result<Json<ModelConfigView>, ApiError> {
+    let existing = state
+        .backend
+        .list_model_configs(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?
+        .into_iter()
+        .find(|config| config.id == config_id)
+        .ok_or_else(|| ApiError::not_found("model configuration not found"))?;
+    if existing.scope == "team" {
+        authorize(&state, principal, Action::WriteCredential)?;
+    } else {
+        authorize(&state, principal, Action::CreateRun)?;
+    }
+    let input = ModelConfigPatchInput {
+        name: normalize_model_config_name(&body.name)?,
+        provider: normalize_model_config_provider(body.provider.as_deref())?,
+        base_url: normalize_model_config_base_url(&body.base_url)?,
+        token: body
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        models: normalize_model_config_models(body.models)?,
+    };
+    let config = state
+        .backend
+        .update_model_config(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            config_id,
+            input,
+        )
+        .await?;
+    Ok(Json(config))
+}
+
+/// `DELETE /model-configs/{id}` — revokes a configuration owned by the caller.
+pub async fn delete_model_config(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(config_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let existing = state
+        .backend
+        .list_model_configs(principal.tenant_id, principal.space_id, principal.user_id)
+        .await?
+        .into_iter()
+        .find(|config| config.id == config_id)
+        .ok_or_else(|| ApiError::not_found("model configuration not found"))?;
+    if existing.scope == "team" {
+        authorize(&state, principal, Action::WriteCredential)?;
+    } else {
+        authorize(&state, principal, Action::CreateRun)?;
+    }
+    state
+        .backend
+        .delete_model_config(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            config_id,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Request body of `POST /model-configs/fetch-models`.
+#[derive(Debug, Deserialize)]
+pub struct FetchModelsRequest {
+    /// Upstream API base URL.
+    pub base_url: String,
+    /// Optional token; when omitted and `config_id` is present the stored token is used.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Existing configuration id used to resolve a stored token.
+    #[serde(default)]
+    pub config_id: Option<Uuid>,
+}
+
+/// `POST /model-configs/fetch-models` — discovers models from an OpenAI-compatible endpoint.
+pub async fn fetch_model_config_models(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<FetchModelsRequest>,
+) -> Result<Json<Vec<ModelConfigModel>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let base_url = normalize_model_config_base_url(&body.base_url)?;
+    let token = match body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    {
+        Some(token) => Some(token),
+        None => match body.config_id {
+            Some(config_id) => {
+                state
+                    .backend
+                    .model_config_token(
+                        principal.tenant_id,
+                        principal.space_id,
+                        principal.user_id,
+                        config_id,
+                    )
+                    .await?
+            }
+            None => None,
+        },
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "model_fetch_failed",
+                format!("could not build HTTP client: {err}"),
+            )
+        })?;
+    let mut request = client.get(format!("{base_url}/models"));
+    if let Some(token) = token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "model_fetch_failed",
+            format!("could not reach model endpoint: {err}"),
+        )
+    })?;
+    let status = response.status();
+    let bytes = response.bytes().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "model_fetch_failed",
+            format!("could not read model endpoint response: {err}"),
+        )
+    })?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "model_fetch_failed",
+            "model endpoint response is too large",
+        ));
+    }
+    if !status.is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "model_fetch_failed",
+            format!("model endpoint returned HTTP {}", status.as_u16()),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "model_fetch_failed",
+            format!("model endpoint returned invalid JSON: {err}"),
+        )
+    })?;
+    let items = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    for item in items {
+        let (id, display_name) = match &item {
+            serde_json::Value::String(id) => (id.trim().to_owned(), id.trim().to_owned()),
+            serde_json::Value::Object(object) => {
+                let id = object
+                    .get("id")
+                    .or_else(|| object.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let display_name = object
+                    .get("name")
+                    .or_else(|| object.get("display_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&id)
+                    .to_owned();
+                (id, display_name)
+            }
+            _ => continue,
+        };
+        if id.is_empty() || id.chars().count() > 256 || !seen.insert(id.clone()) {
+            continue;
+        }
+        let mut capabilities = lanting_provider::capabilities_for("openai-compat", &id);
+        capabilities.max_context_tokens = capabilities.max_context_tokens.max(8_192);
+        models.push(ModelConfigModel {
+            id,
+            display_name,
+            capabilities,
+        });
+        if models.len() >= 200 {
+            break;
+        }
+    }
     Ok(Json(models))
+}
+
+fn normalize_model_config_scope(raw: Option<&str>) -> Result<String, ApiError> {
+    let scope = raw.unwrap_or("personal").trim().to_ascii_lowercase();
+    match scope.as_str() {
+        "team" | "personal" => Ok(scope),
+        _ => Err(ApiError::bad_request(
+            "invalid_model_config",
+            "scope must be team or personal",
+        )),
+    }
+}
+
+fn normalize_model_config_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::bad_request(
+            "invalid_model_config",
+            "name must be between 1 and 100 characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn normalize_model_config_provider(raw: Option<&str>) -> Result<String, ApiError> {
+    let provider = raw.unwrap_or("openai-compat").trim().to_ascii_lowercase();
+    let provider = match provider.as_str() {
+        "" | "openai-compat" | "openai_compat" | "openai-compatible" | "compat" => "openai-compat",
+        "openai" => "openai",
+        "anthropic" | "claude" => "anthropic",
+        "gemini" | "google" => "gemini",
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_model_config",
+                "provider must be openai, anthropic, gemini or openai-compat",
+            ));
+        }
+    };
+    Ok(provider.to_owned())
+}
+
+fn normalize_model_config_base_url(raw: &str) -> Result<String, ApiError> {
+    let base_url = raw.trim().trim_end_matches('/');
+    if base_url.is_empty()
+        || base_url.chars().count() > 2048
+        || !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_model_config",
+            "base_url must be an http:// or https:// URL",
+        ));
+    }
+    Ok(base_url.to_owned())
+}
+
+fn normalize_model_config_models(
+    models: Vec<ModelConfigModel>,
+) -> Result<Vec<ModelConfigModel>, ApiError> {
+    if models.len() > 200 {
+        return Err(ApiError::bad_request(
+            "invalid_model_config",
+            "at most 200 models may be configured",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut normalized = Vec::with_capacity(models.len());
+    for mut model in models {
+        model.id = model.id.trim().to_owned();
+        model.display_name = model.display_name.trim().to_owned();
+        if model.id.is_empty()
+            || model.id.chars().count() > 256
+            || model.display_name.is_empty()
+            || model.display_name.chars().count() > 200
+        {
+            return Err(ApiError::bad_request(
+                "invalid_model_config",
+                "each model needs an id (max 256) and display_name (max 200)",
+            ));
+        }
+        if !seen.insert(model.id.clone()) {
+            return Err(ApiError::bad_request(
+                "invalid_model_config",
+                format!("duplicate model id {}", model.id),
+            ));
+        }
+        if model.capabilities.max_context_tokens == 0 {
+            model.capabilities.max_context_tokens =
+                lanting_provider::ModelCapabilities::conservative().max_context_tokens;
+        }
+        if model.capabilities.max_output_tokens == 0 {
+            model.capabilities.max_output_tokens =
+                lanting_provider::ModelCapabilities::conservative().max_output_tokens;
+        }
+        if model.capabilities.max_output_tokens > model.capabilities.max_context_tokens {
+            model.capabilities.max_output_tokens = model.capabilities.max_context_tokens;
+        }
+        normalized.push(model);
+    }
+    Ok(normalized)
 }
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,10 @@ import type {
   WorkspaceDomainRole,
 } from "../api";
 import { describeError, modelKey } from "../format";
+import {
+  modelCapabilitySummary,
+  modelSourceLabel,
+} from "./ModelSelect";
 
 const domainRoleItems: SelectItem[] = [
   { value: "member", title: "成员（可创建会话）" },
@@ -65,7 +69,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
   const load = async (): Promise<void> => {
     try {
       const [catalogue, settings, domainRows, webhook] = await Promise.all([
-        listModels(),
+        listModels({ all: true }),
         getSpaceSettings(),
         listWorkspaceDomains(),
         getAuditWebhook(),
@@ -436,8 +440,18 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
                 }
               >
                 <View class="flex-1">
-                  <Text class="text-sm text-foreground">{model().display_name}</Text>
-                  <Text class="text-xs text-muted-foreground">{key}</Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="text-sm text-foreground">{model().display_name}</Text>
+                    <Text class="rounded-full bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      {modelSourceLabel(model())}
+                    </Text>
+                  </View>
+                  <Text class="text-xs text-muted-foreground">
+                    {key}
+                    {modelCapabilitySummary(model())
+                      ? ` · ${modelCapabilitySummary(model())}`
+                      : ""}
+                  </Text>
                 </View>
               </Checkbox>
             );

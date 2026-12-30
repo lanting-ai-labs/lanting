@@ -338,7 +338,7 @@ test("对话页通过 @ 知识选择集合并随 run 发送 knowledge_collection
     }),
   });
 
-  await app.press("id:new-temporary-session");
+  await app.press("id:new-session");
   await app.waitFor(`id:session-title-${TEMP_SESSION_ID}`);
   await app.type("id:message-input", "@知识");
   await app.waitFor("id:composer-context-menu");

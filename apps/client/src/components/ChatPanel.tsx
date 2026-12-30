@@ -45,6 +45,11 @@ import {
   ComposerContextPicker,
 } from "./ComposerContextPicker";
 import type { ComposerContextController } from "./ComposerContextPicker";
+import {
+  modelCapabilitySummary,
+  modelGroupLabel,
+  modelSourceLabel,
+} from "./ModelSelect";
 import { UiIcon } from "./UiIcon";
 
 export type ChatSendMode =
@@ -341,15 +346,16 @@ export function ChatPanel(props: ChatPanelProps) {
 
   const effectiveModel = (): string | null =>
     props.selectedModel() ?? props.fallbackModel?.() ?? null;
-  const modelGroups = (): Array<{ provider: string; models: ModelInfo[] }> => {
+  const modelGroups = (): Array<{ label: string; models: ModelInfo[] }> => {
     const groups = new Map<string, ModelInfo[]>();
     for (const model of props.models()) {
-      const current = groups.get(model.provider) ?? [];
+      const label = modelGroupLabel(model);
+      const current = groups.get(label) ?? [];
       current.push(model);
-      groups.set(model.provider, current);
+      groups.set(label, current);
     }
-    return Array.from(groups.entries()).map(([provider, models]) => ({
-      provider,
+    return Array.from(groups.entries()).map(([label, models]) => ({
+      label,
       models,
     }));
   };
@@ -961,19 +967,19 @@ export function ChatPanel(props: ChatPanelProps) {
               </View>
 
               <Scroll style={{ maxHeight: 250 }} contentStyle={{ gap: 6 }}>
-                <Each of={modelGroups()} key={(group) => group.provider}>
+                <Each of={modelGroups()} key={(group) => group.label}>
                   {(group) => (
                     <View class="gap-1">
                       <Text class="px-1 text-[11px] font-medium text-muted-foreground">
-                        {group().provider}
+                        {group().label}
                       </Text>
-                      <Each of={group().models} key={(model) => model.id}>
+                      <Each of={group().models} key={(model) => modelKey(model)}>
                         {(model) => {
                           const selected = (): boolean =>
                             modelKey(model()) === effectiveModel();
                           return (
                             <Button
-                              testID={`model-option-${model().provider}-${model().id}`}
+                              testID={`model-option-${model().config_id ?? model().provider}-${model().id}`}
                               onPress={() => props.onSelectModel(modelKey(model()))}
                               class={
                                 selected()
@@ -990,9 +996,14 @@ export function ChatPanel(props: ChatPanelProps) {
                                   style={{ numberOfLines: 1 }}
                                 >
                                   {model().id}
-                                  {model().capabilities.reasoning
-                                    ? " · 支持思考"
+                                  {modelCapabilitySummary(model())
+                                    ? ` · ${modelCapabilitySummary(model())}`
                                     : ""}
+                                </Text>
+                              </View>
+                              <View class="rounded-full bg-secondary px-1.5 py-0.5">
+                                <Text class="text-[10px] text-muted-foreground">
+                                  {modelSourceLabel(model())}
                                 </Text>
                               </View>
                               <If when={selected()}>

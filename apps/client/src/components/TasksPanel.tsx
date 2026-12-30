@@ -1,19 +1,21 @@
 import { Clipboard, Scroll, signal, Text, View } from "nsh";
-import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
+import { AlertDialog, Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import {
   createTask,
   createTaskWebhook,
   deleteTask,
+  listModels,
   listTasks,
   revokeTaskWebhook,
   triggerTask,
   updateTask,
 } from "../api";
-import type { ScheduledTask } from "../api";
+import type { ModelInfo, ScheduledTask } from "../api";
 import { apiBaseUrl } from "../config";
-import { describeError } from "../format";
+import { describeError, modelKey } from "../format";
+import { ModelSelect } from "./ModelSelect";
 import { TaskSharePanel } from "./TaskSharePanel";
 
 const fieldStyle = {
@@ -97,6 +99,8 @@ function taskWebhookUrl(path: string): string {
 
 export function TasksPanel() {
   const tasks = signal<ScheduledTask[]>([]);
+  const models = signal<ModelInfo[]>([]);
+  const formOpen = signal(false);
   const name = signal("");
   const prompt = signal("");
   const scheduleKind = signal<ScheduledTask["schedule_kind"]>("interval");
@@ -115,13 +119,19 @@ export function TasksPanel() {
 
   const load = async (): Promise<void> => {
     try {
-      tasks.set(await listTasks());
+      const [taskRows, modelRows] = await Promise.all([
+        listTasks(),
+        listModels().catch(() => []),
+      ]);
+      tasks.set(taskRows);
+      models.set(modelRows);
     } catch (error) {
       message.set(describeError(error));
     }
   };
 
   const resetForm = (): void => {
+    formOpen.set(false);
     name.set("");
     prompt.set("");
     scheduleKind.set("interval");
@@ -133,6 +143,12 @@ export function TasksPanel() {
     dayOfMonth.set("1");
     model.set("");
     editingId.set(null);
+  };
+
+  const openCreate = (): void => {
+    resetForm();
+    message.set(null);
+    formOpen.set(true);
   };
 
   const save = async (): Promise<void> => {
@@ -230,6 +246,7 @@ export function TasksPanel() {
   };
 
   const startEdit = (task: ScheduledTask): void => {
+    formOpen.set(true);
     editingId.set(task.id);
     name.set(task.name);
     prompt.set(task.prompt);
@@ -242,6 +259,15 @@ export function TasksPanel() {
     dayOfMonth.set(String(task.day_of_month ?? 1));
     model.set(task.model ?? "");
     message.set(null);
+  };
+
+  const modelLabel = (value?: string | null): string => {
+    const selected = value?.trim();
+    if (!selected) return "跟随工作区默认模型";
+    const found = models().find(
+      (model) => modelKey(model) === selected || model.id === selected,
+    );
+    return found ? found.display_name : selected;
   };
 
   const toggle = async (task: ScheduledTask): Promise<void> => {
@@ -354,161 +380,25 @@ export function TasksPanel() {
 
   return (
     <View class="flex-1">
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
-      <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">
-          {editingId() ? "编辑定时任务" : "新建定时任务"}
-        </Text>
-        <Input
-          testID="task-name"
-          value={name()}
-          onChange={({ value }) => name.set(value)}
-          placeholder="任务名称"
-          style={fieldStyle}
-        />
-        <Input
-          testID="task-prompt"
-          value={prompt()}
-          onChange={({ value }) => prompt.set(value)}
-          placeholder="每次执行时发送的提示词"
-          style={fieldStyle}
-        />
-        <Select
-          items={scheduleItems}
-          value={scheduleKind()}
-          onChange={({ value }) =>
-            scheduleKind.set(value as ScheduledTask["schedule_kind"])
-          }
-          accessibilityLabel="调度类型"
-          popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
-          backdropClass="bg-black/30"
-          itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
-          trigger={
-            <View
-              testID="task-schedule-kind"
-              class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
-            >
-              <Text class="text-sm text-foreground">
-                {scheduleItems.find((item) => item.value === scheduleKind())?.title ??
-                  "调度类型"}
-              </Text>
-              <Text class="text-xs text-muted-foreground">▾</Text>
-            </View>
-          }
-        />
-        <If when={scheduleKind() === "interval"}>
-          <Input
-            testID="task-interval"
-            value={intervalMinutes()}
-            onChange={({ value }) => intervalMinutes.set(value)}
-            placeholder="间隔分钟（至少 5）"
-            keyboardType="numeric"
-            style={fieldStyle}
-          />
-        </If>
-        <If
-          when={["daily", "weekdays", "weekly", "monthly"].includes(
-            scheduleKind(),
-          )}
-        >
-          <View class="flex-row items-center gap-2">
-            <Input
-              testID="task-timezone"
-              value={timezone()}
-              onChange={({ value }) => timezone.set(value)}
-              placeholder="IANA 时区（如 Asia/Shanghai）"
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={{ ...fieldStyle, flex: 1 }}
-            />
-            <Input
-              testID="task-run-time"
-              value={runTime()}
-              onChange={({ value }) => runTime.set(value)}
-              placeholder="HH:MM"
-              style={{ ...fieldStyle, width: 110 }}
-            />
-          </View>
-        </If>
-        <If when={scheduleKind() === "weekly"}>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Each of={weekdayItems} key={(item) => String(item.value)}>
-              {(item) => (
-                <Checkbox
-                  testID={`task-weekday-${item().value}`}
-                  checked={weekdays().includes(item().value)}
-                  onChange={({ checked }) =>
-                    weekdays.update((days) =>
-                      checked
-                        ? [...days, item().value]
-                        : days.filter((day) => day !== item().value),
-                    )
-                  }
-                  class="flex-row items-center gap-1"
-                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
-                  indicator={
-                    <Text class="text-xs text-primary-foreground">✓</Text>
-                  }
-                >
-                  <Text class="text-xs text-foreground">{item().label}</Text>
-                </Checkbox>
-              )}
-            </Each>
-          </View>
-        </If>
-        <If when={scheduleKind() === "monthly"}>
-          <Input
-            testID="task-day-of-month"
-            value={dayOfMonth()}
-            onChange={({ value }) => dayOfMonth.set(value)}
-            placeholder="每月日期（1–31）"
-            keyboardType="numeric"
-            style={fieldStyle}
-          />
-        </If>
-        <If when={scheduleKind() === "once"}>
-          <Input
-            testID="task-run-at"
-            value={runAt()}
-            onChange={({ value }) => runAt.set(value)}
-            placeholder="运行时间（如 2026-03-01T09:00）"
-            style={fieldStyle}
-          />
-        </If>
-        <View class="flex-row items-center gap-2">
-          <Input
-            testID="task-model"
-            value={model()}
-            onChange={({ value }) => model.set(value)}
-            placeholder="模型（可选）"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={{ ...fieldStyle, flex: 1 }}
-          />
-        </View>
-        <View class="flex-row items-center gap-2">
-          <Button
-            testID="task-save"
-            disabled={busy()}
-            onPress={() => {
-              void save();
-            }}
-            class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
-          >
-            <Text class="text-sm text-primary-foreground">
-              {editingId() ? "保存修改" : "创建任务"}
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 14 }}>
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="gap-0.5">
+            <Text class="text-sm font-semibold text-foreground">
+              已安排 {tasks().length} 个任务
             </Text>
+            <Text class="text-xs text-muted-foreground">
+              按计划自动运行提示词
+            </Text>
+          </View>
+          <Button
+            testID="task-new"
+            onPress={openCreate}
+            class="rounded-[10px] bg-primary px-3 py-2 active:bg-primary/90"
+          >
+            <Text class="text-sm text-primary-foreground">新建任务</Text>
           </Button>
-          <If when={Boolean(editingId())}>
-            <Button
-              testID="task-cancel-edit"
-              onPress={resetForm}
-              class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
-            >
-              <Text class="text-sm text-foreground">取消</Text>
-            </Button>
-          </If>
         </View>
+
         <If when={message()}>
           {(text) => (
             <Text testID="task-message" class="text-xs text-muted-foreground">
@@ -516,68 +406,87 @@ export function TasksPanel() {
             </Text>
           )}
         </If>
-      </View>
 
-      <If when={webhookLink()}>
-        {(link) => (
-          <View
-            testID="task-webhook-card"
-            class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-3"
-          >
-            <Text class="text-sm font-medium text-foreground">
-              Webhook URL（仅显示一次）
-            </Text>
-            <Text testID="task-webhook-url" class="text-xs text-muted-foreground">
-              {link().url}
-            </Text>
-            <View class="flex-row items-center gap-2">
-              <Button
-                testID="task-webhook-copy"
-                onPress={() => {
-                  void copyWebhook();
-                }}
-                class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
-              >
-                <Text class="text-xs text-primary-foreground">复制 URL</Text>
-              </Button>
-              <Button
-                testID="task-webhook-dismiss"
-                onPress={() => webhookLink.set(null)}
-                class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
-              >
-                <Text class="text-xs text-foreground">关闭</Text>
-              </Button>
+        <If when={webhookLink()}>
+          {(link) => (
+            <View
+              testID="task-webhook-card"
+              class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-3"
+            >
+              <Text class="text-sm font-medium text-foreground">
+                Webhook URL（仅显示一次）
+              </Text>
+              <Text testID="task-webhook-url" class="text-xs text-muted-foreground">
+                {link().url}
+              </Text>
+              <View class="flex-row items-center gap-2">
+                <Button
+                  testID="task-webhook-copy"
+                  onPress={() => {
+                    void copyWebhook();
+                  }}
+                  class="rounded-(--radius) bg-primary px-2 py-1 active:bg-primary/90"
+                >
+                  <Text class="text-xs text-primary-foreground">复制 URL</Text>
+                </Button>
+                <Button
+                  testID="task-webhook-dismiss"
+                  onPress={() => webhookLink.set(null)}
+                  class="rounded-(--radius) border border-border px-2 py-1 active:bg-muted"
+                >
+                  <Text class="text-xs text-foreground">关闭</Text>
+                </Button>
+              </View>
             </View>
-          </View>
-        )}
-      </If>
-
-      <View class="gap-2">
-        <Text class="text-sm font-medium text-foreground">已安排</Text>
-        <If when={tasks().length === 0}>
-          <Text class="text-xs text-muted-foreground">暂无定时任务</Text>
+          )}
         </If>
+
+        <If when={tasks().length === 0}>
+          <View class="items-center gap-2 rounded-(--radius) border border-dashed border-border p-8">
+            <Text class="text-sm text-foreground">暂无定时任务</Text>
+            <Text class="text-xs text-muted-foreground">
+              创建任务后，Lanting 会按计划自动执行提示词
+            </Text>
+          </View>
+        </If>
+
         <Each of={tasks()} key={(task) => task.id}>
           {(task) => (
             <View
               testID={`task-row-${task().id}`}
-              class="gap-2 rounded-(--radius) border border-border p-3"
+              class="gap-2.5 rounded-(--radius) border border-border p-3.5"
             >
               <View class="flex-row items-center justify-between gap-2">
-                <Text class="flex-1 text-sm font-medium text-foreground">
+                <Text class="flex-1 text-sm font-semibold text-foreground">
                   {task().name}
                 </Text>
-                <Text class="text-xs text-muted-foreground">
+                <Text
+                  class={
+                    task().enabled
+                      ? "rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
+                      : "rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                  }
+                >
                   {task().enabled ? "运行中" : "已暂停"}
                 </Text>
               </View>
-              <Text class="text-xs text-muted-foreground">
-                {scheduleSummary(task())}
-                {task().schedule_kind === "webhook"
-                  ? ""
-                  : ` · 下次 ${formatTimestamp(task().next_run_at)}`}
-              </Text>
-              <Text class="text-xs text-muted-foreground">
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
+                  {scheduleSummary(task())}
+                </Text>
+                <Text class="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
+                  模型：{modelLabel(task().model)}
+                </Text>
+                <If when={task().schedule_kind !== "webhook"}>
+                  <Text class="text-[11px] text-muted-foreground">
+                    下次 {formatTimestamp(task().next_run_at)}
+                  </Text>
+                </If>
+              </View>
+              <Text
+                class="text-xs text-muted-foreground"
+                style={{ numberOfLines: 2 }}
+              >
                 {task().prompt}
               </Text>
               <If when={task().schedule_kind === "webhook" || task().webhook_configured}>
@@ -667,16 +576,222 @@ export function TasksPanel() {
             </View>
           )}
         </Each>
-      </View>
-    </Scroll>
-    <If when={sharingTask()}>
-      {(task) => (
-        <TaskSharePanel
-          task={task()}
-          onClose={() => sharingTask.set(null)}
-        />
-      )}
-    </If>
+      </Scroll>
+
+      <If when={formOpen()}>
+        <Dialog
+          testID="task-form-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) resetForm();
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel={editingId() ? "编辑定时任务" : "新建定时任务"}
+          class="m-auto w-[520px] gap-3 rounded-2xl bg-background p-4"
+          style={{ maxWidth: "95%" }}
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="gap-0.5">
+              <Text class="text-base font-semibold text-foreground">
+                {editingId() ? "编辑定时任务" : "新建定时任务"}
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                设置触发时间与每次执行的提示词
+              </Text>
+            </View>
+            <Button
+              testID="task-form-close"
+              onPress={resetForm}
+              class="h-8 w-8 items-center justify-center rounded-lg active:bg-muted"
+            >
+              <Text class="text-base text-muted-foreground">×</Text>
+            </Button>
+          </View>
+
+          <Scroll style={{ maxHeight: 520 }} contentStyle={{ gap: 12 }}>
+            <View class="gap-2 rounded-(--radius) border border-border p-3">
+              <Text class="text-xs font-semibold text-muted-foreground">
+                基本信息
+              </Text>
+              <Input
+                testID="task-name"
+                value={name()}
+                onChange={({ value }) => name.set(value)}
+                placeholder="任务名称"
+                style={fieldStyle}
+              />
+              <Input
+                testID="task-prompt"
+                value={prompt()}
+                onChange={({ value }) => prompt.set(value)}
+                placeholder="每次执行时发送的提示词"
+                multiline
+                style={{ ...fieldStyle, minHeight: 72 }}
+              />
+            </View>
+
+            <View class="gap-2 rounded-(--radius) border border-border p-3">
+              <Text class="text-xs font-semibold text-muted-foreground">
+                调度
+              </Text>
+              <Select
+                items={scheduleItems}
+                value={scheduleKind()}
+                onChange={({ value }) =>
+                  scheduleKind.set(value as ScheduledTask["schedule_kind"])
+                }
+                accessibilityLabel="调度类型"
+                popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+                backdropClass="bg-black/30"
+                itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+                trigger={
+                  <View
+                    testID="task-schedule-kind"
+                    class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2.5 py-2 active:bg-accent"
+                  >
+                    <Text class="text-sm text-foreground">
+                      {scheduleItems.find((item) => item.value === scheduleKind())?.title ??
+                        "调度类型"}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">▾</Text>
+                  </View>
+                }
+              />
+              <If when={scheduleKind() === "interval"}>
+                <Input
+                  testID="task-interval"
+                  value={intervalMinutes()}
+                  onChange={({ value }) => intervalMinutes.set(value)}
+                  placeholder="间隔分钟（至少 5）"
+                  keyboardType="numeric"
+                  style={fieldStyle}
+                />
+              </If>
+              <If
+                when={["daily", "weekdays", "weekly", "monthly"].includes(
+                  scheduleKind(),
+                )}
+              >
+                <View class="flex-row items-center gap-2">
+                  <Input
+                    testID="task-timezone"
+                    value={timezone()}
+                    onChange={({ value }) => timezone.set(value)}
+                    placeholder="IANA 时区（如 Asia/Shanghai）"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={{ ...fieldStyle, flex: 1 }}
+                  />
+                  <Input
+                    testID="task-run-time"
+                    value={runTime()}
+                    onChange={({ value }) => runTime.set(value)}
+                    placeholder="HH:MM"
+                    style={{ ...fieldStyle, width: 110 }}
+                  />
+                </View>
+              </If>
+              <If when={scheduleKind() === "weekly"}>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Each of={weekdayItems} key={(item) => String(item.value)}>
+                    {(item) => (
+                      <Checkbox
+                        testID={`task-weekday-${item().value}`}
+                        checked={weekdays().includes(item().value)}
+                        onChange={({ checked }) =>
+                          weekdays.update((days) =>
+                            checked
+                              ? [...days, item().value]
+                              : days.filter((day) => day !== item().value),
+                          )
+                        }
+                        class="flex-row items-center gap-1"
+                        indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                        indicator={
+                          <Text class="text-xs text-primary-foreground">✓</Text>
+                        }
+                      >
+                        <Text class="text-xs text-foreground">{item().label}</Text>
+                      </Checkbox>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <If when={scheduleKind() === "monthly"}>
+                <Input
+                  testID="task-day-of-month"
+                  value={dayOfMonth()}
+                  onChange={({ value }) => dayOfMonth.set(value)}
+                  placeholder="每月日期（1–31）"
+                  keyboardType="numeric"
+                  style={fieldStyle}
+                />
+              </If>
+              <If when={scheduleKind() === "once"}>
+                <Input
+                  testID="task-run-at"
+                  value={runAt()}
+                  onChange={({ value }) => runAt.set(value)}
+                  placeholder="运行时间（如 2026-03-01T09:00）"
+                  style={fieldStyle}
+                />
+              </If>
+            </View>
+
+            <View class="gap-2 rounded-(--radius) border border-border p-3">
+              <Text class="text-xs font-semibold text-muted-foreground">
+                模型
+              </Text>
+              <ModelSelect
+                testID="task-model"
+                value={model}
+                onChange={(value) => model.set(value)}
+                allowEmpty
+                emptyLabel="跟随工作区默认模型"
+                accessibilityLabel="任务模型"
+              />
+            </View>
+
+            <If when={message()}>
+              {(text) => (
+                <Text class="text-xs text-destructive">{text()}</Text>
+              )}
+            </If>
+          </Scroll>
+
+          <View class="flex-row justify-end gap-2">
+            <Button
+              testID="task-cancel-edit"
+              onPress={resetForm}
+              class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+            >
+              <Text class="text-sm text-foreground">取消</Text>
+            </Button>
+            <Button
+              testID="task-save"
+              disabled={busy()}
+              onPress={() => {
+                void save();
+              }}
+              class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {editingId() ? "保存修改" : "创建任务"}
+              </Text>
+            </Button>
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={sharingTask()}>
+        {(task) => (
+          <TaskSharePanel
+            task={task()}
+            onClose={() => sharingTask.set(null)}
+          />
+        )}
+      </If>
     </View>
   );
 }

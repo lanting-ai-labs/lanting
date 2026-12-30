@@ -382,6 +382,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/me/export", get(routes::export_me))
         .route("/imports/preview", post(routes::preview_workspace_import))
         .route("/imports", post(routes::import_workspace))
+        .route("/imports/scan", post(routes::scan_workspace_import))
+        .route(
+            "/imports/scan/import",
+            post(routes::import_scanned_sessions),
+        )
         .route(
             "/me/locked-chat-pin",
             get(routes::get_locked_chat_pin)
@@ -668,6 +673,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs/{id}/approvals", get(routes::list_run_approvals))
         .route("/approvals/{id}", post(routes::decide_approval))
         .route("/models", get(routes::list_models))
+        .route(
+            "/model-configs",
+            get(routes::list_model_configs).post(routes::create_model_config),
+        )
+        .route(
+            "/model-configs/fetch-models",
+            post(routes::fetch_model_config_models),
+        )
+        .route(
+            "/model-configs/{id}",
+            patch(routes::update_model_config).delete(routes::delete_model_config),
+        )
         .route("/usage", get(routes::usage_summary))
         .route("/usage/breakdown", get(routes::usage_breakdown))
         .route(

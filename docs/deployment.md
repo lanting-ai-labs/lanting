@@ -33,8 +33,9 @@ cannot discover tenants by scanning global tables. Set
 serves. The worker rotates across that allowlist for both run claims and
 document ingestion. Leave it empty only for the single-tenant local dev mode.
 
-Provider credentials can be supplied per space through BYOK. Deployment-level
-fallbacks are `secrets.openaiApiKey`, `secrets.anthropicApiKey`,
+Model service keys and team/personal model configurations can be supplied
+through the settings UI. Deployment-level fallbacks are
+`secrets.openaiApiKey`, `secrets.anthropicApiKey`,
 `secrets.geminiApiKey` and `secrets.openaiCompatApiKey`, with the matching
 `config.*BaseUrl` overrides. `config.defaultProvider` selects the provider for
 models outside the built-in catalogue.

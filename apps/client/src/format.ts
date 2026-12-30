@@ -107,8 +107,12 @@ export function sortSessions<T extends { pinned?: boolean | null }>(list: readon
 }
 
 /** The unique key of a model in the picker (`provider:id`). */
-export function modelKey(model: { provider: string; id: string }): string {
-  return `${model.provider}:${model.id}`;
+export function modelKey(model: {
+  provider: string;
+  id: string;
+  selector?: string | null;
+}): string {
+  return model.selector ?? `${model.provider}:${model.id}`;
 }
 
 /** Human readable byte size (`17 B`, `2.0 KB`). */

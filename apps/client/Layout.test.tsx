@@ -73,7 +73,7 @@ test("窄屏通过菜单打开会话边栏并可返回对话", async () => {
   expect(app.shows(`id:session-row-${SESSION_ALPHA.id}`)).toBe(false);
 });
 
-test("左下角退出按钮会请求应用退出", async () => {
+test("账号菜单的退出应用会请求应用退出", async () => {
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -81,7 +81,35 @@ test("左下角退出按钮会请求应用退出", async () => {
     storage: { "auth.token": "test-token" },
     network: routes(),
   });
-  await app.waitFor("id:quit-app-button");
-  await app.press("id:quit-app-button");
+  await app.waitFor("id:account-trigger");
+  await app.press("id:account-trigger");
+  await app.waitFor("text:退出应用");
+  await app.press("text:退出应用");
   await app.waitUntil(() => app.quit());
+});
+
+test("侧栏移除临时会话群聊搜索并提供账号操作菜单", async () => {
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "web",
+    storage: { "auth.token": "test-token" },
+    network: routes(),
+  });
+
+  await app.waitFor("id:open-tasks");
+  expect(app.shows("id:new-temporary-session")).toBe(false);
+  expect(app.shows("id:new-group-chat")).toBe(false);
+  expect(app.shows("id:session-search")).toBe(false);
+  expect(app.shows("id:quit-app-button")).toBe(false);
+
+  await app.press("id:account-trigger");
+  await app.waitFor("text:关于 Lanting");
+  await app.waitFor("text:检查更新");
+  await app.waitFor("text:退出登录");
+  await app.press("text:关于 Lanting");
+  await app.waitFor("id:about-dialog");
+  await app.waitFor("id:about-version");
+  await app.press("id:about-close");
+  await app.waitFor("id:about-dialog", { state: "gone" });
 });

@@ -137,6 +137,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0076_space_hierarchy_local_auth.sql"),
     "\n",
     include_str!("../migrations/0077_workspace_plugin_manifest.sql"),
+    "\n",
+    include_str!("../migrations/0078_model_configs.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
@@ -191,6 +193,7 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "audit_webhooks",
     "audit_webhook_deliveries",
     "workspace_plugins",
+    "model_configs",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -433,7 +436,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 74, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 75, "unexpected extra table in the migration");
 }
 
 #[test]

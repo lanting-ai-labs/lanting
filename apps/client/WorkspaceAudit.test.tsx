@@ -410,6 +410,86 @@ test("可以从其他 Agent 预览并导入项目与会话", async () => {
   expect(app.texts().some((text) => text.includes("已导入 · 指令 1"))).toBe(true);
 });
 
+test("可以扫描 Agent 会话并只导入勾选的会话", async () => {
+  const captured: { body?: Record<string, unknown> } = {};
+  const app = await openApp("owner", {
+    [`POST ${BASE}/imports/scan`]: {
+      body: [
+        {
+          key: ".claude/projects/alpha.jsonl#0",
+          title: "Alpha 会话",
+          source: "claude-code",
+          path: ".claude/projects/alpha.jsonl",
+          message_count: 4,
+          preview: "alpha preview",
+        },
+        {
+          key: ".claude/projects/beta.jsonl#0",
+          title: "Beta 会话",
+          source: "claude-code",
+          path: ".claude/projects/beta.jsonl",
+          message_count: 2,
+          preview: "beta preview",
+        },
+      ],
+    },
+    [`POST ${BASE}/imports/scan/import`]: (request) => {
+      captured.body = JSON.parse(request.body ?? "{}") as Record<string, unknown>;
+      return {
+        status: 201,
+        body: {
+          source: "claude-code",
+          imported: {
+            custom_instructions: 0,
+            projects: 0,
+            chats: 1,
+            messages: 4,
+            memories: 0,
+            prompts: 0,
+            skills: 0,
+            mcp_servers: 0,
+            hooks: 0,
+            agents: 0,
+          },
+          skipped: {
+            custom_instructions: 0,
+            projects: 0,
+            chats: 0,
+            messages: 0,
+            memories: 0,
+            prompts: 0,
+            skills: 0,
+            mcp_servers: 0,
+            hooks: 0,
+            agents: 0,
+          },
+          warnings: [],
+          needs_setup: [],
+          project_ids: [],
+          session_ids: [],
+          agent_ids: [],
+        },
+      };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-import");
+  await app.press("id:settings-tab-import");
+  await app.waitFor("id:import-scan");
+  await app.press("id:import-scan");
+  await app.waitFor("id:import-scan-session-0");
+  await app.waitFor("id:import-scan-session-1");
+  await app.press("id:import-scan-session-1");
+  await app.press("id:import-scan-import");
+  await app.waitFor("id:import-scan-result");
+
+  if (!captured.body) throw new Error("import request was not captured");
+  expect(captured.body.source).toBe("claude-code");
+  expect(captured.body.keys).toEqual([".claude/projects/alpha.jsonl#0"]);
+  expect(app.texts().some((text) => text.includes("已导入 · 会话 1"))).toBe(true);
+});
+
 test("owner 可以重命名并二次确认删除当前空间", async () => {
   const app = await openApp("owner", {
     [`PATCH ${BASE}/spaces/${SPACE_ID}`]: { body: { id: SPACE_ID, name: "研发空间" } },

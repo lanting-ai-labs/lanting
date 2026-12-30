@@ -1,6 +1,7 @@
 import { Scroll, signal, Text, token, View, windowSize } from "nsh";
 import type { Accessor } from "nsh";
-import { AlertDialog, Button, Input } from "nsh/base";
+import { AlertDialog, Button, Input, Select } from "nsh/base";
+import type { SelectItem } from "nsh/base";
 
 import {
   createCredential,
@@ -26,12 +27,11 @@ import { KnowledgePanel } from "./KnowledgePanel";
 import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
+import { ModelConfigPanel } from "./ModelConfigPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { PluginsPanel } from "./PluginsPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { ServerPanel } from "./ServerPanel";
-import { TeamConfigPanel } from "./TeamConfigPanel";
-import { TasksPanel } from "./TasksPanel";
 import { UsagePanel } from "./UsagePanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 import type { StoredAccount } from "../vault";
@@ -49,12 +49,10 @@ export type SettingsTab =
   | "computers"
   | "memories"
   | "agents"
-  | "tasks"
   | "integrations"
   | "plugins"
   | "policy"
   | "workspace"
-  | "teamConfig"
   | "server"
   | "apiKeys"
   | "audit";
@@ -73,6 +71,7 @@ export interface SettingsPanelProps {
   onLogout?: () => void;
   onServerChanged?: () => void;
   onPluginsChanged?: () => void;
+  onModelsChanged?: () => void;
   onClose?: () => void;
   accounts?: Accessor<StoredAccount[]>;
   activeAccountId?: Accessor<string | null>;
@@ -88,10 +87,9 @@ interface SettingsTabItem {
 
 const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "profile", label: "个人", icon: "user" },
-  { id: "credentials", label: "凭据", icon: "key-round" },
+  { id: "credentials", label: "模型配置", icon: "key-round" },
   { id: "import", label: "导入", icon: "import" },
   { id: "workspace", label: "团队", icon: "users" },
-  { id: "teamConfig", label: "团队配置", icon: "plug" },
   { id: "server", label: "服务端", icon: "monitor" },
   { id: "apiKeys", label: "API 密钥", icon: "shield" },
   { id: "knowledge", label: "知识库", icon: "library" },
@@ -100,7 +98,6 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "usage", label: "用量", icon: "activity" },
   { id: "computers", label: "云电脑", icon: "monitor" },
   { id: "memories", label: "记忆", icon: "sparkles" },
-  { id: "tasks", label: "定时任务", icon: "clock" },
   { id: "agents", label: "Agents", icon: "bot" },
   { id: "integrations", label: "MCP / Skill", icon: "plug" },
   { id: "plugins", label: "插件市场", icon: "sparkles" },
@@ -115,6 +112,13 @@ const fieldStyle = () => ({
   borderColor: token("input"),
   borderRadius: 12,
 });
+
+const credentialProviderItems: SelectItem[] = [
+  { value: "openai", title: "OpenAI" },
+  { value: "anthropic", title: "Anthropic" },
+  { value: "gemini", title: "Gemini" },
+  { value: "openai-compat", title: "OpenAI 兼容接口" },
+];
 
 export function SettingsPanel(props: SettingsPanelProps) {
   const credentials = signal<Credential[]>([]);
@@ -194,7 +198,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     const providerValue = provider().trim();
     const keyValue = apiKey().trim();
     if (!providerValue || !keyValue) {
-      message.set("请填写 provider 和 API key");
+      message.set("请选择模型服务并填写 API Key");
       return;
     }
     message.set(null);
@@ -217,8 +221,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
   const removeCredential = async (id: string): Promise<void> => {
     const result = await AlertDialog.show({
-      title: "删除凭据？",
-      description: "删除后需要重新录入 API key。",
+      title: "删除模型服务密钥？",
+      description: "删除后需要重新录入 API Key。",
       actions: [
         { id: "cancel", label: "取消", role: "cancel" },
         { id: "delete", label: "删除", role: "destructive" },
@@ -369,9 +373,6 @@ export function SettingsPanel(props: SettingsPanelProps) {
       <If when={tab() === "memories"}>
         <MemoryPanel onOpenSession={props.onOpenSession} />
       </If>
-      <If when={tab() === "tasks"}>
-        <TasksPanel />
-      </If>
       <If when={(props.experimental ?? true) && tab() === "agents"}>
         <AgentsPanel />
       </If>
@@ -395,33 +396,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
           onAddAccount={props.onAddAccount}
         />
       </If>
-      <If when={tab() === "teamConfig"}>
-        <TeamConfigPanel />
-      </If>
       <If when={tab() === "server"}>
-        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
-          <ServerPanel onSaved={props.onServerChanged} />
-        </Scroll>
-      </If>
-      <If when={props.canManageCredentials && tab() === "apiKeys"}>
-        <ApiKeysPanel />
-      </If>
-      <If when={props.canReadAudit && tab() === "audit"}>
-        <AuditPanel />
-      </If>
-
-      <If when={tab() === "credentials"}>
         <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
-          <View class="gap-1">
-            <Text class="text-sm font-medium text-foreground">模型</Text>
-            <Text class="text-xs text-muted-foreground">
-              模型目录来自 GET /models，创建 run 时随请求发送。
-            </Text>
-          </View>
-
-          <If when={samlAvailable()}>
-            <View class="gap-2 rounded-(--radius) border border-border p-3">
-              <Text class="text-sm font-medium text-foreground">企业单点登录</Text>
+          <ServerPanel onSaved={props.onServerChanged} />
+          <View class="gap-2 rounded-(--radius) border border-border p-3">
+            <View class="gap-0.5">
+              <Text class="text-sm font-medium text-foreground">登录方式</Text>
+              <Text class="text-xs text-muted-foreground">
+                平台账号登录与 OAuth / 企业单点登录可以同时启用
+              </Text>
+            </View>
+            <If when={samlAvailable()}>
               <Button
                 testID="saml-login"
                 onPress={() => {
@@ -434,11 +419,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   {samlBusy() ? "正在打开…" : "使用 SAML SSO 登录"}
                 </Text>
               </Button>
-            </View>
-          </If>
-
-          <View class="gap-2 rounded-(--radius) border border-border p-3">
-            <Text class="text-sm font-medium text-foreground">OIDC 登录</Text>
+            </If>
+            <Text class="text-xs font-medium text-foreground">自定义 OIDC / OAuth</Text>
             <Input
               testID="oidc-issuer"
               value={oidcIssuer()}
@@ -476,10 +458,39 @@ export function SettingsPanel(props: SettingsPanelProps) {
             >
               <Text class="text-sm text-primary-foreground">浏览器登录</Text>
             </Button>
+            <If when={message()}>
+              {(text) => (
+                <Text testID="server-auth-message" class="text-xs text-primary">
+                  {text()}
+                </Text>
+              )}
+            </If>
           </View>
+        </Scroll>
+      </If>
+      <If when={props.canManageCredentials && tab() === "apiKeys"}>
+        <ApiKeysPanel />
+      </If>
+      <If when={props.canReadAudit && tab() === "audit"}>
+        <AuditPanel />
+      </If>
+
+      <If when={tab() === "credentials"}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+          <ModelConfigPanel
+            canManageTeam={props.canManageCredentials}
+            onChanged={props.onModelsChanged}
+          />
 
           <View class="gap-2 rounded-(--radius) border border-border p-3">
-            <Text class="text-sm font-medium text-foreground">BYOK 凭据</Text>
+            <View class="gap-0.5">
+              <Text class="text-sm font-medium text-foreground">
+                内置模型服务密钥
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                为 OpenAI、Anthropic、Gemini 等内置模型提供 API Key
+              </Text>
+            </View>
             <If when={message()}>
               {(text) => (
                 <View class="rounded-(--radius) border border-destructive/30 bg-destructive/10 px-2 py-1.5">
@@ -487,14 +498,17 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </View>
               )}
             </If>
-            <Input
+            <Select
               testID="credential-provider"
+              items={credentialProviderItems}
               value={provider()}
-              onChange={({ value }) => provider.set(value)}
-              placeholder="provider（如 openai）"
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={fieldStyle()}
+              onChange={({ value }) => {
+                if (typeof value === "string") provider.set(value);
+              }}
+              accessibilityLabel="模型服务类型"
+              popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
+              backdropClass="bg-black/30"
+              itemClass="rounded-lg px-2.5 py-2 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
             />
             <Input
               testID="credential-label"
@@ -521,7 +535,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
               disabled={busy()}
               class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
             >
-              <Text class="text-sm text-primary-foreground">保存凭据</Text>
+              <Text class="text-sm text-primary-foreground">保存模型服务密钥</Text>
             </Button>
 
             <If
@@ -550,12 +564,12 @@ export function SettingsPanel(props: SettingsPanelProps) {
                 </View>
               }
             >
-              <Text class="text-sm text-muted-foreground">暂无凭据</Text>
+              <Text class="text-sm text-muted-foreground">暂无模型服务密钥</Text>
             </If>
           </View>
 
           <Text class="text-xs text-muted-foreground">
-            服务端未配置主密钥时，保存凭据会返回 503 byok_disabled，并在上方显示错误。
+            服务端未配置主密钥时，保存模型服务密钥会返回 503 byok_disabled，并在上方显示错误。
           </Text>
         </Scroll>
       </If>

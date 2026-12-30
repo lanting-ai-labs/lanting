@@ -14,14 +14,20 @@ import {
   writeToken,
 } from "../api";
 import type { AuthConfig, Me, ModelInfo } from "../api";
-import { beginOidcLogin, beginSamlLogin } from "../auth";
+import {
+  beginOidcLogin,
+  beginSamlLogin,
+  getOidcConfig,
+  saveOidcConfig,
+} from "../auth";
 import {
   TOKEN_EXPIRES_AT_STORAGE_KEY,
   apiBaseUrl,
   isNativeDesktop,
   loadClientConfig,
 } from "../config";
-import { describeError } from "../format";
+import { describeError, modelKey } from "../format";
+import { ModelSelect, modelDisplayTitle, modelGroupLabel } from "./ModelSelect";
 import { ServerPanel } from "./ServerPanel";
 
 export interface AccessGateProps {
@@ -51,6 +57,10 @@ export function AccessGate(props: AccessGateProps) {
   const currentPassword = signal("");
   const newPassword = signal("");
   const confirmPassword = signal("");
+  const customOAuthOpen = signal(false);
+  const customOAuthIssuer = signal("");
+  const customOAuthClientId = signal("");
+  const customOAuthRedirectUri = signal("");
 
   const workspaceName = signal("");
   const workspaceDescription = signal("");
@@ -60,9 +70,9 @@ export function AccessGate(props: AccessGateProps) {
 
   const modelItems = (): SelectItem[] =>
     models().map((model) => ({
-      value: `${model.provider}:${model.id}`,
-      title: model.display_name,
-      group: model.provider,
+      value: modelKey(model),
+      title: modelDisplayTitle(model),
+      group: modelGroupLabel(model),
     }));
 
   const loadSetupModels = async (): Promise<void> => {
@@ -70,7 +80,7 @@ export function AccessGate(props: AccessGateProps) {
       const rows = await listModels();
       models.set(rows);
       if (!defaultModel() && rows[0]) {
-        defaultModel.set(`${rows[0].provider}:${rows[0].id}`);
+        defaultModel.set(modelKey(rows[0]));
       }
     } catch (err) {
       error.set(describeError(err));
@@ -208,6 +218,47 @@ export function AccessGate(props: AccessGateProps) {
     }
   };
 
+  const toggleCustomOAuth = async (): Promise<void> => {
+    if (customOAuthOpen()) {
+      customOAuthOpen.set(false);
+      return;
+    }
+    if (!customOAuthIssuer() && !customOAuthClientId()) {
+      try {
+        const config = await getOidcConfig();
+        customOAuthIssuer.set(config.issuer);
+        customOAuthClientId.set(config.clientId);
+        customOAuthRedirectUri.set(config.redirectUri);
+      } catch {
+        // The user can still fill the fields manually.
+      }
+    }
+    customOAuthOpen.set(true);
+  };
+
+  const loginWithCustomOidc = async (): Promise<void> => {
+    const config = {
+      issuer: customOAuthIssuer().trim(),
+      clientId: customOAuthClientId().trim(),
+      redirectUri: customOAuthRedirectUri().trim(),
+    };
+    if (!config.issuer || !config.clientId || !config.redirectUri) {
+      error.set("请填写 OAuth issuer、client_id 和 redirect_uri");
+      return;
+    }
+    error.set(null);
+    busy.set(true);
+    try {
+      await saveOidcConfig(config);
+      await beginOidcLogin(config);
+      await checkSession();
+    } catch (err) {
+      error.set(describeError(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
   const loginWithSaml = async (): Promise<void> => {
     error.set(null);
     busy.set(true);
@@ -284,6 +335,13 @@ export function AccessGate(props: AccessGateProps) {
     }
   };
 
+  const passwordLoginAvailable = (): boolean =>
+    authConfig()?.password_login === true || authConfig()?.mode === "password";
+  const oidcLoginAvailable = (): boolean =>
+    authConfig()?.mode === "oidc" || Boolean(authConfig()?.oidc);
+  const samlLoginAvailable = (): boolean =>
+    authConfig()?.mode === "saml" || Boolean(authConfig()?.saml);
+
   return (
     <View class="flex-1 bg-background">
       <If when={phase() === "loading"}>
@@ -295,16 +353,19 @@ export function AccessGate(props: AccessGateProps) {
       <If when={phase() !== "loading"}>
         <View class="flex-1 items-center justify-center bg-background p-6">
           <Scroll
-            style={{ width: "100%", maxWidth: 520 }}
+            style={{ width: "100%", maxWidth: 460 }}
             contentStyle={{ padding: 4 }}
           >
             <View
               testID="auth-gate"
               class="gap-4 rounded-2xl border border-border bg-background p-6 shadow-sm"
             >
-              <View class="items-center gap-1">
-                <Text class="text-xl font-semibold text-foreground">Lanting</Text>
-                <Text class="text-xs text-muted-foreground">{phaseLabel()}</Text>
+              <View class="items-center gap-2">
+                <View class="h-12 w-12 items-center justify-center rounded-2xl bg-primary">
+                  <Text class="text-lg font-semibold text-primary-foreground">L</Text>
+                </View>
+                <Text class="text-2xl font-semibold text-foreground">Lanting</Text>
+                <Text class="text-sm text-muted-foreground">{phaseLabel()}</Text>
               </View>
 
               <If when={phase() === "server"}>
@@ -416,12 +477,16 @@ export function AccessGate(props: AccessGateProps) {
                 </View>
               </If>
 
-              <If
-                when={
-                  phase() === "login" && authConfig()?.mode === "password"
-                }
-              >
+              <If when={phase() === "login" && passwordLoginAvailable()}>
                 <View class="gap-3">
+                  <View class="gap-0.5">
+                    <Text class="text-sm font-medium text-foreground">
+                      平台账号登录
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      使用邮箱和密码登录当前工作区
+                    </Text>
+                  </View>
                   <Input
                     testID="auth-email"
                     value={email()}
@@ -429,7 +494,7 @@ export function AccessGate(props: AccessGateProps) {
                     autoCapitalize="none"
                     autoCorrect={false}
                     onChange={({ value }) => email.set(value)}
-                    placeholder="管理员邮箱"
+                    placeholder="name@example.com"
                     style={fieldStyle()}
                   />
                   <Input
@@ -450,39 +515,128 @@ export function AccessGate(props: AccessGateProps) {
                     onPress={() => {
                       void loginWithPassword();
                     }}
-                    class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90"
+                    class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
                   >
                     <Text class="text-sm text-primary-foreground">登录</Text>
                   </Button>
                 </View>
               </If>
 
-              <If when={phase() === "login" && authConfig()?.mode === "oidc"}>
+              <If
+                when={
+                  phase() === "login" &&
+                  (oidcLoginAvailable() ||
+                    samlLoginAvailable() ||
+                    passwordLoginAvailable())
+                }
+              >
+                <View class="flex-row items-center gap-2">
+                  <View class="h-px flex-1 bg-border" />
+                  <Text class="text-[11px] text-muted-foreground">
+                    或使用 OAuth / 企业登录
+                  </Text>
+                  <View class="h-px flex-1 bg-border" />
+                </View>
+              </If>
+
+              <If when={phase() === "login" && oidcLoginAvailable()}>
                 <Button
                   testID="auth-oidc-login"
                   disabled={busy()}
                   onPress={() => {
                     void loginWithOidc();
                   }}
-                  class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90"
+                  class={
+                    passwordLoginAvailable()
+                      ? "rounded-(--radius) border border-border bg-background px-4 py-2.5 active:bg-muted disabled:opacity-50"
+                      : "rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
+                  }
                 >
-                  <Text class="text-sm text-primary-foreground">使用 OIDC 登录</Text>
+                  <Text
+                    class={
+                      passwordLoginAvailable()
+                        ? "text-sm text-foreground"
+                        : "text-sm text-primary-foreground"
+                    }
+                  >
+                    使用 OIDC 登录
+                  </Text>
                 </Button>
               </If>
 
-              <If when={phase() === "login" && authConfig()?.mode === "saml"}>
+              <If when={phase() === "login" && samlLoginAvailable()}>
                 <Button
                   testID="auth-saml-login"
                   disabled={busy()}
                   onPress={() => {
                     void loginWithSaml();
                   }}
-                  class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90"
+                  class="rounded-(--radius) border border-border bg-background px-4 py-2.5 active:bg-muted disabled:opacity-50"
                 >
-                  <Text class="text-sm text-primary-foreground">
-                    使用 SAML SSO 登录
+                  <Text class="text-sm text-foreground">使用 SAML SSO 登录</Text>
+                </Button>
+              </If>
+
+              <If when={phase() === "login"}>
+                <Button
+                  testID="auth-custom-oauth-toggle"
+                  disabled={busy()}
+                  onPress={() => {
+                    void toggleCustomOAuth();
+                  }}
+                  class="rounded-(--radius) border border-border bg-background px-4 py-2.5 active:bg-muted disabled:opacity-50"
+                >
+                  <Text class="text-sm text-foreground">
+                    {customOAuthOpen() ? "收起自定义 OAuth" : "自定义 OAuth 登录"}
                   </Text>
                 </Button>
+              </If>
+
+              <If when={phase() === "login" && customOAuthOpen()}>
+                <View class="gap-3 rounded-(--radius) border border-border bg-muted/30 p-3">
+                  <Text class="text-xs text-muted-foreground">
+                    填写 OIDC / OAuth 服务地址与公开客户端信息
+                  </Text>
+                  <Input
+                    testID="custom-oidc-issuer"
+                    value={customOAuthIssuer()}
+                    onChange={({ value }) => customOAuthIssuer.set(value)}
+                    placeholder="Issuer，例如 https://id.example.com"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={fieldStyle()}
+                  />
+                  <Input
+                    testID="custom-oidc-client-id"
+                    value={customOAuthClientId()}
+                    onChange={({ value }) => customOAuthClientId.set(value)}
+                    placeholder="Client ID"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={fieldStyle()}
+                  />
+                  <Input
+                    testID="custom-oidc-redirect-uri"
+                    value={customOAuthRedirectUri()}
+                    onChange={({ value }) => customOAuthRedirectUri.set(value)}
+                    placeholder="回调地址，例如 http://127.0.0.1/callback"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={fieldStyle()}
+                  />
+                  <Button
+                    testID="custom-oidc-login"
+                    disabled={busy()}
+                    onPress={() => {
+                      void loginWithCustomOidc();
+                    }}
+                    class="rounded-(--radius) bg-primary px-4 py-2.5 active:bg-primary/90 disabled:opacity-50"
+                  >
+                    <Text class="text-sm text-primary-foreground">
+                      使用自定义 OAuth 登录
+                    </Text>
+                  </Button>
+                </View>
               </If>
 
               <If when={phase() === "login" && authConfig()?.mode === "dev"}>

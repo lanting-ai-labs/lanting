@@ -1,12 +1,15 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { Button, Editor } from "nsh/base";
+import { Button, Checkbox, Editor, Input } from "nsh/base";
 
 import {
+  importScannedSessions,
   importWorkspace,
   previewWorkspaceImport,
+  scanImportSessions,
 } from "../api";
 import type {
   ImportCounts,
+  ImportScanSession,
   ImportSource,
   WorkspaceImportPreview,
   WorkspaceImportResult,
@@ -51,6 +54,13 @@ export function ImportPanel(props: ImportPanelProps = {}) {
   const result = signal<WorkspaceImportResult | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
+
+  const scanPath = signal("");
+  const scanSessions = signal<ImportScanSession[]>([]);
+  const selectedKeys = signal<string[]>([]);
+  const scanBusy = signal(false);
+  const scanMessage = signal<string | null>(null);
+  const scanResult = signal<WorkspaceImportResult | null>(null);
 
   const parsePayload = (): Record<string, unknown> | null => {
     try {
@@ -98,10 +108,80 @@ export function ImportPanel(props: ImportPanelProps = {}) {
     }
   };
 
+  const resetScan = (): void => {
+    scanSessions.set([]);
+    selectedKeys.set([]);
+    scanMessage.set(null);
+    scanResult.set(null);
+  };
+
+  const runScan = async (): Promise<void> => {
+    scanMessage.set(null);
+    scanResult.set(null);
+    scanBusy.set(true);
+    try {
+      const rows = await scanImportSessions(
+        source(),
+        scanPath().trim() || undefined,
+      );
+      scanSessions.set(rows);
+      selectedKeys.set(rows.map((row) => row.key));
+      if (rows.length === 0) {
+        scanMessage.set("未在指定目录发现可导入的会话");
+      }
+    } catch (error) {
+      scanMessage.set(describeError(error));
+    } finally {
+      scanBusy.set(false);
+    }
+  };
+
+  const toggleScanKey = (key: string): void => {
+    selectedKeys.update((keys) =>
+      keys.includes(key) ? keys.filter((item) => item !== key) : [...keys, key],
+    );
+  };
+
+  const allScanSelected = (): boolean =>
+    scanSessions().length > 0 &&
+    scanSessions().every((session) => selectedKeys().includes(session.key));
+
+  const toggleAllScan = (): void => {
+    selectedKeys.set(
+      allScanSelected() ? [] : scanSessions().map((session) => session.key),
+    );
+  };
+
+  const runScanImport = async (): Promise<void> => {
+    const keys = selectedKeys();
+    if (keys.length === 0) {
+      scanMessage.set("请至少勾选一个会话");
+      return;
+    }
+    scanMessage.set(null);
+    scanBusy.set(true);
+    try {
+      const imported = await importScannedSessions(source(), keys);
+      scanResult.set(imported);
+      scanSessions.set([]);
+      selectedKeys.set([]);
+      props.onImported?.();
+    } catch (error) {
+      scanMessage.set(describeError(error));
+    } finally {
+      scanBusy.set(false);
+    }
+  };
+
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">Import</Text>
+        <View class="gap-0.5">
+          <Text class="text-sm font-medium text-foreground">导入来源</Text>
+          <Text class="text-xs text-muted-foreground">
+            选择要扫描或导入的 Agent
+          </Text>
+        </View>
         <View class="flex-row flex-wrap gap-1">
           <Each of={sources} key={(item) => item.id}>
             {(item) => (
@@ -109,13 +189,14 @@ export function ImportPanel(props: ImportPanelProps = {}) {
                 testID={`import-source-${item().id}`}
                 onPress={() => {
                   source.set(item().id);
+                  resetScan();
                   preview.set(null);
                   result.set(null);
                 }}
                 class={
                   source() === item().id
-                    ? "rounded-(--radius) bg-primary/10 px-2 py-1"
-                    : "rounded-(--radius) px-2 py-1 active:bg-muted"
+                    ? "rounded-(--radius) bg-primary/10 px-2.5 py-1.5"
+                    : "rounded-(--radius) px-2.5 py-1.5 active:bg-muted"
                 }
               >
                 <Text class="text-xs text-foreground">{item().label}</Text>
@@ -123,9 +204,150 @@ export function ImportPanel(props: ImportPanelProps = {}) {
             )}
           </Each>
         </View>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <View class="gap-0.5">
+          <Text class="text-sm font-medium text-foreground">一键扫描会话</Text>
+          <Text class="text-xs text-muted-foreground">
+            扫描本机 Agent 会话目录，勾选后导入到当前空间
+          </Text>
+        </View>
+        <Input
+          testID="import-scan-path"
+          value={scanPath()}
+          onChange={({ value }) => scanPath.set(value)}
+          placeholder="扫描目录（可选，留空使用该 Agent 默认目录）"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderWidth: 1,
+            borderColor: "#d0d7de",
+            borderRadius: 8,
+          }}
+        />
+        <Button
+          testID="import-scan"
+          disabled={scanBusy()}
+          onPress={() => {
+            void runScan();
+          }}
+          class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+        >
+          <Text class="text-sm text-primary-foreground">
+            {scanBusy() ? "扫描中…" : "一键扫描"}
+          </Text>
+        </Button>
+        <If when={scanMessage()}>
+          {(text) => (
+            <Text testID="import-scan-message" class="text-xs text-destructive">
+              {text()}
+            </Text>
+          )}
+        </If>
+
+        <If when={scanSessions().length > 0}>
+          <View class="gap-2 rounded-(--radius) border border-border p-2">
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-xs font-medium text-foreground">
+                发现 {scanSessions().length} 个会话
+              </Text>
+              <Checkbox
+                testID="import-scan-select-all"
+                checked={allScanSelected()}
+                onChange={toggleAllScan}
+                class="flex-row items-center gap-1"
+                indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                indicator={
+                  <Text class="text-xs text-primary-foreground">✓</Text>
+                }
+              >
+                <Text class="text-xs text-foreground">全选</Text>
+              </Checkbox>
+            </View>
+            <Each
+              of={scanSessions().map((session, index) => ({ session, index }))}
+              key={(row) => row.session.key}
+            >
+              {(row) => (
+                <View class="flex-row items-start gap-2 rounded-(--radius) bg-muted/30 p-2">
+                  <Checkbox
+                    testID={`import-scan-session-${row().index}`}
+                    checked={selectedKeys().includes(row().session.key)}
+                    onChange={() => toggleScanKey(row().session.key)}
+                    class="pt-0.5"
+                    indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                    indicator={
+                      <Text class="text-xs text-primary-foreground">✓</Text>
+                    }
+                  />
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text class="text-xs font-medium text-foreground">
+                      {row().session.title}
+                    </Text>
+                    <Text class="text-[11px] text-muted-foreground">
+                      {row().session.message_count} 条消息 · {row().session.path}
+                    </Text>
+                    <If when={row().session.preview}>
+                      <Text
+                        class="text-[11px] text-muted-foreground"
+                        style={{ numberOfLines: 2 }}
+                      >
+                        {row().session.preview}
+                      </Text>
+                    </If>
+                  </View>
+                </View>
+              )}
+            </Each>
+            <Button
+              testID="import-scan-import"
+              disabled={scanBusy() || selectedKeys().length === 0}
+              onPress={() => {
+                void runScanImport();
+              }}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {scanBusy()
+                  ? "导入中…"
+                  : `导入所选（${selectedKeys().length}）`}
+              </Text>
+            </Button>
+          </View>
+        </If>
+
+        <If when={scanResult()}>
+          {(item) => (
+            <View
+              testID="import-scan-result"
+              class="gap-1 rounded-(--radius) border border-primary/30 bg-primary/5 p-3"
+            >
+              <Text class="text-sm font-medium text-foreground">
+                已导入 · {countSummary(item().imported) || "0 项"}
+              </Text>
+              <If when={countSummary(item().skipped) !== ""}>
+                <Text class="text-xs text-muted-foreground">
+                  已跳过 · {countSummary(item().skipped)}
+                </Text>
+              </If>
+            </View>
+          )}
+        </If>
+      </View>
+
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <View class="gap-0.5">
+          <Text class="text-sm font-medium text-foreground">手动 JSON 导入</Text>
+          <Text class="text-xs text-muted-foreground">
+            粘贴完整导入包，先预览再导入
+          </Text>
+        </View>
         <View
           class="rounded-(--radius) border border-input"
-          style={{ height: 230 }}
+          style={{ height: 200 }}
         >
           <Editor
             testID="import-payload-editor"

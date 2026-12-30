@@ -39,14 +39,14 @@ mod transport;
 
 pub use anthropic::AnthropicProvider;
 pub use capabilities::{
-    ENV_EXTRA_MODELS, ModelInfo, capabilities_for, known_models, provider_for_model,
-    upstream_model_id,
+    ENV_EXTRA_MODELS, ModelInfo, capabilities_for, known_models, model_config_selector,
+    parse_model_config_selector, provider_for_model, upstream_model_id,
 };
 pub use gemini::GeminiProvider;
 pub use mock::{MockProvider, ScriptedTurn};
 pub use openai::OpenAiProvider;
 pub use openai_compat::{CapabilitiesProfile, CompatOptions, OpenAiCompatProvider};
-pub use registry::{ProviderRegistry, build_provider};
+pub use registry::{ProviderRegistry, build_provider, build_provider_with_capabilities};
 pub use sse::{SseFrame, SseParser};
 
 /// What a model can do, as far as the runtime is concerned.

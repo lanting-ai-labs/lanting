@@ -43,7 +43,7 @@ function workspace(overrides: Record<string, unknown> = {}) {
   };
 }
 
-test("临时会话和文本附件会随请求发送", async () => {
+test("文本附件会随请求发送", async () => {
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -60,7 +60,7 @@ test("临时会话和文本附件会随请求发送", async () => {
           title: "",
           pinned: false,
           archived: false,
-          temporary: true,
+          temporary: false,
           project_id: null,
         },
       },
@@ -84,9 +84,8 @@ test("临时会话和文本附件会随请求发送", async () => {
       data: new TextEncoder().encode("attachment marker"),
     },
   ]);
-  await app.press("id:new-temporary-session");
+  await app.press("id:new-session");
   await app.waitFor(`id:session-title-${TEMP_ID}`);
-  expect(app.texts().some((text) => text.includes("临时 ·"))).toBe(true);
   await app.press("id:composer-tools-toggle");
   await app.press("id:attach-file");
   await app.waitFor("id:pending-attachment-0");
@@ -98,7 +97,7 @@ test("临时会话和文本附件会随请求发送", async () => {
   const createSession = app
     .requests()
     .find((request) => request.method === "POST" && request.url === `${BASE}/sessions`);
-  expect(JSON.parse(createSession?.body ?? "{}").temporary).toBe(true);
+  expect(JSON.parse(createSession?.body ?? "{}").temporary).toBeUndefined();
 
   const createRun = app
     .requests()

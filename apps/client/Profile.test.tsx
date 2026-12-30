@@ -105,7 +105,9 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
 
   await app.clear("id:profile-display-name");
   await app.type("id:profile-display-name", "Ada");
-  await app.type("id:profile-default-model", "openai:gpt-4o");
+  await app.press("id:profile-default-model");
+  await app.waitFor("text:GPT-4o");
+  await app.press("text:GPT-4o");
   await app.type("id:profile-nickname", "Ada");
   await app.type("id:profile-occupation", "Researcher");
   await app.type("id:profile-about-user", "Builds developer tools");

@@ -12,7 +12,7 @@ use crate::anthropic::AnthropicProvider;
 use crate::gemini::GeminiProvider;
 use crate::openai::OpenAiProvider;
 use crate::openai_compat::{CapabilitiesProfile, OpenAiCompatProvider};
-use crate::{ModelProvider, ProviderError};
+use crate::{ModelCapabilities, ModelProvider, ProviderError};
 
 /// Builds the adapter for `provider`.
 ///
@@ -31,6 +31,19 @@ pub fn build_provider(
     api_key: String,
     base_url: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, ProviderError> {
+    build_provider_with_capabilities(provider, api_key, base_url, None)
+}
+
+/// Builds the adapter for `provider` with optional model capability overrides.
+///
+/// `openai-compat` uses the supplied capabilities verbatim; other providers
+/// keep their built-in capability lookup.
+pub fn build_provider_with_capabilities(
+    provider: &str,
+    api_key: String,
+    base_url: Option<String>,
+    capabilities: Option<ModelCapabilities>,
+) -> Result<Arc<dyn ModelProvider>, ProviderError> {
     let name = canonical_provider_name(provider);
     let base_url = base_url.unwrap_or_default();
 
@@ -44,10 +57,11 @@ pub fn build_provider(
                     "openai-compat requires a base_url".to_owned(),
                 ));
             }
+            let profile = capabilities
+                .map(CapabilitiesProfile::Custom)
+                .unwrap_or(CapabilitiesProfile::Generic);
             Ok(Arc::new(OpenAiCompatProvider::new(
-                api_key,
-                base_url,
-                CapabilitiesProfile::Generic,
+                api_key, base_url, profile,
             )))
         }
         other => Err(ProviderError::Unsupported(format!(
@@ -309,5 +323,25 @@ mod tests {
         registry.clear();
         assert!(registry.is_empty());
         assert!(registry.get("gemini").is_none());
+    }
+
+    #[test]
+    fn custom_capabilities_override_the_openai_compat_profile() {
+        let capabilities = ModelCapabilities {
+            tools: true,
+            vision: true,
+            reasoning: true,
+            prompt_cache: true,
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+        };
+        let provider = build_provider_with_capabilities(
+            "openai-compat",
+            "sk-test-0000".to_owned(),
+            Some("https://gateway.invalid/v1".to_owned()),
+            Some(capabilities),
+        )
+        .expect("compat provider builds with custom capabilities");
+        assert_eq!(provider.capabilities("any-model"), capabilities);
     }
 }

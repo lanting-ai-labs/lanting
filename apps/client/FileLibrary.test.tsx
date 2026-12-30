@@ -181,7 +181,7 @@ test("可以从文件库选择文件并随消息发送 file_id", async () => {
     },
   });
 
-  await app.press("id:new-temporary-session");
+  await app.press("id:new-session");
   await app.waitFor(`id:session-title-${TEMP_ID}`);
   await app.type("id:message-input", "@文件");
   await app.waitFor(`id:composer-context-option-file-${FILE_ID}`);

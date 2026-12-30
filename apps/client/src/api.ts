@@ -229,6 +229,7 @@ export interface PublicSamlConfig {
 
 export interface AuthConfig {
   mode: "oidc" | "saml" | "password" | "dev";
+  password_login?: boolean;
   oidc?: PublicOidcConfig | null;
   saml?: PublicSamlConfig | null;
   features?: {
@@ -355,6 +356,44 @@ export interface ModelInfo {
   provider: string;
   display_name: string;
   capabilities: ModelCapabilities;
+  selector?: string;
+  source?: "builtin" | "team" | "personal";
+  config_id?: string;
+  config_name?: string;
+}
+
+export type ModelConfigScope = "team" | "personal";
+
+export interface ModelConfigModel {
+  id: string;
+  display_name: string;
+  capabilities: ModelCapabilities;
+}
+
+export interface ModelConfig {
+  id: string;
+  scope: ModelConfigScope;
+  name: string;
+  provider: string;
+  base_url: string;
+  models: ModelConfigModel[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ModelConfigInput {
+  scope?: ModelConfigScope;
+  name: string;
+  provider?: string;
+  base_url: string;
+  token?: string;
+  models: ModelConfigModel[];
+}
+
+export interface FetchModelsInput {
+  base_url: string;
+  token?: string;
+  config_id?: string;
 }
 
 export interface UsageSummary {
@@ -471,6 +510,15 @@ export interface WorkspaceImportResult {
   project_ids: string[];
   session_ids: string[];
   agent_ids: string[];
+}
+
+export interface ImportScanSession {
+  key: string;
+  title: string;
+  source: string;
+  path: string;
+  message_count: number;
+  preview: string;
 }
 
 export interface Run {
@@ -1994,6 +2042,34 @@ export function importWorkspace(
   );
 }
 
+/** Scan local agent sessions for manual selection. */
+export function scanImportSessions(
+  source: ImportSource,
+  path?: string,
+  options: ApiOptions = {},
+): Promise<ImportScanSession[]> {
+  return request<ImportScanSession[]>(
+    "POST",
+    "/imports/scan",
+    definedFields({ source, path }),
+    options,
+  );
+}
+
+/** Import only the selected scanned sessions. */
+export function importScannedSessions(
+  source: ImportSource,
+  keys: string[],
+  options: ApiOptions = {},
+): Promise<WorkspaceImportResult> {
+  return request<WorkspaceImportResult>(
+    "POST",
+    "/imports/scan/import",
+    { source, keys },
+    options,
+  );
+}
+
 /** Delete the current user's account. */
 export function deleteMyAccount(options: ApiOptions = {}): Promise<void> {
   return request<void>("DELETE", "/me", undefined, options);
@@ -2892,16 +2968,107 @@ export function importProjectShare(
   );
 }
 
+export interface ModelListOptions extends ApiOptions {
+  /** Include models outside the current space allowlist. */
+  all?: boolean;
+}
+
 /** List the model catalogue (`GET /models`). */
-export async function listModels(options: ApiOptions = {}): Promise<ModelInfo[]> {
+export async function listModels(options: ModelListOptions = {}): Promise<ModelInfo[]> {
+  const path = withQuery("/models", [["all", options.all ? true : undefined]]);
   const data = await request<ModelInfo[] | { models?: ModelInfo[] }>(
     "GET",
-    "/models",
+    path,
     undefined,
     options,
   );
   if (Array.isArray(data)) return data;
   return data?.models ?? [];
+}
+
+/** List team and personal model configurations (`GET /model-configs`). */
+export async function listModelConfigs(
+  scope?: ModelConfigScope,
+  options: ApiOptions = {},
+): Promise<ModelConfig[]> {
+  const path = withQuery("/model-configs", [["scope", scope]]);
+  const data = await request<ModelConfig[] | { configs?: ModelConfig[] }>(
+    "GET",
+    path,
+    undefined,
+    options,
+  );
+  return Array.isArray(data) ? data : (data?.configs ?? []);
+}
+
+/** Create a model configuration (`POST /model-configs`). */
+export function createModelConfig(
+  input: ModelConfigInput,
+  options: ApiOptions = {},
+): Promise<ModelConfig> {
+  return request<ModelConfig>(
+    "POST",
+    "/model-configs",
+    definedFields({
+      scope: input.scope,
+      name: input.name,
+      provider: input.provider,
+      base_url: input.base_url,
+      token: input.token,
+      models: input.models,
+    }),
+    options,
+  );
+}
+
+/** Update a model configuration (`PATCH /model-configs/{id}`). */
+export function updateModelConfig(
+  configId: string,
+  input: ModelConfigInput,
+  options: ApiOptions = {},
+): Promise<ModelConfig> {
+  return request<ModelConfig>(
+    "PATCH",
+    `/model-configs/${encodeURIComponent(configId)}`,
+    definedFields({
+      name: input.name,
+      provider: input.provider,
+      base_url: input.base_url,
+      token: input.token,
+      models: input.models,
+    }),
+    options,
+  );
+}
+
+/** Revoke a model configuration (`DELETE /model-configs/{id}`). */
+export function deleteModelConfig(
+  configId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/model-configs/${encodeURIComponent(configId)}`,
+    undefined,
+    options,
+  );
+}
+
+/** Fetch models from an OpenAI-compatible endpoint (`POST /model-configs/fetch-models`). */
+export function fetchModelConfigModels(
+  input: FetchModelsInput,
+  options: ApiOptions = {},
+): Promise<ModelConfigModel[]> {
+  return request<ModelConfigModel[]>(
+    "POST",
+    "/model-configs/fetch-models",
+    definedFields({
+      base_url: input.base_url,
+      token: input.token,
+      config_id: input.config_id,
+    }),
+    options,
+  );
 }
 
 /** Read the token usage summary (`GET /usage?from=&to=`). */

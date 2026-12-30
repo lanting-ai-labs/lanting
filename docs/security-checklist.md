@@ -35,7 +35,7 @@ Use this list before exposing a lanting deployment to untrusted users.
 - Desktop access tokens live in Keychain/Credential Manager/Secret Service.
   Mobile/web Storage is only the documented fallback where no native vault API
   exists.
-- BYOK keys and MCP bearer tokens are AEAD ciphertext in Postgres. The master key
+- Model service keys, model configuration tokens and MCP bearer tokens are AEAD ciphertext in Postgres. The master key
   comes from the environment/secret manager and never enters the database.
 - Personal environment secrets use the same AEAD master key, are listed without
   ciphertext or plaintext, and resolve only for their owning user. Shared

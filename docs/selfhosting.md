@@ -141,10 +141,14 @@ members are invited from the same panel with a space and role.
 
 ## 4. Provider credentials
 
-Each space can store BYOK credentials through the settings UI. Deployment-level
-fallbacks use `LANTING_OPENAI_API_KEY`, `LANTING_ANTHROPIC_API_KEY`,
-`LANTING_GEMINI_API_KEY` and `LANTING_OPENAI_COMPAT_API_KEY`; keep them in
-`deploy/selfhost.env` or an external secret manager.
+Each space can store model service keys and team/personal model configurations
+through the settings UI. Model configurations accept a base URL and token,
+fetch models from an OpenAI-compatible `/models` endpoint, and let users adjust
+context window, maximum output, multimodal, tool and reasoning capabilities.
+Deployment-level fallbacks use `LANTING_OPENAI_API_KEY`,
+`LANTING_ANTHROPIC_API_KEY`, `LANTING_GEMINI_API_KEY` and
+`LANTING_OPENAI_COMPAT_API_KEY`; keep them in `deploy/selfhost.env` or an
+external secret manager.
 
 For an OpenAI-compatible gateway, set `LANTING_DEFAULT_PROVIDER=openai-compat`,
 `LANTING_OPENAI_COMPAT_BASE_URL` and `LANTING_DEFAULT_MODEL`. Gateways whose

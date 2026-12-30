@@ -3,10 +3,12 @@ import { Button } from "nsh/base";
 
 import { getTeamConfig } from "../api";
 import type { TeamConfig } from "../api";
-import { describeError } from "../format";
+import { describeError, modelKey } from "../format";
+import { modelCapabilitySummary, modelSourceLabel } from "./ModelSelect";
 
 export interface TeamConfigPanelProps {
   onRefresh?: () => void;
+  embedded?: boolean;
 }
 
 export function TeamConfigPanel(props: TeamConfigPanelProps = {}) {
@@ -27,8 +29,8 @@ export function TeamConfigPanel(props: TeamConfigPanelProps = {}) {
   };
   void load();
 
-  return (
-    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 12 }}>
+  const body = (
+    <View class="gap-3">
       <View class="flex-row items-center justify-between gap-2">
         <View class="gap-0.5">
           <Text class="text-sm font-semibold text-foreground">团队配置</Text>
@@ -102,11 +104,15 @@ export function TeamConfigPanel(props: TeamConfigPanelProps = {}) {
                 }
               >
                 <View class="flex-row flex-wrap gap-1.5">
-                  <Each of={current().models} key={(model) => `${model.provider}:${model.id}`}>
+                  <Each of={current().models} key={(model) => modelKey(model)}>
                     {(model) => (
-                      <View class="rounded-full border border-border px-2.5 py-1">
-                        <Text class="text-xs text-foreground">
-                          {model().display_name}
+                      <View class="flex-row items-center gap-1 rounded-full border border-border px-2.5 py-1">
+                        <Text class="text-xs text-foreground">{model().display_name}</Text>
+                        <Text class="text-[10px] text-muted-foreground">
+                          {modelSourceLabel(model())}
+                          {modelCapabilitySummary(model())
+                            ? ` · ${modelCapabilitySummary(model())}`
+                            : ""}
                         </Text>
                       </View>
                     )}
@@ -196,6 +202,12 @@ export function TeamConfigPanel(props: TeamConfigPanelProps = {}) {
           </View>
         )}
       </If>
+    </View>
+  );
+  if (props.embedded) return body;
+  return (
+    <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12 }}>
+      {body}
     </Scroll>
   );
 }

@@ -20,8 +20,10 @@ import {
   writeActiveSpace,
 } from "../api";
 import type { Invitation, Me, Member, Membership, ModelInfo } from "../api";
-import { describeError } from "../format";
+import { describeError, modelKey } from "../format";
 import type { StoredAccount } from "../vault";
+import { modelDisplayTitle, modelGroupLabel } from "./ModelSelect";
+import { TeamConfigPanel } from "./TeamConfigPanel";
 
 const roleItems: SelectItem[] = [
   { value: "owner", title: "Owner" },
@@ -81,9 +83,9 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
   const modelItems = (): SelectItem[] => [
     { value: "", title: "跟随父空间 / 服务端默认" },
     ...models().map((model) => ({
-      value: `${model.provider}:${model.id}`,
-      title: model.display_name,
-      group: model.provider,
+      value: modelKey(model),
+      title: modelDisplayTitle(model),
+      group: modelGroupLabel(model),
     })),
   ];
 
@@ -661,6 +663,9 @@ export function WorkspacePanel(props: WorkspacePanelProps = {}) {
           </List>
         </View>
       </If>
+      <View class="border-t border-border pt-3">
+        <TeamConfigPanel embedded />
+      </View>
     </Scroll>
   );
 }

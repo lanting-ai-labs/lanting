@@ -121,9 +121,9 @@ test("可以创建、立即运行并暂停定时任务", async () => {
     },
   });
 
-  await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-tasks");
-  await app.press("id:settings-tab-tasks");
+  await app.press("id:open-tasks");
+  await app.waitFor("id:task-new");
+  await app.press("id:task-new");
   await app.waitFor("id:task-name");
   await app.type("id:task-name", "Morning digest");
   await app.type("id:task-prompt", "Summarize overnight changes");
@@ -195,9 +195,9 @@ test("可以创建带时区和星期的每周任务", async () => {
     },
   });
 
-  await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-tasks");
-  await app.press("id:settings-tab-tasks");
+  await app.press("id:open-tasks");
+  await app.waitFor("id:task-new");
+  await app.press("id:task-new");
   await app.waitFor("id:task-name");
   await app.type("id:task-name", "Weekly review");
   await app.type("id:task-prompt", "Review metrics");
@@ -301,9 +301,9 @@ test("可以创建 Webhook 任务、复制并轮换 URL", async () => {
     },
   });
 
-  await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-tasks");
-  await app.press("id:settings-tab-tasks");
+  await app.press("id:open-tasks");
+  await app.waitFor("id:task-new");
+  await app.press("id:task-new");
   await app.waitFor("id:task-name");
   await app.type("id:task-name", "Deploy watcher");
   await app.type("id:task-prompt", "Summarize deployment events");
@@ -378,9 +378,7 @@ test("可以生成、复制并撤销任务分享链接", async () => {
     }),
   });
 
-  await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-tasks");
-  await app.press("id:settings-tab-tasks");
+  await app.press("id:open-tasks");
   await app.waitFor(`id:task-row-${TASK_ID}`);
   await app.press(`id:task-share-${TASK_ID}`);
   await app.waitFor("id:task-share-dialog");
@@ -438,6 +436,5 @@ test("可以通过分享链接导入任务并打开任务面板", async () => {
           request.url === `${BASE}/task-shares/${SHARE_TOKEN}/import`,
       ),
   );
-  await app.waitFor("id:settings-dialog");
   await app.waitFor(`id:task-row-${IMPORTED_ID}`);
 });

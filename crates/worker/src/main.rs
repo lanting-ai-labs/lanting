@@ -33,8 +33,8 @@ use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenRe
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpClient, McpToolset, StdioMcpClient};
 use lanting_provider::{
     ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
-    ModelProvider, OpenAiProvider, RemixVideoRequest, ScriptedTurn, StreamEvent, ToolSpec,
-    VideoRequest,
+    ModelCapabilities, ModelProvider, OpenAiProvider, RemixVideoRequest, ScriptedTurn, StreamEvent,
+    ToolSpec, VideoRequest,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
@@ -43,7 +43,8 @@ use lanting_store::{
     RunRow, Store,
     agent_actions::{self, StoredAgentAction},
     agents, audit_webhooks, computers, credentials, documents, github_connections, hooks,
-    integrations, media, messages, notifications, projects, provisioning, runs, sessions, tasks,
+    integrations, media, messages, model_configs, notifications, projects, provisioning, runs,
+    sessions, tasks,
 };
 use lanting_tools::{
     ApprovalPolicy, FilePublishTool, HttpActionTool, Tool, ToolApproval, ToolContext, ToolError,
@@ -4100,6 +4101,13 @@ struct WorkerProviderResolver {
     cipher: Option<Cipher>,
 }
 
+#[derive(Deserialize)]
+struct StoredModelMetadata {
+    id: String,
+    #[serde(default)]
+    capabilities: ModelCapabilities,
+}
+
 impl WorkerProviderResolver {
     fn new(store: Store) -> Self {
         let cipher = match Cipher::from_env() {
@@ -4162,6 +4170,46 @@ impl ModelProviderResolver for WorkerProviderResolver {
         space_id: SpaceId,
         model: &str,
     ) -> Result<Arc<dyn ModelProvider>, String> {
+        if let Some((config_id, model_id)) = lanting_provider::parse_model_config_selector(model) {
+            let config_id = uuid::Uuid::parse_str(config_id)
+                .map_err(|err| format!("invalid model configuration selector: {err}"))?;
+            let mut tx =
+                self.store.begin_tenant(tenant_id).await.map_err(|err| {
+                    format!("could not open model configuration transaction: {err}")
+                })?;
+            let secret = model_configs::get_secret(&mut tx, config_id)
+                .await
+                .map_err(|err| format!("could not load model configuration: {err}"))?;
+            tx.commit()
+                .await
+                .map_err(|err| format!("could not commit model configuration lookup: {err}"))?;
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                "model configuration requires LANTING_MASTER_KEY to decrypt its token".to_owned()
+            })?;
+            let plaintext = cipher
+                .decrypt(&secret.ciphertext, &secret.nonce)
+                .map_err(|err| format!("could not decrypt model configuration token: {err}"))?;
+            let token = String::from_utf8(plaintext)
+                .map_err(|_| "decrypted model configuration token is not UTF-8".to_owned())?;
+            let models = serde_json::from_value::<Vec<StoredModelMetadata>>(secret.row.models)
+                .unwrap_or_default();
+            let capabilities = models
+                .iter()
+                .find(|entry| entry.id == model_id)
+                .map(|entry| entry.capabilities);
+            return lanting_provider::build_provider_with_capabilities(
+                &secret.row.provider,
+                token,
+                Some(secret.row.base_url),
+                capabilities,
+            )
+            .map_err(|err| {
+                format!(
+                    "could not build configured provider {}: {err}",
+                    secret.row.provider
+                )
+            });
+        }
         let provider = select_provider(model, |key| std::env::var(key).ok())?;
         if provider == "mock" {
             return Ok(mock_provider());

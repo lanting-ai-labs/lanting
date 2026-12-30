@@ -172,8 +172,8 @@ test("客户端展示服务端下发的团队配置与父空间继承", async ()
   });
 
   await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-teamConfig");
-  await app.press("id:settings-tab-teamConfig");
+  await app.waitFor("id:settings-tab-workspace");
+  await app.press("id:settings-tab-workspace");
   await app.waitFor("id:team-config-space-meta");
 
   expect(app.texts().some((text) => text.includes("团队知识 MCP"))).toBe(true);

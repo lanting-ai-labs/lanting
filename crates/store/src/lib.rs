@@ -109,6 +109,7 @@ pub mod memberships;
 pub mod memories;
 pub mod merge;
 pub mod messages;
+pub mod model_configs;
 pub mod models;
 pub mod notifications;
 pub mod pats;
@@ -144,6 +145,7 @@ pub mod workspace_plugins;
 
 pub use error::{Result, StoreError};
 pub use file_exports::FileExportTokenRow;
+pub use model_configs::{ModelConfigRow, ModelConfigSecret};
 pub use models::{
     AgentHookRow, AgentId, AgentListingId, AgentListingMetricRow, AgentListingRow, AgentRow,
     AgentShareRow, AgentVersionRow, ApprovalId, ApprovalRow, ApprovalStatus, ArtifactCommentRow,

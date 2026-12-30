@@ -59,6 +59,8 @@ test("SAML 启用时设置页提供企业单点登录入口", async () => {
 
   await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
   await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-server");
+  await app.press("id:settings-tab-server");
   await app.waitFor("id:saml-login");
   await app.press("id:saml-login");
   await app.waitUntil(() =>

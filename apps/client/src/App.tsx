@@ -158,7 +158,7 @@ import {
   withParticipantCursor,
 } from "./collab-protocol";
 import type { CollabParticipant, CursorPosition } from "./collab-protocol";
-import { describeError, formatDetail, sortSessions } from "./format";
+import { describeError, formatDetail, modelKey, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
 import { audioMime, documentMime, isDocumentMime, videoMime } from "./file-types";
 import { storedMessagesToChat } from "./messages";
@@ -207,6 +207,7 @@ import type { SettingsTab } from "./components/SettingsPanel";
 import { SpacePanel } from "./components/SpacePanel";
 import type { SpaceTab } from "./components/SpacePanel";
 import { SitePanel } from "./components/SitePanel";
+import { TasksPanel } from "./components/TasksPanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
@@ -466,6 +467,7 @@ export function App() {
   const sidebarCollapsed = signal(false);
   const settingsOpen = signal(false);
   const settingsInitialTab = signal<SettingsTab>("credentials");
+  const toolPanel = signal<"chat" | "tasks">("chat");
   const hasMoreSessions = signal(false);
   const loadingMoreSessions = signal(false);
   const exportOpen = signal(false);
@@ -2366,11 +2368,6 @@ export function App() {
   const openShareDialog = (): void => {
     const sessionId = activeSessionId();
     if (!sessionId) return;
-    const session = sessions().find((item) => item.id === sessionId);
-    if (session?.temporary) {
-      errorText.set("临时会话不能创建分享链接");
-      return;
-    }
     shareOpen.set(true);
     sharesSeq += 1;
     shareMessage.set(null);
@@ -3370,7 +3367,7 @@ export function App() {
       const catalogue = await listModels();
       models.set(catalogue);
       const selected = selectedModel();
-      if (selected && !catalogue.some((model) => `${model.provider}:${model.id}` === selected)) {
+      if (selected && !catalogue.some((model) => modelKey(model) === selected)) {
         selectModel(null);
       }
     } catch {
@@ -3656,9 +3653,9 @@ export function App() {
       const option = models().find(
         (model) =>
           model.id === configured ||
-          `${model.provider}:${model.id}` === configured,
+          modelKey(model) === configured,
       );
-      const fallback = option ? `${option.provider}:${option.id}` : configured || null;
+      const fallback = option ? modelKey(option) : configured || null;
       workspaceDefaultModel.set(fallback);
     } catch {
       workspaceDefaultModel.set(null);
@@ -3997,7 +3994,7 @@ export function App() {
     if (!effort) return null;
     const key = selectedModel();
     const model = models().find(
-      (item) => `${item.provider}:${item.id}` === key || item.id === key,
+      (item) => modelKey(item) === key || item.id === key,
     );
     return model?.capabilities.reasoning ? effort : null;
   };
@@ -4187,7 +4184,7 @@ export function App() {
     if (running()) stop();
     errorText.set(null);
     try {
-      sessions.update((list) => list.filter((session) => !session.temporary));
+      toolPanel.set("chat");
       const created = await createSession(undefined, { projectId: activeProjectId() });
       sessions.update((list) => sortSessions([created, ...list]));
       activeSessionId.set(created.id);
@@ -4201,62 +4198,14 @@ export function App() {
     }
   };
 
-  const createGroupChat = async (
-    title: string,
-    userIds: string[],
-  ): Promise<boolean> => {
-    if (running()) stop();
-    errorText.set(null);
-    try {
-      const created = await createSession(title.trim() || "群聊", {
-        projectId: activeProjectId(),
-        groupChat: true,
-        participantUserIds: userIds,
-      });
-      sessions.update((list) => sortSessions([created, ...list]));
-      activeSessionId.set(created.id);
-      branchRootId.set(created.id);
-      branchFamily.set([]);
-      clearMessages();
-      await loadSessionMessages(created.id, true);
-      if (narrow()) section.set("chat");
-      return true;
-    } catch (error) {
-      errorText.set(describeError(error));
-      return false;
-    }
-  };
-
-  const newTemporarySession = async (): Promise<void> => {
-    if (running()) stop();
-    errorText.set(null);
-    try {
-      sessions.update((list) => list.filter((session) => !session.temporary));
-      const created = await createSession(undefined, {
-        projectId: activeProjectId(),
-        temporary: true,
-      });
-      sessions.update((list) => [created, ...list]);
-      activeSessionId.set(created.id);
-      branchRootId.set(created.id);
-      branchFamily.set([]);
-      clearMessages();
-      loadedSessionId = created.id;
-      if (narrow()) section.set("chat");
-    } catch (error) {
-      errorText.set(describeError(error));
-    }
-  };
-
   const selectSession = (id: string): void => {
     if (id === activeSessionId() && branchFamily().length <= 1) {
+      toolPanel.set("chat");
       if (narrow()) section.set("chat");
       return;
     }
     if (running()) stop();
-    sessions.update((list) =>
-      list.filter((session) => !(session.temporary && session.id !== id)),
-    );
+    toolPanel.set("chat");
     pendingAttachments.set([]);
     editMessage.set(null);
     errorText.set(null);
@@ -4362,8 +4311,8 @@ export function App() {
       }
       if (taskShareTokenFromInput(input)) {
         const imported = await importTaskShare(token);
-        settingsInitialTab.set("tasks");
-        settingsOpen.set(true);
+        settingsOpen.set(false);
+        toolPanel.set("tasks");
         statusText.set(`已导入定时任务“${imported.name}”`);
         return true;
       }
@@ -4378,12 +4327,6 @@ export function App() {
       errorText.set(describeError(error));
       return false;
     }
-  };
-
-  const handleSearchChange = (value: string): void => {
-    searchQuery.set(value);
-    errorText.set(null);
-    void loadSessions();
   };
 
   const toggleArchived = (): void => {
@@ -4625,7 +4568,6 @@ export function App() {
             projects={projects}
             activeProjectId={activeProjectId}
             showArchived={showArchived}
-            searchQuery={searchQuery}
             accounts={accounts}
             activeAccountId={activeAccountId}
             narrow={narrow}
@@ -4633,15 +4575,16 @@ export function App() {
             onNewSession={() => {
               void newSession();
             }}
-            onNewTemporarySession={() => {
-              void newTemporarySession();
-            }}
             onOpenSpace={() => {
               spaceInitialTab.set("pages");
               spaceOpen.set(true);
             }}
+            onOpenTasks={() => {
+              settingsOpen.set(false);
+              toolPanel.set("tasks");
+              if (narrow()) section.set("chat");
+            }}
             onOpenLockedChats={() => lockedChatsOpen.set(true)}
-            onCreateGroupChat={createGroupChat}
             onImportShare={importSharedConversation}
             onRenameSession={renameSession}
             onTogglePin={togglePin}
@@ -4649,11 +4592,13 @@ export function App() {
             onLockSession={lockSessionAction}
             onDeleteSession={confirmDeleteSession}
             onMoveSessions={moveSessionsAction}
-            onSearchChange={handleSearchChange}
             onOpenSearch={() => searchOpen.set(true)}
             onOpenSettings={() => {
               settingsInitialTab.set("credentials");
               settingsOpen.set(true);
+            }}
+            onLogout={() => {
+              void logout();
             }}
             onSwitchAccount={(userId) => {
               void switchAccount(userId);
@@ -4700,6 +4645,27 @@ export function App() {
                 void loadNotifications();
               }}
             />
+            <If when={toolPanel() === "tasks"}>
+              <View class="flex-1">
+                <View class="h-14 flex-row items-center justify-between border-b border-border px-4">
+                  <View class="gap-0.5">
+                    <Text class="text-base font-semibold text-foreground">定时任务</Text>
+                    <Text class="text-xs text-muted-foreground">
+                      按计划自动运行提示词
+                    </Text>
+                  </View>
+                  <Button
+                    testID="tasks-back-chat"
+                    onPress={() => toolPanel.set("chat")}
+                    class="rounded-[10px] border border-border px-3 py-1.5 active:bg-muted"
+                  >
+                    <Text class="text-xs text-foreground">返回对话</Text>
+                  </Button>
+                </View>
+                <TasksPanel />
+              </View>
+            </If>
+            <If when={toolPanel() === "chat"}>
             <ChatPanel
               title={currentSessionTitle}
               messages={messages}
@@ -4831,6 +4797,7 @@ export function App() {
               onCancelDictation={() => cancelInlineDictation(true)}
               onOpenPrompts={openPromptLibrary}
             />
+            </If>
           </View>
         </If>
 
@@ -4864,6 +4831,9 @@ export function App() {
               onLogout={() => void logout()}
               onServerChanged={() => void logout()}
               onPluginsChanged={() => void loadMcpServers()}
+              onModelsChanged={() => {
+                void loadModels();
+              }}
             />
           </View>
         </If>
@@ -4920,6 +4890,9 @@ export function App() {
               }}
               onPluginsChanged={() => {
                 void loadMcpServers();
+              }}
+              onModelsChanged={() => {
+                void loadModels();
               }}
               onClose={() => settingsOpen.set(false)}
             />

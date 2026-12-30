@@ -11621,6 +11621,83 @@ async fn the_model_catalogue_is_served() {
 }
 
 #[tokio::test]
+async fn model_catalogue_all_query_returns_models_outside_the_allowlist() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            "/space/settings",
+            Some(TOKEN),
+            Some(json!({"allowed_models": ["openai:gpt-4o"]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .oneshot(request("GET", "/models?all=true", Some(TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let models = body_json(response).await;
+    assert!(models.as_array().unwrap().len() > 1);
+}
+
+#[tokio::test]
+async fn model_config_routes_validate_scope_and_token() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/model-configs",
+            Some(TOKEN),
+            Some(json!({
+                "scope": "invalid",
+                "name": "Team gateway",
+                "base_url": "https://models.example.invalid/v1",
+                "token": "secret",
+                "models": []
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/model-configs",
+            Some(TOKEN),
+            Some(json!({
+                "scope": "personal",
+                "name": "Personal gateway",
+                "base_url": "https://models.example.invalid/v1",
+                "models": []
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn import_scan_rejects_unknown_sources() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/imports/scan",
+            Some(TOKEN),
+            Some(json!({"source": "unknown-agent"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn the_usage_endpoint_returns_the_totals() {
     let app = router(
         Role::Viewer,
