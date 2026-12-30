@@ -67,7 +67,7 @@ const HOOK_EVENTS: AgentHookEvent[] = [
   "Stop",
 ];
 
-export function IntegrationsPanel() {
+export function ExtensionConfigPanel() {
   const servers = signal<McpServer[]>([]);
   const skills = signal<Skill[]>([]);
   const editingSkillId = signal<string | null>(null);
@@ -873,6 +873,7 @@ export function IntegrationsPanel() {
         </Each>
       </View>
 
+      <If when={false}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <View class="flex-row items-center justify-between">
           <Text class="text-sm font-medium text-foreground">MCP Server</Text>
@@ -1287,6 +1288,7 @@ export function IntegrationsPanel() {
           </View>
         )}
       </Each>
+      </If>
 
       <If when={oauthDialogServer()}>
         {(server) => (

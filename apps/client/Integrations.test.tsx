@@ -50,7 +50,7 @@ async function openIntegrations(
   } else {
     await app.press("id:settings-tab-integrations");
     if (mode === "advanced") {
-      await app.press("id:advanced-integrations-open");
+      await app.press("id:settings-tab-extensionConfig");
       await app.waitFor("id:hook-name-input");
     } else if (mode === "skill-import") {
       await app.press("id:mcp-skill-tab-skill");
@@ -109,6 +109,60 @@ test("注册 MCP server 后显示并加密标记 bearer", async () => {
   expect(body.oauth_enabled).toBe(true);
   expect(body.oauth_client_id).toBe("client-123");
   expect(body.allowed_tools).toEqual(["search", "fetch"]);
+});
+
+test("MCP JSON 配置可以一键导入多个服务", async () => {
+  let sequence = 0;
+  const app = await openIntegrations({
+    [`POST ${BASE}/mcp-servers`]: (request) => {
+      sequence += 1;
+      const body = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          id: `mcp-json-${sequence}`,
+          ...body,
+          has_bearer: Boolean(body.bearer),
+          oauth_connected: false,
+          enabled: true,
+        },
+      };
+    },
+  });
+  await app.type(
+    "id:mcp-json-input",
+    JSON.stringify({
+      mcpServers: {
+        docs: {
+          url: "https://docs.example.invalid/mcp",
+          headers: { Authorization: "Bearer docs-token" },
+        },
+        local: { command: "npx", args: ["local-mcp"] },
+      },
+    }),
+  );
+  await app.press("id:mcp-json-import");
+  await app.waitFor("id:mcp-row-mcp-json-1");
+  await app.waitFor("id:mcp-row-mcp-json-2");
+  const posts = app
+    .requests()
+    .filter(
+      (request) =>
+        request.method === "POST" && request.url === `${BASE}/mcp-servers`,
+    );
+  expect(posts).toHaveLength(2);
+  expect(JSON.parse(posts[0]?.body ?? "{}")).toMatchObject({
+    name: "docs",
+    transport: "http",
+    endpoint: "https://docs.example.invalid/mcp",
+    bearer: "docs-token",
+  });
+  expect(JSON.parse(posts[1]?.body ?? "{}")).toMatchObject({
+    name: "local",
+    transport: "stdio",
+    command: "npx",
+    args: ["local-mcp"],
+  });
 });
 
 test("MCP OAuth 连接会打开授权地址、刷新状态并可断开", async () => {

@@ -18,6 +18,7 @@ import {
 } from "../auth";
 import { describeError } from "../format";
 import { ComputerPanel } from "./ComputerPanel";
+import { ExtensionConfigPanel } from "./IntegrationsPanel";
 import { AgentsPanel } from "./AgentsPanel";
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { AuditPanel } from "./AuditPanel";
@@ -50,6 +51,7 @@ export type SettingsTab =
   | "memories"
   | "agents"
   | "integrations"
+  | "extensionConfig"
   | "plugins"
   | "policy"
   | "workspace"
@@ -100,6 +102,7 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "computers", label: "云电脑", icon: "monitor", group: "扩展" },
   { id: "agents", label: "Agents", icon: "bot", group: "扩展" },
   { id: "integrations", label: "MCP / Skill", icon: "plug", group: "扩展" },
+  { id: "extensionConfig", label: "扩展配置", icon: "settings", group: "扩展" },
   { id: "plugins", label: "插件市场", icon: "sparkles", group: "扩展" },
   { id: "usage", label: "用量", icon: "activity", group: "管理与洞察" },
   { id: "policy", label: "策略", icon: "settings", group: "管理与洞察" },
@@ -446,6 +449,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
       <If when={tab() === "integrations"}>
         <McpSkillPanel />
+      </If>
+      <If when={tab() === "extensionConfig"}>
+        <ExtensionConfigPanel />
       </If>
       <If when={tab() === "plugins"}>
         <PluginsPanel onChanged={props.onPluginsChanged} />

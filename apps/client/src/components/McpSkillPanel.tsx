@@ -17,7 +17,6 @@ import {
 } from "../api";
 import type { McpServer, Skill } from "../api";
 import { describeError } from "../format";
-import { IntegrationsPanel } from "./IntegrationsPanel";
 
 const fieldStyle = {
   paddingHorizontal: 10,
@@ -28,6 +27,103 @@ const fieldStyle = {
 };
 
 type Section = "mcp" | "skill";
+
+interface McpJsonInput {
+  name: string;
+  transport: "http" | "stdio";
+  endpoint?: string;
+  command?: string;
+  args?: string[];
+  bearer?: string;
+  oauth_enabled?: boolean;
+  oauth_client_id?: string;
+  allowed_tools?: string[];
+  approval_policy?: "auto" | "ask" | "deny";
+  enabled?: boolean;
+}
+
+function bearerFromHeaders(headers: unknown): string | undefined {
+  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return undefined;
+  const record = headers as Record<string, unknown>;
+  const value =
+    record.Authorization ??
+    record.authorization;
+  if (typeof value !== "string") return undefined;
+  return value.replace(/^Bearer\s+/i, "").trim() || undefined;
+}
+
+function parseMcpJson(raw: string): McpJsonInput[] {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("MCP JSON 必须是对象");
+  }
+  const root = parsed as Record<string, unknown>;
+  const container =
+    root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
+      ? (root.mcpServers as Record<string, unknown>)
+      : typeof root.name === "string"
+        ? { [root.name]: root }
+        : root;
+  const entries = Object.entries(container);
+  if (entries.length === 0) throw new Error("MCP JSON 中没有服务配置");
+  return entries.map(([fallbackName, value]) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error(`${fallbackName} 的配置必须是对象`);
+    }
+    const item = value as Record<string, unknown>;
+    const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : fallbackName;
+    const command = typeof item.command === "string" ? item.command.trim() : "";
+    const endpoint = [item.url, item.endpoint, item.serverUrl].find(
+      (candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0,
+    )?.trim();
+    const requestedTransport = item.transport ?? item.type;
+    const transport: "http" | "stdio" =
+      command || requestedTransport === "stdio" ? "stdio" : "http";
+    if (transport === "stdio" && !command) throw new Error(`${name} 缺少 command`);
+    if (transport === "http" && !endpoint) throw new Error(`${name} 缺少 url 或 endpoint`);
+    const args = Array.isArray(item.args)
+      ? item.args.filter((arg): arg is string => typeof arg === "string")
+      : undefined;
+    const toolsSource = item.allowed_tools ?? item.allowedTools ?? item.tools;
+    const allowed_tools = Array.isArray(toolsSource)
+      ? toolsSource.filter((tool): tool is string => typeof tool === "string")
+      : undefined;
+    const oauth =
+      item.oauth && typeof item.oauth === "object" && !Array.isArray(item.oauth)
+        ? (item.oauth as Record<string, unknown>)
+        : {};
+    const oauthEnabled =
+      item.oauth_enabled === true ||
+      item.oauthEnabled === true ||
+      Boolean(item.oauth && typeof item.oauth === "object");
+    const approvalRaw = item.approval_policy ?? item.approvalPolicy;
+    const approval =
+      approvalRaw === "auto" || approvalRaw === "ask" || approvalRaw === "deny"
+        ? approvalRaw
+        : undefined;
+    return {
+      name,
+      transport,
+      endpoint: transport === "http" ? endpoint : undefined,
+      command: transport === "stdio" ? command : undefined,
+      args: transport === "stdio" ? args : undefined,
+      bearer:
+        (typeof item.bearer === "string" ? item.bearer.trim() : "") ||
+        (typeof item.token === "string" ? item.token.trim() : "") ||
+        bearerFromHeaders(item.headers),
+      oauth_enabled: transport === "http" ? oauthEnabled : undefined,
+      oauth_client_id:
+        typeof oauth.client_id === "string"
+          ? oauth.client_id
+          : typeof item.oauth_client_id === "string"
+            ? item.oauth_client_id
+            : undefined,
+      allowed_tools,
+      approval_policy: approval,
+      enabled: item.enabled !== false,
+    };
+  });
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -46,10 +142,10 @@ export function McpSkillPanel() {
   const busy = signal(false);
   const mcpOpen = signal(false);
   const skillOpen = signal(false);
-  const advancedOpen = signal(false);
   const oauthDialogServer = signal<McpServer | null>(null);
   const oauthAccountLabel = signal("");
   const oauthAccountHint = signal("");
+  const mcpJson = signal("");
 
   const name = signal("");
   const transport = signal<"http" | "stdio">("http");
@@ -99,7 +195,42 @@ export function McpSkillPanel() {
     oauthClientId.set("");
     allowedTools.set("");
     approval.set("ask");
+    mcpJson.set("");
     message.set(null);
+  };
+
+  const importMcpJson = async (): Promise<void> => {
+    let inputs: McpJsonInput[];
+    try {
+      inputs = parseMcpJson(mcpJson().trim());
+    } catch (error) {
+      message.set(error instanceof Error ? error.message : "MCP JSON 解析失败");
+      return;
+    }
+    message.set(null);
+    busy.set(true);
+    const imported: McpServer[] = [];
+    const failures: string[] = [];
+    try {
+      for (const input of inputs) {
+        try {
+          imported.push(await createMcpServer(input));
+        } catch (error) {
+          failures.push(`${input.name}: ${describeError(error)}`);
+        }
+      }
+      if (imported.length > 0) {
+        servers.update((items) => [...items, ...imported]);
+      }
+      if (failures.length > 0) {
+        message.set(`已导入 ${imported.length} 个，失败 ${failures.length} 个：${failures[0]}`);
+      } else {
+        mcpOpen.set(false);
+        resetMcp();
+      }
+    } finally {
+      busy.set(false);
+    }
   };
 
   const saveMcp = async (): Promise<void> => {
@@ -340,13 +471,6 @@ export function McpSkillPanel() {
               <Text class="text-sm text-foreground">刷新</Text>
             </Button>
             <Button
-              testID="advanced-integrations-open"
-              onPress={() => advancedOpen.set(true)}
-              class="rounded-(--radius) border border-border px-3 py-2.5"
-            >
-              <Text class="text-sm text-foreground">高级集成</Text>
-            </Button>
-            <Button
               testID={section() === "mcp" ? "mcp-import" : "skill-import-open"}
               onPress={() => {
                 message.set(null);
@@ -509,6 +633,31 @@ export function McpSkillPanel() {
         class="m-auto w-[560px] gap-3 rounded-xl bg-background p-5"
       >
         <Text class="text-lg font-semibold text-foreground">导入 MCP</Text>
+        <View class="gap-2 rounded-(--radius) border border-border bg-muted/40 p-3">
+          <Text class="text-sm font-medium text-foreground">JSON 一键导入</Text>
+          <Text class="text-xs text-muted-foreground">
+            支持 mcpServers 对象、HTTP URL、Authorization Header 和 stdio command
+          </Text>
+          <Input
+            testID="mcp-json-input"
+            value={mcpJson()}
+            onChange={({ value }) => mcpJson.set(value)}
+            placeholder={'{"mcpServers":{"docs":{"url":"https://mcp.example.com/mcp"}}}'}
+            multiline
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{ ...fieldStyle, minHeight: 110 }}
+          />
+          <Button
+            testID="mcp-json-import"
+            disabled={busy() || !mcpJson().trim()}
+            onPress={() => { void importMcpJson(); }}
+            class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+          >
+            <Text class="text-sm text-primary-foreground">一键导入 JSON</Text>
+          </Button>
+        </View>
+        <Text class="text-xs font-medium text-muted-foreground">或手动填写单个服务</Text>
         <Input testID="mcp-name-input" value={name()} onChange={({ value }) => name.set(value)} placeholder="名称" style={fieldStyle} />
         <View class="flex-row gap-2">
           <Button testID="mcp-transport-http" onPress={() => transport.set("http")} class={transport() === "http" ? "rounded-(--radius) bg-primary/10 px-3 py-2" : "rounded-(--radius) px-3 py-2 active:bg-muted"}>
@@ -575,12 +724,6 @@ export function McpSkillPanel() {
         <View class="flex-row justify-end gap-2">
           <Button testID="skill-edit-cancel" onPress={() => editingSkillId.set(null)} class="rounded-(--radius) px-4 py-2"><Text class="text-sm text-foreground">取消</Text></Button>
           <Button testID="skill-edit-save" onPress={() => { void saveSkillEdit(); }} class="rounded-(--radius) bg-primary px-4 py-2"><Text class="text-sm text-primary-foreground">保存</Text></Button>
-        </View>
-      </Dialog>
-
-      <Dialog open={advancedOpen()} onOpenChange={({ open }) => advancedOpen.set(open)} testID="advanced-integrations-dialog" class="m-auto w-[900px] rounded-xl bg-background">
-        <View style={{ height: 680 }}>
-          <IntegrationsPanel />
         </View>
       </Dialog>
 
