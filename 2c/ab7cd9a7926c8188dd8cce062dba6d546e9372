@@ -1,0 +1,32 @@
+site/index.html
+  s_efdded2b4a26d2::t_a95a5f035e3d64 1-74,84-174
+  s_efdded2b4a26d2::t_1f7e687e4b91ce 75-83
+README.zh-CN.md
+  s_efdded2b4a26d2::t_75e1372e32f32c 3-6,9-18
+site/assets/icon.svg
+  s_efdded2b4a26d2::t_50455196bc2d6a 1-5
+.github/workflows/pages.yml
+  s_efdded2b4a26d2::t_a95a5f035e3d64 1-33
+README.md
+  s_efdded2b4a26d2::t_75e1372e32f32c 3-6,9-19
+site/styles.css
+  s_efdded2b4a26d2::t_1f7e687e4b91ce 197,201-203,265-269
+  s_efdded2b4a26d2::t_a95a5f035e3d64 1-196,198-200,204-264,270-495,501-507
+  s_efdded2b4a26d2::t_cab66fc584e244 496-500
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "2cab7cd9a7926c8188dd8cce062dba6d546e9372",
+  "prompts": {},
+  "sessions": {
+    "s_efdded2b4a26d2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c62c-d303-72e2-b684-239057c8a76f",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
