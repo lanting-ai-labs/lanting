@@ -1,0 +1,136 @@
+apps/client/src/components/TaskSharePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 83
+crates/store/src/lib.rs
+  s_7f3f06130eb688::t_9db41017dc1cdf 157-166
+  s_7f3f06130eb688::t_524f6c897ebe00 100
+crates/gateway/src/tests.rs
+  s_7f3f06130eb688::t_db2811355309c4 256,424,6579-6625
+  s_7f3f06130eb688::t_2d822100901462 15781-15830
+apps/client/src/App.tsx
+  s_7f3f06130eb688::t_f322535e44313a 2485,2576,3040,3236,4123,4399,4853,4914,4991,5043,5139,5243,5413,5910,6024,6117,6221
+apps/client/src/components/ServiceAccountsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 89,118,188
+crates/gateway/src/routes.rs
+  s_7f3f06130eb688::t_a3caee6605460b 109,12267-12332
+apps/client/src/api.ts
+  s_7f3f06130eb688::t_305f9b70ae0c13 814-822,4796-4822
+  s_48afe57c3a060d::t_c32f58046286b9 4823-4827
+apps/client/Integrations.test.tsx
+  s_7f3f06130eb688::t_e096fd7c1a54bf 20,384-425
+  s_c5b6fd65336e66::t_440fba3d34c3b9 426-427
+apps/client/src/components/SessionSidebar.tsx
+  s_7f3f06130eb688::t_f322535e44313a 882,934,1052,1099
+apps/client/src/components/FileLibraryPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 87
+apps/client/src/components/McpSkillPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 328,430,631,696,717,734
+apps/client/src/components/ApiKeysPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 77,159
+  s_7f3f06130eb688::t_53a591711a2dd7 6,10,12,15,40-43,93-133,185,222-251
+  s_c5b6fd65336e66::t_a10947bdaa8e6f 252-254
+apps/client/src/components/KnowledgePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 161,244
+apps/client/src/components/AgentsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 700,740
+apps/client/src/components/LockedChatPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 81
+apps/client/src/components/NotificationsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 35
+apps/client/src/components/GlobalSearchPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 127
+crates/store/migrations/0079_gitlab_connections.sql
+  s_7f3f06130eb688::t_781fdc7eb7b4cc 1-25
+apps/client/src/components/SitePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 102
+apps/client/src/components/IntegrationsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 165,274,342,465,1299
+apps/client/src/components/ChatPanel.tsx
+  s_7f3f06130eb688::t_16dd93345b05e6 778-784
+  s_7f3f06130eb688::t_46d78df59cde22 1268-1360
+  s_7f3f06130eb688::t_cd0c9e844a7bdd 401
+  s_7f3f06130eb688::t_106b52b029f147 1095,1267
+  s_7f3f06130eb688::t_c74961c0dfdd24 785-794
+  s_7f3f06130eb688::t_ce1ba5e2bcc752 798,961-962
+  s_7f3f06130eb688::t_f322535e44313a 1723
+  s_c5b6fd65336e66::t_f2f5e02d9f781b 1361
+apps/client/src/components/LockedChatsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 100
+apps/client/src/components/MemoryPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 77
+apps/client/src/components/TasksPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 330,362,584
+apps/client/src/components/WorkspacePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 236,271
+crates/gateway/src/error.rs
+  s_7f3f06130eb688::t_eacdbc7c91c999 19,220-235
+  s_c5b6fd65336e66::t_5edf85ed4818c7 236
+apps/client/src/components/PolicyPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 218
+crates/store/src/models.rs
+  s_7f3f06130eb688::t_524f6c897ebe00 1022-1051
+  s_48afe57c3a060d::t_fbe76f7075261b 1020-1021
+crates/gateway/src/state.rs
+  s_7f3f06130eb688::t_213c5ef6b5cfd3 55,86-88,5320,5436,5465-5467
+  s_7f3f06130eb688::t_a2b4cd2a14500a 4735-4759
+  s_7f3f06130eb688::t_2086edead40cb7 13104-13164
+  s_7f3f06130eb688::t_d1b4ff4c950024 56-59
+apps/client/src/components/SettingsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 229
+apps/client/src/components/ComputerPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 436,483,631
+apps/client/src/components/ModelConfigPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 248
+apps/client/src/components/ProfilePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 329,351,389
+apps/client/src/components/McpAccountPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 19
+apps/client/src/components/SpacePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 79
+apps/client/src/components/PulsePanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 65
+crates/store/src/gitlab_connections.rs
+  s_7f3f06130eb688::t_460f298ba22f92 1-137
+crates/gateway/src/gitlab.rs
+  s_7f3f06130eb688::t_3fa3adc4d5c910 9
+  s_7f3f06130eb688::t_b1c536dccc88b7 1-8,10-142,145-173
+  s_7f3f06130eb688::t_bb16b4d237b394 143-144
+apps/client/src/components/PluginsPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 188,275
+crates/gateway/src/lib.rs
+  s_7f3f06130eb688::t_03c68a70c6b21f 20,49-51,231-233,772-776
+  s_c5b6fd65336e66::t_08765f436f2b95 777
+apps/client/src/components/ActivityPanel.tsx
+  s_7f3f06130eb688::t_f322535e44313a 151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "b193fae66607929a97a3a799243755fb296c878f",
+  "prompts": {},
+  "sessions": {
+    "s_48afe57c3a060d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c615-368f-7d83-a041-b2fa77ad0fa1",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    },
+    "s_7f3f06130eb688": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b154-31f1-7270-aa96-3f6219eadba6",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    },
+    "s_c5b6fd65336e66": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba3d-953b-7040-b5b1-5eaa608887cc",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
