@@ -1,10 +1,21 @@
 [English](README.md) | 简体中文
 
+<p align="center">
+  <img src="docs/assets/hero.png" alt="Lanting AI 工作空间界面，展示 Agent 知识检索与可执行的发布准备简报" width="100%">
+</p>
+
 # Lanting（兰亭）
 
-Lanting 是一个面向团队的开源 AI 工作空间，由 Rust 服务端和一份 NSH TSX 客户端组成。
-客户端覆盖桌面、Web 与移动端，服务端负责多租户隔离、会话、模型接入、知识库、长期记忆、
-Agent、工具审批、远程电脑与审计治理。
+**面向团队的开源、可自托管 AI 工作空间。**
+
+Lanting 将多模型对话、Agent、MCP、知识库、长期记忆、远程电脑与审计治理整合到一个
+可部署的工作空间中。Rust 服务端与一份 NSH TSX 客户端覆盖桌面、Web 与移动端。
+
+[快速开始](#本地开发) · [自托管](docs/selfhosting.md) · [文档](#文档) · [发布版本](https://github.com/lanting-ai-labs/lanting/releases)
+
+[![最新版本](https://img.shields.io/github/v/release/lanting-ai-labs/lanting?display_name=tag&sort=semver)](https://github.com/lanting-ai-labs/lanting/releases/latest)
+[![CI](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml/badge.svg)](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml)
+[![许可证：MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 “兰亭”取自王羲之《兰亭集序》。“群贤毕至，少长咸集”对应多人、多 Agent 在同一空间协作；
 “仰观宇宙之大，俯察品类之盛”对应在统一工作区中检索知识、调用工具并沉淀可追溯的结果。

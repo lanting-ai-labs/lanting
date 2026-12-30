@@ -1,11 +1,22 @@
 English | [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <img src="docs/assets/hero.png" alt="Lanting AI workspace showing an agent knowledge search and an owner-ready launch readiness brief" width="100%">
+</p>
+
 # Lanting
 
-Lanting is an open-source AI workspace for teams, built with a Rust server and one
-NSH TSX client shared by desktop, web, and mobile. The server provides tenant
-isolation, conversations, model access, knowledge collections, long-term memory,
-agents, tool approvals, remote computers, and audit governance.
+**Open-source, self-hosted AI workspace for teams.**
+
+Lanting brings multi-model chat, agents, MCP, knowledge, memory, remote computers,
+and audit governance into one deployable workspace. The Rust server and one NSH
+TSX client cover desktop, web, and mobile.
+
+[Quick Start](#local-development) · [Self-hosting](docs/selfhosting.md) · [Documentation](#documentation) · [Releases](https://github.com/lanting-ai-labs/lanting/releases)
+
+[![Latest release](https://img.shields.io/github/v/release/lanting-ai-labs/lanting?display_name=tag&sort=semver)](https://github.com/lanting-ai-labs/lanting/releases/latest)
+[![CI](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml/badge.svg)](https://github.com/lanting-ai-labs/lanting/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 The name comes from Wang Xizhi's *Lantingji Xu*. Its image of people gathering
 from near and far reflects collaboration between members and agents in a shared
