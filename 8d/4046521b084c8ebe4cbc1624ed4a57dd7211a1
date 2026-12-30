@@ -1,0 +1,19 @@
+.github/workflows/pages.yml
+  s_efdded2b4a26d2::t_1b158825715f93 21,23-24,31-35,41-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "8d4046521b084c8ebe4cbc1624ed4a57dd7211a1",
+  "prompts": {},
+  "sessions": {
+    "s_efdded2b4a26d2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c62c-d303-72e2-b684-239057c8a76f",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
