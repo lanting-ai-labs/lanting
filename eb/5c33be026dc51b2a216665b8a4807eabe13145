@@ -1,0 +1,54 @@
+crates/gateway/src/tests.rs
+  s_7f3f06130eb688::t_47027e860ef78a 15902-15917,15934-15950,15957
+apps/client/WorkspaceAudit.test.tsx
+  s_7f3f06130eb688::t_5030247ba3cd60 160-162
+apps/client/Integrations.test.tsx
+  s_7f3f06130eb688::t_4d95574e016711 13-14,16,47-54,56-58,63-64,67-68
+  s_7f3f06130eb688::t_dde007ccfce4fb 15,24-30,55,59-62,65-66
+  s_7f3f06130eb688::t_20751a3bda2a46 17-23
+apps/client/src/api.ts
+  s_7f3f06130eb688::t_27510afade3e99 4834-4839
+crates/gateway/Cargo.toml
+  s_7f3f06130eb688::t_55b5b090bf76c1 42
+apps/client/src/components/ApiKeysPanel.tsx
+  s_7f3f06130eb688::t_8e7043cdf486c0 4-12,33-36,45-84,134,138-170,173
+  s_7f3f06130eb688::t_edcf27bfe0d2bd 24-26,171,223,225,256,258-260
+Cargo.toml
+  s_7f3f06130eb688::t_55b5b090bf76c1 77
+apps/client/src/components/SettingsPanel.tsx
+  s_7f3f06130eb688::t_cfad68106686c2 25,95,448
+  s_7f3f06130eb688::t_edcf27bfe0d2bd 540-543
+crates/gateway/src/routes.rs
+  s_7f3f06130eb688::t_980355b49424a0 12752-12755,12765-12802,12806-12815,12824
+  s_7f3f06130eb688::t_db25ab3f8d4939 12803-12805
+apps/client/src/components/IntegrationsPanel.tsx
+  s_7f3f06130eb688::t_043dd8efe3859e 572,644
+apps/client/src/components/McpSkillPanel.tsx
+  s_7f3f06130eb688::t_cb272a85ba88f3 372
+  s_7f3f06130eb688::t_8b49993ae67078 50-52,140-144,148-151,440-444,446-454,586-618
+  s_7f3f06130eb688::t_d4f8037793098b 1,122
+  s_7f3f06130eb688::t_5bd4fbb143077d 581
+  s_7f3f06130eb688::t_32759f40669525 402-405,410-414,418,432-433
+  s_7f3f06130eb688::t_f8591ca782e772 336-342
+  s_7f3f06130eb688::t_320fe21579c371 66,215,244-245,253,394-396,553
+  s_7f3f06130eb688::t_6a30580a9ef2e7 424-431
+  s_7f3f06130eb688::t_6cbb00768479e0 2-19,21-48,53-65,67-121,123-139,145-147,152-214,216-243,246-252,254-333,368-371,373-393,397-401,406-409,415-417,434-439,445,455-552,554-577,584-585,619-621
+  s_7f3f06130eb688::t_95358a8e2d2a04 419-423
+  s_7f3f06130eb688::t_218fa19b7c4025 20,49,334-335,343-367,578-580,582-583
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "eb5c33be026dc51b2a216665b8a4807eabe13145",
+  "prompts": {},
+  "sessions": {
+    "s_7f3f06130eb688": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b154-31f1-7270-aa96-3f6219eadba6",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
