@@ -157,7 +157,9 @@ test("member 不显示审计入口", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-workspace");
   expect(app.shows("id:settings-tab-audit")).toBe(false);
-  expect(app.shows("id:settings-tab-api-keys")).toBe(false);
+  expect(app.shows("id:settings-tab-api-keys")).toBe(true);
+  await app.press("id:settings-tab-api-keys");
+  expect(app.shows("id:api-key-create")).toBe(false);
   expect(app.shows("id:settings-tab-import")).toBe(true);
 });
 

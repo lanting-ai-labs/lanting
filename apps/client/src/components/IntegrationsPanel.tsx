@@ -569,6 +569,7 @@ export function IntegrationsPanel() {
         )}
       </If>
 
+      <If when={false}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <View class="flex-row items-center justify-between">
           <Text class="text-sm font-medium text-foreground">GitHub</Text>
@@ -640,6 +641,7 @@ export function IntegrationsPanel() {
           )}
         </If>
       </View>
+      </If>
 
       <View class="gap-2 rounded-(--radius) border border-border p-3">
         <View class="flex-row items-center justify-between">

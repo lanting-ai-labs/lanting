@@ -10,7 +10,24 @@ type Routes = Record<
   StubResponse | ((request: StubRequest) => StubResponse | Promise<StubResponse>)
 >;
 
-async function openIntegrations(overrides: Routes = {}) {
+async function openIntegrations(
+  overrides: Routes = {},
+  requestedMode?: "mcp-import" | "mcp-list" | "skill-import" | "skill-list" | "advanced" | "github",
+) {
+  const routes = Object.keys(overrides);
+  const mode =
+    requestedMode ??
+    (routes.some((route) => route.includes("/github/"))
+      ? "github"
+      : routes.some((route) => route.includes("/hooks"))
+        ? "advanced"
+        : routes.some((route) => route.startsWith("GET") && route.includes("/skills"))
+          ? "skill-list"
+          : routes.some((route) => route.includes("/skills"))
+            ? "skill-import"
+            : routes.some((route) => route.startsWith("GET") && route.includes("/mcp-servers"))
+              ? "mcp-list"
+              : "mcp-import");
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -27,9 +44,28 @@ async function openIntegrations(overrides: Routes = {}) {
     },
   });
   await app.press("id:settings-button");
-  await app.waitFor("id:settings-tab-integrations");
-  await app.press("id:settings-tab-integrations");
-  await app.waitFor("id:mcp-name-input");
+  if (mode === "github") {
+    await app.press("id:settings-tab-api-keys");
+    await app.waitFor("id:github-token-input");
+  } else {
+    await app.press("id:settings-tab-integrations");
+    if (mode === "advanced") {
+      await app.press("id:advanced-integrations-open");
+      await app.waitFor("id:hook-name-input");
+    } else if (mode === "skill-import") {
+      await app.press("id:mcp-skill-tab-skill");
+      await app.press("id:skill-import-open");
+      await app.waitFor("id:skill-repository-input");
+    } else if (mode === "skill-list") {
+      await app.press("id:mcp-skill-tab-skill");
+      await app.waitFor("id:mcp-skill-tab-skill");
+    } else if (mode === "mcp-import") {
+      await app.press("id:mcp-import");
+      await app.waitFor("id:mcp-name-input");
+    } else {
+      await app.waitFor("id:mcp-skill-tab-mcp");
+    }
+  }
   return app;
 }
 

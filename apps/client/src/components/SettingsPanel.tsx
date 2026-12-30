@@ -22,7 +22,7 @@ import { AgentsPanel } from "./AgentsPanel";
 import { ApiKeysPanel } from "./ApiKeysPanel";
 import { AuditPanel } from "./AuditPanel";
 import { FileLibraryPanel } from "./FileLibraryPanel";
-import { IntegrationsPanel } from "./IntegrationsPanel";
+import { McpSkillPanel } from "./McpSkillPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
 import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
@@ -92,7 +92,7 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "server", label: "服务端", icon: "monitor", group: "账户与空间" },
   { id: "credentials", label: "模型配置", icon: "key-round", group: "配置" },
   { id: "import", label: "导入", icon: "import", group: "配置" },
-  { id: "apiKeys", label: "API 密钥", icon: "shield", group: "配置" },
+  { id: "apiKeys", label: "个人授权", icon: "shield", group: "配置" },
   { id: "knowledge", label: "知识库", icon: "library", group: "资源" },
   { id: "media", label: "媒体库", icon: "images", group: "资源" },
   { id: "files", label: "文件库", icon: "folder", group: "资源" },
@@ -249,7 +249,6 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const visibleTabs = (): SettingsTabItem[] =>
     SETTINGS_TABS.filter((item) => {
       if (item.id === "import") return props.canImport ?? true;
-      if (item.id === "apiKeys") return Boolean(props.canManageCredentials);
       if (item.id === "computers" || item.id === "agents") {
         return props.experimental ?? true;
       }
@@ -446,7 +445,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <AgentsPanel />
       </If>
       <If when={tab() === "integrations"}>
-        <IntegrationsPanel />
+        <McpSkillPanel />
       </If>
       <If when={tab() === "plugins"}>
         <PluginsPanel onChanged={props.onPluginsChanged} />
@@ -538,7 +537,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
         </Scroll>
       </If>
       <If when={props.canManageCredentials && tab() === "apiKeys"}>
-        <ApiKeysPanel />
+        <ApiKeysPanel canManageWorkspaceKeys={true} />
+      </If>
+      <If when={!props.canManageCredentials && tab() === "apiKeys"}>
+        <ApiKeysPanel canManageWorkspaceKeys={false} />
       </If>
       <If when={props.canReadAudit && tab() === "audit"}>
         <AuditPanel />

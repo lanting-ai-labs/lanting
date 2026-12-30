@@ -15899,6 +15899,22 @@ async fn managed_command_hooks_validate_and_preserve_command_target() {
 #[tokio::test]
 async fn skill_markdown_import_and_team_template_install_work() {
     let app = router(Role::Owner, MockBackend::default());
+    let mut zip_bytes = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut zip_bytes);
+        writer
+            .start_file(
+                "zip-demo/SKILL.md",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            b"---\nname: zip-demo\ndescription: ZIP skill\nversion: 1.0.0\n---\nUse the ZIP skill.",
+        )
+        .unwrap();
+        writer.finish().unwrap();
+    }
     let response = app
         .clone()
         .oneshot(request(
@@ -15917,11 +15933,28 @@ async fn skill_markdown_import_and_team_template_install_work() {
 
     let response = app
         .clone()
+        .oneshot(request(
+            "POST",
+            "/skills/import",
+            Some(TOKEN),
+            Some(json!({
+                "zip_base64": base64::engine::general_purpose::STANDARD.encode(zip_bytes.into_inner()),
+                "zip_name": "skills.zip"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let imported = body_json(response).await;
+    assert_eq!(imported[0]["name"], "zip-demo");
+
+    let response = app
+        .clone()
         .oneshot(request("GET", "/skills", Some(TOKEN), None))
         .await
         .unwrap();
     let listed = body_json(response).await;
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed.as_array().unwrap().len(), 2);
 
     let response = app
         .oneshot(request(

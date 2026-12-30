@@ -1,8 +1,15 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
 
-import { createApiKey, deleteApiKey, listApiKeys } from "../api";
-import type { Pat } from "../api";
+import {
+  connectGitHub,
+  createApiKey,
+  deleteApiKey,
+  disconnectGitHub,
+  getGitHubConnection,
+  listApiKeys,
+} from "../api";
+import type { GitHubConnection, Pat } from "../api";
 import { describeError } from "../format";
 import { ServiceAccountsPanel } from "./ServiceAccountsPanel";
 
@@ -14,19 +21,65 @@ const fieldStyle = {
   borderRadius: 8,
 };
 
-export function ApiKeysPanel() {
+export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
+  const canManageWorkspaceKeys = (): boolean =>
+    props.canManageWorkspaceKeys !== false;
   const keys = signal<Pat[]>([]);
   const name = signal("");
   const scopes = signal("");
   const createdToken = signal<string | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
+  const githubConnection = signal<GitHubConnection>({ connected: false });
+  const githubToken = signal("");
+  const githubMessage = signal<string | null>(null);
+  const githubBusy = signal(false);
 
   const load = async (): Promise<void> => {
     try {
       keys.set(await listApiKeys());
     } catch (error) {
       message.set(describeError(error));
+    }
+  };
+  const loadGitHub = async (): Promise<void> => {
+    try {
+      githubConnection.set(await getGitHubConnection());
+    } catch {
+      githubConnection.set({ connected: false });
+    }
+  };
+  const saveGitHub = async (): Promise<void> => {
+    const value = githubToken().trim();
+    if (!value) return;
+    githubMessage.set(null);
+    githubBusy.set(true);
+    try {
+      const connection = await connectGitHub(value);
+      githubConnection.set(connection);
+      githubToken.set("");
+      githubMessage.set(`已连接 @${connection.login ?? "github"}`);
+    } catch (error) {
+      githubMessage.set(describeError(error));
+    } finally {
+      githubBusy.set(false);
+    }
+  };
+  const removeGitHub = async (): Promise<void> => {
+    const result = await AlertDialog.show({
+      title: "断开 GitHub？",
+      description: githubConnection().login ?? "",
+      actions: [
+        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: "断开", role: "destructive" },
+      ],
+    });
+    if (result.action !== "delete") return;
+    try {
+      githubConnection.set(await disconnectGitHub());
+      githubMessage.set("已断开 GitHub");
+    } catch (error) {
+      githubMessage.set(describeError(error));
     }
   };
 
@@ -78,11 +131,46 @@ export function ApiKeysPanel() {
   };
 
   void load();
+  void loadGitHub();
 
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
+      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
+        <View class="flex-row items-center justify-between">
+          <View>
+            <Text class="text-sm font-semibold text-foreground">GitHub 授权</Text>
+            <Text class="text-xs text-muted-foreground">用于 Coding Agent 访问仓库、Issue 与 Pull Request</Text>
+          </View>
+          <Button onPress={() => { void loadGitHub(); }} class="rounded-(--radius) border border-border px-3 py-1.5">
+            <Text class="text-xs text-foreground">刷新</Text>
+          </Button>
+        </View>
+        <If when={githubConnection().connected} else={
+          <View class="gap-2">
+            <Input testID="github-token-input" value={githubToken()} onChange={({ value }) => githubToken.set(value)} placeholder="GitHub Personal Access Token" masked style={fieldStyle} />
+            <Button testID="github-connect" disabled={githubBusy() || !githubToken().trim()} onPress={() => { void saveGitHub(); }} class="items-center rounded-(--radius) bg-primary px-3 py-2.5">
+              <Text class="text-sm text-primary-foreground">连接 GitHub</Text>
+            </Button>
+          </View>
+        }>
+          <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
+            <View class="flex-1">
+              <Text testID="github-connected-account" class="text-sm text-foreground">@{githubConnection().login}</Text>
+              <Text class="text-xs text-muted-foreground">{githubConnection().display_name || "GitHub 已授权"}</Text>
+            </View>
+            <Button testID="github-disconnect" onPress={() => { void removeGitHub(); }} class="px-3 py-1.5">
+              <Text class="text-xs text-destructive">断开</Text>
+            </Button>
+          </View>
+        </If>
+        <If when={githubMessage()}>
+          {(text) => <Text testID="github-message" class="text-xs text-muted-foreground">{text()}</Text>}
+        </If>
+      </View>
+
+      <If when={canManageWorkspaceKeys()}>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">创建 API 密钥</Text>
+        <Text class="text-sm font-medium text-foreground">创建个人访问密钥</Text>
         <Text class="text-xs text-muted-foreground">
           用于外部 MCP / API / SCIM 调用，明文只在创建时显示一次。
         </Text>
@@ -132,7 +220,9 @@ export function ApiKeysPanel() {
           )}
         </If>
       </View>
+      </If>
 
+      <If when={canManageWorkspaceKeys()}>
       <View class="gap-2">
         <Text class="text-sm font-medium text-foreground">已有密钥</Text>
         <Each of={keys()} key={(key) => key.id}>
@@ -163,8 +253,11 @@ export function ApiKeysPanel() {
           )}
         </Each>
       </View>
+      </If>
 
-      <ServiceAccountsPanel />
+      <If when={canManageWorkspaceKeys()}>
+        <ServiceAccountsPanel />
+      </If>
     </Scroll>
   );
 }

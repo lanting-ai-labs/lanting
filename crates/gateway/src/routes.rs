@@ -12749,6 +12749,10 @@ pub struct ImportSkillsRequest {
     pub repository_url: Option<String>,
     #[serde(default)]
     pub markdown: Option<String>,
+    #[serde(default)]
+    pub zip_base64: Option<String>,
+    #[serde(default)]
+    pub zip_name: Option<String>,
 }
 
 /// `POST /skills/import` — imports a Git repository or one SKILL.md payload.
@@ -12758,7 +12762,57 @@ pub async fn import_skills(
     Json(body): Json<ImportSkillsRequest>,
 ) -> Result<(StatusCode, Json<Vec<SkillView>>), ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
-    let inputs = if let Some(markdown) = body.markdown {
+    let inputs = if let Some(zip_base64) = body.zip_base64 {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(zip_base64.trim())
+            .map_err(|_| ApiError::bad_request("invalid_skill_zip", "ZIP 包不是有效的 Base64"))?;
+        if bytes.len() > 20 * 1024 * 1024 {
+            return Err(ApiError::bad_request(
+                "skill_zip_too_large",
+                "ZIP 包不能超过 20 MB",
+            ));
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|_| ApiError::bad_request("invalid_skill_zip", "无法读取 Skill ZIP 包"))?;
+        if archive.len() > 256 {
+            return Err(ApiError::bad_request(
+                "skill_zip_too_many_files",
+                "ZIP 包最多包含 256 个文件",
+            ));
+        }
+        let mut inputs = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|_| ApiError::bad_request("invalid_skill_zip", "无法读取 ZIP 条目"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let path = entry.name().replace('\\', "/");
+            let lower = path.to_ascii_lowercase();
+            if lower != "skill.md" && !lower.ends_with("/skill.md") {
+                continue;
+            }
+            if entry.size() > 1024 * 1024 {
+                return Err(ApiError::bad_request(
+                    "skill_file_too_large",
+                    "SKILL.md 不能超过 1 MB",
+                ));
+            }
+            let mut markdown = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut markdown).map_err(|_| {
+                ApiError::bad_request("invalid_skill_zip", "SKILL.md 不是有效的 UTF-8 文本")
+            })?;
+            let skill = lanting_skills::parse_skill_md(&markdown)
+                .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
+            let source = body
+                .zip_name
+                .as_deref()
+                .map(|name| format!("zip://{name}#{path}"));
+            inputs.push(skill_to_input(skill, source));
+        }
+        inputs
+    } else if let Some(markdown) = body.markdown {
         let skill = lanting_skills::parse_skill_md(&markdown)
             .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
         vec![skill_to_input(skill, None)]
@@ -12767,7 +12821,7 @@ pub async fn import_skills(
     } else {
         return Err(ApiError::bad_request(
             "missing_skill_source",
-            "provide repository_url or markdown",
+            "provide repository_url, markdown, or zip_base64",
         ));
     };
     if inputs.is_empty() {

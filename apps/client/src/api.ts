@@ -4831,7 +4831,12 @@ export function listSkills(options: ApiOptions = {}): Promise<Skill[]> {
 
 /** Import a Git repository or one SKILL.md payload. */
 export function importSkills(
-  input: { repository_url?: string; markdown?: string },
+  input: {
+    repository_url?: string;
+    markdown?: string;
+    zip_base64?: string;
+    zip_name?: string;
+  },
   options: ApiOptions = {},
 ): Promise<Skill[]> {
   return request<Skill[]>("POST", "/skills/import", definedFields(input), options);
