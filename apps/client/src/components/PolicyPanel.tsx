@@ -418,7 +418,7 @@ export function PolicyPanel(props: PolicyPanelProps = {}) {
         </View>
       </View>
       <View class="gap-2 rounded-(--radius) border border-border p-3">
-        <Text class="text-sm font-medium text-foreground">Space 模型白名单</Text>
+        <Text class="text-sm font-medium text-foreground">空间模型白名单</Text>
         <If when={message()}>
           {(text) => (
             <Text testID="policy-error" class="text-xs text-destructive">

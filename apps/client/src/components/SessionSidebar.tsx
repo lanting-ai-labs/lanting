@@ -1,9 +1,10 @@
-import { List, signal, Text, token, View } from "nsh";
+import { List, openUrl, signal, Text, token, View } from "nsh";
 import type { Accessor } from "nsh";
 import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 import { Application } from "nsh/desktop";
-import { promptForUpdate, shellInfo } from "nsh/updater";
+import { checkForUpdate, downloadUpdate, installAndRestart, shellInfo } from "nsh/updater";
+import type { AppUpdate } from "nsh/updater";
 
 import type { Project, Session } from "../api";
 import type { StoredAccount } from "../vault";
@@ -13,7 +14,6 @@ const ALL_PROJECTS = "__all__";
 const NO_PROJECT = "__none__";
 const ADD_ACCOUNT = "__add__";
 const ACTION_ABOUT = "__about__";
-const ACTION_UPDATE = "__update__";
 const ACTION_LOGOUT = "__logout__";
 const ACTION_QUIT = "__quit__";
 const projectVisibilityItems: SelectItem[] = [
@@ -100,6 +100,8 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const aboutOpen = signal(false);
   const updateMessage = signal<string | null>(null);
   const updateBusy = signal(false);
+  const availableUpdate = signal<AppUpdate | null>(null);
+  const updateProgress = signal<number | null>(null);
 
   const accountItems = (): SelectItem[] => [
     ...props.accounts().map((account) => ({
@@ -109,7 +111,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
     })),
     { value: ADD_ACCOUNT, title: "添加账号", group: "账号" },
     { value: ACTION_ABOUT, title: "关于 Lanting", group: "更多" },
-    { value: ACTION_UPDATE, title: "检查更新", group: "更多" },
     { value: ACTION_LOGOUT, title: "退出登录", group: "更多" },
     { value: ACTION_QUIT, title: "退出应用", group: "更多" },
   ];
@@ -130,17 +131,43 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const checkUpdate = async (): Promise<void> => {
     updateBusy.set(true);
     updateMessage.set(null);
+    updateProgress.set(null);
     try {
-      await promptForUpdate({ quiet: false });
-      const shell = shellInfo();
-      updateMessage.set(
-        shell.version
-          ? `当前应用 ${shell.version} (${shell.build ?? "?"})`
-          : `NSH ${shell.nshVersion}`,
-      );
+      const update = await checkForUpdate({ locale: "zh-CN" });
+      availableUpdate.set(update);
+      updateMessage.set(update ? `发现新版本 ${update.version}` : "当前已是最新版本");
     } catch (error) {
       updateMessage.set(
         error instanceof Error ? error.message : "检查更新失败",
+      );
+    } finally {
+      updateBusy.set(false);
+    }
+  };
+
+  const installUpdate = async (): Promise<void> => {
+    const update = availableUpdate();
+    if (!update) return;
+    updateBusy.set(true);
+    updateMessage.set(null);
+    try {
+      if (!update.canInstall) {
+        await openUrl(update.url);
+        updateMessage.set("已打开下载页面");
+        return;
+      }
+      updateProgress.set(0);
+      await downloadUpdate((progress) => {
+        if (progress.total) {
+          updateProgress.set(
+            Math.min(100, Math.round((progress.received / progress.total) * 100)),
+          );
+        }
+      });
+      await installAndRestart();
+    } catch (error) {
+      updateMessage.set(
+        error instanceof Error ? error.message : "更新失败",
       );
     } finally {
       updateBusy.set(false);
@@ -417,12 +444,12 @@ export function SessionSidebar(props: SessionSidebarProps) {
         <If when={Boolean(props.onOpenSpace)}>
           <Button
             testID="open-space"
-            accessibilityLabel="Space"
+            accessibilityLabel="内容中心"
             onPress={props.onOpenSpace}
             class="h-10 flex-row items-center gap-3 rounded-[8px] px-3 active:bg-sidebar-accent"
           >
             <UiIcon name="library" size={18} color={token("sidebar-foreground")} />
-            <Text class="text-sm text-sidebar-foreground">Space</Text>
+            <Text class="text-sm text-sidebar-foreground">内容中心</Text>
           </Button>
         </If>
         <If when={Boolean(props.onOpenTasks)}>
@@ -812,11 +839,6 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 aboutOpen.set(true);
                 return;
               }
-              if (value === ACTION_UPDATE) {
-                aboutOpen.set(true);
-                void checkUpdate();
-                return;
-              }
               if (value === ACTION_LOGOUT) {
                 props.onLogout?.();
                 return;
@@ -883,48 +905,106 @@ export function SessionSidebar(props: SessionSidebarProps) {
           testID="about-dialog"
           open={true}
           onOpenChange={({ open }) => {
-            if (!open) aboutOpen.set(false);
+            if (!open) {
+              aboutOpen.set(false);
+              updateMessage.set(null);
+              availableUpdate.set(null);
+              updateProgress.set(null);
+            }
           }}
           animation="fade"
           backdropClass="bg-black/30"
           accessibilityLabel="关于 Lanting"
-          class="m-auto w-[380px] gap-3 rounded-(--radius) bg-background p-4"
+          class="m-auto w-[420px] gap-4 rounded-xl border border-border bg-popover p-5 shadow-lg"
         >
-          <Text class="text-base font-semibold text-foreground">关于 Lanting</Text>
-          <Text class="text-xs text-muted-foreground">
-            开源 AI 工作空间，由 Rust 服务端与 NSH 客户端组成。
-          </Text>
-          <Text testID="about-version" class="text-xs text-foreground">
-            {shellInfo().version
-              ? `Lanting ${shellInfo().version} (${shellInfo().build ?? "?"}) · NSH ${shellInfo().nshVersion}`
-              : `NSH ${shellInfo().nshVersion}`}
-          </Text>
+          <View class="flex-row items-center gap-3">
+            <View class="h-11 w-11 items-center justify-center rounded-xl bg-primary">
+              <Text class="text-lg font-semibold text-primary-foreground">L</Text>
+            </View>
+            <View class="gap-0.5">
+              <Text class="text-lg font-semibold text-popover-foreground">关于 Lanting</Text>
+              <Text class="text-xs text-muted-foreground">
+                开源 AI 工作空间 · Rust 服务端 · NSH 客户端
+              </Text>
+            </View>
+          </View>
+          <View class="gap-1 rounded-(--radius) border border-border bg-muted/40 p-3">
+            <Text class="text-[11px] font-medium text-muted-foreground">当前版本</Text>
+            <Text testID="about-version" class="text-sm text-popover-foreground">
+              {shellInfo().version
+                ? `Lanting ${shellInfo().version} (${shellInfo().build ?? "?"}) · NSH ${shellInfo().nshVersion}`
+                : `NSH ${shellInfo().nshVersion}`}
+            </Text>
+          </View>
           <If when={updateMessage()}>
             {(value) => (
-              <Text testID="about-update-message" class="text-xs text-primary">
-                {value()}
-              </Text>
+              <View class="rounded-(--radius) border border-primary/30 bg-primary/10 px-3 py-2">
+                <Text testID="about-update-message" class="text-xs text-popover-foreground">
+                  {value()}
+                </Text>
+              </View>
+            )}
+          </If>
+          <If when={availableUpdate()}>
+            {(update) => (
+              <View class="gap-2 rounded-(--radius) border border-border bg-card p-3">
+                <Text class="text-sm font-medium text-card-foreground">
+                  Lanting {update().version}
+                </Text>
+                <If when={Boolean(update().notes)}>
+                  <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 5 }}>
+                    {update().notes}
+                  </Text>
+                </If>
+                <If when={updateProgress() !== null}>
+                  <Text class="text-xs text-primary">
+                    正在下载 {updateProgress() ?? 0}%
+                  </Text>
+                </If>
+              </View>
             )}
           </If>
           <View class="flex-row justify-end gap-2">
-            <Button
-              testID="about-check-update"
-              disabled={updateBusy()}
-              onPress={() => {
-                void checkUpdate();
-              }}
-              class="rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted disabled:opacity-50"
+            <If
+              when={availableUpdate()}
+              else={
+                <Button
+                  testID="about-check-update"
+                  disabled={updateBusy()}
+                  onPress={() => {
+                    void checkUpdate();
+                  }}
+                  class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+                >
+                  <Text class="text-xs text-primary-foreground">
+                    {updateBusy() ? "检查中…" : "检查更新"}
+                  </Text>
+                </Button>
+              }
             >
-              <Text class="text-sm text-foreground">
-                {updateBusy() ? "检查中…" : "检查更新"}
-              </Text>
-            </Button>
+              <Button
+                testID="about-install-update"
+                disabled={updateBusy()}
+                onPress={() => {
+                  void installUpdate();
+                }}
+                class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+              >
+                <Text class="text-xs text-primary-foreground">
+                  {updateBusy()
+                    ? "正在处理…"
+                    : availableUpdate()?.canInstall
+                      ? "下载并安装"
+                      : "前往下载"}
+                </Text>
+              </Button>
+            </If>
             <Button
               testID="about-close"
               onPress={() => aboutOpen.set(false)}
-              class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90"
+              class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
             >
-              <Text class="text-sm text-primary-foreground">关闭</Text>
+              <Text class="text-xs text-popover-foreground">关闭</Text>
             </Button>
           </View>
         </Dialog>

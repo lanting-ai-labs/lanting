@@ -394,7 +394,8 @@ impl RunExecutor {
                 .await;
         }
 
-        for _step in 0..budget.max_steps {
+        let step_limit = budget.max_steps.unwrap_or(usize::MAX);
+        for _step in 0..step_limit {
             if budget.wall_time_exceeded(started_at) {
                 return self
                     .fail(
@@ -699,7 +700,7 @@ impl RunExecutor {
             messages.push(ChatMessage::new(Role::Assistant, step_parts));
             for (call_id, name, mut args) in calls {
                 tool_calls += 1;
-                if tool_calls > budget.max_tool_calls {
+                if budget.max_steps.is_some() && tool_calls > budget.max_tool_calls {
                     return self
                         .fail(
                             storage,
@@ -1029,7 +1030,10 @@ impl RunExecutor {
             run_id,
             &run,
             CODE_BUDGET_EXCEEDED,
-            format!("tool loop budget of {} steps exceeded", budget.max_steps),
+            format!(
+                "tool loop budget of {} steps exceeded",
+                budget.max_steps.unwrap_or(usize::MAX)
+            ),
             appended,
             usage,
         )
@@ -1337,7 +1341,8 @@ fn part_text(parts: &[Part]) -> String {
 
 #[derive(Clone, Copy, Debug)]
 struct RunBudget {
-    max_steps: usize,
+    /// `None` means no tool-loop step limit.
+    max_steps: Option<usize>,
     max_tool_calls: usize,
     max_tokens: Option<u64>,
     max_wall_time: Option<Duration>,
@@ -1347,9 +1352,11 @@ impl RunBudget {
     fn from_value(value: &serde_json::Value) -> Self {
         let integer = |key: &str| value.get(key).and_then(serde_json::Value::as_u64);
         Self {
-            max_steps: integer("max_steps")
-                .map(|value| value as usize)
-                .unwrap_or(MAX_TOOL_STEPS),
+            max_steps: match integer("max_steps") {
+                Some(0) => None,
+                Some(value) => Some(value as usize),
+                None => Some(MAX_TOOL_STEPS),
+            },
             max_tool_calls: integer("max_tool_calls")
                 .map(|value| value as usize)
                 .unwrap_or(MAX_TOOL_CALLS),
@@ -3952,6 +3959,38 @@ mod tests {
         let run = storage.run.lock().unwrap().clone();
         assert!(run_tool_allowed(&run, "computer_exec"));
         assert!(!run_tool_allowed(&run, "search_knowledge"));
+    }
+
+    #[tokio::test]
+    async fn zero_max_steps_removes_the_tool_loop_limit() {
+        let run_id = run_id();
+        let mut turns: Vec<ScriptedTurn> = (0..10)
+            .map(|_| ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})))
+            .collect();
+        turns.push(ScriptedTurn::text("done"));
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "keep working")
+            .with_agent(vec!["computer_exec".to_owned()], Vec::new())
+            .with_budget(json!({"max_steps": 0, "permission_mode": "full_access"}));
+        let provider = Arc::new(MockProvider::new(turns));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(EchoTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(storage.inserted_messages().iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Text { text } if text.contains("done")))
+        }));
     }
 
     #[tokio::test]

@@ -28,7 +28,7 @@ const ARTIFACT: Artifact = {
   updated_at: "2023-11-14T22:14:20Z",
 };
 
-test("Space 聚合跨会话页面、媒体与文件，并可打开任意页面", async () => {
+test("内容中心聚合跨会话页面、媒体与文件，并可打开任意页面", async () => {
   const app = await open("./App.tsx", {
     width: 1280,
     height: 800,
@@ -66,8 +66,10 @@ test("Space 聚合跨会话页面、媒体与文件，并可打开任意页面",
     },
   });
 
+  expect(app.texts()).toContain("内容中心");
   await app.press("id:open-space");
   await app.waitFor("id:space-dialog");
+  expect(app.texts()).toContain("空间内容中心");
   await app.waitFor(`id:space-page-${ARTIFACT_ID}`);
   expect(app.texts()).toContain("Space page");
 

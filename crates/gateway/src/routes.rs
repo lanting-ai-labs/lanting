@@ -3790,6 +3790,7 @@ pub async fn create_session_message(
             body.reasoning_effort.as_deref(),
             body.mode.as_deref(),
             body.permission_mode.as_deref(),
+            body.max_steps,
             &body.mcp_accounts,
             &body.knowledge_collection_ids,
         )?;
@@ -6767,6 +6768,9 @@ pub struct CreateRunRequest {
     /// Optional knowledge collections scoped to this run.
     #[serde(default)]
     pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Maximum tool-loop steps; `0` removes the limit, omitted uses the default.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
 }
 
 /// One run-level MCP OAuth account selection.
@@ -6810,6 +6814,9 @@ pub struct CreateBranchRequest {
     /// Optional knowledge collections scoped to this run.
     #[serde(default)]
     pub knowledge_collection_ids: Vec<CollectionId>,
+    /// Maximum tool-loop steps; `0` removes the limit, omitted uses the default.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -7434,6 +7441,7 @@ pub async fn create_run(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
         body.permission_mode.as_deref(),
+        body.max_steps,
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -7477,6 +7485,7 @@ pub async fn create_branch(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
         body.permission_mode.as_deref(),
+        body.max_steps,
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -7504,6 +7513,7 @@ fn parse_run_budget(
     reasoning_effort: Option<&str>,
     mode: Option<&str>,
     permission_mode: Option<&str>,
+    max_steps: Option<u32>,
     mcp_accounts: &[McpAccountSelection],
     knowledge_collection_ids: &[CollectionId],
 ) -> Result<Option<serde_json::Value>, ApiError> {
@@ -7556,6 +7566,15 @@ fn parse_run_budget(
         if mode != "chat" {
             budget.insert("mode".to_owned(), serde_json::json!(mode));
         }
+    }
+    if let Some(steps) = max_steps {
+        if steps > 1000 {
+            return Err(ApiError::bad_request(
+                "invalid_max_steps",
+                "max_steps must be between 0 and 1000 (0 removes the limit)",
+            ));
+        }
+        budget.insert("max_steps".to_owned(), serde_json::json!(steps));
     }
     if mcp_accounts.len() > 20 {
         return Err(ApiError::bad_request(

@@ -43,12 +43,13 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `icon.svg`：Lanting 应用图标（桌面/移动打包通过 `--icon` 使用）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、错误条/状态条、运行订阅与清理；支持首页定时任务主视图；按窗口宽度在桌面双栏与移动三栏之间切换。
-- `src/components/SessionSidebar.tsx`：侧栏。顶部「新会话」、Space、「定时任务」与「导入分享」入口（定时任务位于导入分享上方）；项目选择器与新建项目对话框；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认）；底部为左右分布的账号与设置入口，点击账号弹出切换账号、添加账号、关于 Lanting、检查更新、退出登录和退出应用操作列表。
+- `src/components/SessionSidebar.tsx`：侧栏。顶部「新会话」、「内容中心」、「定时任务」与「导入分享」入口（定时任务位于导入分享上方）；项目选择器与新建项目对话框；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认）；底部为左右分布的账号与设置入口，点击账号弹出切换账号、添加账号、关于 Lanting、退出登录和退出应用操作列表。关于弹窗内提供统一风格的检查更新、下载并安装或前往下载操作。
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
-- `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；Space 面板的“网站”页签列出已发布站点。
+- `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；内容中心面板的“网站”页签列出已发布站点。
 - `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
-- `src/components/SpacePanel.tsx`：Space 统一内容中心。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
+- `src/components/SpacePanel.tsx`：空间内容中心（左侧入口名称为「内容中心」）。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
+- `src/components/ProfilePanel.tsx`：个人资料与偏好设置，包含显示名称、默认模型、工具调用步数上限（默认 8 步、16/32/64/128 步或不限制）、称呼、回复风格、记忆与归档偏好；保存后同步到 `/me` 并随 run 发送 `max_steps`。
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
 - `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按「内置 / 团队 / 个人」模型列表分组选择模型并配置思考强度，展示上下文、多模态、思考与工具能力徽标；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果默认折叠，点击后展开；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
 - `src/components/ModelSelect.tsx`：统一的模型选择器，从 `GET /models` 读取内置、团队与个人模型列表，供定时任务、Agent、个人默认模型、空间默认模型等位置复用，不再人工输入模型名称。

@@ -151,6 +151,44 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
   });
 });
 
+test("工具调用步数上限可以选择不限制", async () => {
+  const current = {
+    value: baseMe(),
+  };
+  const app = await openProfile(current, {
+    [`PATCH ${BASE}/me`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as {
+        display_name?: string;
+        preferences?: Record<string, unknown>;
+      };
+      current.value = {
+        ...current.value,
+        display_name: body.display_name ?? current.value.display_name,
+        preferences: body.preferences ?? current.value.preferences,
+      };
+      return { body: current.value };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-profile");
+  await app.press("id:settings-tab-profile");
+  await app.waitFor("id:profile-tool-max-steps-trigger");
+  await app.press("id:profile-tool-max-steps-trigger");
+  await app.waitFor("text:不限制");
+  await app.press("text:不限制");
+  await app.press("id:profile-save");
+  await app.waitFor("id:profile-saved");
+
+  const patch = app
+    .requests()
+    .find((request) => request.method === "PATCH" && request.url === `${BASE}/me`);
+  const body = JSON.parse(patch?.body ?? "{}") as {
+    preferences?: Record<string, unknown>;
+  };
+  expect(body.preferences?.tool_max_steps).toBe(0);
+});
+
 test("偏好 show_archived 会在启动时加载归档会话", async () => {
   const current = {
     value: baseMe({ show_archived: true }),

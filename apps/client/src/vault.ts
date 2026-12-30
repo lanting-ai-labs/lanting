@@ -6,6 +6,7 @@ const ACCOUNT = "access-token";
 const REFRESH_ACCOUNT = "refresh-token";
 const ACCOUNTS_KEY = "auth.accounts";
 const ACTIVE_ACCOUNT_KEY = "auth.active_account";
+let cachedAccessToken: string | null | undefined;
 
 export interface StoredAccount {
   user_id: string;
@@ -14,13 +15,39 @@ export interface StoredAccount {
 }
 
 function usesNativeKeychain(): boolean {
-  return platform.os === "macos" || platform.os === "windows" || platform.os === "linux";
+  if (
+    platform.os !== "macos" &&
+    platform.os !== "windows" &&
+    platform.os !== "linux"
+  ) {
+    return false;
+  }
+  // Headless NSH tests report version "0.0". Never let a test run read,
+  // overwrite or delete the developer's real OS keychain entries.
+  if (platform.version === "0.0") return false;
+  const expectedHost =
+    platform.os === "macos"
+      ? "darwin"
+      : platform.os === "windows"
+        ? "win32"
+        : "linux";
+  const hostPlatform = (
+    globalThis as { process?: { platform?: string } }
+  ).process?.platform;
+  return !hostPlatform || hostPlatform === expectedHost;
 }
 
 /** Stores the access token in the OS credential store on desktop. */
 export async function storeAccessToken(token: string): Promise<void> {
+  const previous = cachedAccessToken;
+  cachedAccessToken = token;
   if (usesNativeKeychain()) {
-    await Keychain.set(SERVICE, ACCOUNT, token);
+    try {
+      Keychain.set(SERVICE, ACCOUNT, token);
+    } catch (error) {
+      if (cachedAccessToken === token) cachedAccessToken = previous;
+      throw error;
+    }
     return;
   }
   await Storage.setItem("auth.token", token);
@@ -29,16 +56,23 @@ export async function storeAccessToken(token: string): Promise<void> {
 /** Reads a token from the OS store, with a legacy Storage fallback. */
 export async function loadAccessToken(): Promise<string | null> {
   const legacy = await Storage.getItem("auth.token");
-  if (legacy) return legacy;
+  if (legacy) {
+    cachedAccessToken = legacy;
+    return legacy;
+  }
   if (!usesNativeKeychain()) return null;
-  return Keychain.get(SERVICE, ACCOUNT);
+  if (cachedAccessToken !== undefined) return cachedAccessToken;
+  const token = Keychain.get(SERVICE, ACCOUNT);
+  if (token) cachedAccessToken = token;
+  return token;
 }
 
 /** Removes the token from both the native store and the legacy key. */
 export async function removeAccessToken(): Promise<void> {
+  cachedAccessToken = null;
   if (usesNativeKeychain()) {
     try {
-      await Keychain.delete(SERVICE, ACCOUNT);
+      Keychain.delete(SERVICE, ACCOUNT);
     } catch {
       // Clearing a locked/missing keychain must still clear the legacy key.
     }

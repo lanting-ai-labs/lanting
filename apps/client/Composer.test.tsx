@@ -240,3 +240,49 @@ test("停止当前回复后可以保留队列并手动继续发送", async () =>
   expect(runBodies[1]?.input).toEqual({ type: "text", text: "after stop" });
   await app.waitFor("id:voice-mode");
 });
+
+test("个人偏好为不限制工具步数时请求携带 max_steps=0", async () => {
+  const runBodies: Record<string, unknown>[] = [];
+  const network = workspace(
+    () => "",
+    {
+      [`GET ${BASE}/me`]: {
+        body: {
+          user_id: USER_ID,
+          email: "member@example.invalid",
+          display_name: "Member",
+          tenant_id: "00000000-0000-0000-0000-0000000008f0",
+          memberships: [{ space_id: SPACE_ID, space_name: "General", role: "owner" }],
+          preferences: { tool_max_steps: 0 },
+        },
+      },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: StubRequest) => {
+        runBodies.push(JSON.parse(request.body ?? "{}"));
+        return {
+          status: 201,
+          body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+        };
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_COMPLETED_FRAME,
+      },
+    },
+  );
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network,
+  });
+
+  await app.waitFor(`id:session-row-${SESSION_ALPHA_ID}`);
+  await app.type("id:message-input", "run a long tool loop");
+  await app.press("id:send-message");
+  await app.waitUntil(() => runBodies.length === 1);
+  expect(runBodies[0]?.max_steps).toBe(0);
+});

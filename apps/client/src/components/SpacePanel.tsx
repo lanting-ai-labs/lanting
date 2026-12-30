@@ -84,13 +84,13 @@ export function SpacePanel(props: SpacePanelProps) {
       }}
       animation="fade"
       backdropClass="bg-black/30"
-      accessibilityLabel="Space"
+      accessibilityLabel="空间内容中心"
       class="m-auto w-[900px] gap-2 rounded-(--radius) bg-background p-4"
       style={{ maxWidth: "96%" }}
     >
       <View class="flex-row items-center justify-between border-b border-border pb-2">
         <View class="gap-0.5">
-          <Text class="text-base font-semibold text-foreground">Space</Text>
+          <Text class="text-base font-semibold text-foreground">空间内容中心</Text>
           <Text class="text-xs text-muted-foreground">页面、媒体、文件与网站</Text>
         </View>
         <Button

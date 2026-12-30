@@ -79,6 +79,21 @@ const speechLanguageItems: SelectItem[] = SPEECH_LANGUAGES.map((value) => ({
   title: speechLanguageLabels[value],
 }));
 
+const toolStepItems: SelectItem[] = [
+  { value: "default", title: "默认（8 步）" },
+  { value: "16", title: "16 步" },
+  { value: "32", title: "32 步" },
+  { value: "64", title: "64 步" },
+  { value: "128", title: "128 步" },
+  { value: "unlimited", title: "不限制" },
+];
+
+function toolStepLabel(value: string): string {
+  if (value === "default") return "默认（8 步）";
+  if (value === "unlimited") return "不限制";
+  return `${value} 步`;
+}
+
 export interface ProfilePanelProps {
   onUpdated?: () => void;
   onAccountDeleted?: () => void;
@@ -96,6 +111,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const responseStyle = signal<ResponseStyle>("default");
   const ttsVoice = signal<TtsVoice>("alloy");
   const speechLanguage = signal<SpeechLanguage>("auto");
+  const toolMaxSteps = signal("default");
   const showArchived = signal(false);
   const saveMemories = signal(true);
   const referenceSavedMemories = signal(true);
@@ -156,6 +172,16 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       responseStyle.set(parseResponseStyle(preferences.response_style));
       ttsVoice.set(parseTtsVoice(preferences.tts_voice));
       speechLanguage.set(parseSpeechLanguage(preferences.speech_language));
+      const configuredToolSteps = preferences.tool_max_steps;
+      toolMaxSteps.set(
+        configuredToolSteps === 0
+          ? "unlimited"
+          : typeof configuredToolSteps === "number" &&
+              Number.isInteger(configuredToolSteps) &&
+              configuredToolSteps > 0
+            ? String(configuredToolSteps)
+            : "default",
+      );
       showArchived.set(Boolean(preferences.show_archived));
       saveMemories.set(preferences.save_memories !== false);
       referenceSavedMemories.set(preferences.reference_saved_memories !== false);
@@ -230,6 +256,13 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
         delete preferences.speech_language;
       } else {
         preferences.speech_language = speechLanguage();
+      }
+      if (toolMaxSteps() === "default") {
+        delete preferences.tool_max_steps;
+      } else if (toolMaxSteps() === "unlimited") {
+        preferences.tool_max_steps = 0;
+      } else {
+        preferences.tool_max_steps = Number(toolMaxSteps());
       }
       preferences.show_archived = showArchived();
       preferences.save_memories = saveMemories();
@@ -452,6 +485,34 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
             emptyLabel="不指定默认模型"
             accessibilityLabel="默认模型"
           />
+        </View>
+        <View class="gap-1">
+          <Text class="text-xs text-muted-foreground">工具调用步数上限</Text>
+          <Select
+            items={toolStepItems}
+            value={toolMaxSteps()}
+            onChange={({ value }) => {
+              if (typeof value === "string") toolMaxSteps.set(value);
+            }}
+            accessibilityLabel="工具调用步数上限"
+            popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+            backdropClass="bg-black/30"
+            itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+            trigger={
+              <View
+                testID="profile-tool-max-steps-trigger"
+                class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent"
+              >
+                <Text class="text-sm text-foreground">
+                  {toolStepLabel(toolMaxSteps())}
+                </Text>
+                <Text class="text-xs text-muted-foreground">▾</Text>
+              </View>
+            }
+          />
+          <Text class="text-[11px] text-muted-foreground">
+            单次回复中模型调用工具的最大步数；选择“不限制”可避免长任务提前中止。
+          </Text>
         </View>
         <View class="gap-1">
           <Text class="text-xs text-muted-foreground">希望如何称呼你</Text>

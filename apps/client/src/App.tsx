@@ -433,6 +433,7 @@ export function App() {
   const selectedAgentId = signal<string | null>(null);
   const reasoningEffort = signal<ReasoningEffort | null>(null);
   const permissionMode = signal<PermissionMode>("request");
+  const maxToolSteps = signal<number | null>(null);
   const pluginExtensionApi = {
     version: "1.0",
     registerComposerCommand(input: {
@@ -1959,6 +1960,7 @@ export function App() {
         permissionMode: permission,
         mcpAccounts,
         knowledgeCollectionIds,
+        maxSteps: maxToolSteps(),
         mode:
           mode === "search" ||
           mode === "study" ||
@@ -2097,6 +2099,7 @@ export function App() {
         permissionMode: permissionMode(),
         mcpAccounts: selectedMcpAccountOverrides(),
         knowledgeCollectionIds: selectedKnowledgeCollectionIds(),
+        maxSteps: maxToolSteps(),
       });
       branchRootId.set(branchRootId() ?? sessionId);
       activeSessionId.set(branch.session.id);
@@ -3713,6 +3716,15 @@ export function App() {
       showArchived.set(Boolean(preferences.show_archived));
       speechVoice.set(parseTtsVoice(preferences.tts_voice));
       speechLanguage.set(parseSpeechLanguage(preferences.speech_language));
+      const configuredMaxSteps = preferences.tool_max_steps;
+      maxToolSteps.set(
+        typeof configuredMaxSteps === "number" &&
+          Number.isInteger(configuredMaxSteps) &&
+          configuredMaxSteps >= 0 &&
+          configuredMaxSteps <= 1000
+          ? configuredMaxSteps
+          : null,
+      );
       if (
         !selectedModel() &&
         typeof preferences.default_model === "string" &&

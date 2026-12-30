@@ -1079,6 +1079,8 @@ export interface CreateRunOptions extends ApiOptions {
   mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
   /** Knowledge collections explicitly scoped to this run. */
   knowledgeCollectionIds?: string[];
+  /** Maximum tool-loop steps; `0` removes the limit, omitted uses the server default. */
+  maxSteps?: number | null;
 }
 
 export type RunAttachment =
@@ -1614,69 +1616,80 @@ export function isComputerQuotaExceeded(error: unknown): boolean {
 /** Read the bearer token from the platform vault. */
 export async function readToken(): Promise<string | null> {
   const token = await loadAccessToken();
-  if (!token) return refreshAccessToken();
+  if (!token) return refreshAccessToken(null);
   const rawExpiry = await Storage.getItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
   if (rawExpiry) {
     const expiresAt = Number(rawExpiry);
     if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
-      await Promise.all([
-        removeAccessToken(),
-        Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY),
-      ]);
-      return refreshAccessToken();
+      return refreshAccessToken(token);
     }
   }
   return token;
 }
 
-async function refreshAccessToken(): Promise<string | null> {
-  const refreshToken = await loadRefreshToken();
-  if (!refreshToken) return null;
-  try {
-    const config = await getAuthConfig();
-    if (!config.oidc) return null;
-    const issuer = config.oidc.issuer.replace(/\/+$/, "");
-    const discoveryResponse = await fetch(`${issuer}/.well-known/openid-configuration`, {
-      headers: { Accept: "application/json" },
-    });
-    if (!discoveryResponse.ok) throw new Error("OIDC discovery failed");
-    const discovery = (await discoveryResponse.json()) as { token_endpoint?: string };
-    if (!discovery.token_endpoint) throw new Error("OIDC token endpoint is missing");
-    const body = new URLSearchParams({
-      grant_type: "refresh_token",
-      client_id: config.oidc.client_id,
-      refresh_token: refreshToken,
-    });
-    const response = await fetch(discovery.token_endpoint, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-    });
-    if (!response.ok) throw new Error(`OIDC refresh failed (HTTP ${response.status})`);
-    const token = (await response.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-    if (!token.access_token) throw new Error("OIDC refresh omitted access_token");
-    await storeAccessToken(token.access_token);
-    if (token.refresh_token) await storeRefreshToken(token.refresh_token);
-    await syncActiveAccountTokens();
-    if (token.expires_in) {
-      await Storage.setItem(
-        TOKEN_EXPIRES_AT_STORAGE_KEY,
-        String(Date.now() + token.expires_in * 1000),
-      );
-    }
-    return token.access_token;
-  } catch {
-    await Promise.all([removeAccessToken(), removeRefreshToken()]);
+let pendingRefresh: Promise<string | null> | null = null;
+
+function refreshAccessToken(expiredToken: string | null): Promise<string | null> {
+  if (pendingRefresh) return pendingRefresh;
+  const pending = (async (): Promise<string | null> => {
+    if (expiredToken) await removeAccessToken();
     await Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
-    return null;
-  }
+    const refreshToken = await loadRefreshToken();
+    if (!refreshToken) return null;
+    try {
+      const config = await getAuthConfig();
+      if (!config.oidc) return null;
+      const issuer = config.oidc.issuer.replace(/\/+$/, "");
+      const discoveryResponse = await fetch(`${issuer}/.well-known/openid-configuration`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!discoveryResponse.ok) throw new Error("OIDC discovery failed");
+      const discovery = (await discoveryResponse.json()) as { token_endpoint?: string };
+      if (!discovery.token_endpoint) throw new Error("OIDC token endpoint is missing");
+      const body = new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: config.oidc.client_id,
+        refresh_token: refreshToken,
+      });
+      const response = await fetch(discovery.token_endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+      });
+      if (!response.ok) throw new Error(`OIDC refresh failed (HTTP ${response.status})`);
+      const token = (await response.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+      };
+      if (!token.access_token) throw new Error("OIDC refresh omitted access_token");
+      await storeAccessToken(token.access_token);
+      if (token.refresh_token) await storeRefreshToken(token.refresh_token);
+      await syncActiveAccountTokens();
+      if (token.expires_in) {
+        await Storage.setItem(
+          TOKEN_EXPIRES_AT_STORAGE_KEY,
+          String(Date.now() + token.expires_in * 1000),
+        );
+      }
+      return token.access_token;
+    } catch {
+      // A concurrent login may have stored a fresh token while refreshing.
+      const latest = await loadAccessToken().catch(() => null);
+      if (!latest || latest === expiredToken) {
+        await Promise.all([removeAccessToken(), removeRefreshToken()]);
+        await Storage.removeItem(TOKEN_EXPIRES_AT_STORAGE_KEY);
+      }
+      return null;
+    }
+  })();
+  pendingRefresh = pending;
+  return pending.finally(() => {
+    if (pendingRefresh === pending) pendingRefresh = null;
+  });
 }
 
 /** Store the bearer token in the platform vault. */
@@ -3314,6 +3327,7 @@ function runOptionsBody(
     mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
     knowledge_collection_ids:
       knowledgeCollectionIds.length > 0 ? knowledgeCollectionIds : undefined,
+    max_steps: options.maxSteps ?? undefined,
   });
 }
 

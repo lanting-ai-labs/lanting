@@ -105,11 +105,12 @@ test("侧栏移除临时会话群聊搜索并提供账号操作菜单", async ()
 
   await app.press("id:account-trigger");
   await app.waitFor("text:关于 Lanting");
-  await app.waitFor("text:检查更新");
   await app.waitFor("text:退出登录");
+  expect(app.texts()).not.toContain("检查更新");
   await app.press("text:关于 Lanting");
   await app.waitFor("id:about-dialog");
   await app.waitFor("id:about-version");
+  await app.waitFor("id:about-check-update");
   await app.press("id:about-close");
   await app.waitFor("id:about-dialog", { state: "gone" });
 });

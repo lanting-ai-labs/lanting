@@ -18449,6 +18449,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
                 "reasoning_effort": "high",
                 "permission_mode": "approve_for_me",
                 "mode": "search",
+                "max_steps": 32,
             })),
         ))
         .await
@@ -18461,9 +18462,27 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
         Some(json!({
             "reasoning_effort": "high",
             "permission_mode": "approve_for_me",
-            "mode": "search"
+            "mode": "search",
+            "max_steps": 32
         }))
     );
+
+    let unlimited = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "keep going"},
+                "max_steps": 0,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unlimited.status(), StatusCode::CREATED);
+    let unlimited_options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(unlimited_options.budget, Some(json!({"max_steps": 0})));
 
     let invalid = app
         .clone()
@@ -18520,6 +18539,25 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(
         body_json(invalid_permission).await["code"],
         json!("invalid_permission_mode")
+    );
+
+    let invalid_max_steps = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "max_steps": 1001,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_max_steps.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_max_steps).await["code"],
+        json!("invalid_max_steps")
     );
 
     let study = app
