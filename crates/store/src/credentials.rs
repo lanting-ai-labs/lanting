@@ -17,7 +17,8 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 
 /// Columns of a redacted credential row, in the order the struct declares
 /// them. `ciphertext` and `nonce` are deliberately absent.
-const REDACTED_COLUMNS: &str = "id, tenant_id, space_id, provider, label, created_at, revoked_at";
+const REDACTED_COLUMNS: &str =
+    "id, tenant_id, space_id, provider, base_url, label, created_at, revoked_at";
 
 /// Fields required to store a sealed credential.
 #[derive(Clone, Debug)]
@@ -26,6 +27,8 @@ pub struct NewCredential<'a> {
     pub space_id: SpaceId,
     /// Provider the key is for, e.g. `openai`.
     pub provider: &'a str,
+    /// Upstream API endpoint used with this credential.
+    pub base_url: &'a str,
     /// Human readable label chosen by the user.
     pub label: &'a str,
     /// AEAD ciphertext of the API key.
@@ -37,12 +40,31 @@ pub struct NewCredential<'a> {
 /// The secret material of one credential, as stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialSecret {
+    /// Credential identifier.
+    pub id: Uuid,
+    /// Space that owns the credential.
+    pub space_id: SpaceId,
     /// Provider the key is for.
     pub provider: String,
+    /// Upstream API endpoint used with this credential.
+    pub base_url: String,
     /// AEAD ciphertext of the API key.
     pub ciphertext: Vec<u8>,
     /// Nonce the ciphertext was sealed with.
     pub nonce: Vec<u8>,
+}
+
+/// Mutable metadata and optional replacement secret for a credential.
+#[derive(Clone, Debug)]
+pub struct CredentialUpdate<'a> {
+    /// Replacement endpoint.
+    pub base_url: &'a str,
+    /// Replacement label.
+    pub label: &'a str,
+    /// Replacement ciphertext, when rotating the token.
+    pub ciphertext: Option<&'a [u8]>,
+    /// Replacement nonce, when rotating the token.
+    pub nonce: Option<&'a [u8]>,
 }
 
 /// Stores a sealed credential and returns its redacted row.
@@ -52,14 +74,15 @@ pub async fn insert(tx: &mut TenantTx<'_>, new: NewCredential<'_>) -> Result<Cre
 
     let row = sqlx::query_as::<_, CredentialRow>(
         "INSERT INTO provider_credentials
-             (id, tenant_id, space_id, provider, label, ciphertext, nonce)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING id, tenant_id, space_id, provider, label, created_at, revoked_at",
+             (id, tenant_id, space_id, provider, base_url, label, ciphertext, nonce)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id, tenant_id, space_id, provider, base_url, label, created_at, revoked_at",
     )
     .bind(id)
     .bind(tenant_id.into_inner())
     .bind(new.space_id.into_inner())
     .bind(new.provider)
+    .bind(new.base_url)
     .bind(new.label)
     .bind(new.ciphertext)
     .bind(new.nonce)
@@ -107,8 +130,8 @@ pub async fn list_redacted(
 pub async fn get_ciphertext(tx: &mut TenantTx<'_>, id: Uuid) -> Result<CredentialSecret> {
     let tenant_id = tx.tenant_id();
 
-    let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT provider, ciphertext, nonce
+    let row: Option<(Uuid, Uuid, String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, space_id, provider, base_url, ciphertext, nonce
            FROM provider_credentials
           WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL",
     )
@@ -117,11 +140,14 @@ pub async fn get_ciphertext(tx: &mut TenantTx<'_>, id: Uuid) -> Result<Credentia
     .fetch_optional(tx.conn())
     .await?;
 
-    let (provider, ciphertext, nonce) =
+    let (id, space_id, provider, base_url, ciphertext, nonce) =
         row.ok_or_else(|| StoreError::not_found("credential", id))?;
 
     Ok(CredentialSecret {
+        id,
+        space_id: SpaceId::new(space_id),
         provider,
+        base_url,
         ciphertext,
         nonce,
     })
@@ -137,8 +163,8 @@ pub async fn find_live_by_providers(
     providers: &[String],
 ) -> Result<Option<CredentialSecret>> {
     let tenant_id = tx.tenant_id();
-    let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT provider, ciphertext, nonce
+    let row: Option<(Uuid, Uuid, String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, space_id, provider, base_url, ciphertext, nonce
            FROM provider_credentials
           WHERE tenant_id = $1
             AND space_id = $2
@@ -153,30 +179,63 @@ pub async fn find_live_by_providers(
     .fetch_optional(tx.conn())
     .await?;
 
-    Ok(row.map(|(provider, ciphertext, nonce)| CredentialSecret {
-        provider,
-        ciphertext,
-        nonce,
-    }))
+    Ok(row.map(
+        |(id, space_id, provider, base_url, ciphertext, nonce)| CredentialSecret {
+            id,
+            space_id: SpaceId::new(space_id),
+            provider,
+            base_url,
+            ciphertext,
+            nonce,
+        },
+    ))
 }
 
 /// Revokes a credential by stamping `revoked_at`, keeping the row for audit.
 ///
 /// Revoking twice is a no-op: the original `revoked_at` is kept. A credential
 /// that does not exist in this tenant yields [`StoreError::NotFound`].
-pub async fn revoke(tx: &mut TenantTx<'_>, id: Uuid) -> Result<CredentialRow> {
+pub async fn revoke(tx: &mut TenantTx<'_>, space_id: SpaceId, id: Uuid) -> Result<CredentialRow> {
     let tenant_id = tx.tenant_id();
 
     let row = sqlx::query_as::<_, CredentialRow>(
         "UPDATE provider_credentials
             SET revoked_at = COALESCE(revoked_at, now())
-          WHERE tenant_id = $1 AND id = $2
-         RETURNING id, tenant_id, space_id, provider, label, created_at, revoked_at",
+          WHERE tenant_id = $1 AND space_id = $2 AND id = $3
+         RETURNING id, tenant_id, space_id, provider, base_url, label, created_at, revoked_at",
     )
     .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
     .bind(id)
     .fetch_optional(tx.conn())
     .await?;
 
+    row.ok_or_else(|| StoreError::not_found("credential", id))
+}
+
+/// Updates a live credential and optionally replaces its encrypted token.
+pub async fn update(
+    tx: &mut TenantTx<'_>,
+    id: Uuid,
+    update: CredentialUpdate<'_>,
+) -> Result<CredentialRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, CredentialRow>(
+        "UPDATE provider_credentials
+            SET base_url = $3,
+                label = $4,
+                ciphertext = COALESCE($5, ciphertext),
+                nonce = COALESCE($6, nonce)
+          WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL
+         RETURNING id, tenant_id, space_id, provider, base_url, label, created_at, revoked_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(id)
+    .bind(update.base_url)
+    .bind(update.label)
+    .bind(update.ciphertext)
+    .bind(update.nonce)
+    .fetch_optional(tx.conn())
+    .await?;
     row.ok_or_else(|| StoreError::not_found("credential", id))
 }

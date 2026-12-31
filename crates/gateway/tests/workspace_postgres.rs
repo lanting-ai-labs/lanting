@@ -833,17 +833,20 @@ async fn disabling_agent_store_publishing_unpublishes_workspace_listings() {
         &mut tx,
         agents::NewAgent {
             space_id: space.id,
+            role: "Research analyst",
             name: "researcher",
             description: "Research helper",
             system_prompt: "Be concise",
             model: "mock-model",
             tools: &empty,
             skills: &empty,
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &empty,
             knowledge_collection_ids: &[],
             actions: &json!([]),
             created_by_user_id: owner.id,
+            visibility: "team",
         },
     )
     .await
@@ -2580,17 +2583,20 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         &mut tx,
         agents::NewAgent {
             space_id: space.id,
+            role: "",
             name: "researcher",
             description: "research helper",
             system_prompt: "be concise",
             model: "mock-model",
             tools: &empty,
             skills: &empty,
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &empty,
             knowledge_collection_ids: &[],
             actions: &serde_json::json!([]),
             created_by_user_id: owner.id,
+            visibility: "team",
         },
     )
     .await
@@ -3320,7 +3326,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .expect("list agents after collection deletion");
     assert!(detached[0].knowledge_collection_ids.is_empty());
     let history = backend
-        .list_agent_versions(tenant, space.id, agent.id)
+        .list_agent_versions(tenant, space.id, owner.id, agent.id)
         .await
         .expect("list agent versions");
     assert_eq!(history.len(), 2);
@@ -5596,17 +5602,20 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
         &mut tx,
         agents::NewAgent {
             space_id: space.id,
+            role: "",
             name: "knowledge-agent",
             description: "test",
             system_prompt: "",
             model: "mock-model",
             tools: &empty_strings,
             skills: &empty_strings,
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &empty_strings,
             knowledge_collection_ids: &[visible.id.into_inner()],
             actions: &json!([]),
             created_by_user_id: owner.id,
+            visibility: "team",
         },
     )
     .await

@@ -31,10 +31,10 @@ use lanting_computer::{
 use lanting_knowledge::S3Store;
 use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
 use lanting_mcp::{HttpMcpClient, McpClient, StdioMcpClient};
+use lanting_model_resolver::{ModelResolutionError, ModelResolver};
 use lanting_provider::{
-    EmbedRequest, ModelProvider, OpenAiProvider, SpeechRequest as ProviderSpeechRequest,
-    TranscriptionRequest as ProviderTranscriptionRequest, build_provider,
-    build_provider_with_capabilities, provider_for_model,
+    EmbedRequest, ModelProvider, ModelRole, SpeechRequest as ProviderSpeechRequest,
+    TranscriptionRequest as ProviderTranscriptionRequest,
 };
 use lanting_store::crypto::{Cipher, CryptoError};
 use lanting_store::{
@@ -52,11 +52,11 @@ use lanting_store::{
     agents, approvals, artifact_comments, artifact_exports, artifact_shares, artifacts, audit,
     audit_webhooks, builder_profiles, collections, compliance, computers, credentials, documents,
     environment_profiles, environment_secrets, events, feedback, file_exports, github_connections,
-    gitlab_connections, group_chat, hooks, identities, integrations, invitations, local_auth,
-    locked_chat, media, memberships, memories, messages, notifications, pats, project_members,
-    project_shares, projects, prompts, public_profiles, pulse, runs, saml, schedule, scim_users,
-    service_accounts, session_drafts, sessions, shares, sites, spaces, task_shares, task_webhooks,
-    tasks, usage, user_files, users, workspace_domains,
+    gitlab_connections, goals, group_chat, hooks, identities, integrations, invitations,
+    local_auth, locked_chat, media, memberships, memories, messages, notifications, pats, plans,
+    project_members, project_shares, projects, prompts, public_profiles, pulse, runs, saml,
+    schedule, scim_users, service_accounts, session_drafts, sessions, shares, sites, spaces,
+    task_shares, task_webhooks, tasks, usage, user_files, users, workspace_domains,
 };
 pub use lanting_store::{SamlAuthCodeRow, SamlAuthRequestRow};
 use lanting_types::{
@@ -69,8 +69,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::agent_builder::{
-    AgentDraftError, AgentDraftView, draft_agent_with_provider, mock_agent_draft,
-    normalize_agent_description, normalize_agent_draft_model,
+    AgentDraftError, AgentDraftView, draft_agent_with_provider, normalize_agent_description,
+    normalize_agent_draft_model,
 };
 use crate::agent_oauth::{
     AgentActionOAuthCompletion, AgentActionOAuthError, AgentActionOAuthStart,
@@ -91,12 +91,10 @@ use crate::gitlab::{
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
 use crate::predictions::{
-    PredictionError, PredictionView, mock_prediction, predict_with_provider, prediction_transcript,
+    PredictionError, PredictionView, predict_with_provider, prediction_transcript,
 };
 use crate::rate_limit::RateLimiter;
-use crate::speech::{
-    AudioTranscriptionInput, DEFAULT_TRANSCRIPTION_MODEL, SpeechClip, SpeechError, SpeechInput,
-};
+use crate::speech::{AudioTranscriptionInput, SpeechClip, SpeechError, SpeechInput};
 use crate::terminal::{DEFAULT_STREAM_URL, ENV_STREAM_URL, TerminalConnector, WsTerminalConnector};
 use crate::video::{FfmpegVideoProcessor, VideoProcessor};
 
@@ -1143,6 +1141,133 @@ pub struct RunOptions {
     pub actor_user_id: Option<UserId>,
 }
 
+/// One editable plan step accepted by the HTTP API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStepInputView {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub completion_criteria: String,
+    #[serde(default)]
+    pub checkpoint: bool,
+}
+
+/// Complete editable content of a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanInputView {
+    pub title: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    pub steps: Vec<PlanStepInputView>,
+}
+
+/// A plan step as returned to the client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStepView {
+    pub id: Uuid,
+    pub position: i32,
+    pub title: String,
+    pub detail: String,
+    pub completion_criteria: String,
+    pub checkpoint: bool,
+}
+
+/// A plan and its ordered steps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanView {
+    pub id: Uuid,
+    pub session_id: SessionId,
+    pub source_run_id: Option<RunId>,
+    pub title: String,
+    pub objective: String,
+    pub assumptions: Vec<String>,
+    pub status: String,
+    pub version: i32,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub steps: Vec<PlanStepView>,
+}
+
+/// One proposed goal step accepted by the editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalStepInputView {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub completion_criteria: String,
+    #[serde(default)]
+    pub checkpoint: bool,
+}
+
+/// Complete content of a proposed goal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalInputView {
+    pub title: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub completion_criteria: String,
+    pub steps: Vec<GoalStepInputView>,
+}
+
+/// A goal step with durable status and evidence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GoalStepView {
+    pub id: Uuid,
+    pub position: i32,
+    pub title: String,
+    pub detail: String,
+    pub completion_criteria: String,
+    pub checkpoint: bool,
+    pub status: String,
+    pub evidence: serde_json::Value,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// One append-only goal activity entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GoalEventView {
+    pub id: i64,
+    pub actor_user_id: Option<UserId>,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A durable goal and its current execution state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GoalView {
+    pub id: Uuid,
+    pub session_id: SessionId,
+    pub source_plan_id: Option<Uuid>,
+    pub title: String,
+    pub objective: String,
+    pub completion_criteria: String,
+    pub status: String,
+    pub pause_reason: Option<String>,
+    pub acting_user_id: Option<UserId>,
+    pub active_run_id: Option<RunId>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub steps: Vec<GoalStepView>,
+    pub events: Vec<GoalEventView>,
+}
+
+/// Result of atomically confirming a plan and starting its first goal run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanGoalView {
+    pub plan: PlanView,
+    pub goal: GoalView,
+}
+
 /// One generated media item in the space library.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaItemView {
@@ -1325,6 +1450,8 @@ pub struct CredentialView {
     pub id: Uuid,
     /// Provider the key is for.
     pub provider: String,
+    /// Upstream API endpoint used with this credential.
+    pub base_url: String,
     /// Human readable label chosen by the user.
     pub label: String,
     /// Creation timestamp (UTC).
@@ -1354,6 +1481,9 @@ pub struct ModelView {
     /// Configuration name for configured models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_name: Option<String>,
+    /// Platform credential that supplies a built-in provider model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<Uuid>,
 }
 
 impl From<lanting_provider::ModelInfo> for ModelView {
@@ -1367,6 +1497,7 @@ impl From<lanting_provider::ModelInfo> for ModelView {
             source: Some("builtin".to_owned()),
             config_id: None,
             config_name: None,
+            credential_id: None,
         }
     }
 }
@@ -1380,6 +1511,16 @@ pub struct ModelConfigModel {
     pub display_name: String,
     /// Capabilities configured for this model.
     pub capabilities: lanting_provider::ModelCapabilities,
+    /// Capabilities this entry may serve.
+    #[serde(default = "default_model_roles")]
+    pub roles: Vec<ModelRole>,
+    /// Embedding vector dimension declared by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dimension: Option<u32>,
+}
+
+fn default_model_roles() -> Vec<ModelRole> {
+    vec![ModelRole::Chat]
 }
 
 /// A team or personal model configuration as the client sees it.
@@ -1577,6 +1718,8 @@ pub struct AgentView {
     pub id: AgentId,
     /// Name.
     pub name: String,
+    /// Short role label.
+    pub role: String,
     /// Public description.
     pub description: String,
     /// System prompt.
@@ -1587,6 +1730,8 @@ pub struct AgentView {
     pub tools: Vec<String>,
     /// Allowed skills.
     pub skills: Vec<String>,
+    /// MCP servers explicitly bound to this Agent.
+    pub mcp_server_ids: Vec<McpServerId>,
     /// Budget JSON.
     pub budget: serde_json::Value,
     /// Suggested prompts shown before the first message.
@@ -1599,6 +1744,10 @@ pub struct AgentView {
     pub version: i32,
     /// Enabled flag.
     pub enabled: bool,
+    /// `private` or `team`.
+    pub visibility: String,
+    /// User who created this Agent.
+    pub created_by_user_id: Option<UserId>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
@@ -1614,6 +1763,8 @@ pub struct AgentVersionView {
     pub version: i32,
     /// Name at this revision.
     pub name: String,
+    /// Role at this revision.
+    pub role: String,
     /// Public description at this revision.
     pub description: String,
     /// System prompt at this revision.
@@ -1624,6 +1775,8 @@ pub struct AgentVersionView {
     pub tools: Vec<String>,
     /// Allowed skills at this revision.
     pub skills: Vec<String>,
+    /// MCP servers bound at this revision.
+    pub mcp_server_ids: Vec<McpServerId>,
     /// Budget JSON at this revision.
     pub budget: serde_json::Value,
     /// Conversation starters at this revision.
@@ -1632,6 +1785,8 @@ pub struct AgentVersionView {
     pub knowledge_collection_ids: Vec<CollectionId>,
     /// Custom HTTP Actions at this revision, with secrets redacted.
     pub actions: Vec<AgentActionView>,
+    /// `private` or `team` at this revision.
+    pub visibility: String,
     /// User who produced this revision, when known.
     pub created_by_user_id: Option<UserId>,
     /// Revision timestamp.
@@ -1745,6 +1900,8 @@ pub struct AgentStoreListingView {
     pub id: AgentListingId,
     /// Agent name.
     pub name: String,
+    /// Agent role.
+    pub role: String,
     /// Public description.
     pub description: String,
     /// Creator display name at publication time.
@@ -1765,6 +1922,8 @@ pub struct AgentStoreListingView {
     pub tools: Vec<String>,
     /// Enabled skills.
     pub skills: Vec<String>,
+    /// Explicitly bound MCP server display names.
+    pub mcp_servers: Vec<String>,
     /// Conversation starters.
     pub conversation_starters: Vec<String>,
     /// Public Action names.
@@ -2098,6 +2257,9 @@ pub struct SpaceSettingsView {
     pub agent_store_browsing_enabled: bool,
     pub agent_store_publishing_enabled: bool,
     pub default_model: Option<String>,
+    pub embedding_model: Option<String>,
+    pub speech_model: Option<String>,
+    pub transcription_model: Option<String>,
     pub workspace_instructions: String,
     pub retention_days: Option<i32>,
     pub run_quota_per_day: Option<i32>,
@@ -2459,6 +2621,8 @@ pub struct ScimUserUpdate {
 /// Fields required to create an agent.
 #[derive(Clone, Debug)]
 pub struct NewAgentInput {
+    /// Short role label.
+    pub role: String,
     /// Name.
     pub name: String,
     /// Public description.
@@ -2471,6 +2635,8 @@ pub struct NewAgentInput {
     pub tools: Vec<String>,
     /// Skill allowlist.
     pub skills: Vec<String>,
+    /// Explicit MCP server bindings.
+    pub mcp_server_ids: Vec<McpServerId>,
     /// Budget JSON.
     pub budget: Option<serde_json::Value>,
     /// Suggested prompts.
@@ -2479,11 +2645,15 @@ pub struct NewAgentInput {
     pub knowledge_collection_ids: Vec<CollectionId>,
     /// Custom HTTP Actions.
     pub actions: Vec<AgentActionInput>,
+    /// `private` or `team`.
+    pub visibility: String,
 }
 
 /// Partial update of an agent definition.
 #[derive(Clone, Debug, Default)]
 pub struct AgentPatch {
+    /// New role label.
+    pub role: Option<String>,
     /// New name.
     pub name: Option<String>,
     /// New public description.
@@ -2496,6 +2666,8 @@ pub struct AgentPatch {
     pub tools: Option<Vec<String>>,
     /// New skill allowlist.
     pub skills: Option<Vec<String>>,
+    /// New MCP server bindings.
+    pub mcp_server_ids: Option<Vec<McpServerId>>,
     /// New budget JSON.
     pub budget: Option<serde_json::Value>,
     /// New conversation starters.
@@ -2506,6 +2678,8 @@ pub struct AgentPatch {
     pub actions: Option<Vec<AgentActionInput>>,
     /// New enabled flag.
     pub enabled: Option<bool>,
+    /// New visibility.
+    pub visibility: Option<String>,
 }
 
 /// A remote computer as the client sees it (`GET /computers`).
@@ -3371,6 +3545,130 @@ pub trait Backend: Send + Sync {
         options: RunOptions,
     ) -> Result<RunView, StoreError>;
 
+    /// Lists plans belonging to one conversation.
+    async fn list_plans(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _session_id: SessionId,
+    ) -> Result<Vec<PlanView>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Replaces an editable plan draft.
+    async fn update_plan(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _plan_id: Uuid,
+        _input: PlanInputView,
+    ) -> Result<PlanView, StoreError> {
+        Err(StoreError::Conflict(
+            "plans are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Confirms a plan snapshot, creates a goal, and queues its first run.
+    async fn confirm_plan(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _plan_id: Uuid,
+        _options: RunOptions,
+    ) -> Result<PlanGoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "plans are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Lists goals belonging to one conversation.
+    async fn list_goals(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _session_id: SessionId,
+    ) -> Result<Vec<GoalView>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Updates editable goal content before start or while paused/waiting.
+    async fn update_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _input: GoalInputView,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Confirms a proposed goal and queues its first run.
+    async fn start_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _options: RunOptions,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Resumes a paused or waiting goal.
+    async fn resume_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _options: RunOptions,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Pauses a goal.
+    async fn pause_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Cancels a goal.
+    async fn cancel_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
+    /// Marks a goal complete.
+    async fn complete_goal(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _goal_id: Uuid,
+        _actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        Err(StoreError::Conflict(
+            "goals are unavailable in this backend".to_owned(),
+        ))
+    }
+
     /// Forks a session before `before_message_id` and starts a new run with
     /// `parts` as the user's replacement message.
     async fn create_branch(
@@ -4088,6 +4386,7 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         provider: &str,
+        base_url: &str,
         label: &str,
         api_key: &str,
     ) -> Result<CredentialView, StoreError>;
@@ -4103,8 +4402,23 @@ pub trait Backend: Send + Sync {
     async fn revoke_credential(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         credential_id: Uuid,
     ) -> Result<(), StoreError>;
+
+    /// Updates endpoint, label and optionally rotates the token.
+    async fn update_credential(
+        &self,
+        _tenant_id: TenantId,
+        _credential_id: Uuid,
+        _base_url: &str,
+        _label: &str,
+        _api_key: Option<&str>,
+    ) -> Result<CredentialView, StoreError> {
+        Err(StoreError::Conflict(
+            "credential updates are unavailable".to_owned(),
+        ))
+    }
 
     /// Lists team and personal model configurations visible in one space.
     async fn list_model_configs(
@@ -4503,6 +4817,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
     ) -> Result<Vec<AgentVersionView>, StoreError>;
 
@@ -4564,6 +4879,7 @@ pub trait Backend: Send + Sync {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
     ) -> Result<(), StoreError>;
 
@@ -4891,6 +5207,20 @@ pub trait Backend: Send + Sync {
         default_model: Option<Option<String>>,
         workspace_instructions: Option<&str>,
     ) -> Result<SpaceSettingsView, StoreError>;
+
+    /// Updates the workspace embedding and speech model references.
+    async fn update_workspace_models(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _embedding_model: Option<Option<String>>,
+        _speech_model: Option<Option<String>>,
+        _transcription_model: Option<Option<String>>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        Err(StoreError::Conflict(
+            "workspace model settings are unavailable".to_owned(),
+        ))
+    }
 
     /// Updates Agent Store browsing and publishing controls.
     async fn update_agent_store_policy(
@@ -5363,8 +5693,7 @@ pub struct PgBackend {
     store: Store,
     model: String,
     cipher: Option<Cipher>,
-    embedder: Option<Arc<dyn ModelProvider>>,
-    embedding_model: String,
+    model_resolver: ModelResolver,
     computers: Arc<ComputerManager>,
     github_api_url: String,
     gitlab_api_url: String,
@@ -5422,18 +5751,8 @@ impl PgBackend {
         Ok(resolved)
     }
 
-    /// Wraps a [`Store`]; runs are created against [`DEFAULT_MODEL`].
-    ///
-    /// The BYOK master key is read from `LANTING_MASTER_KEY`. A missing or
-    /// invalid key disables BYOK (with a log line) instead of failing the
-    /// startup of the gateway.
-    ///
-    /// The embedding provider for `GET /knowledge/search` is read from
-    /// `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL`, the same variables
-    /// the worker uses for ingestion. Without a key the gateway has no embedder
-    /// and the search degrades to full text search instead of failing.
-    /// `LANTING_EMBEDDING_DIM` is checked against the schema dimension here, so
-    /// a mismatch is logged at startup.
+    /// Wraps a [`Store`]. Model providers and embeddings are resolved from
+    /// workspace settings in the database.
     pub fn new(store: Store) -> Self {
         let cipher = match Cipher::from_env() {
             Ok(cipher) => Some(cipher),
@@ -5452,13 +5771,7 @@ impl PgBackend {
             }
         };
 
-        let embedder = embedder_from_env();
-        if embedder.is_none() {
-            tracing::info!(
-                "LANTING_OPENAI_API_KEY is not set; knowledge search runs on full text search only"
-            );
-        }
-        lanting_knowledge::warn_on_dimension_mismatch();
+        let model_resolver = ModelResolver::new(store.clone(), cipher.clone());
 
         // The Docker runtime is constructed lazily: without a daemon socket
         // the gateway still starts and `POST /computers` answers a runtime
@@ -5477,10 +5790,9 @@ impl PgBackend {
 
         Self {
             store,
-            model: DEFAULT_MODEL.to_owned(),
+            model: String::new(),
             cipher,
-            embedder,
-            embedding_model: lanting_knowledge::embedding_model(),
+            model_resolver,
             computers,
             github_api_url: github_api_url_from_env(),
             gitlab_api_url: gitlab_api_url_from_env(),
@@ -5496,13 +5808,8 @@ impl PgBackend {
     /// Replaces the credential cipher, e.g. with one built from an explicit
     /// key instead of the process environment.
     pub fn with_cipher(mut self, cipher: Option<Cipher>) -> Self {
-        self.cipher = cipher;
-        self
-    }
-
-    /// Replaces the embedding provider used by `GET /knowledge/search`.
-    pub fn with_embedder(mut self, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
-        self.embedder = embedder;
+        self.cipher = cipher.clone();
+        self.model_resolver = ModelResolver::new(self.store.clone(), cipher);
         self
     }
 
@@ -5532,6 +5839,9 @@ impl PgBackend {
             Some(agent_id) => {
                 let agent = agents::get(tx, agent_id).await?;
                 if agent.space_id != space_id {
+                    return Err(StoreError::not_found("agent", agent_id));
+                }
+                if agent.visibility == "private" && agent.created_by_user_id != actor_user_id {
                     return Err(StoreError::not_found("agent", agent_id));
                 }
                 if !agent.enabled {
@@ -5573,11 +5883,20 @@ impl PgBackend {
             settings.default_model.clone(),
             &self.model,
         );
-        if let Some((config_id, _)) = lanting_provider::parse_model_config_selector(&selected_model)
-        {
-            let config_id = config_id.parse::<Uuid>().map_err(|_| {
-                StoreError::Conflict("invalid model configuration selector".to_owned())
+        if selected_model.trim().is_empty() {
+            return Err(StoreError::Conflict(
+                "model_configuration_required: no chat model is configured for this workspace"
+                    .to_owned(),
+            ));
+        }
+        let reference =
+            lanting_provider::parse_model_reference(&selected_model).ok_or_else(|| {
+                StoreError::Conflict(
+                "model_configuration_unavailable: model selection must reference a configured model"
+                    .to_owned(),
+            )
             })?;
+        if let lanting_provider::ModelReference::Config { id: config_id, .. } = reference {
             if !lanting_store::model_configs::is_accessible(tx, config_id, space_id, actor_user_id)
                 .await?
             {
@@ -5639,120 +5958,23 @@ impl PgBackend {
         space_id: SpaceId,
         selector: &str,
     ) -> Result<Arc<dyn ModelProvider>, AgentDraftError> {
-        if let Some((config_id, model_id)) = lanting_provider::parse_model_config_selector(selector)
-        {
-            let config_id = config_id.parse::<Uuid>().map_err(|_| {
-                AgentDraftError::InvalidInput("invalid model configuration selector".to_owned())
-            })?;
-            let mut tx = self.begin(tenant_id).await?;
-            let actor_user_id = current_actor()
-                .filter(|actor| actor.tenant_id == tenant_id)
-                .map(|actor| actor.user_id);
-            if !lanting_store::model_configs::is_accessible(
-                &mut tx,
-                config_id,
+        let actor_user_id = current_actor()
+            .filter(|actor| actor.tenant_id == tenant_id)
+            .map(|actor| actor.user_id);
+        self.model_resolver
+            .resolve_reference(
+                tenant_id,
                 space_id,
                 actor_user_id,
+                selector,
+                ModelRole::Chat,
             )
-            .await?
-            {
-                return Err(AgentDraftError::InvalidInput(
-                    "model configuration is not accessible in this space".to_owned(),
-                ));
-            }
-            let secret = lanting_store::model_configs::get_secret(&mut tx, config_id).await?;
-            tx.commit().await?;
-            let cipher = self.cipher.as_ref().ok_or_else(|| {
-                AgentDraftError::Credential(
-                    "model configuration requires LANTING_MASTER_KEY".to_owned(),
-                )
-            })?;
-            let plaintext = cipher
-                .decrypt(&secret.ciphertext, &secret.nonce)
-                .map_err(|err| {
-                    AgentDraftError::Credential(format!(
-                        "could not decrypt model configuration token: {err}"
-                    ))
-                })?;
-            let token = String::from_utf8(plaintext).map_err(|_| {
-                AgentDraftError::Credential(
-                    "decrypted model configuration token is not UTF-8".to_owned(),
-                )
-            })?;
-            let models = serde_json::from_value::<Vec<ModelConfigModel>>(secret.row.models)
-                .unwrap_or_default();
-            let capabilities = models
-                .iter()
-                .find(|model| model.id == model_id)
-                .map(|model| model.capabilities);
-            return build_provider_with_capabilities(
-                &secret.row.provider,
-                token,
-                Some(secret.row.base_url),
-                capabilities,
-            )
-            .map_err(|err| AgentDraftError::NotConfigured(err.to_string()));
-        }
-        let provider = match provider_for_model(selector) {
-            Some(provider) => normalize_draft_provider(provider),
-            None => std::env::var(ENV_DEFAULT_PROVIDER)
-                .ok()
-                .map(|value| normalize_draft_provider(&value))
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    AgentDraftError::NotConfigured(format!(
-                        "model {selector:?} is not in the catalogue; set {ENV_DEFAULT_PROVIDER} or choose a known model"
-                    ))
-                })?,
-        };
-        let aliases = draft_provider_aliases(&provider)
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect::<Vec<_>>();
-        let mut tx = self.begin(tenant_id).await?;
-        let settings = integrations::get_space_settings(&mut tx, space_id).await?;
-        if !model_is_allowed(&settings.allowed_models, selector) {
-            return Err(AgentDraftError::InvalidInput(format!(
-                "model {selector} is not allowed in this space"
-            )));
-        }
-        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases).await?;
-        tx.commit().await?;
-        let api_key = if let Some(secret) = secret {
-            let cipher = self.cipher.as_ref().ok_or_else(|| {
-                AgentDraftError::Credential(format!(
-                    "space has a BYOK credential for {provider}, but LANTING_MASTER_KEY is unavailable"
-                ))
-            })?;
-            let plaintext = cipher
-                .decrypt(&secret.ciphertext, &secret.nonce)
-                .map_err(|err| {
-                    AgentDraftError::Credential(format!("could not decrypt BYOK credential: {err}"))
-                })?;
-            String::from_utf8(plaintext).map_err(|_| {
-                AgentDraftError::Credential("decrypted BYOK credential is not UTF-8".to_owned())
-            })?
-        } else {
-            let env_name = draft_provider_api_key_env(&provider);
-            if env_name.is_empty() {
-                return Err(AgentDraftError::NotConfigured(format!(
-                    "unsupported provider {provider}; use openai, anthropic, gemini or openai-compat"
-                )));
-            }
-            std::env::var(env_name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    AgentDraftError::NotConfigured(format!(
-                        "no API key configured for provider {provider} in this space; add a BYOK credential or set {env_name}"
-                    ))
-                })?
-        };
-        let base_url = draft_provider_base_url_env(&provider)
-            .and_then(|name| std::env::var(name).ok())
-            .filter(|value| !value.trim().is_empty());
-        build_provider(&provider, api_key, base_url)
-            .map_err(|err| AgentDraftError::NotConfigured(err.to_string()))
+            .await
+            .map(|resolved| resolved.provider)
+            .map_err(|err| match err {
+                ModelResolutionError::Credential(message) => AgentDraftError::Credential(message),
+                other => AgentDraftError::NotConfigured(format!("{}: {other}", other.code())),
+            })
     }
 
     async fn resolve_mcp_app_oauth_token(
@@ -5850,42 +6072,22 @@ impl PgBackend {
         Ok(refreshed)
     }
 
-    async fn speech_api_key(
+    async fn speech_model(
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
-    ) -> Result<String, SpeechError> {
-        let aliases = [
-            "openai",
-            "openai-compat",
-            "openai_compat",
-            "openai-compatible",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let mut tx = self.begin(tenant_id).await?;
-        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases).await?;
-        tx.commit().await?;
-        if let Some(secret) = secret {
-            let cipher = self.cipher.as_ref().ok_or_else(|| {
-                SpeechError::Credential(
-                    "space has an OpenAI BYOK credential, but LANTING_MASTER_KEY is unavailable"
-                        .to_owned(),
-                )
-            })?;
-            let plaintext = cipher
-                .decrypt(&secret.ciphertext, &secret.nonce)
-                .map_err(|err| {
-                    SpeechError::Credential(format!("could not decrypt BYOK credential: {err}"))
-                })?;
-            return String::from_utf8(plaintext).map_err(|_| {
-                SpeechError::Credential("decrypted BYOK credential is not UTF-8".to_owned())
-            });
-        }
-        std::env::var("LANTING_OPENAI_API_KEY")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(SpeechError::NotConfigured)
+        role: ModelRole,
+    ) -> Result<lanting_model_resolver::ResolvedModel, SpeechError> {
+        let actor_user_id = current_actor()
+            .filter(|actor| actor.tenant_id == tenant_id)
+            .map(|actor| actor.user_id);
+        self.model_resolver
+            .resolve_role(tenant_id, space_id, actor_user_id, role)
+            .await
+            .map_err(|err| match err {
+                ModelResolutionError::Credential(message) => SpeechError::Credential(message),
+                _other => SpeechError::NotConfigured,
+            })
     }
 }
 
@@ -6105,70 +6307,6 @@ impl AccessTokenResolver for PgAccessTokenResolver {
             display_name: Some(user.display_name),
             is_dev: false,
         }))
-    }
-}
-
-/// Builds the embedding provider from the environment.
-///
-/// Mirrors the worker: `LANTING_OPENAI_API_KEY` (plus an optional
-/// `LANTING_OPENAI_BASE_URL`) selects the OpenAI compatible adapter. Without
-/// the key there is no embedder, and the hybrid search falls back to its
-/// lexical half.
-fn embedder_from_env() -> Option<Arc<dyn ModelProvider>> {
-    let api_key = std::env::var("LANTING_OPENAI_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
-
-    Some(Arc::new(OpenAiProvider::new(api_key, base_url)))
-}
-
-const ENV_DEFAULT_PROVIDER: &str = "LANTING_DEFAULT_PROVIDER";
-
-fn normalize_draft_provider(provider: &str) -> String {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" => "anthropic".to_owned(),
-        "google" => "gemini".to_owned(),
-        "compat" | "openai_compat" | "openai-compatible" => "openai-compat".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn draft_provider_aliases(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "openai" => &["openai"],
-        "anthropic" => &["anthropic", "claude"],
-        "gemini" => &["gemini", "google"],
-        "openai-compat" => &[
-            "openai-compat",
-            "openai_compat",
-            "openai-compatible",
-            "compat",
-        ],
-        _ => &[],
-    }
-}
-
-fn draft_provider_api_key_env(provider: &str) -> &'static str {
-    match provider {
-        "openai" => "LANTING_OPENAI_API_KEY",
-        "anthropic" => "LANTING_ANTHROPIC_API_KEY",
-        "gemini" => "LANTING_GEMINI_API_KEY",
-        "openai-compat" => "LANTING_OPENAI_COMPAT_API_KEY",
-        _ => "",
-    }
-}
-
-fn draft_provider_base_url_env(provider: &str) -> Option<&'static str> {
-    match provider {
-        "openai" => Some("LANTING_OPENAI_BASE_URL"),
-        "anthropic" => Some("LANTING_ANTHROPIC_BASE_URL"),
-        "gemini" => Some("LANTING_GEMINI_BASE_URL"),
-        "openai-compat" => Some("LANTING_OPENAI_COMPAT_BASE_URL"),
-        _ => None,
     }
 }
 
@@ -6598,6 +6736,7 @@ fn credential_view(row: lanting_store::CredentialRow) -> CredentialView {
     CredentialView {
         id: row.id,
         provider: row.provider,
+        base_url: row.base_url,
         label: row.label,
         created_at: row.created_at,
     }
@@ -6623,6 +6762,123 @@ fn run_view(row: lanting_store::RunRow) -> RunView {
         session_id: row.session_id,
         status: row.status,
         created_at: row.created_at,
+    }
+}
+
+async fn plan_view(
+    tx: &mut TenantTx<'_>,
+    row: lanting_store::PlanRow,
+) -> Result<PlanView, StoreError> {
+    let steps = plans::steps(tx, row.id).await?;
+    Ok(PlanView {
+        id: row.id,
+        session_id: row.session_id,
+        source_run_id: row.source_run_id,
+        title: row.title,
+        objective: row.objective,
+        assumptions: serde_json::from_value(row.assumptions).unwrap_or_default(),
+        status: row.status,
+        version: row.version,
+        confirmed_at: row.confirmed_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        steps: steps
+            .into_iter()
+            .map(|step| PlanStepView {
+                id: step.id,
+                position: step.position,
+                title: step.title,
+                detail: step.detail,
+                completion_criteria: step.completion_criteria,
+                checkpoint: step.checkpoint,
+            })
+            .collect(),
+    })
+}
+
+async fn goal_view(
+    tx: &mut TenantTx<'_>,
+    row: lanting_store::GoalRow,
+) -> Result<GoalView, StoreError> {
+    let steps = goals::steps(tx, row.id).await?;
+    let events = goals::events(tx, row.id).await?;
+    let active_run_id = goals::active_run_id(tx, row.id).await?;
+    Ok(GoalView {
+        id: row.id,
+        session_id: row.session_id,
+        source_plan_id: row.source_plan_id,
+        title: row.title,
+        objective: row.objective,
+        completion_criteria: row.completion_criteria,
+        status: row.status,
+        pause_reason: row.pause_reason,
+        acting_user_id: row.acting_user_id,
+        active_run_id,
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        steps: steps
+            .into_iter()
+            .map(|step| GoalStepView {
+                id: step.id,
+                position: step.position,
+                title: step.title,
+                detail: step.detail,
+                completion_criteria: step.completion_criteria,
+                checkpoint: step.checkpoint,
+                status: step.status,
+                evidence: step.evidence,
+                started_at: step.started_at,
+                completed_at: step.completed_at,
+            })
+            .collect(),
+        events: events
+            .into_iter()
+            .map(|event| GoalEventView {
+                id: event.id,
+                actor_user_id: event.actor_user_id,
+                kind: event.kind,
+                payload: event.payload,
+                created_at: event.created_at,
+            })
+            .collect(),
+    })
+}
+
+fn plan_input(input: PlanInputView) -> plans::PlanInput {
+    plans::PlanInput {
+        title: input.title,
+        objective: input.objective,
+        assumptions: input.assumptions,
+        steps: input
+            .steps
+            .into_iter()
+            .map(|step| plans::PlanStepInput {
+                title: step.title,
+                detail: step.detail,
+                completion_criteria: step.completion_criteria,
+                checkpoint: step.checkpoint,
+            })
+            .collect(),
+    }
+}
+
+fn goal_input(input: GoalInputView) -> goals::GoalInput {
+    goals::GoalInput {
+        title: input.title,
+        objective: input.objective,
+        completion_criteria: input.completion_criteria,
+        steps: input
+            .steps
+            .into_iter()
+            .map(|step| goals::GoalStepInput {
+                title: step.title,
+                detail: step.detail,
+                completion_criteria: step.completion_criteria,
+                checkpoint: step.checkpoint,
+            })
+            .collect(),
     }
 }
 
@@ -6794,11 +7050,17 @@ fn agent_view_with_oauth(
     AgentView {
         id: row.id,
         name: row.name,
+        role: row.role,
         description: row.description,
         system_prompt: row.system_prompt,
         model: row.model,
         tools: row.tools,
         skills: row.skills,
+        mcp_server_ids: row
+            .mcp_server_ids
+            .into_iter()
+            .map(McpServerId::new)
+            .collect(),
         budget: row.budget,
         conversation_starters: row.conversation_starters,
         knowledge_collection_ids: row
@@ -6809,6 +7071,8 @@ fn agent_view_with_oauth(
         actions: agent_action_views(&row.actions, agent_id, credentials),
         version: row.version,
         enabled: row.enabled,
+        visibility: row.visibility,
+        created_by_user_id: row.created_by_user_id,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -6820,11 +7084,17 @@ fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
         agent_id: row.agent_id,
         version: row.version,
         name: row.name,
+        role: row.role,
         description: row.description,
         system_prompt: row.system_prompt,
         model: row.model,
         tools: row.tools,
         skills: row.skills,
+        mcp_server_ids: row
+            .mcp_server_ids
+            .into_iter()
+            .map(McpServerId::new)
+            .collect(),
         budget: row.budget,
         conversation_starters: row.conversation_starters,
         knowledge_collection_ids: row
@@ -6833,6 +7103,7 @@ fn agent_version_view(row: lanting_store::AgentVersionRow) -> AgentVersionView {
             .map(CollectionId::new)
             .collect(),
         actions: agent_action_views(&row.actions, agent_id, &HashMap::new()),
+        visibility: row.visibility,
         created_by_user_id: row.created_by_user_id,
         created_at: row.created_at,
     }
@@ -7030,6 +7301,7 @@ fn agent_store_listing_view(
     AgentStoreListingView {
         id: row.id,
         name: row.name,
+        role: row.role,
         description: row.description,
         creator_name: row.creator_name,
         creator_website: row.creator_website,
@@ -7040,6 +7312,7 @@ fn agent_store_listing_view(
         model: row.model,
         tools: row.tools,
         skills: row.skills,
+        mcp_servers: row.mcp_servers,
         conversation_starters: row.conversation_starters,
         actions: row.action_names,
         version: row.version,
@@ -7663,6 +7936,9 @@ fn space_settings_view(row: SpaceSettingsRow) -> SpaceSettingsView {
         agent_store_browsing_enabled: row.agent_store_browsing_enabled,
         agent_store_publishing_enabled: row.agent_store_publishing_enabled,
         default_model: row.default_model,
+        embedding_model: row.embedding_model,
+        speech_model: row.speech_model,
+        transcription_model: row.transcription_model,
         workspace_instructions: row.workspace_instructions,
         retention_days: row.retention_days,
         run_quota_per_day: row.run_quota_per_day,
@@ -7762,6 +8038,49 @@ async fn ensure_agent_collections(
         }
     }
     Ok(())
+}
+
+async fn ensure_agent_mcp_servers(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[McpServerId],
+) -> Result<(), StoreError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let existing = integrations::list_mcp_servers(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|server| server.id)
+        .collect::<std::collections::HashSet<_>>();
+    for id in ids {
+        if !existing.contains(id) {
+            return Err(StoreError::Conflict(format!(
+                "agent MCP server {id} does not belong to this space"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn existing_agent_mcp_servers(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[McpServerId],
+) -> Result<Vec<McpServerId>, StoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let existing = integrations::list_mcp_servers(tx, space_id)
+        .await?
+        .into_iter()
+        .map(|server| server.id)
+        .collect::<std::collections::HashSet<_>>();
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| existing.contains(id))
+        .collect())
 }
 
 async fn existing_agent_collections(
@@ -7910,14 +8229,20 @@ fn knowledge_collections_from_budget(
 }
 
 async fn embed_text(
-    embedder: &Option<Arc<dyn ModelProvider>>,
-    model: &str,
+    resolver: &ModelResolver,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+    actor_user_id: Option<UserId>,
     text: &str,
 ) -> Option<Vec<f32>> {
-    let embedder = embedder.as_ref()?;
-    let mut vectors = embedder
+    let resolved = resolver
+        .resolve_role(tenant_id, space_id, actor_user_id, ModelRole::Embedding)
+        .await
+        .ok()?;
+    let mut vectors = resolved
+        .provider
         .embed(EmbedRequest {
-            model: model.to_owned(),
+            model: resolved.reference.model().to_owned(),
             input: vec![text.to_owned()],
         })
         .await
@@ -8592,12 +8917,6 @@ impl Backend for PgBackend {
                 model: selector,
             });
         }
-        if selector == DEFAULT_MODEL {
-            return Ok(PredictionView {
-                suggestion: mock_prediction(&messages),
-                model: selector,
-            });
-        }
         let provider = self
             .resolve_agent_draft_provider(tenant_id, space_id, &selector)
             .await?;
@@ -8716,19 +9035,71 @@ impl Backend for PgBackend {
         let (agent_id, selected_model, budget) = self
             .resolve_run_config(&mut tx, space_id, session.project_id, options)
             .await?;
+        let run_mode = budget
+            .as_ref()
+            .and_then(|value| value.get("mode"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let goal_id = budget
+            .as_ref()
+            .filter(|value| value.get("mode").and_then(serde_json::Value::as_str) == Some("goal"))
+            .and_then(|value| value.get("goal_id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.parse::<Uuid>().ok());
+        let prepared_goal = match goal_id {
+            Some(goal_id) => Some(
+                goals::prepare_existing_run(
+                    &mut tx,
+                    goal_id,
+                    session_id,
+                    &goals::GoalRunConfig {
+                        model: selected_model.clone(),
+                        budget: budget.clone().unwrap_or_else(|| serde_json::json!({})),
+                        agent_id,
+                        actor_user_id,
+                    },
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        if prepared_goal.is_none() && run_mode.as_deref() != Some("goal") {
+            goals::pause_for_other_activity(&mut tx, session_id, actor_user_id).await?;
+        }
+        let run_model = prepared_goal
+            .as_ref()
+            .map(|prepared| prepared.goal.model.as_str())
+            .unwrap_or(selected_model.as_str());
+        let run_agent_id = prepared_goal
+            .as_ref()
+            .and_then(|prepared| prepared.goal.agent_id)
+            .or(agent_id);
+        let run_actor_id = prepared_goal
+            .as_ref()
+            .and_then(|prepared| prepared.goal.acting_user_id)
+            .or(actor_user_id);
+        let run_budget = prepared_goal
+            .as_ref()
+            .map(|prepared| goals::run_budget(&prepared.goal, &prepared.step))
+            .or(budget);
 
         let run = runs::create(
             &mut tx,
             runs::NewRun {
                 session_id,
                 parent_run_id: None,
-                agent_id,
-                created_by_user_id: actor_user_id.or(session.created_by_user_id),
-                model: &selected_model,
-                budget,
+                agent_id: run_agent_id,
+                created_by_user_id: run_actor_id.or(session.created_by_user_id),
+                model: run_model,
+                budget: run_budget,
             },
         )
         .await?;
+        let run = if let Some(prepared) = prepared_goal {
+            runs::bind_goal(&mut tx, run.id, prepared.goal.id, prepared.step.id).await?
+        } else {
+            run
+        };
 
         // The user message is stamped with the run id so the worker can tell
         // this turn's input from the history (`lanting_agent::split_turn`).
@@ -8753,6 +9124,262 @@ impl Backend for PgBackend {
         tx.commit().await?;
 
         Ok(run_view(run))
+    }
+
+    async fn list_plans(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<PlanView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = plans::list_for_session(&mut tx, session_id).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in rows {
+            views.push(plan_view(&mut tx, row).await?);
+        }
+        tx.commit().await?;
+        Ok(views)
+    }
+
+    async fn update_plan(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        plan_id: Uuid,
+        input: PlanInputView,
+    ) -> Result<PlanView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = plans::get(&mut tx, plan_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("plan", plan_id));
+        }
+        let (row, _) = plans::update_draft(&mut tx, plan_id, &plan_input(input)).await?;
+        let view = plan_view(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn confirm_plan(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        plan_id: Uuid,
+        options: RunOptions,
+    ) -> Result<PlanGoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = plans::get(&mut tx, plan_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("plan", plan_id));
+        }
+        let session = sessions::get(&mut tx, current.session_id).await?;
+        let actor_user_id = options.actor_user_id.or(current.created_by_user_id);
+        let (agent_id, model, budget) = self
+            .resolve_run_config(
+                &mut tx,
+                space_id,
+                session.project_id,
+                RunOptions {
+                    actor_user_id,
+                    ..options
+                },
+            )
+            .await?;
+        let config = goals::GoalRunConfig {
+            model,
+            budget: budget.unwrap_or_else(|| serde_json::json!({})),
+            agent_id,
+            actor_user_id,
+        };
+        let (plan, prepared) = goals::confirm_plan_and_start(&mut tx, plan_id, &config).await?;
+        let plan = plan_view(&mut tx, plan).await?;
+        let goal = goal_view(&mut tx, prepared.goal).await?;
+        tx.commit().await?;
+        Ok(PlanGoalView { plan, goal })
+    }
+
+    async fn list_goals(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+    ) -> Result<Vec<GoalView>, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let rows = goals::list_for_session(&mut tx, session_id).await?;
+        let mut views = Vec::with_capacity(rows.len());
+        for row in rows {
+            views.push(goal_view(&mut tx, row).await?);
+        }
+        tx.commit().await?;
+        Ok(views)
+    }
+
+    async fn update_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        input: GoalInputView,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let (row, _) = goals::update_editable(&mut tx, goal_id, &goal_input(input)).await?;
+        let view = goal_view(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn start_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        options: RunOptions,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let session = sessions::get(&mut tx, current.session_id).await?;
+        let actor_user_id = options
+            .actor_user_id
+            .or(current.created_by_user_id)
+            .or(current.acting_user_id);
+        let (agent_id, model, budget) = self
+            .resolve_run_config(
+                &mut tx,
+                space_id,
+                session.project_id,
+                RunOptions {
+                    actor_user_id,
+                    ..options
+                },
+            )
+            .await?;
+        let prepared = goals::start(
+            &mut tx,
+            goal_id,
+            &goals::GoalRunConfig {
+                model,
+                budget: budget.unwrap_or_else(|| serde_json::json!({})),
+                agent_id,
+                actor_user_id,
+            },
+        )
+        .await?;
+        let view = goal_view(&mut tx, prepared.goal).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn resume_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        options: RunOptions,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let session = sessions::get(&mut tx, current.session_id).await?;
+        let actor_user_id = options
+            .actor_user_id
+            .or(current.created_by_user_id)
+            .or(current.acting_user_id);
+        let (agent_id, model, budget) = self
+            .resolve_run_config(
+                &mut tx,
+                space_id,
+                session.project_id,
+                RunOptions {
+                    actor_user_id,
+                    ..options
+                },
+            )
+            .await?;
+        let prepared = goals::resume(
+            &mut tx,
+            goal_id,
+            &goals::GoalRunConfig {
+                model,
+                budget: budget.unwrap_or_else(|| serde_json::json!({})),
+                agent_id,
+                actor_user_id,
+            },
+        )
+        .await?;
+        let view = goal_view(&mut tx, prepared.goal).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn pause_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let row = goals::pause(&mut tx, goal_id, Some(actor_user_id)).await?;
+        let view = goal_view(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn cancel_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let row = goals::cancel(&mut tx, goal_id, Some(actor_user_id)).await?;
+        let view = goal_view(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    async fn complete_goal(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        goal_id: Uuid,
+        actor_user_id: UserId,
+    ) -> Result<GoalView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let current = goals::get(&mut tx, goal_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("goal", goal_id));
+        }
+        let row = goals::complete(&mut tx, goal_id, Some(actor_user_id)).await?;
+        let view = goal_view(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(view)
     }
 
     async fn create_branch(
@@ -10373,15 +11000,14 @@ impl Backend for PgBackend {
         session_id: Option<SessionId>,
         input: SpeechInput,
     ) -> Result<SpeechClip, SpeechError> {
-        let api_key = self.speech_api_key(tenant_id, space_id).await?;
-        let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
-        let provider = OpenAiProvider::new(api_key, base_url);
-        let response = provider
+        let resolved = self
+            .speech_model(tenant_id, space_id, ModelRole::Speech)
+            .await?;
+        let model = resolved.reference.model().to_owned();
+        let response = resolved
+            .provider
             .synthesize_speech(ProviderSpeechRequest {
-                model: input.model.clone(),
+                model: model.clone(),
                 input: input.input,
                 voice: input.voice.clone(),
                 format: input.format,
@@ -10401,9 +11027,9 @@ impl Backend for PgBackend {
                 mime: &response.mime,
                 bytes: &response.bytes,
                 token_hash: &token_hash,
-                provider: Some("openai"),
+                provider: Some(&resolved.provider_name),
                 provider_id: None,
-                model: Some(input.model.as_str()),
+                model: Some(&model),
             },
         )
         .await?;
@@ -10411,7 +11037,7 @@ impl Backend for PgBackend {
         Ok(SpeechClip {
             url: format!("/media/{token}"),
             mime: response.mime,
-            model: input.model,
+            model,
             voice: input.voice,
         })
     }
@@ -10422,15 +11048,13 @@ impl Backend for PgBackend {
         space_id: SpaceId,
         input: AudioTranscriptionInput,
     ) -> Result<String, SpeechError> {
-        let api_key = self.speech_api_key(tenant_id, space_id).await?;
-        let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| OpenAiProvider::DEFAULT_BASE_URL.to_owned());
-        let provider = OpenAiProvider::new(api_key, base_url);
-        provider
+        let resolved = self
+            .speech_model(tenant_id, space_id, ModelRole::Transcription)
+            .await?;
+        resolved
+            .provider
             .transcribe_audio(ProviderTranscriptionRequest {
-                model: DEFAULT_TRANSCRIPTION_MODEL.to_owned(),
+                model: resolved.reference.model().to_owned(),
                 filename: input.filename,
                 mime: input.mime,
                 bytes: input.bytes,
@@ -10977,6 +11601,7 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         provider: &str,
+        base_url: &str,
         label: &str,
         api_key: &str,
     ) -> Result<CredentialView, StoreError> {
@@ -10996,6 +11621,7 @@ impl Backend for PgBackend {
             credentials::NewCredential {
                 space_id,
                 provider,
+                base_url,
                 label,
                 ciphertext: &ciphertext,
                 nonce: &nonce,
@@ -11023,13 +11649,53 @@ impl Backend for PgBackend {
     async fn revoke_credential(
         &self,
         tenant_id: TenantId,
+        space_id: SpaceId,
         credential_id: Uuid,
     ) -> Result<(), StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        credentials::revoke(&mut tx, credential_id).await?;
+        credentials::revoke(&mut tx, space_id, credential_id).await?;
         tx.commit().await?;
 
         Ok(())
+    }
+
+    async fn update_credential(
+        &self,
+        tenant_id: TenantId,
+        credential_id: Uuid,
+        base_url: &str,
+        label: &str,
+        api_key: Option<&str>,
+    ) -> Result<CredentialView, StoreError> {
+        let encrypted = match api_key {
+            Some(api_key) => {
+                let cipher = self.cipher.as_ref().ok_or_else(|| {
+                    StoreError::Conflict(
+                        "BYOK is disabled: LANTING_MASTER_KEY is not set".to_owned(),
+                    )
+                })?;
+                Some(
+                    cipher
+                        .encrypt(api_key.as_bytes())
+                        .map_err(|err| StoreError::Conflict(err.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        let mut tx = self.begin(tenant_id).await?;
+        let row = credentials::update(
+            &mut tx,
+            credential_id,
+            credentials::CredentialUpdate {
+                base_url,
+                label,
+                ciphertext: encrypted.as_ref().map(|value| value.0.as_slice()),
+                nonce: encrypted.as_ref().map(|value| value.1.as_slice()),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(credential_view(row))
     }
 
     async fn list_model_configs(
@@ -11703,25 +12369,17 @@ impl Backend for PgBackend {
     ) -> Result<Vec<SearchHitView>, StoreError> {
         // Embed the query when a provider is configured. A failure is not
         // fatal: the fused statement degrades to its lexical half.
-        let embedding = match &self.embedder {
-            Some(embedder) => {
-                let embed_request = EmbedRequest {
-                    model: self.embedding_model.clone(),
-                    input: vec![request.query.clone()],
-                };
-                match embedder.embed(embed_request).await {
-                    Ok(mut vectors) => vectors.drain(..).next(),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "could not embed the search query; falling back to full text search"
-                        );
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let actor_user_id = current_actor()
+            .filter(|actor| actor.tenant_id == tenant_id)
+            .map(|actor| actor.user_id);
+        let embedding = embed_text(
+            &self.model_resolver,
+            tenant_id,
+            space_id,
+            actor_user_id,
+            &request.query,
+        )
+        .await;
 
         let mut tx = self.begin(tenant_id).await?;
         let hits = lanting_knowledge::hybrid_search(
@@ -11770,7 +12428,14 @@ impl Backend for PgBackend {
         input: NewMemoryInput,
     ) -> Result<MemoryView, StoreError> {
         let content = input.content;
-        let embedding = embed_text(&self.embedder, &self.embedding_model, &content).await;
+        let embedding = embed_text(
+            &self.model_resolver,
+            tenant_id,
+            space_id,
+            Some(user_id),
+            &content,
+        )
+        .await;
         let mut tx = self.begin(tenant_id).await?;
         let row = memories::create_with_embedding(
             &mut tx,
@@ -11834,7 +12499,7 @@ impl Backend for PgBackend {
         user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
-        let rows = agents::list(&mut tx, space_id).await?;
+        let rows = agents::list_visible(&mut tx, space_id, user_id).await?;
         let credentials =
             agent_actions::list_agent_action_oauth(&mut tx, space_id, user_id).await?;
         tx.commit().await?;
@@ -11853,9 +12518,6 @@ impl Backend for PgBackend {
     ) -> Result<AgentDraftView, AgentDraftError> {
         let description = normalize_agent_description(description)?;
         let selector = normalize_agent_draft_model(model, &self.model)?;
-        if selector == DEFAULT_MODEL {
-            return Ok(mock_agent_draft(&description, &selector));
-        }
         let provider = self
             .resolve_agent_draft_provider(tenant_id, space_id, &selector)
             .await?;
@@ -11871,8 +12533,14 @@ impl Backend for PgBackend {
     ) -> Result<AgentView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         ensure_agent_collections(&mut tx, space_id, &input.knowledge_collection_ids).await?;
+        ensure_agent_mcp_servers(&mut tx, space_id, &input.mcp_server_ids).await?;
         let knowledge_collection_ids = input
             .knowledge_collection_ids
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<Vec<_>>();
+        let mcp_server_ids = input
+            .mcp_server_ids
             .iter()
             .map(|id| id.into_inner())
             .collect::<Vec<_>>();
@@ -11882,17 +12550,20 @@ impl Backend for PgBackend {
             &mut tx,
             agents::NewAgent {
                 space_id,
+                role: &input.role,
                 name: &input.name,
                 description: &input.description,
                 system_prompt: &input.system_prompt,
                 model: &input.model,
                 tools: &input.tools,
                 skills: &input.skills,
+                mcp_server_ids: &mcp_server_ids,
                 budget: input.budget,
                 conversation_starters: &input.conversation_starters,
                 knowledge_collection_ids: &knowledge_collection_ids,
                 actions: &actions,
                 created_by_user_id: user_id,
+                visibility: &input.visibility,
             },
         )
         .await?;
@@ -11909,21 +12580,31 @@ impl Backend for PgBackend {
         patch: AgentPatch,
     ) -> Result<AgentView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
+        let current = agents::get(&mut tx, agent_id).await?;
+        if current.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        if current.visibility == "private" && current.created_by_user_id != Some(user_id) {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
         if let Some(ids) = patch.knowledge_collection_ids.as_deref() {
             ensure_agent_collections(&mut tx, space_id, ids).await?;
+        }
+        if let Some(ids) = patch.mcp_server_ids.as_deref() {
+            ensure_agent_mcp_servers(&mut tx, space_id, ids).await?;
         }
         let knowledge_collection_ids = patch
             .knowledge_collection_ids
             .as_ref()
             .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
+        let mcp_server_ids = patch
+            .mcp_server_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| id.into_inner()).collect::<Vec<_>>());
         let mut action_change = None;
         let actions = match patch.actions {
             Some(inputs) => {
-                let current = agents::get(&mut tx, agent_id).await?;
-                if current.space_id != space_id {
-                    return Err(StoreError::not_found("agent", agent_id));
-                }
-                let before = current.actions;
+                let before = current.actions.clone();
                 let after = seal_agent_actions(self.cipher.as_ref(), inputs, &before)?;
                 action_change = Some((before, after.clone()));
                 Some(after)
@@ -11935,17 +12616,20 @@ impl Backend for PgBackend {
             space_id,
             agent_id,
             agents::AgentUpdate {
+                role: patch.role.as_deref(),
                 name: patch.name.as_deref(),
                 description: patch.description.as_deref(),
                 system_prompt: patch.system_prompt.as_deref(),
                 model: patch.model.as_deref(),
                 tools: patch.tools.as_deref(),
                 skills: patch.skills.as_deref(),
+                mcp_server_ids: mcp_server_ids.as_deref(),
                 budget: patch.budget,
                 conversation_starters: patch.conversation_starters.as_deref(),
                 knowledge_collection_ids: knowledge_collection_ids.as_deref(),
                 actions,
                 enabled: patch.enabled,
+                visibility: patch.visibility.as_deref(),
             },
             user_id,
         )
@@ -11968,11 +12652,15 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
     ) -> Result<Vec<AgentVersionView>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        if agent.visibility == "private" && agent.created_by_user_id != Some(user_id) {
             return Err(StoreError::not_found("agent", agent_id));
         }
         let rows = agents::list_versions(&mut tx, space_id, agent_id).await?;
@@ -11991,6 +12679,9 @@ impl Backend for PgBackend {
         let mut tx = self.begin(tenant_id).await?;
         let agent = agents::get(&mut tx, agent_id).await?;
         if agent.space_id != space_id {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
+        if agent.visibility == "private" && agent.created_by_user_id != Some(user_id) {
             return Err(StoreError::not_found("agent", agent_id));
         }
         let snapshot = agents::get_version(&mut tx, agent_id, version).await?;
@@ -12013,22 +12704,40 @@ impl Backend for PgBackend {
             .iter()
             .map(|id| id.into_inner())
             .collect::<Vec<_>>();
+        let valid_mcp_servers = existing_agent_mcp_servers(
+            &mut tx,
+            space_id,
+            &snapshot
+                .mcp_server_ids
+                .iter()
+                .copied()
+                .map(McpServerId::new)
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        let valid_mcp_server_ids = valid_mcp_servers
+            .iter()
+            .map(|id| id.into_inner())
+            .collect::<Vec<_>>();
         let row = agents::update(
             &mut tx,
             space_id,
             agent_id,
             agents::AgentUpdate {
+                role: Some(&snapshot.role),
                 name: Some(&snapshot.name),
                 description: Some(&snapshot.description),
                 system_prompt: Some(&snapshot.system_prompt),
                 model: Some(&snapshot.model),
                 tools: Some(&snapshot.tools),
                 skills: Some(&snapshot.skills),
+                mcp_server_ids: Some(&valid_mcp_server_ids),
                 budget: Some(snapshot.budget.clone()),
                 conversation_starters: Some(&snapshot.conversation_starters),
                 knowledge_collection_ids: Some(&valid_collection_ids),
                 actions: Some(snapshot.actions.clone()),
                 enabled: None,
+                visibility: None,
             },
             user_id,
         )
@@ -12061,6 +12770,12 @@ impl Backend for PgBackend {
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<AgentShareView, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id
+            || (agent.visibility == "private" && agent.created_by_user_id != Some(user_id))
+        {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
         let row = agent_shares::create(
             &mut tx,
             agent_shares::NewAgentShare {
@@ -12174,17 +12889,20 @@ impl Backend for PgBackend {
             &mut target,
             agents::NewAgent {
                 space_id,
+                role: &source_agent.role,
                 name: &name,
                 description: &source_agent.description,
                 system_prompt: &source_agent.system_prompt,
                 model: &source_agent.model,
                 tools: &source_agent.tools,
                 skills: &source_agent.skills,
+                mcp_server_ids: &[],
                 budget: Some(source_agent.budget.clone()),
                 conversation_starters: &source_agent.conversation_starters,
                 knowledge_collection_ids: &[],
                 actions: &actions,
                 created_by_user_id: user_id,
+                visibility: "team",
             },
         )
         .await?;
@@ -12196,10 +12914,17 @@ impl Backend for PgBackend {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        user_id: UserId,
         agent_id: AgentId,
     ) -> Result<(), StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         ensure_deletions_allowed(&mut tx, space_id).await?;
+        let agent = agents::get(&mut tx, agent_id).await?;
+        if agent.space_id != space_id
+            || (agent.visibility == "private" && agent.created_by_user_id != Some(user_id))
+        {
+            return Err(StoreError::not_found("agent", agent_id));
+        }
         agents::delete(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
         Ok(())
@@ -12372,17 +13097,20 @@ impl Backend for PgBackend {
             &mut target,
             agents::NewAgent {
                 space_id,
+                role: &source_agent.role,
                 name: &name,
                 description: &source_agent.description,
                 system_prompt: &source_agent.system_prompt,
                 model: &source_agent.model,
                 tools: &source_agent.tools,
                 skills: &source_agent.skills,
+                mcp_server_ids: &[],
                 budget: Some(source_agent.budget.clone()),
                 conversation_starters: &source_agent.conversation_starters,
                 knowledge_collection_ids: &[],
                 actions: &actions,
                 created_by_user_id: user_id,
+                visibility: "team",
             },
         )
         .await?;
@@ -13556,6 +14284,77 @@ impl Backend for PgBackend {
         Ok(space_settings_view(effective))
     }
 
+    async fn update_workspace_models(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        embedding_model: Option<Option<String>>,
+        speech_model: Option<Option<String>>,
+        transcription_model: Option<Option<String>>,
+    ) -> Result<SpaceSettingsView, StoreError> {
+        let previous = {
+            let mut lookup = self.begin(tenant_id).await?;
+            let settings = integrations::get_space_settings(&mut lookup, space_id).await?;
+            lookup.commit().await?;
+            settings.embedding_model
+        };
+        if let Some(Some(selector)) = embedding_model.as_ref() {
+            let actor_user_id = current_actor()
+                .filter(|actor| actor.tenant_id == tenant_id)
+                .map(|actor| actor.user_id);
+            let resolved = self
+                .model_resolver
+                .resolve_reference(
+                    tenant_id,
+                    space_id,
+                    actor_user_id,
+                    selector,
+                    ModelRole::Embedding,
+                )
+                .await
+                .map_err(|err| StoreError::Conflict(format!("{}: {err}", err.code())))?;
+            let vectors = resolved
+                .provider
+                .embed(EmbedRequest {
+                    model: resolved.reference.model().to_owned(),
+                    input: vec!["embedding dimension check".to_owned()],
+                })
+                .await
+                .map_err(|err| {
+                    StoreError::Conflict(format!(
+                        "model_configuration_unavailable: embedding probe failed: {err}"
+                    ))
+                })?;
+            if vectors
+                .first()
+                .is_none_or(|vector| vector.len() != lanting_knowledge::SCHEMA_EMBEDDING_DIM)
+            {
+                return Err(StoreError::Conflict(
+                    "model_configuration_unavailable: embedding model must return 1536 dimensions"
+                        .to_owned(),
+                ));
+            }
+        }
+        let mut tx = self.begin(tenant_id).await?;
+        integrations::update_function_models(
+            &mut tx,
+            space_id,
+            embedding_model.clone(),
+            speech_model,
+            transcription_model,
+        )
+        .await?;
+        if embedding_model
+            .as_ref()
+            .is_some_and(|next| next != &previous)
+        {
+            integrations::reset_workspace_embeddings(&mut tx, space_id).await?;
+        }
+        let effective = integrations::get_space_settings(&mut tx, space_id).await?;
+        tx.commit().await?;
+        Ok(space_settings_view(effective))
+    }
+
     async fn update_agent_store_policy(
         &self,
         tenant_id: TenantId,
@@ -14700,17 +15499,20 @@ impl Backend for PgBackend {
                 &mut tx,
                 agents::NewAgent {
                     space_id,
+                    role: "",
                     name,
                     description: agent.description.trim(),
                     system_prompt: agent.system_prompt.trim(),
                     model: agent.model.trim(),
                     tools: &agent.tools,
                     skills: &agent.skills,
+                    mcp_server_ids: &[],
                     budget: agent.budget,
                     conversation_starters: &agent.conversation_starters,
                     knowledge_collection_ids: &[],
                     actions: &actions,
                     created_by_user_id: user_id,
+                    visibility: "team",
                 },
             )
             .await?;

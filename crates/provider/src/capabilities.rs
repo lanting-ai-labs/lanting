@@ -14,14 +14,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ModelCapabilities;
 
-/// Environment variable listing extra models as a JSON array.
-///
-/// Each entry is `{ "provider": "openai-compat", "id": "...",
-/// "display_name": "...", "capabilities": { ... } }`; `display_name` and
-/// `capabilities` are optional. The provider must be one of the built-in
-/// provider names or aliases.
-pub const ENV_EXTRA_MODELS: &str = "LANTING_EXTRA_MODELS";
-
 /// One model advertised by [`known_models`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -41,13 +33,6 @@ pub struct ModelInfo {
 /// or `openai-compat` (any OpenAI compatible gateway, including OpenRouter,
 /// vLLM and Ollama); anything else yields the conservative default.
 pub fn capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
-    if let Some(provider) = canonical_provider(provider)
-        && let Some(extra) = extra_models_from_env()
-            .into_iter()
-            .find(|entry| entry.provider == provider && entry.id == model.trim())
-    {
-        return extra.capabilities;
-    }
     base_capabilities_for(provider, model)
 }
 
@@ -77,7 +62,7 @@ fn base_capabilities_for(provider: &str, model: &str) -> ModelCapabilities {
 /// Every entry's [`ModelInfo::capabilities`] is exactly what
 /// [`capabilities_for`] returns for its `(provider, id)` pair.
 pub fn known_models() -> Vec<ModelInfo> {
-    let mut models: Vec<ModelInfo> = KNOWN_MODELS
+    KNOWN_MODELS
         .iter()
         .map(|(provider, id, display_name)| ModelInfo {
             id: (*id).to_owned(),
@@ -85,18 +70,10 @@ pub fn known_models() -> Vec<ModelInfo> {
             display_name: (*display_name).to_owned(),
             capabilities: capabilities_for(provider, id),
         })
-        .collect();
-    for extra in extra_models_from_env() {
-        if !models
-            .iter()
-            .any(|model| model.provider == extra.provider && model.id == extra.id)
-        {
-            models.push(extra);
-        }
-    }
-    models
+        .collect()
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 struct ExtraModelSpec {
     provider: String,
@@ -107,6 +84,7 @@ struct ExtraModelSpec {
     capabilities: Option<ExtraCapabilities>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default, Deserialize)]
 struct ExtraCapabilities {
     tools: Option<bool>,
@@ -117,16 +95,7 @@ struct ExtraCapabilities {
     max_output_tokens: Option<u32>,
 }
 
-fn extra_models_from_env() -> Vec<ModelInfo> {
-    let Some(raw) = std::env::var(ENV_EXTRA_MODELS)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return Vec::new();
-    };
-    parse_extra_models(&raw)
-}
-
+#[cfg(test)]
 fn parse_extra_models(raw: &str) -> Vec<ModelInfo> {
     let specs: Vec<ExtraModelSpec> = serde_json::from_str(raw).unwrap_or_default();
     let mut models = Vec::new();
@@ -218,10 +187,7 @@ pub fn provider_for_model(model: &str) -> Option<&'static str> {
     {
         return Some(provider);
     }
-    extra_models_from_env()
-        .into_iter()
-        .find(|entry| entry.id == model)
-        .and_then(|entry| canonical_provider(&entry.provider))
+    None
 }
 
 /// Returns the model identifier sent to the upstream adapter.
@@ -231,8 +197,14 @@ pub fn provider_for_model(model: &str) -> Option<&'static str> {
 /// `llama3.1` is not a provider name.
 pub fn upstream_model_id(model: &str) -> &str {
     let model = model.trim();
-    if let Some((_, model_id)) = parse_model_config_selector(model) {
-        return model_id;
+    for prefix in ["config:", "credential:"] {
+        if let Some(rest) = model.strip_prefix(prefix)
+            && let Some((id, model_id)) = rest.split_once(':')
+            && uuid::Uuid::parse_str(id).is_ok()
+            && !model_id.is_empty()
+        {
+            return model_id;
+        }
     }
     split_model_selector(model)
         .map(|(_, model_id)| model_id)

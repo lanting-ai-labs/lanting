@@ -154,7 +154,10 @@ impl RunExecutor {
         run_id: RunId,
         tenant_id: TenantId,
     ) -> Result<RunOutcome, AgentError> {
-        let storage = PgRunStorage::new(store.clone());
+        let mut storage = PgRunStorage::new(store.clone());
+        if let Some(resolver) = self.provider_resolver.clone() {
+            storage = storage.with_provider_resolver(resolver);
+        }
         self.execute(&storage, run_id, tenant_id).await
     }
 
@@ -279,7 +282,10 @@ impl RunExecutor {
         }
 
         let provider = match &self.provider_resolver {
-            Some(resolver) => match resolver.resolve(tenant_id, run.space_id, &run.model).await {
+            Some(resolver) => match resolver
+                .resolve(tenant_id, run.space_id, run.user_id, &run.model)
+                .await
+            {
                 Ok(provider) => provider,
                 Err(message) => {
                     run.provider = Some("unavailable".to_owned());
@@ -1406,9 +1412,13 @@ fn build_system_prompt(
     if let Some(agent) = &run.agent
         && !agent.system_prompt.trim().is_empty()
     {
+        let heading = if agent.role.trim().is_empty() {
+            format!("Agent {}", agent.name)
+        } else {
+            format!("Agent {} ({})", agent.name, agent.role.trim())
+        };
         sections.push(format!(
-            "Agent {} instructions:\n{}",
-            agent.name,
+            "{heading} instructions:\n{}",
             agent.system_prompt.trim()
         ));
     }
@@ -1511,6 +1521,42 @@ fn build_system_prompt(
                 .to_owned(),
         );
     }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("plan") {
+        sections.push(
+            "Plan mode: clarify ambiguity, inspect existing material with read-only tools, then call save_plan_draft with a concrete objective, assumptions, ordered steps, completion criteria, and optional review checkpoints. Do not execute the proposed work, modify files, send external messages, schedule tasks, make purchases, or claim that the plan has started. The user confirms the draft explicitly in the interface."
+                .to_owned(),
+        );
+    }
+    if run.budget.get("mode").and_then(serde_json::Value::as_str) == Some("goal") {
+        if run
+            .budget
+            .get("goal_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+        {
+            sections.push(
+                "Goal mode proposal: clarify the desired outcome, completion criteria, constraints, and ordered steps, then call propose_goal. Do not start executing the proposal. The user must review and confirm it before any step runs."
+                    .to_owned(),
+            );
+        } else {
+            let field = |name: &str| {
+                run.budget
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+            };
+            sections.push(format!(
+                "Active goal mode. Work only on the current goal step. Before ending this run, call report_goal_progress with completed or blocked, a concise summary, and concrete evidence. Do not start the next step yourself and do not mark the whole goal complete; the backend advances safely after the run finishes and pauses at checkpoints or blockers.\nGoal: {}\nObjective: {}\nOverall completion criteria: {}\nCurrent step: {}\nStep details: {}\nStep completion criteria: {}",
+                field("goal_title"),
+                field("goal_objective"),
+                field("goal_completion_criteria"),
+                field("goal_step_title"),
+                field("goal_step_detail"),
+                field("goal_step_completion_criteria"),
+            ));
+        }
+    }
     if let Some(summary) = run
         .summary
         .as_deref()
@@ -1571,6 +1617,64 @@ fn compact_history_text(text: &str) -> String {
 }
 
 fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
+    let mode = run.budget.get("mode").and_then(serde_json::Value::as_str);
+    let goal_proposal = mode == Some("goal")
+        && run
+            .budget
+            .get("goal_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none();
+    if (mode == Some("plan") || goal_proposal)
+        && !matches!(
+            name,
+            "save_plan_draft"
+                | "propose_goal"
+                | "set_chat_title"
+                | "web_search"
+                | "web_fetch"
+                | "deep_research"
+                | "search_knowledge"
+                | "github_read"
+                | "skill_load"
+                | "computer_fs"
+                | "artifact"
+                | "list_tasks"
+        )
+    {
+        return false;
+    }
+    if goal_proposal && name == "save_plan_draft" {
+        return false;
+    }
+    if mode != Some("plan") && name == "save_plan_draft" {
+        return false;
+    }
+    if name == "propose_goal"
+        && (mode != Some("goal")
+            || run
+                .budget
+                .get("goal_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some())
+    {
+        return false;
+    }
+    if name == "report_goal_progress"
+        && (mode != Some("goal")
+            || run
+                .budget
+                .get("goal_id")
+                .and_then(serde_json::Value::as_str)
+                .is_none())
+    {
+        return false;
+    }
+    if matches!(
+        name,
+        "save_plan_draft" | "propose_goal" | "report_goal_progress"
+    ) {
+        return true;
+    }
     if name == "set_chat_title" {
         return run.session_title.trim().is_empty();
     }
@@ -1593,6 +1697,33 @@ fn run_tool_allowed(run: &RunRecord, name: &str) -> bool {
 }
 
 fn tool_denial_reason(run: &RunRecord, name: &str, args: &serde_json::Value) -> Option<String> {
+    let mode = run.budget.get("mode").and_then(serde_json::Value::as_str);
+    let goal_proposal = mode == Some("goal")
+        && run
+            .budget
+            .get("goal_id")
+            .and_then(serde_json::Value::as_str)
+            .is_none();
+    if mode == Some("plan") || goal_proposal {
+        if name == "computer_fs"
+            && !matches!(
+                args.get("action").and_then(serde_json::Value::as_str),
+                Some("list" | "read")
+            )
+        {
+            return Some(
+                "read-only planning permits only list and read actions on the workspace".to_owned(),
+            );
+        }
+        if name == "artifact"
+            && args.get("action").and_then(serde_json::Value::as_str) != Some("get")
+        {
+            return Some(
+                "read-only planning may read existing artifacts but cannot create or update them"
+                    .to_owned(),
+            );
+        }
+    }
     if !run_tool_allowed(run, name) {
         if name == "set_chat_title" {
             return Some("the conversation already has a title".to_owned());
@@ -1980,6 +2111,7 @@ mod tests {
         fn with_agent(self, tools: Vec<String>, skills: Vec<String>) -> Self {
             self.run.lock().unwrap().agent = Some(crate::storage::RunAgentRecord {
                 name: "specialist".to_owned(),
+                role: String::new(),
                 system_prompt: "Be precise".to_owned(),
                 tools,
                 skills,
@@ -2996,6 +3128,7 @@ mod tests {
             &self,
             tenant_id: TenantId,
             space_id: SpaceId,
+            _actor_user_id: Option<UserId>,
             model: &str,
         ) -> Result<Arc<dyn ModelProvider>, String> {
             self.seen
@@ -3503,6 +3636,7 @@ mod tests {
         );
         run.agent = Some(crate::storage::RunAgentRecord {
             name: "specialist".to_owned(),
+            role: String::new(),
             system_prompt: String::new(),
             tools: vec!["web_search".to_owned()],
             skills: Vec::new(),
@@ -3988,6 +4122,111 @@ mod tests {
         assert!(system.contains("Compare candidates on price"));
         assert!(system.contains("cite every factual claim"));
         assert!(system.contains("never complete a purchase"));
+    }
+
+    #[tokio::test]
+    async fn plan_mode_prompt_is_read_only_and_requires_structured_plan() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "plan a migration")
+            .with_budget(json!({"mode": "plan"}));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Plan mode"));
+        assert!(system.contains("save_plan_draft"));
+        assert!(system.contains("Do not execute"));
+    }
+
+    #[test]
+    fn plan_mode_denies_external_and_mutating_tools() {
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_budget(json!({"mode": "plan"}));
+        let run = storage.run.lock().unwrap();
+        assert!(run_tool_allowed(&run, "web_search"));
+        assert!(run_tool_allowed(&run, "save_plan_draft"));
+        assert!(!run_tool_allowed(&run, "computer_exec"));
+        assert!(!run_tool_allowed(&run, "schedule_task"));
+        assert!(
+            tool_denial_reason(
+                &run,
+                "computer_fs",
+                &json!({"action": "write", "path": "README.md"})
+            )
+            .unwrap_or_default()
+            .contains("list and read")
+        );
+        assert!(
+            tool_denial_reason(
+                &run,
+                "artifact",
+                &json!({"action": "create", "title": "draft", "content": "x"})
+            )
+            .unwrap_or_default()
+            .contains("cannot create")
+        );
+        assert!(
+            tool_denial_reason(
+                &run,
+                "computer_fs",
+                &json!({"action": "read", "path": "README.md"})
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn goal_proposal_is_read_only_until_confirmed() {
+        let storage =
+            MockStorage::new(session_id(), "mock-model").with_budget(json!({"mode": "goal"}));
+        let run = storage.run.lock().unwrap();
+        assert!(run_tool_allowed(&run, "propose_goal"));
+        assert!(run_tool_allowed(&run, "web_search"));
+        assert!(!run_tool_allowed(&run, "computer_exec"));
+        assert!(!run_tool_allowed(&run, "report_goal_progress"));
+        assert!(!run_tool_allowed(&run, "save_plan_draft"));
+    }
+
+    #[tokio::test]
+    async fn active_goal_prompt_scopes_work_to_current_step() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "continue")
+            .with_budget(json!({
+                "mode": "goal",
+                "goal_id": "00000000-0000-0000-0000-0000000000b1",
+                "goal_title": "Launch help center",
+                "goal_objective": "Ship safely",
+                "goal_completion_criteria": "All pages verified",
+                "goal_step_title": "Configure preview",
+                "goal_step_detail": "Use the existing pipeline",
+                "goal_step_completion_criteria": "Preview URL works"
+            }));
+        let (provider, requests) = FixedProvider::capturing(FixedProvider::deltas(1).events);
+        let executor = RunExecutor::new(
+            Arc::new(provider),
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        );
+        executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let system = requests[0].system.as_deref().unwrap_or_default();
+        assert!(system.contains("Active goal mode"));
+        assert!(system.contains("Configure preview"));
+        assert!(system.contains("report_goal_progress"));
+        assert!(system.contains("Do not start the next step"));
     }
 
     #[tokio::test]

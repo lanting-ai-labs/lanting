@@ -145,7 +145,8 @@ export LANTING_MASTER_KEY="$(openssl rand -hex 32)"
 ```
 
 `LANTING_DATABASE_URL` 必须使用受 RLS 约束的应用角色。`LANTING_MASTER_KEY` 只通过环境变量注入，
-不要写入仓库；未配置时模型服务密钥与模型配置无法保存，但本地 mock 模型链路仍可运行。
+不要写入仓库；未配置时模型服务密钥与模型配置无法保存。模型服务地址、Token、模型清单和
+工作区功能模型只在设置页配置，不再从部署环境变量读取。
 
 ### 3. 启动服务端
 

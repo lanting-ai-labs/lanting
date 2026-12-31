@@ -373,6 +373,7 @@ export interface ModelInfo {
   source?: "builtin" | "team" | "personal";
   config_id?: string;
   config_name?: string;
+  credential_id?: string;
 }
 
 export interface ModelProviderOption {
@@ -386,6 +387,8 @@ export interface ModelConfigModel {
   id: string;
   display_name: string;
   capabilities: ModelCapabilities;
+  roles?: Array<"chat" | "embedding" | "speech" | "transcription">;
+  embedding_dimension?: number | null;
 }
 
 export interface ModelConfig {
@@ -454,6 +457,7 @@ export interface UsageBreakdown {
 export interface Credential {
   id: string;
   provider: string;
+  base_url: string;
   label?: string;
   created_at?: string;
 }
@@ -660,20 +664,26 @@ export interface Memory {
   updated_at?: string;
 }
 
+export type AgentVisibility = "private" | "team";
+
 export interface Agent {
   id: string;
   name: string;
+  role?: string;
   description: string;
   system_prompt: string;
   model: string;
   tools: string[];
   skills: string[];
+  mcp_server_ids?: string[];
   budget: unknown;
   conversation_starters: string[];
   knowledge_collection_ids: string[];
   actions: AgentAction[];
   version: number;
   enabled: boolean;
+  visibility?: AgentVisibility;
+  created_by_user_id?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -690,15 +700,18 @@ export interface AgentVersion {
   agent_id: string;
   version: number;
   name: string;
+  role?: string;
   description: string;
   system_prompt: string;
   model: string;
   tools: string[];
   skills: string[];
+  mcp_server_ids?: string[];
   budget: unknown;
   conversation_starters: string[];
   knowledge_collection_ids: string[];
   actions: AgentAction[];
+  visibility?: AgentVisibility;
   created_by_user_id?: string | null;
   created_at?: string;
 }
@@ -955,6 +968,9 @@ export interface SpaceSettings {
   agent_store_browsing_enabled?: boolean;
   agent_store_publishing_enabled?: boolean;
   default_model?: string | null;
+  embedding_model?: string | null;
+  speech_model?: string | null;
+  transcription_model?: string | null;
   workspace_instructions?: string;
   retention_days?: number | null;
   run_quota_per_day?: number | null;
@@ -1020,6 +1036,7 @@ export type AgentStoreCategory =
 export interface AgentStoreListing {
   id: string;
   name: string;
+  role?: string;
   description: string;
   creator_name: string;
   creator_website?: string | null;
@@ -1030,6 +1047,7 @@ export interface AgentStoreListing {
   model: string;
   tools: string[];
   skills: string[];
+  mcp_servers?: string[];
   conversation_starters: string[];
   actions: string[];
   version: number;
@@ -1093,7 +1111,9 @@ export interface CreateRunOptions extends ApiOptions {
   /** Run-level approval mode for tool calls. */
   permissionMode?: PermissionMode | null;
   /** `search` forces web search; `study` tutors; `code` codes; `shopping` compares products. */
-  mode?: "chat" | "search" | "study" | "code" | "shopping" | null;
+  mode?: "chat" | "search" | "study" | "code" | "shopping" | "plan" | "goal" | null;
+  /** Existing goal advanced by a goal-mode run. */
+  goalId?: string | null;
   /** Per-run MCP OAuth account overrides. */
   mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
   /** Knowledge collections explicitly scoped to this run. */
@@ -1102,6 +1122,102 @@ export interface CreateRunOptions extends ApiOptions {
   maxSteps?: number | null;
   /** Device-local project folder used by the local computer. */
   workspaceRoot?: string | null;
+}
+
+export interface PlanStep {
+  id: string;
+  position: number;
+  title: string;
+  detail: string;
+  completion_criteria: string;
+  checkpoint: boolean;
+}
+
+export interface Plan {
+  id: string;
+  session_id: string;
+  source_run_id?: string | null;
+  title: string;
+  objective: string;
+  assumptions: string[];
+  status: "draft" | "confirmed";
+  version: number;
+  confirmed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  steps: PlanStep[];
+}
+
+export interface PlanInput {
+  title: string;
+  objective: string;
+  assumptions: string[];
+  steps: Array<Omit<PlanStep, "id" | "position">>;
+}
+
+export interface GoalStep {
+  id: string;
+  position: number;
+  title: string;
+  detail: string;
+  completion_criteria: string;
+  checkpoint: boolean;
+  status: "pending" | "in_progress" | "completed" | "blocked" | "skipped";
+  evidence: unknown[];
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface GoalEvent {
+  id: number;
+  actor_user_id?: string | null;
+  kind: string;
+  payload: unknown;
+  created_at: string;
+}
+
+export interface Goal {
+  id: string;
+  session_id: string;
+  source_plan_id?: string | null;
+  title: string;
+  objective: string;
+  completion_criteria: string;
+  status:
+    | "proposed"
+    | "active"
+    | "paused"
+    | "waiting_user"
+    | "awaiting_completion"
+    | "completed"
+    | "cancelled";
+  pause_reason?: string | null;
+  acting_user_id?: string | null;
+  active_run_id?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  steps: GoalStep[];
+  events: GoalEvent[];
+}
+
+export interface GoalInput {
+  title: string;
+  objective: string;
+  completion_criteria: string;
+  steps: Array<Omit<GoalStep, "id" | "position" | "status" | "evidence" | "started_at" | "completed_at">>;
+}
+
+export interface GoalRunOptions extends ApiOptions {
+  model?: string | null;
+  agentId?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  permissionMode?: PermissionMode | null;
+  maxSteps?: number | null;
+  workspaceRoot?: string | null;
+  mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
+  knowledgeCollectionIds?: string[];
 }
 
 export type RunAttachment =
@@ -1556,6 +1672,7 @@ export interface UpdateMeInput {
 
 export interface CreateCredentialInput {
   provider: string;
+  base_url?: string;
   label?: string;
   api_key: string;
 }
@@ -3192,10 +3309,25 @@ export function createCredential(
 ): Promise<Credential> {
   const body = definedFields({
     provider: input.provider,
+    base_url: input.base_url,
     label: input.label,
     api_key: input.api_key,
   });
   return request<Credential>("POST", "/credentials", body, options);
+}
+
+/** Update a platform provider credential without requiring token rotation. */
+export function updateCredential(
+  credentialId: string,
+  input: { base_url?: string; label?: string; api_key?: string },
+  options: ApiOptions = {},
+): Promise<Credential> {
+  return request<Credential>(
+    "PATCH",
+    `/credentials/${encodeURIComponent(credentialId)}`,
+    definedFields(input),
+    options,
+  );
 }
 
 /** List the user's credentials, redacted (`GET /credentials`). */
@@ -3340,6 +3472,111 @@ export function createRun(
   );
 }
 
+/** List editable and confirmed plans for one conversation. */
+export function listPlans(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<Plan[]> {
+  return request<Plan[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/plans`,
+    undefined,
+    options,
+  );
+}
+
+/** Replace an editable plan draft. */
+export function updatePlan(
+  planId: string,
+  input: PlanInput,
+  options: ApiOptions = {},
+): Promise<Plan> {
+  return request<Plan>(
+    "PATCH",
+    `/plans/${encodeURIComponent(planId)}`,
+    input,
+    options,
+  );
+}
+
+/** Confirm a plan snapshot, create its goal, and start step one. */
+export function confirmPlan(
+  planId: string,
+  options: GoalRunOptions = {},
+): Promise<{ plan: Plan; goal: Goal }> {
+  return request<{ plan: Plan; goal: Goal }>(
+    "POST",
+    `/plans/${encodeURIComponent(planId)}/confirm`,
+    goalRunOptionsBody(options),
+    options,
+  );
+}
+
+/** List proposed, active, and archived goals for one conversation. */
+export function listGoals(
+  sessionId: string,
+  options: ApiOptions = {},
+): Promise<Goal[]> {
+  return request<Goal[]>(
+    "GET",
+    `/sessions/${encodeURIComponent(sessionId)}/goals`,
+    undefined,
+    options,
+  );
+}
+
+/** Edit a goal proposal or its pending steps while paused. */
+export function updateGoal(
+  goalId: string,
+  input: GoalInput,
+  options: ApiOptions = {},
+): Promise<Goal> {
+  return request<Goal>(
+    "PATCH",
+    `/goals/${encodeURIComponent(goalId)}`,
+    input,
+    options,
+  );
+}
+
+/** Confirm a proposed goal and start its first step. */
+export function startGoal(
+  goalId: string,
+  options: GoalRunOptions = {},
+): Promise<Goal> {
+  return request<Goal>(
+    "POST",
+    `/goals/${encodeURIComponent(goalId)}/start`,
+    goalRunOptionsBody(options),
+    options,
+  );
+}
+
+/** Resume a paused or waiting goal. */
+export function resumeGoal(
+  goalId: string,
+  options: GoalRunOptions = {},
+): Promise<Goal> {
+  return request<Goal>(
+    "POST",
+    `/goals/${encodeURIComponent(goalId)}/resume`,
+    goalRunOptionsBody(options),
+    options,
+  );
+}
+
+export function pauseGoal(goalId: string, options: ApiOptions = {}): Promise<Goal> {
+  return request<Goal>("POST", `/goals/${encodeURIComponent(goalId)}/pause`, {}, options);
+}
+
+export function cancelGoal(goalId: string, options: ApiOptions = {}): Promise<Goal> {
+  return request<Goal>("POST", `/goals/${encodeURIComponent(goalId)}/cancel`, {}, options);
+}
+
+export function completeGoal(goalId: string, options: ApiOptions = {}): Promise<Goal> {
+  return request<Goal>("POST", `/goals/${encodeURIComponent(goalId)}/complete`, {}, options);
+}
+
 /** Send a group-chat message; only an explicit `@ChatGPT` mention starts a run. */
 export function sendSessionMessage(
   sessionId: string,
@@ -3396,6 +3633,31 @@ function runOptionsBody(
         ? options.permissionMode
         : undefined,
     mode: options.mode ?? undefined,
+    goal_id: options.goalId ?? undefined,
+    mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
+    knowledge_collection_ids:
+      knowledgeCollectionIds.length > 0 ? knowledgeCollectionIds : undefined,
+    max_steps: options.maxSteps ?? undefined,
+    workspace_root: options.workspaceRoot ?? undefined,
+  });
+}
+
+function goalRunOptionsBody(options: GoalRunOptions): Record<string, unknown> {
+  const knowledgeCollectionIds = Array.from(
+    new Set(
+      (options.knowledgeCollectionIds ?? [])
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  );
+  return definedFields({
+    model: options.model ?? undefined,
+    agent_id: options.agentId ?? undefined,
+    reasoning_effort: options.reasoningEffort ?? undefined,
+    permission_mode:
+      options.permissionMode && options.permissionMode !== "request"
+        ? options.permissionMode
+        : undefined,
     mcp_accounts: options.mcpAccounts?.length ? options.mcpAccounts : undefined,
     knowledge_collection_ids:
       knowledgeCollectionIds.length > 0 ? knowledgeCollectionIds : undefined,
@@ -4693,15 +4955,18 @@ export function draftAgent(
 export function createAgent(
   input: {
     name: string;
+    role?: string;
     description?: string;
     system_prompt?: string;
     model: string;
     tools?: string[];
     skills?: string[];
+    mcp_server_ids?: string[];
     budget?: unknown;
     conversation_starters?: string[];
     knowledge_collection_ids?: string[];
     actions?: AgentActionInput[];
+    visibility?: AgentVisibility;
   },
   options: ApiOptions = {},
 ): Promise<Agent> {
@@ -4712,17 +4977,20 @@ export function createAgent(
 export function updateAgent(
   agentId: string,
   patch: {
+    role?: string;
     name?: string;
     description?: string;
     system_prompt?: string;
     model?: string;
     tools?: string[];
     skills?: string[];
+    mcp_server_ids?: string[];
     budget?: unknown;
     conversation_starters?: string[];
     knowledge_collection_ids?: string[];
     actions?: AgentActionInput[];
     enabled?: boolean;
+    visibility?: AgentVisibility;
   },
   options: ApiOptions = {},
 ): Promise<Agent> {
@@ -5147,6 +5415,9 @@ export interface SpacePolicyUpdate {
   agentStoreBrowsingEnabled?: boolean;
   agentStorePublishingEnabled?: boolean;
   defaultModel?: string | null;
+  embeddingModel?: string | null;
+  speechModel?: string | null;
+  transcriptionModel?: string | null;
   workspaceInstructions?: string;
   retentionDays?: number | null;
   runQuotaPerDay?: number | null;
@@ -5177,6 +5448,15 @@ export function updateSpaceSettings(
         : {}),
       ...(policy.defaultModel !== undefined
         ? { default_model: policy.defaultModel }
+        : {}),
+      ...(policy.embeddingModel !== undefined
+        ? { embedding_model: policy.embeddingModel }
+        : {}),
+      ...(policy.speechModel !== undefined
+        ? { speech_model: policy.speechModel }
+        : {}),
+      ...(policy.transcriptionModel !== undefined
+        ? { transcription_model: policy.transcriptionModel }
         : {}),
       ...(policy.workspaceInstructions !== undefined
         ? { workspace_instructions: policy.workspaceInstructions }

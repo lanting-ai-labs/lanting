@@ -16,9 +16,6 @@ use lanting_gateway::{
 use lanting_store::{Store, provisioning};
 use tracing_subscriber::EnvFilter;
 
-/// Environment variable overriding the model new runs are created against.
-const ENV_DEFAULT_MODEL: &str = "LANTING_DEFAULT_MODEL";
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let config = Config::from_env();
@@ -103,7 +100,7 @@ async fn main() -> ExitCode {
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
     let resolver = Arc::new(PgPrincipalResolver::new(store.clone()));
     let access_tokens = Arc::new(PgAccessTokenResolver::new(store.clone()));
-    let backend = Arc::new(PgBackend::new(store.clone()).with_model(default_model()));
+    let backend = Arc::new(PgBackend::new(store.clone()));
     let quota = Quota::from_env();
     tracing::info!(
         max_runs_per_day = quota.max_runs_per_day(),
@@ -153,14 +150,6 @@ async fn main() -> ExitCode {
 fn init_tracing(log_level: &str) {
     let filter = EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-}
-
-/// The model new runs are created against.
-fn default_model() -> String {
-    std::env::var(ENV_DEFAULT_MODEL)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| lanting_gateway::DEFAULT_MODEL.to_owned())
 }
 
 /// Opens the Redis client and checks that it is reachable.

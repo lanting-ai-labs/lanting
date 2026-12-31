@@ -32,6 +32,9 @@ fn default_settings(tenant_id: TenantId, space_id: SpaceId) -> SpaceSettingsRow 
         agent_store_browsing_enabled: true,
         agent_store_publishing_enabled: true,
         default_model: None,
+        embedding_model: None,
+        speech_model: None,
+        transcription_model: None,
         workspace_instructions: String::new(),
         retention_days: None,
         run_quota_per_day: None,
@@ -65,6 +68,15 @@ fn merge_settings(effective: &mut SpaceSettingsRow, own: &SpaceSettingsRow) {
     effective.agent_store_publishing_enabled &= own.agent_store_publishing_enabled;
     if own.default_model.is_some() {
         effective.default_model = own.default_model.clone();
+    }
+    if own.embedding_model.is_some() {
+        effective.embedding_model = own.embedding_model.clone();
+    }
+    if own.speech_model.is_some() {
+        effective.speech_model = own.speech_model.clone();
+    }
+    if own.transcription_model.is_some() {
+        effective.transcription_model = own.transcription_model.clone();
     }
     if !own.workspace_instructions.trim().is_empty() {
         if !effective.workspace_instructions.trim().is_empty() {

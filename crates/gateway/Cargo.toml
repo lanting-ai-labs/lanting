@@ -22,6 +22,7 @@ hmac.workspace = true
 ipnet.workspace = true
 lanting-knowledge = { path = "../knowledge" }
 lanting-mcp = { path = "../mcp" }
+lanting-model-resolver = { path = "../model-resolver" }
 lanting-provider = { path = "../provider" }
 lanting-skills = { path = "../skills" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }

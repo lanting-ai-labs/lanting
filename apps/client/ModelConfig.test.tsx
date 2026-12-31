@@ -187,6 +187,7 @@ test("平台模型服务凭据从服务端 provider 目录中选择并提交规�
           body: {
             id: CREDENTIAL_ID,
             provider: submitted.provider,
+            base_url: submitted.base_url,
             label: submitted.label,
             created_at: "2026-01-01T00:00:00Z",
           },
@@ -206,7 +207,56 @@ test("平台模型服务凭据从服务端 provider 目录中选择并提交规�
   await app.waitUntil(() => submitted !== null);
   expect(submitted).toEqual({
     provider: "anthropic",
+    base_url: "https://api.anthropic.com",
     label: "团队主账号",
     api_key: "placeholder-key",
+  });
+});
+
+test("管理员可以从设置页保存工作区嵌入与语音模型", async () => {
+  let submitted: Record<string, unknown> | null = null;
+  const embedding = `config:${CONFIG_ID}:team-embed`;
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+    },
+    network: workspace({
+      [`GET ${BASE}/space/settings`]: {
+        body: {
+          allowed_models: [],
+          default_model: null,
+          embedding_model: null,
+          speech_model: null,
+          transcription_model: null,
+        },
+      },
+      [`PATCH ${BASE}/space/settings`]: (request) => {
+        submitted = JSON.parse(request.body ?? "{}") as Record<string, unknown>;
+        return {
+          body: {
+            allowed_models: [],
+            ...submitted,
+          },
+        };
+      },
+    }),
+  });
+
+  await app.press("id:settings-button");
+  await app.press("id:workspace-models-toggle");
+  await app.waitFor("id:workspace-embedding-model");
+  await app.type("id:workspace-embedding-model", embedding);
+  await app.press("id:workspace-models-save");
+  await app.waitUntil(() => submitted !== null);
+
+  expect(submitted).toMatchObject({
+    default_model: null,
+    embedding_model: embedding,
+    speech_model: null,
+    transcription_model: null,
   });
 });

@@ -12,6 +12,7 @@ flate2 = "1"
 hex.workspace = true
 hmac.workspace = true
 lanting-provider = { path = "../provider" }
+lanting-model-resolver = { path = "../model-resolver" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

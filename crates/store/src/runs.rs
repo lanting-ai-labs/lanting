@@ -99,6 +99,29 @@ pub async fn get(tx: &mut TenantTx<'_>, run_id: RunId) -> Result<RunRow> {
     row.ok_or_else(|| StoreError::not_found("run", run_id))
 }
 
+/// Associates a freshly queued run with the goal step it advances.
+pub async fn bind_goal(
+    tx: &mut TenantTx<'_>,
+    run_id: RunId,
+    goal_id: Uuid,
+    goal_step_id: Uuid,
+) -> Result<RunRow> {
+    let tenant_id = tx.tenant_id();
+    let row = sqlx::query_as::<_, RunRow>(
+        "UPDATE runs
+            SET goal_id = $3, goal_step_id = $4
+          WHERE tenant_id = $1 AND id = $2
+         RETURNING *",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(run_id.into_inner())
+    .bind(goal_id)
+    .bind(goal_step_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.ok_or_else(|| StoreError::not_found("run", run_id))
+}
+
 /// Lists recent runs of one user in a space, newest first.
 pub async fn list_recent_for_space(
     tx: &mut TenantTx<'_>,

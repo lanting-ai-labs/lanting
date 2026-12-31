@@ -1007,8 +1007,8 @@ pub async fn get_own_space_settings(
             SET tenant_id = EXCLUDED.tenant_id
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1034,8 +1034,8 @@ pub async fn update_allowed_models(
             SET allowed_models = EXCLUDED.allowed_models, updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1062,8 +1062,8 @@ pub async fn update_ip_allowlist(
             SET allowed_ip_cidrs = EXCLUDED.allowed_ip_cidrs, updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1110,8 +1110,8 @@ pub async fn update_agent_store_policy(
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1157,8 +1157,8 @@ pub async fn update_workspace_defaults(
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1172,6 +1172,101 @@ pub async fn update_workspace_defaults(
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
+}
+
+/// Sets or clears the workspace embedding and speech model references.
+pub async fn update_function_models(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    embedding_model: Option<Option<String>>,
+    speech_model: Option<Option<String>>,
+    transcription_model: Option<Option<String>>,
+) -> Result<SpaceSettingsRow> {
+    let tenant_id = tx.tenant_id();
+    let set_embedding = embedding_model.is_some();
+    let embedding_model = embedding_model.and_then(|value| value);
+    let set_speech = speech_model.is_some();
+    let speech_model = speech_model.and_then(|value| value);
+    let set_transcription = transcription_model.is_some();
+    let transcription_model = transcription_model.and_then(|value| value);
+    let row = sqlx::query_as::<_, SpaceSettingsRow>(
+        "INSERT INTO space_settings
+             (tenant_id, space_id, embedding_model, speech_model,
+              transcription_model, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now())
+         ON CONFLICT (tenant_id, space_id) DO UPDATE
+            SET embedding_model = CASE
+                    WHEN $6 THEN EXCLUDED.embedding_model
+                    ELSE space_settings.embedding_model
+                END,
+                speech_model = CASE
+                    WHEN $7 THEN EXCLUDED.speech_model
+                    ELSE space_settings.speech_model
+                END,
+                transcription_model = CASE
+                    WHEN $8 THEN EXCLUDED.transcription_model
+                    ELSE space_settings.transcription_model
+                END,
+                updated_at = now()
+         RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
+                   agent_store_browsing_enabled, agent_store_publishing_enabled,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
+                   run_quota_per_day, member_run_quota_per_day,
+                   legal_hold_enabled, legal_hold_reason,
+                   legal_hold_updated_at, updated_at",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(embedding_model)
+    .bind(speech_model)
+    .bind(transcription_model)
+    .bind(set_embedding)
+    .bind(set_speech)
+    .bind(set_transcription)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+/// Invalidates every vector in a space and requeues indexed documents.
+///
+/// Embedding models are not interchangeable even when their vector dimensions
+/// happen to match. Clearing the vectors before activating a new setting keeps
+/// dense search unavailable until the worker rebuilds them, while lexical
+/// search continues to work.
+pub async fn reset_workspace_embeddings(tx: &mut TenantTx<'_>, space_id: SpaceId) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    sqlx::query(
+        "UPDATE chunks
+            SET embedding = NULL
+          WHERE tenant_id = $1 AND space_id = $2 AND embedding IS NOT NULL",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE memories
+            SET embedding = NULL
+          WHERE tenant_id = $1 AND space_id = $2 AND embedding IS NOT NULL",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE documents
+            SET status = 'pending', error = NULL, updated_at = now()
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND status IN ('ready', 'failed')",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// Sets or clears the conversation retention days of a space.
@@ -1188,8 +1283,8 @@ pub async fn update_retention_days(
             SET retention_days = EXCLUDED.retention_days, updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1218,8 +1313,8 @@ pub async fn update_run_quota(
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1248,8 +1343,8 @@ pub async fn update_member_run_quota(
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",
@@ -1282,8 +1377,8 @@ pub async fn update_legal_hold(
                 updated_at = now()
          RETURNING tenant_id, space_id, allowed_models, allowed_ip_cidrs,
                    agent_store_browsing_enabled, agent_store_publishing_enabled,
-                   default_model, workspace_instructions,
-                   retention_days,
+                   default_model, embedding_model, speech_model, transcription_model,
+                   workspace_instructions, retention_days,
                    run_quota_per_day, member_run_quota_per_day,
                    legal_hold_enabled, legal_hold_reason,
                    legal_hold_updated_at, updated_at",

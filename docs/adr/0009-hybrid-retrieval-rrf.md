@@ -37,13 +37,13 @@ M2 要让 `GET /knowledge/search` 回答「哪几段文档和这个问题最相�
    一遍「租户过滤不能漏」的证明，还要多一套备份、监控、连接池与一致性方案。
    在 M2 的数据量（单 space 几万段文本）下，HNSW + GIN 的延迟完全够用。
 5. **嵌入不可用时降级而不是失败**：`chunks.embedding` 允许 NULL；`$3::vector IS
-   NOT NULL` 时才把 `semantic` CTE 并进 RRF。网关没有 `LANTING_OPENAI_API_KEY`
+   NOT NULL` 时才把 `semantic` CTE 并进 RRF。网关没有可用的嵌入配置
    或查询嵌入失败时只跑全文路，接口照常 200。
 6. **摄取失败要留痕**：嵌入服务不可用时文档仍入库，只是停在 `failed` 并把原因
    写进 `documents.error`（截断到 500 字），而不是让 `POST /documents` 直接失败
    ——上传是用户动作，摄取是后台动作，两者的失败要分开表达。
-7. **维度写死在迁移里**：`vector(1536)` 是列类型的一部分，`LANTING_EMBEDDING_DIM`
-   （缺省 1536）与 `LANTING_EMBEDDING_MODEL`（缺省 `text-embedding-3-small`）在
+7. **维度写死在迁移里**：`vector(1536)` 是列类型的一部分；模型名与配置后来已迁移到
+   工作区设置页，部署环境变量不再参与运行时解析。早期实现中的维度配置项也已删除。
    worker 与网关启动时都会与它比对，不一致打 `warn` 日志。
 
 ## 后果

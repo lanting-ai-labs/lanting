@@ -7,6 +7,7 @@ import {
   deleteCredential,
   listCredentials,
   listModelProviders,
+  updateCredential,
 } from "../api";
 import type { Credential, ModelProviderOption } from "../api";
 import {
@@ -30,6 +31,7 @@ import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
 import { ModelConfigPanel } from "./ModelConfigPanel";
+import { WorkspaceModelsPanel } from "./WorkspaceModelsPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { PluginsPanel } from "./PluginsPanel";
 import { ProfilePanel } from "./ProfilePanel";
@@ -131,8 +133,10 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const credentials = signal<Credential[]>([]);
   const credentialProviders = signal<ModelProviderOption[]>(fallbackCredentialProviders);
   const provider = signal("openai");
+  const baseUrl = signal("https://api.openai.com/v1");
   const label = signal("");
   const apiKey = signal("");
+  const editingCredentialId = signal<string | null>(null);
   const message = signal<string | null>(null);
   const busy = signal(false);
   const tab = signal<SettingsTab>(props.initialTab ?? "credentials");
@@ -220,26 +224,48 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const addCredential = async (): Promise<void> => {
     const providerValue = provider().trim();
     const keyValue = apiKey().trim();
-    if (!providerValue || !keyValue) {
-      message.set("请选择模型服务并填写 API Key");
+    const baseUrlValue = baseUrl().trim();
+    if (!providerValue || !baseUrlValue || (!editingCredentialId() && !keyValue)) {
+      message.set("请选择模型服务并填写 Base URL 和 API Key");
       return;
     }
     message.set(null);
     busy.set(true);
     try {
-      const created = await createCredential({
-        provider: providerValue,
-        label: label().trim() || undefined,
-        api_key: keyValue,
-      });
-      credentials.update((list) => [...list, created]);
+      const saved = editingCredentialId()
+        ? await updateCredential(editingCredentialId()!, {
+            base_url: baseUrlValue,
+            label: label().trim(),
+            api_key: keyValue || undefined,
+          })
+        : await createCredential({
+            provider: providerValue,
+            base_url: baseUrlValue,
+            label: label().trim() || undefined,
+            api_key: keyValue,
+          });
+      credentials.update((list) =>
+        list.some((item) => item.id === saved.id)
+          ? list.map((item) => (item.id === saved.id ? saved : item))
+          : [...list, saved],
+      );
       apiKey.set("");
       label.set("");
+      editingCredentialId.set(null);
     } catch (error) {
       message.set(describeError(error));
     } finally {
       busy.set(false);
     }
+  };
+
+  const editCredential = (credential: Credential): void => {
+    editingCredentialId.set(credential.id);
+    provider.set(credential.provider);
+    baseUrl.set(credential.base_url);
+    label.set(credential.label ?? "");
+    apiKey.set("");
+    message.set(null);
   };
 
   const removeCredential = async (id: string): Promise<void> => {
@@ -581,6 +607,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
             canManageTeam={props.canManageCredentials}
             onChanged={props.onModelsChanged}
           />
+          <If when={props.canManageCredentials}>
+            <WorkspaceModelsPanel onChanged={props.onModelsChanged} />
+          </If>
 
           <View class="gap-2 rounded-(--radius) border border-border p-3">
             <View class="gap-0.5">
@@ -605,7 +634,20 @@ export function SettingsPanel(props: SettingsPanelProps) {
               }))}
               value={provider()}
               onChange={({ value }) => {
-                if (typeof value === "string") provider.set(value);
+                if (typeof value === "string") {
+                  provider.set(value);
+                  if (!editingCredentialId()) {
+                    baseUrl.set(
+                      value === "openai"
+                        ? "https://api.openai.com/v1"
+                        : value === "anthropic"
+                          ? "https://api.anthropic.com"
+                          : value === "gemini"
+                            ? "https://generativelanguage.googleapis.com"
+                            : "",
+                    );
+                  }
+                }
               }}
               accessibilityLabel="模型服务类型"
               popupClass="rounded-xl border border-border bg-popover p-1.5 shadow-lg"
@@ -627,6 +669,15 @@ export function SettingsPanel(props: SettingsPanelProps) {
                   />
                 </View>
               }
+            />
+            <Input
+              testID="credential-base-url"
+              value={baseUrl()}
+              onChange={({ value }) => baseUrl.set(value)}
+              placeholder="Base URL"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle()}
             />
             <Input
               testID="credential-label"
@@ -653,8 +704,23 @@ export function SettingsPanel(props: SettingsPanelProps) {
               disabled={busy()}
               class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
             >
-              <Text class="text-sm text-primary-foreground">保存凭据</Text>
+              <Text class="text-sm text-primary-foreground">
+                {editingCredentialId() ? "更新凭据" : "保存凭据"}
+              </Text>
             </Button>
+            <If when={editingCredentialId()}>
+              <Button
+                onPress={() => {
+                  editingCredentialId.set(null);
+                  apiKey.set("");
+                  label.set("");
+                  message.set(null);
+                }}
+                class="items-center rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+              >
+                <Text class="text-xs text-foreground">取消编辑</Text>
+              </Button>
+            </If>
 
             <If
               when={credentials().length === 0}
@@ -667,6 +733,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
                           {credential().provider}
                           {credential().label ? ` · ${credential().label}` : ""}
                         </Text>
+                        <Button
+                          testID={`credential-edit-${credential().id}`}
+                          onPress={() => editCredential(credential())}
+                          class="rounded-(--radius) px-2 py-1 active:bg-muted"
+                        >
+                          <Text class="text-xs text-foreground">编辑</Text>
+                        </Button>
                         <Button
                           testID={`credential-delete-${credential().id}`}
                           onPress={() => {

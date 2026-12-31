@@ -61,9 +61,7 @@ pub struct AudioTranscriptionInput {
 #[derive(Debug, thiserror::Error)]
 pub enum SpeechError {
     /// No OpenAI credential is available for the space.
-    #[error(
-        "speech synthesis is not configured: add an OpenAI BYOK credential or set LANTING_OPENAI_API_KEY"
-    )]
+    #[error("speech synthesis is not configured: choose a speech model in workspace settings")]
     NotConfigured,
     /// The provider call failed.
     #[error("speech synthesis failed: {0}")]

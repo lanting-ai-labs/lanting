@@ -31,17 +31,21 @@ const ME: Me = {
 const AGENT: Agent = {
   id: AGENT_ID,
   name: "researcher",
+  role: "Research analyst",
   description: "Research helper",
   system_prompt: "be concise",
   model: "mock-model",
   tools: ["search_knowledge"],
   skills: [],
+  mcp_server_ids: [],
   budget: { max_steps: 4 },
   conversation_starters: ["Summarize the latest report"],
   knowledge_collection_ids: ["00000000-0000-0000-0000-0000000001c1"],
   actions: [],
   version: 1,
   enabled: true,
+  visibility: "team",
+  created_by_user_id: USER_ID,
   created_at: "2023-11-14T22:13:20Z",
   updated_at: "2023-11-14T22:13:20Z",
 };
@@ -171,6 +175,8 @@ test("可以根据自然语言描述生成并保存 Agent 草稿", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.waitFor("id:agent-create-new");
+  await app.press("id:agent-create-new");
   await app.waitFor("id:agent-builder-idea");
   await app.type(
     "id:agent-builder-idea",
@@ -202,6 +208,111 @@ test("可以根据自然语言描述生成并保存 Agent 草稿", async () => {
     "Find recent papers",
     "Summarize this paper",
   ]);
+});
+
+test("可以配置角色、MCP、Skill，并将私有 Agent 共享到团队", async () => {
+  const createdId = "00000000-0000-0000-0000-0000000001e8";
+  const mcpId = "00000000-0000-0000-0000-0000000002a1";
+  const skillId = "00000000-0000-0000-0000-0000000002a2";
+  let created: Agent | null = null;
+  const app = await openAgents({
+    [`GET ${BASE}/mcp-servers`]: {
+      body: [
+        {
+          id: mcpId,
+          name: "Docs",
+          transport: "http",
+          endpoint: "https://mcp.example.invalid",
+          has_bearer: false,
+          oauth_enabled: false,
+          oauth_connected: false,
+          oauth_connections: [],
+          allowed_tools: [],
+          approval_policy: "ask",
+          enabled: true,
+        },
+      ],
+    },
+    [`GET ${BASE}/skills`]: {
+      body: [
+        {
+          id: skillId,
+          name: "Paper Reader",
+          description: "Extract claims and citations",
+          version: "1.0.0",
+          body: "# Paper Reader",
+          scripts: [],
+          assets: [],
+          enabled: true,
+        },
+      ],
+    },
+    [`POST ${BASE}/agents`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as Partial<Agent>;
+      created = {
+        ...AGENT,
+        ...body,
+        id: createdId,
+        version: 1,
+        created_by_user_id: USER_ID,
+        visibility: body.visibility ?? "private",
+      };
+      return { status: 201, body: created };
+    },
+    [`PATCH ${BASE}/agents/${createdId}`]: (request) => {
+      const body = JSON.parse(request.body ?? "{}") as Partial<Agent>;
+      created = { ...(created as Agent), ...body };
+      return { body: created };
+    },
+  });
+
+  await app.press("id:settings-button");
+  await app.waitFor("id:settings-tab-agents");
+  await app.press("id:settings-tab-agents");
+  await app.press("id:agent-create-new");
+  await app.type("id:agent-role-input", "论文研究员");
+  await app.type("id:agent-name-input", "Paper Reviewer");
+  await app.type("id:agent-description-input", "Reads papers with citations");
+  await app.type("id:agent-prompt-input", "Always cite evidence.");
+  await app.press(`id:agent-mcp-${mcpId}`);
+  await app.press(`id:agent-skill-${skillId}`);
+  await app.press("id:agent-create");
+
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some((request) => request.method === "POST" && request.url === `${BASE}/agents`),
+  );
+  const createRequest = app
+    .requests()
+    .find((request) => request.method === "POST" && request.url === `${BASE}/agents`);
+  const createBody = JSON.parse(createRequest?.body ?? "{}") as Partial<Agent>;
+  expect(createBody.role).toBe("论文研究员");
+  expect(createBody.mcp_server_ids).toEqual([mcpId]);
+  expect(createBody.skills).toEqual(["Paper Reader"]);
+  expect(createBody.visibility).toBe("private");
+
+  await app.waitFor(`id:agent-row-${createdId}`);
+  await app.waitFor(`id:agent-share-team-${createdId}`);
+  await app.press(`id:agent-share-team-${createdId}`);
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "PATCH" &&
+          request.url === `${BASE}/agents/${createdId}`,
+      ),
+  );
+  const shareRequest = app
+    .requests()
+    .find(
+      (request) =>
+        request.method === "PATCH" &&
+        request.url === `${BASE}/agents/${createdId}`,
+    );
+  expect(JSON.parse(shareRequest?.body ?? "{}").visibility).toBe("team");
+  await app.waitFor("text:Paper Reviewer 已共享到团队");
 });
 
 test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => {
@@ -247,6 +358,8 @@ test("可以从 OpenAPI 导入并保存带鉴权的 Agent Actions", async () => 
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.press("id:agent-create-new");
+  await app.press("id:agent-advanced-toggle");
   await app.type(
     "id:agent-openapi-input",
     '{"openapi":"3.0.0","paths":{}}',
@@ -305,6 +418,8 @@ test("可以导入 OpenAPI YAML 并发送给解析接口", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.press("id:agent-create-new");
+  await app.press("id:agent-advanced-toggle");
   await app.type("id:agent-openapi-input", yaml);
   await app.press("id:agent-openapi-import");
   await app.waitFor("text:GET · listUsers");
@@ -361,6 +476,8 @@ test("可以配置并保存 OAuth 2.1 Agent Actions", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.press("id:agent-create-new");
+  await app.press("id:agent-advanced-toggle");
   await app.type(
     "id:agent-openapi-input",
     '{"openapi":"3.0.0","paths":{}}',
@@ -566,6 +683,7 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.press("id:settings-agent-tab-market");
   await app.waitFor("text:Paper Scout");
   await app.type("id:agent-store-search", "research");
   await app.press("id:agent-store-sort");
@@ -607,6 +725,8 @@ test("Agent Store 支持搜索、切换排序并安装 Agent", async () => {
   expect(Boolean(app.clipboard()?.includes(publicUrl))).toBe(true);
   await app.press(`id:agent-store-open-${listingId}`);
   expect(app.openedUrls()).toContain(publicUrl);
+  await app.press("id:settings-agent-tab-team");
+  await app.waitFor("id:agent-row-00000000-0000-0000-0000-0000000001f3");
 });
 
 test("工作区禁用 Agent Store 时隐藏浏览与发布入口", async () => {
@@ -833,6 +953,7 @@ test("可以通过分享 token 安装 Agent", async () => {
   await app.press("id:settings-button");
   await app.waitFor("id:settings-tab-agents");
   await app.press("id:settings-tab-agents");
+  await app.press("id:settings-agent-tab-mine");
   await app.waitFor("id:agent-install-token");
   await app.type("id:agent-install-token", token);
   await app.press("id:agent-install");

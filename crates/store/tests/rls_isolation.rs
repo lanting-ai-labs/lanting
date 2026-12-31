@@ -246,6 +246,7 @@ async fn seed_m1_rows(db: &TestDb, seeded: &Seeded) -> Uuid {
         credentials::NewCredential {
             space_id: seeded.space,
             provider: "openai",
+            base_url: "https://api.openai.com/v1",
             label: "test key",
             ciphertext: b"placeholder-ciphertext",
             nonce: b"placeholder!",
@@ -968,17 +969,20 @@ async fn identities_memberships_and_invitations_are_tenant_scoped() {
         &mut tx,
         agents::NewAgent {
             space_id: a.space,
+            role: "",
             name: "tenant-a-agent",
             description: "tenant a",
             system_prompt: "",
             model: "mock-model",
             tools: &empty_strings,
             skills: &empty_strings,
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &empty_strings,
             knowledge_collection_ids: &[],
             actions: &json!([]),
             created_by_user_id: user.id,
+            visibility: "team",
         },
     )
     .await
@@ -2843,17 +2847,20 @@ async fn agent_action_oauth_credentials_are_isolated_per_user_and_tenant() {
         &mut tx,
         agents::NewAgent {
             space_id: a.space,
+            role: "",
             name: "oauth-actions",
             description: "",
             system_prompt: "",
             model: "mock-model",
             tools: &[],
             skills: &[],
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &[],
             knowledge_collection_ids: &[],
             actions: &actions,
             created_by_user_id: alice.id,
+            visibility: "team",
         },
     )
     .await
@@ -3000,17 +3007,20 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
         &mut tx,
         agents::NewAgent {
             space_id: a.space,
+            role: "Research analyst",
             name: "catalog-agent",
             description: "Searchable public metadata",
             system_prompt: "private source instructions",
             model: "mock-model",
             tools: &[],
             skills: &[],
+            mcp_server_ids: &[],
             budget: None,
             conversation_starters: &[],
             knowledge_collection_ids: &[],
             actions: &actions,
             created_by_user_id: owner.id,
+            visibility: "team",
         },
     )
     .await

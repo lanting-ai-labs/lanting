@@ -51,7 +51,8 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `src/components/SpacePanel.tsx`：空间内容中心（左侧入口名称为「内容中心」）。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
 - `src/components/ProfilePanel.tsx`：个人资料与偏好设置，包含显示名称、默认模型、工具调用步数上限（默认不限制，也可选择 16/32/64/128 步）、称呼、回复风格、记忆与归档偏好；保存后同步到 `/me` 并随 run 发送 `max_steps`。
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
-- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令）；输入框下方是紧凑的模型与权限控制行，模型与思考强度在同一面板配置，权限保持独立选择器，智能体通过输入框内 `@智能体` 选择。连续思考/工具步骤按调用 ID 配对并聚合为默认折叠的执行区域，Shell 步骤展示 `Shell`、`$ command`、独立输出和成功/失败页脚，其余工具展示对应输入输出，MCP App、来源和审批继续保留。
+- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码/购物/计划/目标模式、插件命令）；输入框下方是紧凑的模型与权限控制行，模型与思考强度在同一面板配置，权限保持独立选择器，智能体通过输入框内 `@智能体` 选择。活动目标在消息流上方显示进度条，连续思考/工具步骤按调用 ID 配对并聚合为默认折叠的执行区域，Shell 步骤展示 `Shell`、`$ command`、独立输出和成功/失败页脚，其余工具展示对应输入输出，MCP App、来源和审批继续保留。
+- `src/components/PlanGoalPanel.tsx`：计划与目标工作台。计划草稿可编辑标题、目标、假设、步骤、完成标准和检查点，确认后保存为快照并创建目标；目标提案可直接启动，暂停或等待时可调整尚未完成的步骤，并支持继续、暂停、取消和完成确认。
 - `src/components/ModelSelect.tsx`：统一的模型选择器，从 `GET /models` 读取内置、团队与个人模型列表，供定时任务、Agent、个人默认模型、空间默认模型等位置复用，不再人工输入模型名称。
 - `src/components/ModelConfigPanel.tsx`：模型配置管理面板。支持团队/个人模型配置、Base URL + Token、下拉选择受支持的 Provider、一键拉取模型、编辑模型上下文窗口/最大输出/多模态/工具调用/思考能力，以及删除配置；保存后立即刷新模型选择器。
 - `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱，负责过滤/分组、精确移除 token 与 ID 去重。
@@ -138,10 +139,11 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /providers` → `{id,name}[]`，列出平台模型服务凭据支持的 Provider
   - `GET /usage?from=&to=`（RFC3339）→ `{input_tokens, output_tokens, runs}`
   - `GET /usage/breakdown?from=&to=` → `{total, by_model, by_day, by_member}`，按模型/UTC 日期/成员拆分用量
-  - `POST /credentials` `{provider,label,api_key}` → 201（未配置主密钥时返回 `503 {"code":"byok_disabled"}`）
+  - `POST /credentials` `{provider,base_url,label,api_key}` → 201（未配置主密钥时返回 `503 {"code":"byok_disabled"}`）
   - `GET/POST /model-configs`、`PATCH/DELETE /model-configs/{id}` → 团队/个人模型配置 CRUD（Token 只写不读）
   - `POST /model-configs/fetch-models` `{base_url, token?, config_id?}` → 从 OpenAI 兼容接口拉取模型列表
-  - `GET /credentials` → `Credential[]`（无明文）
+  - `GET /credentials` → `Credential[]`（含 Base URL、无明文）
+  - `PATCH /credentials/{id}` → 修改 Base URL/标签，可选轮换 Token
   - `DELETE /credentials/{id}` → 204
   - `POST /sessions/{sessionId}/runs` `{ input: { type: "text", text }, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids? }` → 201 `Run`；`permission_mode` 为 `request` / `approve_for_me` / `full_access`，默认 `request` 不发送；`knowledge_collection_ids` 仅在非空时发送；超配额 `429 {"code":"quota_exceeded"}`
   - `GET/POST /plugins`、`PATCH/DELETE /plugins/{id}` → 当前空间自定义插件与清单（含 `commands`），启用后随 `GET /workspace/config` 下发并支持子空间继承
@@ -160,8 +162,8 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `POST /memories` `{scope, content, pinned?, project_id?}` → 201 `Memory`
   - `PATCH /memories/{id}` `{content?, pinned?}` → `Memory`
   - `DELETE /memories/{id}` → 204
-  - `GET /agents` → `Agent[]`
-  - `POST /agents` `{name, description?, system_prompt?, model, tools?, skills?, budget?, conversation_starters?, knowledge_collection_ids?}` → 201 `Agent`
+  - `GET /agents` → 当前空间团队共享的 `Agent[]` 与调用者自己的私有 `Agent[]`
+  - `POST /agents` `{name, role?, description?, system_prompt?, model, tools?, skills?, mcp_server_ids?, budget?, conversation_starters?, knowledge_collection_ids?, visibility?}` → 201 `Agent`；`visibility` 为 `private` 或 `team`
   - `GET /agents/{id}/versions`、`POST /agents/{id}/versions/{version}/restore` → Agent 不可变版本历史与恢复
   - `GET/POST /agents/{id}/shares`、`DELETE /agent-shares/{id}`、`GET /agent-shares/{token}`、`POST /agent-shares/{token}/install` → Agent 分享、公开资料与安装
   - `DELETE /agents/{id}` → 204
@@ -275,8 +277,9 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 输入框内 `@智能体` 列出当前空间的 Agent（含 Deep Research、Writing Editor、Data Analyst、Browser Operator、Study Coach、Coding Agent、Shopping Researcher 模板），选择后写入 `ui.agent` 并把模型切到该 Agent 的模型；模型与思考强度在输入框右侧的同一个面板内配置（极低/低/中/高，持久化到 `ui.reasoning_effort`），创建 run/branch 时一并发送 `agent_id`、`model` 与 `reasoning_effort`。
 - 顶部账号选择器与设置 → 团队“已保存账号”列表支持在多个账号间切换；账号令牌按用户隔离保存在 vault（桌面端使用 Keychain 分账号条目），切换后自动刷新工作区数据，登出只移除当前账号。
 - 选择 Agent 后空会话显示其描述和对话开场白，点击开场白直接发送；Agent 绑定的知识集合会限制运行时 `search_knowledge` 的检索范围。
-- Agents 页可生成、复制、查看和撤销 Agent 分享链接，也可粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
-- Agents 页新增 Agent Store：可按名称、描述、作者或标签搜索，按分类筛选并切换热门/最新排序，收藏常用 Agent 或只看收藏，查看安装量与运行量后一键安装；每个 Agent 可配置分类和标签后发布、更新发布或下架，并在发布面板查看最近 7 日安装/运行趋势。
+- Agents 页重组为「公共市场 / 团队 Agents / 我的 Agents」三类入口：公共市场支持跨空间搜索、收藏、复制公开页和安装；团队 Agents 展示当前空间可直接 `@` 使用的配置；我的 Agents 管理个人私有草稿并可一键共享到团队。
+- 新增 Agent 使用独立配置页，依次配置角色、名称、简介、模型、可见范围、System Prompt、开场白、MCP、Skill、知识集合、工具白名单、预算与 HTTP Actions；MCP 留空时继承团队全部 MCP，选择后仅加载指定 Server。
+- 团队 Agent 可发布到公共市场并配置分类、标签后更新发布或下架，发布面板展示最近 7 日安装/运行趋势；也可生成、复制、查看和撤销分享链接，或粘贴 token 将共享 Agent 安装到当前空间；重名会自动追加序号。
 - Agents 构建器可粘贴 OpenAPI 3 JSON 或 YAML（支持本地 `$ref`）并指定 Base URL，解析为 Actions；支持 Bearer、API Key 与 OAuth 2.1（Authorization/Token URL、Client ID/Secret、Scopes、Default/Basic token exchange），密钥输入后仅显示“已保存”状态，编辑时可留空保留旧值。已保存的 OAuth Action 在 Agent 列表显示当前账号连接状态，可打开授权页或断开当前账号，不影响其他成员。
 - Browser Operator 模板使用 `browser` 工具驱动云电脑中的无头 Chromium：`open` 打开页面，`snapshot` 返回可交互元素 `ref` 与正文，`click` / `type` / `key` / `scroll` 操作页面，`back` / `forward` 导航，`screenshot` 截图并作为助手图片展示；每次操作都需审批。
 - 输入框“音频”按钮支持 mp3/wav/m4a/ogg/webm/flac/aac（单个 ≤25 MB），以 base64 随 run 发送，由网关转写为附件文本；`web_search`/`deep_research` 的工具结果在消息流中渲染为可点击来源卡片。

@@ -9,14 +9,16 @@ use chrono::{DateTime, NaiveTime, Utc};
 use futures_util::StreamExt;
 use lanting_computerd::browser::{BrowserRequest, BrowserResponse};
 use lanting_computerd::ops::{ExecRequest, FsWriteRequest};
-use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, embedding_model, hybrid_search};
-use lanting_provider::{EmbedRequest, ModelProvider, ToolSpec};
+use lanting_knowledge::{SCHEMA_EMBEDDING_DIM, hybrid_search};
+use lanting_model_resolver::ModelResolver;
+use lanting_provider::{EmbedRequest, ModelRole, ToolSpec};
 use lanting_skills::SkillRegistry;
 use lanting_store::agent_actions::{AgentActionAuthType, StoredAgentAction};
 use lanting_store::schedule::{ScheduleKind, ScheduleSpec};
 use lanting_store::{AgentId, ComputerId, ScheduledTaskRow};
 use lanting_store::{
-    CollectionId, Store, agents, artifacts, memories, messages, runs, schedule, sessions, tasks,
+    CollectionId, Store, agents, artifacts, goals, memories, messages, plans, runs, schedule,
+    sessions, tasks,
 };
 use lanting_types::{RunId, SessionId, SpaceId, TenantId, UserId};
 use serde_json::{Value, json};
@@ -292,12 +294,16 @@ impl ToolRegistry {
         self
     }
 
+    /// Registers structured planning and durable-goal tools.
+    pub fn with_plan_goal_tools(mut self, store: Store) -> Self {
+        self = self.register(Arc::new(SavePlanDraftTool::new(store.clone())));
+        self = self.register(Arc::new(ProposeGoalTool::new(store.clone())));
+        self = self.register(Arc::new(ReportGoalProgressTool::new(store)));
+        self
+    }
+
     /// Registers the user-scoped automatic long-term memory tool.
-    pub fn with_memory_tools(
-        mut self,
-        store: Store,
-        embedder: Option<Arc<dyn ModelProvider>>,
-    ) -> Self {
+    pub fn with_memory_tools(mut self, store: Store, embedder: Option<Arc<ModelResolver>>) -> Self {
         self = self.register(Arc::new(SaveMemoryTool::new(store, embedder)));
         self
     }
@@ -320,7 +326,7 @@ impl ToolRegistry {
     pub fn with_knowledge_search(
         mut self,
         store: Store,
-        embedder: Option<Arc<dyn ModelProvider>>,
+        embedder: Option<Arc<ModelResolver>>,
     ) -> Self {
         self = self.register(Arc::new(KnowledgeSearchTool::new(store, embedder)));
         self
@@ -894,7 +900,7 @@ fn strip_element(input: &str, tag: &str) -> String {
 
 struct KnowledgeSearchTool {
     store: Store,
-    embedder: Option<Arc<dyn ModelProvider>>,
+    embedder: Option<Arc<ModelResolver>>,
 }
 
 fn knowledge_collections_from_budget(budget: &Value) -> Vec<CollectionId> {
@@ -920,7 +926,7 @@ fn knowledge_collections_from_budget(budget: &Value) -> Vec<CollectionId> {
 
 struct SaveMemoryTool {
     store: Store,
-    embedder: Option<Arc<dyn ModelProvider>>,
+    embedder: Option<Arc<ModelResolver>>,
 }
 
 struct ChatTitleTool {
@@ -2115,8 +2121,36 @@ fn task_mutation_error(err: lanting_store::StoreError) -> ToolError {
     }
 }
 
+async fn workspace_embedding(
+    resolver: Option<&Arc<ModelResolver>>,
+    ctx: &ToolContext,
+    text: &str,
+) -> Option<Vec<f32>> {
+    let resolved = resolver?
+        .resolve_role(
+            ctx.tenant_id,
+            ctx.space_id,
+            ctx.user_id,
+            ModelRole::Embedding,
+        )
+        .await
+        .ok()?;
+    let mut vectors = resolved
+        .provider
+        .embed(EmbedRequest {
+            model: resolved.reference.model().to_owned(),
+            input: vec![text.to_owned()],
+        })
+        .await
+        .ok()?;
+    vectors
+        .drain(..)
+        .next()
+        .filter(|vector| vector.len() == SCHEMA_EMBEDDING_DIM)
+}
+
 impl SaveMemoryTool {
-    fn new(store: Store, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
+    fn new(store: Store, embedder: Option<Arc<ModelResolver>>) -> Self {
         Self { store, embedder }
     }
 }
@@ -2161,18 +2195,7 @@ impl Tool for SaveMemoryTool {
                 "memory content must be at most 1000 characters".to_owned(),
             ));
         }
-        let embedding = match &self.embedder {
-            Some(provider) => provider
-                .embed(EmbedRequest {
-                    model: embedding_model(),
-                    input: vec![content.to_owned()],
-                })
-                .await
-                .ok()
-                .and_then(|mut vectors| vectors.pop())
-                .filter(|vector| vector.len() == SCHEMA_EMBEDDING_DIM),
-            None => None,
-        };
+        let embedding = workspace_embedding(self.embedder.as_ref(), ctx, content).await;
         let mut tx = self
             .store
             .begin_tenant(ctx.tenant_id)
@@ -2208,7 +2231,7 @@ impl Tool for SaveMemoryTool {
 }
 
 impl KnowledgeSearchTool {
-    fn new(store: Store, embedder: Option<Arc<dyn ModelProvider>>) -> Self {
+    fn new(store: Store, embedder: Option<Arc<ModelResolver>>) -> Self {
         Self { store, embedder }
     }
 }
@@ -2315,18 +2338,7 @@ impl Tool for KnowledgeSearchTool {
             .unwrap_or(lanting_knowledge::DEFAULT_TOP_K)
             .clamp(1, lanting_knowledge::MAX_TOP_K);
 
-        let embedding = match &self.embedder {
-            Some(provider) => provider
-                .embed(EmbedRequest {
-                    model: embedding_model(),
-                    input: vec![query.to_owned()],
-                })
-                .await
-                .ok()
-                .and_then(|mut vectors| vectors.pop())
-                .filter(|vector| vector.len() == SCHEMA_EMBEDDING_DIM),
-            None => None,
-        };
+        let embedding = workspace_embedding(self.embedder.as_ref(), ctx, query).await;
 
         let mut tx = self
             .store
@@ -2395,6 +2407,366 @@ impl Tool for KnowledgeSearchTool {
         Ok(ToolOutput {
             content: serde_json::to_string(&citations)
                 .map_err(|err| ToolError::Daemon(err.to_string()))?,
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+            file_outputs: Vec::new(),
+        })
+    }
+}
+
+struct SavePlanDraftTool {
+    store: Store,
+}
+
+impl SavePlanDraftTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+fn required_text(args: &Value, name: &str) -> Result<String, ToolError> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("{name} is required")))
+}
+
+fn string_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, ToolError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| ToolError::InvalidArguments(format!("{field} must be an array")))?;
+    values
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("{field} must contain non-empty strings"))
+                })
+        })
+        .collect()
+}
+
+fn parse_plan_steps(args: &Value) -> Result<Vec<plans::PlanStepInput>, ToolError> {
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::InvalidArguments("steps must be an array".to_owned()))?;
+    steps
+        .iter()
+        .map(|step| {
+            Ok(plans::PlanStepInput {
+                title: required_text(step, "title")?,
+                detail: step
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                completion_criteria: step
+                    .get("completion_criteria")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                checkpoint: step
+                    .get("checkpoint")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn parse_goal_steps(args: &Value) -> Result<Vec<goals::GoalStepInput>, ToolError> {
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::InvalidArguments("steps must be an array".to_owned()))?;
+    steps
+        .iter()
+        .map(|step| {
+            Ok(goals::GoalStepInput {
+                title: required_text(step, "title")?,
+                detail: step
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                completion_criteria: step
+                    .get("completion_criteria")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                checkpoint: step
+                    .get("checkpoint")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn plan_step_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "detail": {"type": "string"},
+            "completion_criteria": {"type": "string"},
+            "checkpoint": {"type": "boolean"}
+        },
+        "required": ["title", "detail", "completion_criteria"]
+    })
+}
+
+#[async_trait]
+impl Tool for SavePlanDraftTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "save_plan_draft".to_owned(),
+            description: "Save or replace the editable plan shown to the user in plan mode. This never executes the plan.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "assumptions": {"type": "array", "items": {"type": "string"}},
+                    "steps": {
+                        "type": "array",
+                        "items": plan_step_schema(),
+                        "minItems": 1,
+                        "maxItems": 40
+                    }
+                },
+                "required": ["title", "objective", "steps"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let run = runs::get(&mut tx, ctx.run_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if run.budget.get("mode").and_then(Value::as_str) != Some("plan") {
+            return Err(ToolError::InvalidArguments(
+                "save_plan_draft is only available in plan mode".to_owned(),
+            ));
+        }
+        let input = plans::PlanInput {
+            title: required_text(&args, "title")?,
+            objective: args
+                .get("objective")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            assumptions: string_list(args.get("assumptions"), "assumptions")?,
+            steps: parse_plan_steps(&args)?,
+        };
+        let (plan, steps) = plans::save_for_run(&mut tx, ctx.run_id, &input)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "plan_id": plan.id,
+                "version": plan.version,
+                "step_count": steps.len(),
+                "status": "draft"
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+            file_outputs: Vec::new(),
+        })
+    }
+}
+
+struct ProposeGoalTool {
+    store: Store,
+}
+
+impl ProposeGoalTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ProposeGoalTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "propose_goal".to_owned(),
+            description: "Create or replace the proposed goal and ordered steps shown to the user in goal mode. The user must confirm before it starts.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "completion_criteria": {"type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "items": plan_step_schema(),
+                        "minItems": 1,
+                        "maxItems": 40
+                    }
+                },
+                "required": ["title", "objective", "completion_criteria", "steps"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let run = runs::get(&mut tx, ctx.run_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if run.budget.get("mode").and_then(Value::as_str) != Some("goal") || run.goal_id.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "propose_goal is only available before a goal-mode run is bound to a goal"
+                    .to_owned(),
+            ));
+        }
+        let input = goals::GoalInput {
+            title: required_text(&args, "title")?,
+            objective: args
+                .get("objective")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            completion_criteria: args
+                .get("completion_criteria")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            steps: parse_goal_steps(&args)?,
+        };
+        let (goal, steps) = goals::propose_for_run(&mut tx, ctx.run_id, &input)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "goal_id": goal.id,
+                "status": "proposed",
+                "step_count": steps.len()
+            })
+            .to_string(),
+            is_error: false,
+            image_urls: Vec::new(),
+            video_urls: Vec::new(),
+            file_outputs: Vec::new(),
+        })
+    }
+}
+
+struct ReportGoalProgressTool {
+    store: Store,
+}
+
+impl ReportGoalProgressTool {
+    fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for ReportGoalProgressTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "report_goal_progress".to_owned(),
+            description: "Report the outcome of the current goal step. The backend advances to the next step only after this run finishes and only when no checkpoint is set.".to_owned(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "goal_step_id": {"type": "string"},
+                    "status": {"enum": ["completed", "blocked"]},
+                    "summary": {"type": "string"},
+                    "evidence": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["status", "summary"]
+            }),
+        }
+    }
+
+    fn approval(&self) -> ApprovalPolicy {
+        ApprovalPolicy::Auto
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+        let mut tx = self
+            .store
+            .begin_tenant(ctx.tenant_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        let run = runs::get(&mut tx, ctx.run_id)
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        if run.budget.get("mode").and_then(Value::as_str) != Some("goal") || run.goal_id.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "report_goal_progress requires an active goal-bound run".to_owned(),
+            ));
+        }
+        let step_id =
+            match args.get("goal_step_id").and_then(Value::as_str) {
+                Some(raw) => Some(raw.parse::<uuid::Uuid>().map_err(|_| {
+                    ToolError::InvalidArguments("goal_step_id is invalid".to_owned())
+                })?),
+                None => None,
+            };
+        let status = required_text(&args, "status")?;
+        let summary = required_text(&args, "summary")?;
+        let evidence = string_list(args.get("evidence"), "evidence")?;
+        let (goal, step) =
+            goals::apply_progress(&mut tx, ctx.run_id, step_id, &status, &summary, &evidence)
+                .await
+                .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| ToolError::Daemon(err.to_string()))?;
+        Ok(ToolOutput {
+            content: json!({
+                "goal_id": goal.id,
+                "goal_status": goal.status,
+                "step_id": step.id,
+                "step_status": step.status
+            })
+            .to_string(),
             is_error: false,
             image_urls: Vec::new(),
             video_urls: Vec::new(),
@@ -3322,17 +3694,20 @@ mod tests {
             &mut tx,
             agents::NewAgent {
                 space_id: space.id,
+                role: "",
                 name: "knowledge-agent",
                 description: "test",
                 system_prompt: "",
                 model: "mock-model",
                 tools: &empty_strings,
                 skills: &empty_strings,
+                mcp_server_ids: &[],
                 budget: None,
                 conversation_starters: &empty_strings,
                 knowledge_collection_ids: &[attached.id.into_inner()],
                 actions: &serde_json::json!([]),
                 created_by_user_id: user.id,
+                visibility: "team",
             },
         )
         .await
@@ -3469,17 +3844,20 @@ mod tests {
             &mut tx,
             agents::NewAgent {
                 space_id: space.id,
+                role: "",
                 name: "scoped-agent",
                 description: "test",
                 system_prompt: "",
                 model: "mock-model",
                 tools: &empty_strings,
                 skills: &empty_strings,
+                mcp_server_ids: &[],
                 budget: None,
                 conversation_starters: &empty_strings,
                 knowledge_collection_ids: &[agent_default.id.into_inner()],
                 actions: &serde_json::json!([]),
                 created_by_user_id: user.id,
+                visibility: "team",
             },
         )
         .await

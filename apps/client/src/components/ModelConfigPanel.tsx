@@ -153,6 +153,29 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
     );
   };
 
+  const patchRole = (
+    index: number,
+    role: "chat" | "embedding" | "speech" | "transcription",
+    enabled: boolean,
+  ): void => {
+    models.update((list) =>
+      list.map((model, current) => {
+        if (current !== index) return model;
+        const roles = new Set<"chat" | "embedding" | "speech" | "transcription">(
+          model.roles ?? ["chat"],
+        );
+        if (enabled) roles.add(role);
+        else roles.delete(role);
+        const next = [...roles];
+        return {
+          ...model,
+          roles: next,
+          embedding_dimension: next.includes("embedding") ? 1536 : null,
+        };
+      }),
+    );
+  };
+
   const addManualModel = (): void => {
     models.update((list) => [
       ...list,
@@ -500,6 +523,62 @@ export function ModelConfigPanel(props: ModelConfigPanelProps = {}) {
                 </View>
               </View>
               <View class="flex-row flex-wrap items-center gap-3">
+                <Checkbox
+                  testID={`model-config-role-chat-${row().index}`}
+                  checked={(row().model.roles ?? ["chat"]).includes("chat")}
+                  onChange={({ checked }) =>
+                    patchRole(row().index, "chat", checked)
+                  }
+                  class="flex-row items-center gap-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="text-xs text-foreground">聊天</Text>
+                </Checkbox>
+                <Checkbox
+                  testID={`model-config-role-embedding-${row().index}`}
+                  checked={(row().model.roles ?? ["chat"]).includes("embedding")}
+                  onChange={({ checked }) =>
+                    patchRole(row().index, "embedding", checked)
+                  }
+                  class="flex-row items-center gap-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="text-xs text-foreground">嵌入 · 1536</Text>
+                </Checkbox>
+                <Checkbox
+                  testID={`model-config-role-speech-${row().index}`}
+                  checked={(row().model.roles ?? ["chat"]).includes("speech")}
+                  onChange={({ checked }) =>
+                    patchRole(row().index, "speech", checked)
+                  }
+                  class="flex-row items-center gap-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="text-xs text-foreground">语音合成</Text>
+                </Checkbox>
+                <Checkbox
+                  testID={`model-config-role-transcription-${row().index}`}
+                  checked={(row().model.roles ?? ["chat"]).includes("transcription")}
+                  onChange={({ checked }) =>
+                    patchRole(row().index, "transcription", checked)
+                  }
+                  class="flex-row items-center gap-1"
+                  indicatorClass="h-4 w-4 items-center justify-center rounded border border-input checked:border-primary checked:bg-primary"
+                  indicator={
+                    <Text class="text-xs text-primary-foreground">✓</Text>
+                  }
+                >
+                  <Text class="text-xs text-foreground">语音转写</Text>
+                </Checkbox>
                 <Checkbox
                   testID={`model-config-vision-${row().index}`}
                   checked={row().model.capabilities.vision}

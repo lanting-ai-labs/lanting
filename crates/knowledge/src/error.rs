@@ -26,7 +26,7 @@ pub enum KnowledgeError {
 
     /// A vector did not have the dimension the schema is built for.
     #[error(
-        "embedding has dimension {actual}, expected {expected} (see LANTING_EMBEDDING_DIM and chunks.embedding vector(1536))"
+        "embedding has dimension {actual}, expected {expected} (chunks.embedding uses vector(1536))"
     )]
     EmbeddingDimension {
         /// Configured / schema dimension.

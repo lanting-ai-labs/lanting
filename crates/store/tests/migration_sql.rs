@@ -145,6 +145,10 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0080_connectors.sql"),
     "\n",
     include_str!("../migrations/0081_project_sources_and_connection_urls.sql"),
+    "\n",
+    include_str!("../migrations/0083_agent_workspace_profiles.sql"),
+    "\n",
+    include_str!("../migrations/0084_plans_and_goals.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
@@ -201,6 +205,11 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "audit_webhook_deliveries",
     "workspace_plugins",
     "model_configs",
+    "plans",
+    "plan_steps",
+    "goals",
+    "goal_steps",
+    "goal_events",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -443,7 +452,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 76, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 81, "unexpected extra table in the migration");
 }
 
 #[test]

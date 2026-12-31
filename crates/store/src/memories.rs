@@ -112,6 +112,44 @@ pub async fn create_extracted(
     Ok(row)
 }
 
+/// Lists memories whose vector was invalidated by an embedding-model change.
+pub async fn list_missing_embeddings(tx: &mut TenantTx<'_>, limit: i64) -> Result<Vec<MemoryRow>> {
+    let tenant_id = tx.tenant_id();
+    let rows = sqlx::query_as::<_, MemoryRow>(
+        "SELECT *
+           FROM memories
+          WHERE tenant_id = $1 AND embedding IS NULL
+          ORDER BY updated_at, id
+          LIMIT $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(limit.clamp(1, 64))
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Stores a rebuilt embedding for one memory.
+pub async fn set_embedding(
+    tx: &mut TenantTx<'_>,
+    memory_id: MemoryId,
+    embedding: &[f32],
+) -> Result<()> {
+    let tenant_id = tx.tenant_id();
+    let vector = vector_literal(embedding);
+    sqlx::query(
+        "UPDATE memories
+            SET embedding = $3::vector, updated_at = now()
+          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(memory_id.into_inner())
+    .bind(vector)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 /// Lists memories visible to one user, pinned first.
 pub async fn list_for_user(
     tx: &mut TenantTx<'_>,

@@ -7,6 +7,9 @@
 //! the executor's event sequence can be tested with an in-memory double
 //! instead of a database.
 
+use std::sync::Arc;
+
+use crate::resolver::ModelProviderResolver;
 use async_trait::async_trait;
 use lanting_store::{
     AgentId, ApprovalStatus, MessageRow, Store, StoreError, agents, approvals, integrations,
@@ -80,6 +83,8 @@ pub struct RunRecord {
 pub struct RunAgentRecord {
     /// Agent name.
     pub name: String,
+    /// Short role label.
+    pub role: String,
     /// System prompt.
     pub system_prompt: String,
     /// Tool allowlist.
@@ -264,12 +269,22 @@ pub trait RunStorage: Send + Sync {
 #[derive(Clone)]
 pub struct PgRunStorage {
     store: Store,
+    provider_resolver: Option<Arc<dyn ModelProviderResolver>>,
 }
 
 impl PgRunStorage {
     /// Wraps a [`Store`]; cloning the handle is cheap.
     pub fn new(store: Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            provider_resolver: None,
+        }
+    }
+
+    /// Uses the shared model resolver for memory embeddings.
+    pub fn with_provider_resolver(mut self, resolver: Arc<dyn ModelProviderResolver>) -> Self {
+        self.provider_resolver = Some(resolver);
+        self
     }
 }
 
@@ -352,6 +367,7 @@ impl RunStorage for PgRunStorage {
                 let agent = agents::get(&mut tx, agent_id).await?;
                 Some(RunAgentRecord {
                     name: agent.name,
+                    role: agent.role,
                     system_prompt: agent.system_prompt,
                     tools: agent.tools,
                     skills: agent.skills,
@@ -528,7 +544,14 @@ impl RunStorage for PgRunStorage {
         user_id: Option<UserId>,
         query: &str,
     ) -> Result<Vec<String>, StoreError> {
-        let embedding = query_embedding(query).await;
+        let embedding = query_embedding(
+            self.provider_resolver.as_ref(),
+            tenant_id,
+            space_id,
+            user_id,
+            query,
+        )
+        .await;
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let rows = memories::recall_for_query(&mut tx, space_id, user_id, embedding.as_deref(), 20)
             .await?;
@@ -559,7 +582,14 @@ impl RunStorage for PgRunStorage {
         content: &str,
     ) -> Result<(), StoreError> {
         let mut tx = self.store.begin_tenant(tenant_id).await?;
-        let embedding = query_embedding(content).await;
+        let embedding = query_embedding(
+            self.provider_resolver.as_ref(),
+            tenant_id,
+            space_id,
+            user_id,
+            content,
+        )
+        .await;
         memories::create_extracted(
             &mut tx,
             space_id,
@@ -589,17 +619,20 @@ impl RunStorage for PgRunStorage {
     }
 }
 
-async fn query_embedding(text: &str) -> Option<Vec<f32>> {
-    let api_key = std::env::var("LANTING_OPENAI_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    let base_url = std::env::var("LANTING_OPENAI_BASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let provider = lanting_provider::build_provider("openai", api_key, base_url).ok()?;
+async fn query_embedding(
+    resolver: Option<&Arc<dyn ModelProviderResolver>>,
+    tenant_id: TenantId,
+    space_id: SpaceId,
+    user_id: Option<UserId>,
+    text: &str,
+) -> Option<Vec<f32>> {
+    let (provider, model) = resolver?
+        .resolve_embedding(tenant_id, space_id, user_id)
+        .await
+        .ok()?;
     let mut vectors = provider
         .embed(lanting_provider::EmbedRequest {
-            model: lanting_knowledge::embedding_model(),
+            model,
             input: vec![text.to_owned()],
         })
         .await

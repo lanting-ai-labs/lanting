@@ -12,6 +12,7 @@ chrono.workspace = true
 futures-util.workspace = true
 lanting-computerd = { path = "../computerd" }
 lanting-knowledge = { path = "../knowledge" }
+lanting-model-resolver = { path = "../model-resolver" }
 lanting-provider = { path = "../provider" }
 lanting-store = { path = "../store" }
 lanting-skills = { path = "../skills" }

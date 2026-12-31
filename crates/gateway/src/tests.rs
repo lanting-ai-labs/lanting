@@ -40,7 +40,10 @@ use uuid::Uuid;
 use super::*;
 use crate::predictions::{mock_prediction, prediction_transcript};
 use crate::routes::{MAX_CONTENT_BYTES, MAX_QUERY_CHARS, MAX_SESSION_DRAFT_CHARS};
-use crate::state::{CreateSpaceInput, UpdateSpaceInput, current_locked_chat_unlock_hash};
+use crate::state::{
+    CreateSpaceInput, SessionTurnPageView, SessionTurnView, UpdateSpaceInput,
+    current_locked_chat_unlock_hash,
+};
 
 const TOKEN: &str = "dev-token";
 
@@ -430,6 +433,9 @@ impl Default for MockBackend {
                 agent_store_browsing_enabled: true,
                 agent_store_publishing_enabled: true,
                 default_model: None,
+                embedding_model: None,
+                speech_model: None,
+                transcription_model: None,
                 workspace_instructions: String::new(),
                 retention_days: None,
                 run_quota_per_day: None,
@@ -698,15 +704,18 @@ impl MockBackend {
             agent_id: agent.id,
             version: agent.version,
             name: agent.name.clone(),
+            role: agent.role.clone(),
             description: agent.description.clone(),
             system_prompt: agent.system_prompt.clone(),
             model: agent.model.clone(),
             tools: agent.tools.clone(),
             skills: agent.skills.clone(),
+            mcp_server_ids: agent.mcp_server_ids.clone(),
             budget: agent.budget.clone(),
             conversation_starters: agent.conversation_starters.clone(),
             knowledge_collection_ids: agent.knowledge_collection_ids.clone(),
             actions: agent.actions.clone(),
+            visibility: agent.visibility.clone(),
             created_by_user_id: user_id,
             created_at: agent.updated_at,
         });
@@ -719,11 +728,17 @@ impl MockBackend {
                 continue;
             }
             listing.name.clone_from(&agent.name);
+            listing.role.clone_from(&agent.role);
             listing.description.clone_from(&agent.description);
             listing.version = agent.version;
             listing.model.clone_from(&agent.model);
             listing.tools.clone_from(&agent.tools);
             listing.skills.clone_from(&agent.skills);
+            listing.mcp_servers = agent
+                .mcp_server_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect();
             listing
                 .conversation_starters
                 .clone_from(&agent.conversation_starters);
@@ -732,7 +747,7 @@ impl MockBackend {
                 .iter()
                 .map(|action| action.name.clone())
                 .collect();
-            listing.published = listing.published && agent.enabled;
+            listing.published = listing.published && agent.enabled && agent.visibility == "team";
             listing.updated_at = timestamp();
             *snapshot = agent.clone();
         }
@@ -4654,12 +4669,14 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         provider: &str,
+        base_url: &str,
         label: &str,
         _api_key: &str,
     ) -> Result<CredentialView, StoreError> {
         let view = CredentialView {
             id: credential_id(),
             provider: provider.to_owned(),
+            base_url: base_url.to_owned(),
             label: label.to_owned(),
             created_at: timestamp(),
         };
@@ -4686,6 +4703,7 @@ impl Backend for MockBackend {
     async fn revoke_credential(
         &self,
         _tenant_id: TenantId,
+        _space_id: SpaceId,
         credential_id: Uuid,
     ) -> Result<(), StoreError> {
         let mut credentials = self.credentials.lock().unwrap();
@@ -5397,6 +5415,9 @@ impl Backend for MockBackend {
         user_id: UserId,
     ) -> Result<Vec<AgentView>, StoreError> {
         let mut agents = self.agents.lock().unwrap().clone();
+        agents.retain(|agent| {
+            agent.visibility == "team" || agent.created_by_user_id == Some(user_id)
+        });
         let connections = self.agent_action_oauth_connections.lock().unwrap();
         for agent in &mut agents {
             for action in &mut agent.actions {
@@ -5440,18 +5461,22 @@ impl Backend for MockBackend {
         let actions = mock_agent_actions(input.actions, &[]);
         let view = AgentView {
             id: lanting_store::AgentId::new(Uuid::from_u128(0xa6e17)),
+            role: input.role,
             name: input.name,
             description: input.description,
             system_prompt: input.system_prompt,
             model: input.model,
             tools: input.tools,
             skills: input.skills,
+            mcp_server_ids: input.mcp_server_ids,
             budget: input.budget.unwrap_or_else(|| json!({})),
             conversation_starters: input.conversation_starters,
             knowledge_collection_ids: input.knowledge_collection_ids,
             actions,
             version: 1,
             enabled: true,
+            visibility: input.visibility,
+            created_by_user_id: Some(user_id),
             created_at: timestamp(),
             updated_at: timestamp(),
         };
@@ -5476,6 +5501,9 @@ impl Backend for MockBackend {
         if let Some(name) = patch.name {
             agent.name = name;
         }
+        if let Some(role) = patch.role {
+            agent.role = role;
+        }
         if let Some(description) = patch.description {
             agent.description = description;
         }
@@ -5490,6 +5518,9 @@ impl Backend for MockBackend {
         }
         if let Some(skills) = patch.skills {
             agent.skills = skills;
+        }
+        if let Some(mcp_server_ids) = patch.mcp_server_ids {
+            agent.mcp_server_ids = mcp_server_ids;
         }
         if let Some(budget) = patch.budget {
             agent.budget = budget;
@@ -5506,6 +5537,9 @@ impl Backend for MockBackend {
         if let Some(enabled) = patch.enabled {
             agent.enabled = enabled;
         }
+        if let Some(visibility) = patch.visibility {
+            agent.visibility = visibility;
+        }
         agent.version += 1;
         agent.updated_at = timestamp();
         let updated = agent.clone();
@@ -5519,6 +5553,7 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        _user_id: UserId,
         agent_id: lanting_store::AgentId,
     ) -> Result<Vec<AgentVersionView>, StoreError> {
         let mut versions = self
@@ -5555,11 +5590,13 @@ impl Backend for MockBackend {
             .find(|agent| agent.id == agent_id)
             .ok_or_else(|| StoreError::not_found("agent", agent_id))?;
         agent.name = snapshot.name;
+        agent.role = snapshot.role;
         agent.description = snapshot.description;
         agent.system_prompt = snapshot.system_prompt;
         agent.model = snapshot.model;
         agent.tools = snapshot.tools;
         agent.skills = snapshot.skills;
+        agent.mcp_server_ids = snapshot.mcp_server_ids;
         agent.budget = snapshot.budget;
         agent.conversation_starters = snapshot.conversation_starters;
         agent.knowledge_collection_ids = snapshot.knowledge_collection_ids;
@@ -5729,18 +5766,22 @@ impl Backend for MockBackend {
             .collect();
         let installed = AgentView {
             id: lanting_store::AgentId::new(Uuid::new_v4()),
+            role: source.role,
             name,
             description: source.description,
             system_prompt: source.system_prompt,
             model: source.model,
             tools: source.tools,
             skills: source.skills,
+            mcp_server_ids: Vec::new(),
             budget: source.budget,
             conversation_starters: source.conversation_starters,
             knowledge_collection_ids: Vec::new(),
             actions,
             version: 1,
             enabled: true,
+            visibility: "team".to_owned(),
+            created_by_user_id: Some(user_id),
             created_at: timestamp(),
             updated_at: timestamp(),
         };
@@ -5753,6 +5794,7 @@ impl Backend for MockBackend {
         &self,
         _tenant_id: TenantId,
         _space_id: SpaceId,
+        _user_id: UserId,
         agent_id: lanting_store::AgentId,
     ) -> Result<(), StoreError> {
         self.ensure_deletions_allowed()?;
@@ -5818,6 +5860,11 @@ impl Backend for MockBackend {
                 "disabled Agents cannot be published to the store".to_owned(),
             ));
         }
+        if agent.visibility != "team" {
+            return Err(StoreError::Conflict(
+                "share this Agent with the team before publishing it to the market".to_owned(),
+            ));
+        }
         let profile = self.builder_profile.lock().unwrap().clone();
         let mut listings = self.agent_store_listings.lock().unwrap();
         let existing = listings
@@ -5828,6 +5875,7 @@ impl Backend for MockBackend {
                 .map(|index| listings[index].0.id)
                 .unwrap_or_else(|| AgentListingId::new(Uuid::new_v4())),
             name: agent.name.clone(),
+            role: agent.role.clone(),
             description: agent.description.clone(),
             creator_name: profile.display_name,
             creator_website: profile.website_url,
@@ -5838,6 +5886,11 @@ impl Backend for MockBackend {
             model: agent.model.clone(),
             tools: agent.tools.clone(),
             skills: agent.skills.clone(),
+            mcp_servers: agent
+                .mcp_server_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             conversation_starters: agent.conversation_starters.clone(),
             actions: agent
                 .actions
@@ -6046,18 +6099,22 @@ impl Backend for MockBackend {
         }
         let installed = AgentView {
             id: AgentId::new(Uuid::new_v4()),
+            role: snapshot.role,
             name,
             description: snapshot.description,
             system_prompt: snapshot.system_prompt,
             model: snapshot.model,
             tools: snapshot.tools,
             skills: snapshot.skills,
+            mcp_server_ids: Vec::new(),
             budget: snapshot.budget,
             conversation_starters: snapshot.conversation_starters,
             knowledge_collection_ids: Vec::new(),
             actions,
             version: 1,
             enabled: true,
+            visibility: "team".to_owned(),
+            created_by_user_id: Some(user_id),
             created_at: timestamp(),
             updated_at: timestamp(),
         };
@@ -6931,6 +6988,9 @@ impl Backend for MockBackend {
             agent_store_browsing_enabled: previous.agent_store_browsing_enabled,
             agent_store_publishing_enabled: previous.agent_store_publishing_enabled,
             default_model,
+            embedding_model: previous.embedding_model.clone(),
+            speech_model: previous.speech_model.clone(),
+            transcription_model: previous.transcription_model.clone(),
             workspace_instructions: workspace_instructions
                 .map(str::to_owned)
                 .unwrap_or(previous.workspace_instructions),
@@ -8187,16 +8247,19 @@ impl Backend for MockBackend {
                     space_id,
                     user_id,
                     NewAgentInput {
+                        role: String::new(),
                         name: agent.name.trim().to_owned(),
                         description: agent.description.trim().to_owned(),
                         system_prompt: agent.system_prompt.trim().to_owned(),
                         model: agent.model.trim().to_owned(),
                         tools: agent.tools,
                         skills: agent.skills,
+                        mcp_server_ids: Vec::new(),
                         budget: agent.budget,
                         conversation_starters: agent.conversation_starters,
                         knowledge_collection_ids: Vec::new(),
                         actions: Vec::new(),
+                        visibility: "team".to_owned(),
                     },
                 )
                 .await?;
@@ -11886,7 +11949,18 @@ async fn a_viewer_may_not_patch_or_delete_a_session() {
 
 #[tokio::test]
 async fn the_model_catalogue_is_served() {
-    let app = router(Role::Viewer, MockBackend::default());
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({"provider": "openai", "api_key": "test-key"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
 
     let response = app
         .oneshot(request("GET", "/models", Some(TOKEN), None))
@@ -11902,6 +11976,11 @@ async fn the_model_catalogue_is_served() {
         assert!(model["provider"].is_string());
         assert!(model["display_name"].is_string());
         assert!(model["capabilities"].is_object());
+        assert!(
+            model["selector"]
+                .as_str()
+                .is_some_and(|value| value.starts_with("credential:"))
+        );
     }
 }
 
@@ -11931,10 +12010,22 @@ async fn model_catalogue_all_query_returns_models_outside_the_allowlist() {
     let response = app
         .clone()
         .oneshot(request(
+            "POST",
+            "/credentials",
+            Some(TOKEN),
+            Some(json!({"provider": "openai", "api_key": "test-key"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let openai_gpt_4o = format!("credential:{}:gpt-4o", credential_id());
+    let response = app
+        .clone()
+        .oneshot(request(
             "PATCH",
             "/space/settings",
             Some(TOKEN),
-            Some(json!({"allowed_models": ["openai:gpt-4o"]})),
+            Some(json!({"allowed_models": [openai_gpt_4o]})),
         ))
         .await
         .unwrap();
@@ -12095,6 +12186,7 @@ async fn credentials_are_created_redacted_listed_and_revoked() {
             Some(TOKEN),
             Some(json!({
                 "provider": "openai",
+                "base_url": "https://gateway.example.invalid/v1",
                 "label": "  team key  ",
                 "api_key": "placeholder-api-key-not-a-secret"
             })),
@@ -12105,6 +12197,10 @@ async fn credentials_are_created_redacted_listed_and_revoked() {
     let body = body_json(response).await;
     assert_eq!(body["id"], json!(credential_id().to_string()));
     assert_eq!(body["provider"], json!("openai"));
+    assert_eq!(
+        body["base_url"],
+        json!("https://gateway.example.invalid/v1")
+    );
     assert_eq!(body["label"], json!("team key"));
     assert!(body["created_at"].is_string());
     // The plaintext key is never echoed.
@@ -12814,12 +12910,15 @@ async fn agents_can_be_created_updated_and_deleted() {
             "/agents",
             Some(TOKEN),
             Some(json!({
+                "role": "Research analyst",
                 "name": "researcher",
                 "description": "Research helper",
                 "model": "mock-model",
                 "system_prompt": "be concise",
                 "tools": ["search_knowledge"],
+                "mcp_server_ids": ["00000000-0000-0000-0000-0000000000a1"],
                 "conversation_starters": ["Summarize the latest report"],
+                "visibility": "private",
                 "actions": [{
                     "name": "lookupUser",
                     "description": "Look up a user",
@@ -12842,6 +12941,12 @@ async fn agents_can_be_created_updated_and_deleted() {
     let created = body_json(response).await;
     let id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["description"], "Research helper");
+    assert_eq!(created["role"], json!("Research analyst"));
+    assert_eq!(created["visibility"], json!("private"));
+    assert_eq!(
+        created["mcp_server_ids"],
+        json!(["00000000-0000-0000-0000-0000000000a1"])
+    );
     assert_eq!(created["version"], 1);
     assert_eq!(
         created["conversation_starters"][0],
@@ -12858,12 +12963,15 @@ async fn agents_can_be_created_updated_and_deleted() {
             &format!("/agents/{id}"),
             Some(TOKEN),
             Some(json!({
+                "role": "Data analyst",
                 "name": "analyst",
                 "description": "Data analysis helper",
                 "model": "gpt-4o",
                 "tools": ["search_knowledge", "computer_exec"],
+                "mcp_server_ids": ["00000000-0000-0000-0000-0000000000a2"],
                 "conversation_starters": ["Analyze this dataset", "Compare these files"],
-                "enabled": false
+                "enabled": false,
+                "visibility": "team"
             })),
         ))
         .await
@@ -12871,6 +12979,12 @@ async fn agents_can_be_created_updated_and_deleted() {
     assert_eq!(response.status(), StatusCode::OK);
     let updated = body_json(response).await;
     assert_eq!(updated["name"], json!("analyst"));
+    assert_eq!(updated["role"], json!("Data analyst"));
+    assert_eq!(updated["visibility"], json!("team"));
+    assert_eq!(
+        updated["mcp_server_ids"],
+        json!(["00000000-0000-0000-0000-0000000000a2"])
+    );
     assert_eq!(updated["model"], json!("gpt-4o"));
     assert_eq!(updated["tools"].as_array().unwrap().len(), 2);
     assert_eq!(updated["version"], 2);
@@ -12909,6 +13023,12 @@ async fn agents_can_be_created_updated_and_deleted() {
     let restored = body_json(response).await;
     assert_eq!(restored["name"], "researcher");
     assert_eq!(restored["description"], "Research helper");
+    assert_eq!(restored["role"], json!("Research analyst"));
+    assert_eq!(restored["visibility"], json!("team"));
+    assert_eq!(
+        restored["mcp_server_ids"],
+        json!(["00000000-0000-0000-0000-0000000000a1"])
+    );
     assert_eq!(restored["version"], 3);
     assert_eq!(restored["actions"][0]["has_auth_secret"], json!(true));
 
@@ -16505,13 +16625,28 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
         Role::Owner,
         MockBackend::default().with_session(session_id()),
     );
+    for provider in ["openai", "anthropic"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/credentials",
+                Some(TOKEN),
+                Some(json!({"provider": provider, "api_key": "test-key"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let allowed = format!("credential:{}:gpt-4o", credential_id());
+    let disallowed = format!("credential:{}:claude-sonnet-4-5", credential_id());
     let response = app
         .clone()
         .oneshot(request(
             "PATCH",
             "/space/settings",
             Some(TOKEN),
-            Some(json!({"allowed_models": ["openai:gpt-4o"]})),
+            Some(json!({"allowed_models": [allowed]})),
         ))
         .await
         .unwrap();
@@ -16533,7 +16668,7 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
             Some(TOKEN),
             Some(json!({
                 "input": {"type": "text", "text": "hello"},
-                "model": "anthropic:claude-sonnet-4-5"
+                "model": disallowed
             })),
         ))
         .await
@@ -16544,6 +16679,21 @@ async fn space_model_allowlist_filters_catalogue_and_guards_runs() {
 #[tokio::test]
 async fn workspace_defaults_persist_and_require_an_allowed_model() {
     let app = router(Role::Owner, MockBackend::default());
+    for provider in ["openai", "anthropic"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/credentials",
+                Some(TOKEN),
+                Some(json!({"provider": provider, "api_key": "test-key"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    let default_model = format!("credential:{}:gpt-4o", credential_id());
+    let other_model = format!("credential:{}:claude-sonnet-4-5", credential_id());
 
     let response = app
         .clone()
@@ -16552,8 +16702,8 @@ async fn workspace_defaults_persist_and_require_an_allowed_model() {
             "/space/settings",
             Some(TOKEN),
             Some(json!({
-                "allowed_models": ["openai:gpt-4o"],
-                "default_model": "gpt-4o",
+                "allowed_models": [default_model.clone()],
+                "default_model": default_model.clone(),
                 "workspace_instructions": "  Use approved terminology.  "
             })),
         ))
@@ -16561,7 +16711,7 @@ async fn workspace_defaults_persist_and_require_an_allowed_model() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let settings = body_json(response).await;
-    assert_eq!(settings["default_model"], json!("gpt-4o"));
+    assert_eq!(settings["default_model"], json!(default_model));
     assert_eq!(
         settings["workspace_instructions"],
         json!("Use approved terminology.")
@@ -16573,7 +16723,7 @@ async fn workspace_defaults_persist_and_require_an_allowed_model() {
             "PATCH",
             "/space/settings",
             Some(TOKEN),
-            Some(json!({"default_model": "anthropic:claude-sonnet-4-5"})),
+            Some(json!({"default_model": other_model.clone()})),
         ))
         .await
         .unwrap();
@@ -16589,7 +16739,7 @@ async fn workspace_defaults_persist_and_require_an_allowed_model() {
             "PATCH",
             "/space/settings",
             Some(TOKEN),
-            Some(json!({"allowed_models": ["anthropic:claude-sonnet-4-5"]})),
+            Some(json!({"allowed_models": [other_model]})),
         ))
         .await
         .unwrap();
@@ -18942,6 +19092,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(options.budget, Some(json!({"mode": "code"})));
 
     let shopping = app
+        .clone()
         .oneshot(request(
             "POST",
             &format!("/sessions/{}/runs", session_id()),
@@ -18956,6 +19107,64 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
     assert_eq!(shopping.status(), StatusCode::CREATED);
     let options = backend.last_run_options.lock().unwrap().clone().unwrap();
     assert_eq!(options.budget, Some(json!({"mode": "shopping"})));
+
+    let plan = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "make an implementation plan"},
+                "mode": "plan",
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(options.budget, Some(json!({"mode": "plan"})));
+
+    let goal_id = Uuid::from_u128(0xb1);
+    let goal = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "continue the goal"},
+                "mode": "goal",
+                "goal_id": goal_id,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(goal.status(), StatusCode::CREATED);
+    let options = backend.last_run_options.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        options.budget,
+        Some(json!({"mode": "goal", "goal_id": goal_id}))
+    );
+
+    let invalid_goal = app
+        .oneshot(request(
+            "POST",
+            &format!("/sessions/{}/runs", session_id()),
+            Some(TOKEN),
+            Some(json!({
+                "input": {"type": "text", "text": "hello"},
+                "mode": "search",
+                "goal_id": goal_id,
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid_goal.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid_goal).await["code"],
+        json!("goal_id_requires_goal_mode")
+    );
 }
 
 #[tokio::test]

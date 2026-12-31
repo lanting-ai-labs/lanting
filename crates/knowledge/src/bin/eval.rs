@@ -3,15 +3,16 @@
 //! Required environment:
 //!   LANTING_DATABASE_URL, LANTING_EVAL_TENANT_ID, LANTING_EVAL_SPACE_ID
 //! Optional:
-//!   LANTING_EVAL_CASES, LANTING_EVAL_COLLECTION_ID, LANTING_EVAL_TOP_K,
-//!   LANTING_OPENAI_API_KEY, LANTING_OPENAI_BASE_URL
+//!   LANTING_EVAL_CASES, LANTING_EVAL_COLLECTION_ID, LANTING_EVAL_TOP_K
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use lanting_knowledge::{EvalCase, evaluate, hybrid_search};
-use lanting_provider::{EmbedRequest, build_provider};
+use lanting_model_resolver::ModelResolver;
+use lanting_provider::{EmbedRequest, ModelRole};
+use lanting_store::crypto::Cipher;
 use lanting_store::{CollectionId, Store};
 use lanting_types::{SpaceId, TenantId};
 use serde::Deserialize;
@@ -74,27 +75,31 @@ async fn run() -> Result<lanting_knowledge::EvalReport, String> {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(10);
 
-    let provider = std::env::var("LANTING_OPENAI_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(|key| build_provider("openai", key, std::env::var("LANTING_OPENAI_BASE_URL").ok()))
-        .transpose()
-        .map_err(|err| format!("embedding provider configuration failed: {err}"))?;
     let store = Store::connect(&database_url)
         .await
         .map_err(|err| format!("database connection failed: {err}"))?;
+    let cipher = Cipher::from_env().ok();
+    let resolver = ModelResolver::new(store.clone(), cipher);
 
     let mut evaluated = Vec::with_capacity(queries.len());
     for case in queries {
-        let embedding = match &provider {
-            Some(provider) => provider
+        let embedding = match resolver
+            .resolve_role(tenant_id, space_id, None, ModelRole::Embedding)
+            .await
+        {
+            Ok(resolved) => resolved
+                .provider
                 .embed(EmbedRequest {
-                    model: lanting_knowledge::embedding_model(),
+                    model: resolved.reference.model().to_owned(),
                     input: vec![case.query.clone()],
                 })
                 .await
-                .ok()
-                .and_then(|mut vectors| vectors.pop())
+                .ok(),
+            Err(_) => None,
+        };
+        let embedding = match embedding {
+            Some(mut vectors) => vectors
+                .pop()
                 .filter(|vector| vector.len() == lanting_knowledge::SCHEMA_EMBEDDING_DIM),
             None => None,
         };

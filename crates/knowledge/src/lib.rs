@@ -6,8 +6,7 @@
 //! * [`chunk`] — structure aware chunking of document text (pure, heavily
 //!   tested);
 //! * [`embedding`] — batching and validation around
-//!   `lanting_provider::ModelProvider::embed`, plus the
-//!   `LANTING_EMBEDDING_DIM` / `LANTING_EMBEDDING_MODEL` configuration;
+//!   `lanting_provider::ModelProvider::embed` and fixed-dimension validation;
 //! * [`search`] — the hybrid retrieval statement (pgvector cosine + Postgres
 //!   full text, fused with Reciprocal Rank Fusion, `k = 60`);
 //! * [`ingest`] — the pipeline the worker runs: chunk → embed → store, with

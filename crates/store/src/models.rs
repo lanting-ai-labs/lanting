@@ -1378,6 +1378,8 @@ pub struct AgentListingRow {
     pub creator_domain_verified: bool,
     /// Snapshot of the Agent name.
     pub name: String,
+    /// Snapshot of the Agent role.
+    pub role: String,
     /// Snapshot of the public description.
     pub description: String,
     /// Source Agent revision.
@@ -1388,6 +1390,8 @@ pub struct AgentListingRow {
     pub tools: Vec<String>,
     /// Snapshot of enabled skills.
     pub skills: Vec<String>,
+    /// Snapshot of explicitly bound MCP server display names.
+    pub mcp_servers: Vec<String>,
     /// Snapshot of conversation starters.
     pub conversation_starters: Vec<String>,
     /// Public Action names.
@@ -1476,11 +1480,13 @@ pg_row!(AgentListingRow, |row| {
     creator_domain: row.try_get("creator_domain")?,
     creator_domain_verified: row.try_get("creator_domain_verified")?,
     name: row.try_get("name")?,
+    role: row.try_get("role")?,
     description: row.try_get("description")?,
     version: row.try_get("version")?,
     model: row.try_get("model")?,
     tools: row.try_get("tools")?,
     skills: row.try_get("skills")?,
+    mcp_servers: row.try_get("mcp_servers")?,
     conversation_starters: row.try_get("conversation_starters")?,
     action_names: row.try_get("action_names")?,
     category: row.try_get("category")?,
@@ -2446,6 +2452,8 @@ pub struct CredentialRow {
     pub space_id: SpaceId,
     /// Provider the credential is for, e.g. `openai`.
     pub provider: String,
+    /// Upstream API endpoint used with this credential.
+    pub base_url: String,
     /// Human readable label chosen by the user.
     pub label: String,
     /// Creation timestamp (UTC).
@@ -2459,6 +2467,7 @@ pg_row!(CredentialRow, |row| {
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
     provider: row.try_get("provider")?,
+    base_url: row.try_get("base_url")?,
     label: row.try_get("label")?,
     created_at: row.try_get("created_at")?,
     revoked_at: row.try_get("revoked_at")?,
@@ -2610,6 +2619,8 @@ pub struct AgentRow {
     pub tenant_id: TenantId,
     /// Space of the agent.
     pub space_id: SpaceId,
+    /// Short role label shown in Agent pickers and cards.
+    pub role: String,
     /// Unique display name inside the space.
     pub name: String,
     /// Public-facing description shown in pickers and shared profiles.
@@ -2622,6 +2633,8 @@ pub struct AgentRow {
     pub tools: Vec<String>,
     /// Allowed skills.
     pub skills: Vec<String>,
+    /// MCP servers explicitly bound to this Agent. Empty inherits all.
+    pub mcp_server_ids: Vec<Uuid>,
     /// Default budget JSON.
     pub budget: Value,
     /// Suggested prompts shown before the first message.
@@ -2634,6 +2647,10 @@ pub struct AgentRow {
     pub version: i32,
     /// Whether the agent can be spawned.
     pub enabled: bool,
+    /// `private` or `team`.
+    pub visibility: String,
+    /// User who created the Agent, when known.
+    pub created_by_user_id: Option<UserId>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Update timestamp.
@@ -2644,18 +2661,24 @@ pg_row!(AgentRow, |row| {
     id: AgentId::new(row.try_get("id")?),
     tenant_id: TenantId::new(row.try_get("tenant_id")?),
     space_id: SpaceId::new(row.try_get("space_id")?),
+    role: row.try_get("role")?,
     name: row.try_get("name")?,
     description: row.try_get("description")?,
     system_prompt: row.try_get("system_prompt")?,
     model: row.try_get("model")?,
     tools: row.try_get("tools")?,
     skills: row.try_get("skills")?,
+    mcp_server_ids: row.try_get("mcp_server_ids")?,
     budget: row.try_get("budget")?,
     conversation_starters: row.try_get("conversation_starters")?,
     knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
     actions: row.try_get("actions")?,
     version: row.try_get("version")?,
     enabled: row.try_get("enabled")?,
+    visibility: row.try_get("visibility")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });
@@ -2673,6 +2696,8 @@ pub struct AgentVersionRow {
     pub version: i32,
     /// Agent name at this revision.
     pub name: String,
+    /// Short role label at this revision.
+    pub role: String,
     /// Public description at this revision.
     pub description: String,
     /// System prompt at this revision.
@@ -2683,6 +2708,8 @@ pub struct AgentVersionRow {
     pub tools: Vec<String>,
     /// Allowed skills at this revision.
     pub skills: Vec<String>,
+    /// MCP servers explicitly bound at this revision.
+    pub mcp_server_ids: Vec<Uuid>,
     /// Budget JSON at this revision.
     pub budget: Value,
     /// Conversation starters at this revision.
@@ -2691,6 +2718,8 @@ pub struct AgentVersionRow {
     pub knowledge_collection_ids: Vec<Uuid>,
     /// Sealed HTTP Action definitions at this revision.
     pub actions: Value,
+    /// `private` or `team` at this revision.
+    pub visibility: String,
     /// User who produced the revision, when known.
     pub created_by_user_id: Option<UserId>,
     /// Revision timestamp.
@@ -2703,15 +2732,18 @@ pg_row!(AgentVersionRow, |row| {
     agent_id: AgentId::new(row.try_get("agent_id")?),
     version: row.try_get("version")?,
     name: row.try_get("name")?,
+    role: row.try_get("role")?,
     description: row.try_get("description")?,
     system_prompt: row.try_get("system_prompt")?,
     model: row.try_get("model")?,
     tools: row.try_get("tools")?,
     skills: row.try_get("skills")?,
+    mcp_server_ids: row.try_get("mcp_server_ids")?,
     budget: row.try_get("budget")?,
     conversation_starters: row.try_get("conversation_starters")?,
     knowledge_collection_ids: row.try_get("knowledge_collection_ids")?,
     actions: row.try_get("actions")?,
+    visibility: row.try_get("visibility")?,
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
@@ -2836,6 +2868,12 @@ pub struct SpaceSettingsRow {
     pub agent_store_publishing_enabled: bool,
     /// Workspace fallback model when no run, Agent or project overrides it.
     pub default_model: Option<String>,
+    /// Exact workspace embedding model reference.
+    pub embedding_model: Option<String>,
+    /// Exact workspace speech synthesis model reference.
+    pub speech_model: Option<String>,
+    /// Exact workspace audio transcription model reference.
+    pub transcription_model: Option<String>,
     /// Instructions applied to every run in the workspace.
     pub workspace_instructions: String,
     /// Conversation retention in days; `None` keeps conversations forever.
@@ -2862,6 +2900,9 @@ pg_row!(SpaceSettingsRow, |row| {
     agent_store_browsing_enabled: row.try_get("agent_store_browsing_enabled")?,
     agent_store_publishing_enabled: row.try_get("agent_store_publishing_enabled")?,
     default_model: row.try_get("default_model")?,
+    embedding_model: row.try_get("embedding_model")?,
+    speech_model: row.try_get("speech_model")?,
+    transcription_model: row.try_get("transcription_model")?,
     workspace_instructions: row.try_get("workspace_instructions")?,
     retention_days: row.try_get("retention_days")?,
     run_quota_per_day: row.try_get("run_quota_per_day")?,
@@ -2952,6 +2993,10 @@ pub struct RunRow {
     pub agent_id: Option<AgentId>,
     /// User on whose behalf the run executes.
     pub created_by_user_id: Option<UserId>,
+    /// Goal this run advances, when the run belongs to goal mode.
+    pub goal_id: Option<Uuid>,
+    /// Concrete goal step this run advances.
+    pub goal_step_id: Option<Uuid>,
     /// Lifecycle state.
     pub status: RunStatus,
     /// Model identifier the run executes against.
@@ -2980,6 +3025,8 @@ pg_row!(RunRow, |row| {
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?
         .map(UserId::new),
+    goal_id: row.try_get("goal_id")?,
+    goal_step_id: row.try_get("goal_step_id")?,
     status: run_status_from_db(row.try_get("status")?)?,
     model: row.try_get("model")?,
     budget: row.try_get("budget")?,
@@ -2988,6 +3035,188 @@ pg_row!(RunRow, |row| {
     created_at: row.try_get("created_at")?,
     started_at: row.try_get("started_at")?,
     finished_at: row.try_get("finished_at")?,
+});
+
+/// A row of `plans`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub session_id: SessionId,
+    pub source_run_id: Option<RunId>,
+    pub created_by_user_id: Option<UserId>,
+    pub title: String,
+    pub objective: String,
+    pub assumptions: Value,
+    pub status: String,
+    pub version: i32,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(PlanRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    source_run_id: row.try_get::<Option<Uuid>, _>("source_run_id")?.map(RunId::new),
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    title: row.try_get("title")?,
+    objective: row.try_get("objective")?,
+    assumptions: row.try_get("assumptions")?,
+    status: row.try_get("status")?,
+    version: row.try_get("version")?,
+    confirmed_at: row.try_get("confirmed_at")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `plan_steps`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanStepRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub plan_id: Uuid,
+    pub position: i32,
+    pub title: String,
+    pub detail: String,
+    pub completion_criteria: String,
+    pub checkpoint: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(PlanStepRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    plan_id: row.try_get("plan_id")?,
+    position: row.try_get("position")?,
+    title: row.try_get("title")?,
+    detail: row.try_get("detail")?,
+    completion_criteria: row.try_get("completion_criteria")?,
+    checkpoint: row.try_get("checkpoint")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `goals`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoalRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub session_id: SessionId,
+    pub source_plan_id: Option<Uuid>,
+    pub created_by_user_id: Option<UserId>,
+    pub acting_user_id: Option<UserId>,
+    pub agent_id: Option<AgentId>,
+    pub title: String,
+    pub objective: String,
+    pub completion_criteria: String,
+    pub status: String,
+    pub pause_reason: Option<String>,
+    pub model: String,
+    pub budget: Value,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(GoalRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    session_id: SessionId::new(row.try_get("session_id")?),
+    source_plan_id: row.try_get("source_plan_id")?,
+    created_by_user_id: row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")?
+        .map(UserId::new),
+    acting_user_id: row
+        .try_get::<Option<Uuid>, _>("acting_user_id")?
+        .map(UserId::new),
+    agent_id: row.try_get::<Option<Uuid>, _>("agent_id")?.map(AgentId::new),
+    title: row.try_get("title")?,
+    objective: row.try_get("objective")?,
+    completion_criteria: row.try_get("completion_criteria")?,
+    status: row.try_get("status")?,
+    pause_reason: row.try_get("pause_reason")?,
+    model: row.try_get("model")?,
+    budget: row.try_get("budget")?,
+    started_at: row.try_get("started_at")?,
+    finished_at: row.try_get("finished_at")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `goal_steps`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoalStepRow {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub goal_id: Uuid,
+    pub position: i32,
+    pub title: String,
+    pub detail: String,
+    pub completion_criteria: String,
+    pub checkpoint: bool,
+    pub status: String,
+    pub evidence: Value,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pg_row!(GoalStepRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    goal_id: row.try_get("goal_id")?,
+    position: row.try_get("position")?,
+    title: row.try_get("title")?,
+    detail: row.try_get("detail")?,
+    completion_criteria: row.try_get("completion_criteria")?,
+    checkpoint: row.try_get("checkpoint")?,
+    status: row.try_get("status")?,
+    evidence: row.try_get("evidence")?,
+    started_at: row.try_get("started_at")?,
+    completed_at: row.try_get("completed_at")?,
+    created_at: row.try_get("created_at")?,
+    updated_at: row.try_get("updated_at")?,
+});
+
+/// A row of `goal_events`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoalEventRow {
+    pub id: i64,
+    pub tenant_id: TenantId,
+    pub space_id: SpaceId,
+    pub goal_id: Uuid,
+    pub actor_user_id: Option<UserId>,
+    pub kind: String,
+    pub payload: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+pg_row!(GoalEventRow, |row| {
+    id: row.try_get("id")?,
+    tenant_id: TenantId::new(row.try_get("tenant_id")?),
+    space_id: SpaceId::new(row.try_get("space_id")?),
+    goal_id: row.try_get("goal_id")?,
+    actor_user_id: row
+        .try_get::<Option<Uuid>, _>("actor_user_id")?
+        .map(UserId::new),
+    kind: row.try_get("kind")?,
+    payload: row.try_get("payload")?,
+    created_at: row.try_get("created_at")?,
 });
 
 /// A row of `run_steps`.

@@ -56,6 +56,11 @@ pub async fn publish(
             "disabled Agents cannot be published to the store".to_owned(),
         ));
     }
+    if agent.visibility != "team" {
+        return Err(StoreError::Conflict(
+            "share this Agent with the team before publishing it to the market".to_owned(),
+        ));
+    }
     let creator = users::get(tx, user_id).await?;
     let builder = builder_profiles::get(tx, user_id).await?;
     let creator_name = builder
@@ -73,15 +78,16 @@ pub async fn publish(
         .as_ref()
         .is_some_and(|profile| profile.verified_at.is_some());
     let action_names = listing_action_names(&agent);
+    let mcp_servers = mcp_server_names(tx, space_id, &agent.mcp_server_ids).await?;
     let tenant_id = tx.tenant_id();
     let row = sqlx::query_as::<_, AgentListingRow>(
         "INSERT INTO agent_listings
              (id, tenant_id, space_id, agent_id, created_by_user_id, creator_name,
               creator_website, creator_domain, creator_domain_verified,
-              name, description, version, model, tools, skills, conversation_starters,
-              action_names, category, tags)
+              name, role, description, version, model, tools, skills, mcp_servers,
+              conversation_starters, action_names, category, tags)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19)
+                 $16, $17, $18, $19, $20, $21)
          ON CONFLICT (tenant_id, agent_id) DO UPDATE
             SET created_by_user_id = EXCLUDED.created_by_user_id,
                 creator_name = EXCLUDED.creator_name,
@@ -89,11 +95,13 @@ pub async fn publish(
                 creator_domain = EXCLUDED.creator_domain,
                 creator_domain_verified = EXCLUDED.creator_domain_verified,
                 name = EXCLUDED.name,
+                role = EXCLUDED.role,
                 description = EXCLUDED.description,
                 version = EXCLUDED.version,
                 model = EXCLUDED.model,
                 tools = EXCLUDED.tools,
                 skills = EXCLUDED.skills,
+                mcp_servers = EXCLUDED.mcp_servers,
                 conversation_starters = EXCLUDED.conversation_starters,
                 action_names = EXCLUDED.action_names,
                 category = EXCLUDED.category,
@@ -116,11 +124,13 @@ pub async fn publish(
     .bind(creator_domain)
     .bind(creator_domain_verified)
     .bind(&agent.name)
+    .bind(&agent.role)
     .bind(&agent.description)
     .bind(agent.version)
     .bind(&agent.model)
     .bind(&agent.tools)
     .bind(&agent.skills)
+    .bind(mcp_servers)
     .bind(&agent.conversation_starters)
     .bind(&action_names)
     .bind(category)
@@ -138,31 +148,37 @@ pub async fn sync_after_update(
 ) -> Result<Option<AgentListingRow>> {
     let tenant_id = tx.tenant_id();
     let action_names = listing_action_names(agent);
+    let mcp_servers = mcp_server_names(tx, agent.space_id, &agent.mcp_server_ids).await?;
     let row = sqlx::query_as::<_, AgentListingRow>(
         "UPDATE agent_listings
             SET name = $2,
-                description = $3,
-                version = $4,
-                model = $5,
-                tools = $6,
-                skills = $7,
-                conversation_starters = $8,
-                action_names = $9,
-                published = published AND $10,
+                role = $3,
+                description = $4,
+                version = $5,
+                model = $6,
+                tools = $7,
+                skills = $8,
+                mcp_servers = $9,
+                conversation_starters = $10,
+                action_names = $11,
+                published = published AND $12 AND $13 = 'team',
                 updated_at = now()
-          WHERE tenant_id = $1 AND agent_id = $11
+          WHERE tenant_id = $1 AND agent_id = $14
          RETURNING *",
     )
     .bind(tenant_id.into_inner())
     .bind(&agent.name)
+    .bind(&agent.role)
     .bind(&agent.description)
     .bind(agent.version)
     .bind(&agent.model)
     .bind(&agent.tools)
     .bind(&agent.skills)
+    .bind(mcp_servers)
     .bind(&agent.conversation_starters)
     .bind(&action_names)
     .bind(agent.enabled)
+    .bind(&agent.visibility)
     .bind(agent.id.into_inner())
     .fetch_optional(tx.conn())
     .await?;
@@ -403,6 +419,31 @@ fn listing_action_names(agent: &AgentRow) -> Vec<String> {
         .into_iter()
         .map(|action| action.name)
         .collect()
+}
+
+async fn mcp_server_names(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    ids: &[Uuid],
+) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tenant_id = tx.tenant_id();
+    sqlx::query_scalar::<_, String>(
+        "SELECT name
+           FROM mcp_servers
+          WHERE tenant_id = $1
+            AND space_id = $2
+            AND id = ANY($3)
+          ORDER BY name",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(space_id.into_inner())
+    .bind(ids)
+    .fetch_all(tx.conn())
+    .await
+    .map_err(Into::into)
 }
 
 impl Store {

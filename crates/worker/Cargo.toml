@@ -18,6 +18,7 @@ lanting-auth = { path = "../auth" }
 lanting-config = { path = "../config" }
 lanting-knowledge = { path = "../knowledge" }
 lanting-mcp = { path = "../mcp" }
+lanting-model-resolver = { path = "../model-resolver" }
 lanting-provider = { path = "../provider" }
 redis = { workspace = true, default-features = false, features = ["aio", "tokio-comp"] }
 regex.workspace = true

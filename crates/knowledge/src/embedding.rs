@@ -4,17 +4,9 @@
 //!
 //! `chunks.embedding` is `vector(1536)` (migration `0003_knowledge.sql`), so the
 //! dimension of the vectors the platform stores and queries is a property of
-//! the database, not a free running configuration knob. The query embedding is
-//! still read from `LANTING_EMBEDDING_DIM` (default [`DEFAULT_EMBEDDING_DIM`],
-//! 1536) so a deployment can point the platform at another embedding model
-//! without recompiling — but the two must agree:
-//!
-//! * a different `LANTING_EMBEDDING_DIM` triggers the startup warning of
-//!   [`warn_on_dimension_mismatch`] (both the gateway and the worker call it),
-//!   and
-//! * a vector whose length differs from the configured dimension is rejected
-//!   here, before it reaches the database, and fails the document with a
-//!   readable error instead of a type error from Postgres.
+//! the database, not a runtime configuration knob. Workspace settings select
+//! the embedding model, while every returned vector is checked against the
+//! schema dimension before it reaches Postgres.
 //!
 //! Changing the dimension for real is a migration (`ALTER TABLE chunks ALTER
 //! COLUMN embedding TYPE vector(N)` plus a re-index), see ADR 0009.
@@ -27,69 +19,28 @@ use crate::error::KnowledgeError;
 /// The dimension of `chunks.embedding` in `0003_knowledge.sql`.
 pub const SCHEMA_EMBEDDING_DIM: usize = 1536;
 
-/// The dimension used when `LANTING_EMBEDDING_DIM` is unset.
+/// Backwards-compatible alias for the fixed schema dimension.
 pub const DEFAULT_EMBEDDING_DIM: usize = SCHEMA_EMBEDDING_DIM;
 
-/// Environment variable overriding the embedding dimension.
-pub const ENV_EMBEDDING_DIM: &str = "LANTING_EMBEDDING_DIM";
-
-/// Environment variable selecting the embedding model.
-pub const ENV_EMBEDDING_MODEL: &str = "LANTING_EMBEDDING_MODEL";
-
-/// The embedding model used when `LANTING_EMBEDDING_MODEL` is unset.
+/// Default model used by low-level library helpers and tests.
 pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 
 /// How many chunks are sent to the provider in one `embed` call.
 pub const DEFAULT_BATCH_SIZE: usize = 64;
 
-/// The embedding dimension configured for this process.
-///
-/// Read from `LANTING_EMBEDDING_DIM`, defaulting to
-/// [`DEFAULT_EMBEDDING_DIM`]. An unset, empty or unparsable value falls back
-/// to the default instead of failing the process.
+/// The fixed embedding dimension accepted by the database schema.
 pub fn embedding_dim() -> usize {
-    embedding_dim_from(|key| std::env::var(key).ok())
+    SCHEMA_EMBEDDING_DIM
 }
 
-/// Shared implementation so tests can inject a fake environment.
-fn embedding_dim_from(lookup: impl Fn(&str) -> Option<String>) -> usize {
-    lookup(ENV_EMBEDDING_DIM)
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|dimension| *dimension > 0)
-        .unwrap_or(DEFAULT_EMBEDDING_DIM)
-}
-
-/// The embedding model configured for this process.
+/// The default embedding model for low-level callers.
 pub fn embedding_model() -> String {
-    embedding_model_from(|key| std::env::var(key).ok())
+    DEFAULT_EMBEDDING_MODEL.to_owned()
 }
 
-/// Shared implementation so tests can inject a fake environment.
-fn embedding_model_from(lookup: impl Fn(&str) -> Option<String>) -> String {
-    lookup(ENV_EMBEDDING_MODEL)
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_owned())
-}
-
-/// Logs a warning when `LANTING_EMBEDDING_DIM` disagrees with the schema, and
-/// returns the configured dimension.
-///
-/// Call this once at startup (the gateway and the worker both do): a mismatch
-/// does not fail the process, but every embedding insert and every dense query
-/// will fail until the migration and the environment agree again, so it must
-/// be visible in the log of a deployment that never searched anything yet.
+/// Returns the fixed schema dimension.
 pub fn warn_on_dimension_mismatch() -> usize {
-    let dimension = embedding_dim();
-    if dimension != SCHEMA_EMBEDDING_DIM {
-        tracing::warn!(
-            configured_dimension = dimension,
-            schema_dimension = SCHEMA_EMBEDDING_DIM,
-            env = ENV_EMBEDDING_DIM,
-            "the configured embedding dimension does not match `chunks.embedding vector(1536)` in 0003_knowledge.sql; embedding writes and dense queries will fail until the migration and the environment agree"
-        );
-    }
-    dimension
+    SCHEMA_EMBEDDING_DIM
 }
 
 /// How [`embed_chunks_with`] calls the provider.
@@ -113,7 +64,7 @@ impl Default for EmbedOptions<'_> {
     }
 }
 
-/// Embeds `chunks` with the environment configuration.
+/// Embeds `chunks` with the low-level default model.
 ///
 /// One vector per chunk, in chunk order. The call is batched
 /// ([`DEFAULT_BATCH_SIZE`] inputs per `embed` request) and validated: a
@@ -341,39 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn the_dimension_is_read_from_the_environment_with_a_safe_default() {
-        assert_eq!(embedding_dim_from(|_| None), DEFAULT_EMBEDDING_DIM);
-        assert_eq!(
-            embedding_dim_from(|_| Some(String::new())),
-            DEFAULT_EMBEDDING_DIM
-        );
-        assert_eq!(
-            embedding_dim_from(|_| Some("not-a-number".to_owned())),
-            DEFAULT_EMBEDDING_DIM
-        );
-        assert_eq!(
-            embedding_dim_from(|_| Some("0".to_owned())),
-            DEFAULT_EMBEDDING_DIM
-        );
-        assert_eq!(
-            embedding_dim_from(|key| (key == ENV_EMBEDDING_DIM).then(|| " 2048 ".to_owned())),
-            2048
-        );
+    fn the_dimension_is_the_schema_dimension() {
+        assert_eq!(embedding_dim(), SCHEMA_EMBEDDING_DIM);
         assert_eq!(DEFAULT_EMBEDDING_DIM, SCHEMA_EMBEDDING_DIM);
     }
 
     #[test]
-    fn the_embedding_model_is_read_from_the_environment_with_a_default() {
-        assert_eq!(embedding_model_from(|_| None), DEFAULT_EMBEDDING_MODEL);
-        assert_eq!(
-            embedding_model_from(|_| Some("  ".to_owned())),
-            DEFAULT_EMBEDDING_MODEL
-        );
-        assert_eq!(
-            embedding_model_from(
-                |key| (key == ENV_EMBEDDING_MODEL).then(|| "embed-small".to_owned())
-            ),
-            "embed-small"
-        );
+    fn the_embedding_model_has_a_fixed_legacy_default() {
+        assert_eq!(embedding_model(), DEFAULT_EMBEDDING_MODEL);
     }
 }

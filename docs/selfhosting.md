@@ -145,23 +145,19 @@ owner invitation. Copy the printed `owner_invite_token` into the client under
 **Settings → Team → Accept invitation** after signing in with OIDC. Further
 members are invited from the same panel with a space and role.
 
-## 4. Provider credentials
+## 4. Model configuration
 
-Each space can store model service keys and team/personal model configurations
-through the settings UI. Model configurations accept a base URL and token,
-fetch models from an OpenAI-compatible `/models` endpoint, and let users adjust
-context window, maximum output, multimodal, tool and reasoning capabilities.
-Deployment-level fallbacks use `LANTING_OPENAI_API_KEY`,
-`LANTING_ANTHROPIC_API_KEY`, `LANTING_GEMINI_API_KEY` and
-`LANTING_OPENAI_COMPAT_API_KEY`; keep them in `deploy/selfhost.env` or an
-external secret manager.
+All model settings live in **Settings → Model configuration** for each
+workspace. Administrators add provider credentials with an explicit base URL,
+or team model configurations with a base URL, token and model catalogue. The
+same page selects the workspace defaults for chat, embeddings, speech
+synthesis and transcription. Personal model configurations are limited to
+their owner's chat requests.
 
-For an OpenAI-compatible gateway, set `LANTING_DEFAULT_PROVIDER=openai-compat`,
-`LANTING_OPENAI_COMPAT_BASE_URL` and `LANTING_DEFAULT_MODEL`. Gateways whose
-model ids are not in the built-in catalogue can advertise them with
-`LANTING_EXTRA_MODELS`, a JSON array such as
-`[{"provider":"openai-compat","id":"custom-model","display_name":"Custom"}]`.
-Optional per-model `capabilities` fields override the conservative defaults.
+Model keys, endpoints, defaults and extra model metadata are no longer read
+from deployment environment variables. Existing deployments must enter those
+values in the settings UI; environment values are intentionally not imported.
+`LANTING_MASTER_KEY` remains required so stored tokens stay encrypted.
 
 The Compose profile defaults `LANTING_EXPERIMENTAL_FEATURES=false`, keeping
 the core team workspace focused on chat, knowledge and approved tools. Set it

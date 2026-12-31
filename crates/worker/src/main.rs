@@ -31,10 +31,11 @@ use lanting_config::Config;
 use lanting_knowledge::{IngestOptions, S3Store, extract_text, ingest_document};
 use lanting_mcp::oauth::{self, AuthorizationServerMetadata, StoredOAuth, TokenResponse};
 use lanting_mcp::{CompositeTools, HttpMcpClient, McpClient, McpToolset, StdioMcpClient};
+use lanting_model_resolver::ModelResolver;
 use lanting_provider::{
-    ChatMessage, ChatRequest, EditImageRequest, ImageEditInput, ImageRequest, MockProvider,
-    ModelCapabilities, ModelProvider, OpenAiProvider, RemixVideoRequest, ScriptedTurn, StreamEvent,
-    ToolSpec, VideoRequest,
+    ChatMessage, ChatRequest, EditImageRequest, EmbedRequest, ImageEditInput, ImageRequest,
+    MockProvider, ModelProvider, ModelRole, RemixVideoRequest, ScriptedTurn, StreamEvent, ToolSpec,
+    VideoRequest,
 };
 use lanting_skills::{Skill, SkillMetadata, SkillRegistry};
 use lanting_store::crypto::Cipher;
@@ -42,8 +43,8 @@ use lanting_store::{
     AgentId, AuditWebhookDeliveryRow, ComputerId, ComputerState, DocumentWithContent, McpServerId,
     RunRow, Store,
     agent_actions::{self, StoredAgentAction},
-    agents, audit_webhooks, computers, credentials, documents, github_connections, hooks,
-    integrations, media, messages, model_configs, notifications, projects, provisioning, runs,
+    agents, audit_webhooks, computers, documents, github_connections, goals, hooks, integrations,
+    media, memories, messages, model_configs, notifications, projects, provisioning, runs,
     sessions, tasks,
 };
 use lanting_tools::{
@@ -60,14 +61,8 @@ use tracing_subscriber::EnvFilter;
 
 /// How long the worker idles when the queue is empty.
 const IDLE_BACKOFF: Duration = Duration::from_millis(500);
+const MEMORY_REEMBED_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Environment variable holding the upstream API key; when unset the worker
-/// runs against the offline mock provider.
-const ENV_OPENAI_API_KEY: &str = "LANTING_OPENAI_API_KEY";
-/// Environment variable overriding the upstream base URL.
-const ENV_OPENAI_BASE_URL: &str = "LANTING_OPENAI_BASE_URL";
-/// Placeholder upstream used when only the API key is configured.
-const DEFAULT_OPENAI_BASE_URL: &str = OpenAiProvider::DEFAULT_BASE_URL;
 const ENV_COMPUTERD_HTTP_URL: &str = "LANTING_COMPUTERD_HTTP_URL";
 const DEFAULT_COMPUTERD_HTTP_URL: &str = "http://127.0.0.1:7777";
 const ENV_LOCAL_COMPUTER_ENABLED: &str = "LANTING_LOCAL_COMPUTER_ENABLED";
@@ -79,13 +74,6 @@ const MAX_PROJECT_DOC_MAX_BYTES: usize = 256 * 1024;
 const ENV_MAX_CONCURRENT_RUNS: &str = "LANTING_MAX_CONCURRENT_RUNS";
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;
 const ENV_WORKER_TENANT_IDS: &str = "LANTING_WORKER_TENANT_IDS";
-const ENV_DEFAULT_PROVIDER: &str = "LANTING_DEFAULT_PROVIDER";
-const ENV_ANTHROPIC_API_KEY: &str = "LANTING_ANTHROPIC_API_KEY";
-const ENV_ANTHROPIC_BASE_URL: &str = "LANTING_ANTHROPIC_BASE_URL";
-const ENV_GEMINI_API_KEY: &str = "LANTING_GEMINI_API_KEY";
-const ENV_GEMINI_BASE_URL: &str = "LANTING_GEMINI_BASE_URL";
-const ENV_OPENAI_COMPAT_API_KEY: &str = "LANTING_OPENAI_COMPAT_API_KEY";
-const ENV_OPENAI_COMPAT_BASE_URL: &str = "LANTING_OPENAI_COMPAT_BASE_URL";
 const TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPORARY_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const TEMPORARY_CHAT_TTL_HOURS: i64 = 24;
@@ -204,19 +192,32 @@ async fn main() -> ExitCode {
         None => Arc::new(MemoryPublisher::new()),
     };
     let cancel = Arc::new(CancelRegistry::new(redis.clone()));
-    let provider = build_provider();
-    let provider_name = provider.name();
-    // Ingestion and knowledge retrieval use the deployment embedding provider;
-    // chat runs resolve their provider and BYOK credential per run.
-    let embedder = provider.clone();
+    let cipher = match Cipher::from_env() {
+        Ok(cipher) => Some(cipher),
+        Err(lanting_store::crypto::CryptoError::MissingKey) => {
+            tracing::info!("LANTING_MASTER_KEY is unset; database model configuration is disabled");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "LANTING_MASTER_KEY is invalid; database model configuration is disabled");
+            None
+        }
+    };
+    let model_resolver = Arc::new(ModelResolver::new(store.clone(), cipher));
+    // Every production run is resolved from an exact database reference. The
+    // executor still needs a concrete fallback for unit-oriented construction;
+    // it is never selected when the resolver below is installed.
+    let provider: Arc<dyn ModelProvider> = Arc::new(MockProvider::new(vec![ScriptedTurn::text(
+        "model configuration is required",
+    )]));
     let computerd_url = std::env::var(ENV_COMPUTERD_HTTP_URL)
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
-    let provider_resolver = Arc::new(WorkerProviderResolver::new(store.clone()));
+    let provider_resolver = Arc::new(WorkerProviderResolver::new(model_resolver.clone()));
     let tools = Arc::new(SpaceScopedTools::new(
         store.clone(),
-        embedder.clone(),
+        model_resolver.clone(),
         computerd_url.clone(),
         provider_resolver.clone(),
     ));
@@ -233,17 +234,9 @@ async fn main() -> ExitCode {
     // refuses to create a run over the limit, the worker refuses to claim one.
     let quota = Quota::from_env();
 
-    // `LANTING_EMBEDDING_DIM` has to match the `vector(1536)` column of the
-    // migration; a mismatch is not fatal here (the insert fails loudly per
-    // document) but it is worth a startup warning.
-    let embedding_dim = lanting_knowledge::warn_on_dimension_mismatch();
-
     tracing::info!(
         tenant_count = tenant_ids.len(),
-        embedding_provider = provider_name,
         max_runs_per_day = quota.max_runs_per_day(),
-        embedding_dim,
-        embedding_model = %lanting_knowledge::embedding_model(),
         "lanting worker started"
     );
 
@@ -265,8 +258,14 @@ async fn main() -> ExitCode {
     let ingest = tokio::spawn(ingest_loop(
         store.clone(),
         tenant_ids.clone(),
-        embedder.clone(),
+        model_resolver.clone(),
         S3Store::from_env(),
+        shutdown.clone(),
+    ));
+    let memory_embeddings = tokio::spawn(reembed_memory_loop(
+        store.clone(),
+        tenant_ids.clone(),
+        model_resolver,
         shutdown.clone(),
     ));
     let audit_delivery = tokio::spawn(audit_delivery_loop(
@@ -285,10 +284,7 @@ async fn main() -> ExitCode {
     let mut next_tenant = 0usize;
     let mut last_temporary_cleanup: Option<Instant> = None;
     let mut last_task_scan: Option<Instant> = None;
-    let default_run_model = std::env::var("LANTING_DEFAULT_MODEL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "mock-model".to_owned());
+    let default_run_model = "";
 
     while !shutdown.load(Ordering::SeqCst) {
         while let Some(result) = tasks.try_join_next() {
@@ -364,6 +360,17 @@ async fn main() -> ExitCode {
                                 | lanting_types::RunStatus::Cancelled
                         )
                     }) {
+                        if let Some(status) = outcome {
+                            if let Err(err) =
+                                finish_goal_run(&store, run_tenant, run.id, status).await
+                            {
+                                tracing::warn!(
+                                    run_id = %run.id,
+                                    error = %err,
+                                    "could not update the goal after the run finished"
+                                );
+                            }
+                        }
                         refresh_summary(
                             &store,
                             provider_resolver.as_ref(),
@@ -391,6 +398,9 @@ async fn main() -> ExitCode {
     // Let the document in flight finish before the process exits.
     if let Err(err) = ingest.await {
         tracing::error!(error = %err, "the ingestion loop panicked");
+    }
+    if let Err(err) = memory_embeddings.await {
+        tracing::error!(error = %err, "the memory embedding loop panicked");
     }
     if let Err(err) = audit_delivery.await {
         tracing::error!(error = %err, "the audit delivery loop panicked");
@@ -515,9 +525,30 @@ async fn enqueue_due_tasks(store: &Store, tenant_ids: &[TenantId], default_model
                     settings.default_model.as_deref(),
                     default_model,
                 );
+                if model.trim().is_empty() {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        "scheduled task has no configured chat model; skipping this run"
+                    );
+                    continue;
+                }
+                if let Some(lanting_provider::ModelReference::Config { id, .. }) =
+                    lanting_provider::parse_model_reference(&model)
+                    && model_configs::get(&mut tx, id)
+                        .await
+                        .is_ok_and(|config| config.scope == "personal")
+                {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        "scheduled tasks require a team model configuration; skipping this run"
+                    );
+                    continue;
+                }
                 if !settings.allowed_models.is_empty()
                     && !settings.allowed_models.iter().any(|allowed| {
-                        allowed == &model || lanting_provider::upstream_model_id(allowed) == model
+                        allowed == &model
+                            || lanting_provider::upstream_model_id(allowed)
+                                == lanting_provider::upstream_model_id(&model)
                     })
                 {
                     tracing::warn!(
@@ -678,7 +709,7 @@ impl Tool for ImageGenerateTool {
         };
         let provider = self
             .resolver
-            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .resolve(ctx.tenant_id, ctx.space_id, ctx.user_id, &selector)
             .await
             .map_err(ToolError::Daemon)?;
         let response = provider
@@ -879,7 +910,7 @@ impl Tool for EditImageTool {
         };
         let provider = self
             .resolver
-            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .resolve(ctx.tenant_id, ctx.space_id, ctx.user_id, &selector)
             .await
             .map_err(ToolError::Daemon)?;
         let response = provider
@@ -1081,7 +1112,7 @@ impl Tool for VideoGenerateTool {
             .clamp(4, 12) as u8;
         let provider = self
             .resolver
-            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .resolve(ctx.tenant_id, ctx.space_id, ctx.user_id, &selector)
             .await
             .map_err(ToolError::Daemon)?;
         let response = provider
@@ -1246,7 +1277,7 @@ impl Tool for RemixVideoTool {
         };
         let provider = self
             .resolver
-            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .resolve(ctx.tenant_id, ctx.space_id, ctx.user_id, &selector)
             .await
             .map_err(ToolError::Daemon)?;
         let response = provider
@@ -1405,7 +1436,7 @@ impl Tool for VideoStoryboardTool {
             .map(str::to_owned);
         let provider = self
             .resolver
-            .resolve(ctx.tenant_id, ctx.space_id, &selector)
+            .resolve(ctx.tenant_id, ctx.space_id, ctx.user_id, &selector)
             .await
             .map_err(ToolError::Daemon)?;
         let upstream_model = lanting_provider::upstream_model_id(&selector).to_owned();
@@ -1675,7 +1706,7 @@ struct ToolScopeKey {
 /// between runs.
 struct SpaceScopedTools {
     store: Store,
-    embedder: Arc<dyn ModelProvider>,
+    model_resolver: Arc<ModelResolver>,
     computerd_url: String,
     provider_resolver: Arc<dyn ModelProviderResolver>,
     command_rules: Arc<CommandRuleLoader>,
@@ -1685,14 +1716,14 @@ struct SpaceScopedTools {
 impl SpaceScopedTools {
     fn new(
         store: Store,
-        embedder: Arc<dyn ModelProvider>,
+        model_resolver: Arc<ModelResolver>,
         computerd_url: String,
         provider_resolver: Arc<dyn ModelProviderResolver>,
     ) -> Self {
         let command_rules = Arc::new(CommandRuleLoader::new(computerd_url.clone()));
         Self {
             store,
-            embedder,
+            model_resolver,
             computerd_url,
             provider_resolver,
             command_rules,
@@ -1728,7 +1759,7 @@ impl SpaceScopedTools {
 
         let executor = build_space_tool_executor(
             &self.store,
-            self.embedder.clone(),
+            self.model_resolver.clone(),
             &self.computerd_url,
             self.provider_resolver.clone(),
             key,
@@ -2104,6 +2135,7 @@ impl HookExecutor for WorkspaceHooks {
                 context.tenant_id,
                 context.space_id,
                 context.user_id,
+                None,
                 &HashMap::new(),
             )
             .await
@@ -2687,7 +2719,7 @@ async fn load_run_mcp_accounts(
 
 async fn build_space_tool_executor(
     store: &Store,
-    embedder: Arc<dyn ModelProvider>,
+    model_resolver: Arc<ModelResolver>,
     computerd_url: &str,
     provider_resolver: Arc<dyn ModelProviderResolver>,
     scope: ToolScopeKey,
@@ -2709,10 +2741,11 @@ async fn build_space_tool_executor(
         .with_computer_tools(computerd_url)
         .with_team_tools(store.clone())
         .with_artifacts(store.clone())
+        .with_plan_goal_tools(store.clone())
         .with_chat_tools(store.clone())
         .with_task_tools(store.clone())
-        .with_memory_tools(store.clone(), Some(embedder.clone()))
-        .with_knowledge_search(store.clone(), Some(embedder))
+        .with_memory_tools(store.clone(), Some(model_resolver.clone()))
+        .with_knowledge_search(store.clone(), Some(model_resolver))
         .with_web_tools_from_env()
         .register(Arc::new(ImageGenerateTool::new(provider_resolver.clone())))
         .register(Arc::new(EditImageTool::new(
@@ -2872,6 +2905,7 @@ async fn build_space_tool_executor(
         tenant_id,
         space_id,
         user_id,
+        agent_id,
         &mcp_accounts,
     )
     .await
@@ -2971,17 +3005,26 @@ async fn build_tool_executor(
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    agent_id: Option<AgentId>,
     mcp_accounts: &HashMap<McpServerId, uuid::Uuid>,
 ) -> Arc<dyn ToolExecutor> {
     let mut executors: Vec<Arc<dyn ToolExecutor>> = vec![local];
-    let persisted =
-        match load_persisted_mcp_servers(store, tenant_id, space_id, user_id, mcp_accounts).await {
-            Ok(servers) => servers,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not load persisted MCP servers");
-                Vec::new()
-            }
-        };
+    let persisted = match load_persisted_mcp_servers(
+        store,
+        tenant_id,
+        space_id,
+        user_id,
+        agent_id,
+        mcp_accounts,
+    )
+    .await
+    {
+        Ok(servers) => servers,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not load persisted MCP servers");
+            Vec::new()
+        }
+    };
     for (name, client, allowed_tools, approval) in persisted {
         let set = Arc::new(McpToolset::new(name, client).with_policy(allowed_tools, approval));
         match set.warm().await {
@@ -3026,6 +3069,7 @@ async fn load_persisted_mcp_servers(
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: Option<UserId>,
+    agent_id: Option<AgentId>,
     mcp_accounts: &HashMap<McpServerId, uuid::Uuid>,
 ) -> Result<
     Vec<(
@@ -3037,7 +3081,25 @@ async fn load_persisted_mcp_servers(
     lanting_store::StoreError,
 > {
     let mut tx = store.begin_tenant(tenant_id).await?;
-    let rows = lanting_store::space_config::worker_effective_mcp_servers(&mut tx, space_id).await?;
+    let mut rows =
+        lanting_store::space_config::worker_effective_mcp_servers(&mut tx, space_id).await?;
+    let allowed = match agent_id {
+        Some(agent_id) => match agents::get(&mut tx, agent_id).await {
+            Ok(agent) if agent.space_id == space_id && !agent.mcp_server_ids.is_empty() => Some(
+                agent
+                    .mcp_server_ids
+                    .into_iter()
+                    .map(McpServerId::new)
+                    .collect::<std::collections::HashSet<_>>(),
+            ),
+            Ok(_) => None,
+            Err(_) => Some(std::collections::HashSet::new()),
+        },
+        None => None,
+    };
+    if let Some(allowed) = allowed {
+        rows.retain(|server| allowed.contains(&server.row.id));
+    }
     tx.commit().await?;
     let cipher = Cipher::from_env().ok();
     let mut clients = Vec::new();
@@ -3549,7 +3611,10 @@ async fn refresh_summary(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let provider = match provider_resolver.resolve(tenant_id, space_id, model).await {
+    let provider = match provider_resolver
+        .resolve(tenant_id, space_id, None, model)
+        .await
+    {
         Ok(provider) => provider,
         Err(err) => {
             tracing::warn!(error = %err, "summary provider resolution failed");
@@ -3826,6 +3891,89 @@ async fn mark_audit_delivery_failed(
     }
 }
 
+/// Rebuilds memory vectors invalidated by a workspace embedding-model change.
+async fn reembed_memory_loop(
+    store: Store,
+    tenant_ids: Vec<TenantId>,
+    resolver: Arc<ModelResolver>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::SeqCst) {
+        for tenant_id in &tenant_ids {
+            if let Err(err) = reembed_memory_batch(&store, *tenant_id, &resolver).await {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    error = %err,
+                    "memory embedding rebuild failed"
+                );
+            }
+        }
+        tokio::time::sleep(MEMORY_REEMBED_BACKOFF).await;
+    }
+}
+
+async fn reembed_memory_batch(
+    store: &Store,
+    tenant_id: TenantId,
+    resolver: &ModelResolver,
+) -> Result<(), String> {
+    let mut tx = store
+        .begin_tenant(tenant_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let rows = memories::list_missing_embeddings(&mut tx, 32)
+        .await
+        .map_err(|err| err.to_string())?;
+    tx.commit().await.map_err(|err| err.to_string())?;
+
+    for memory in rows {
+        let resolved = match resolver
+            .resolve_role(
+                tenant_id,
+                memory.space_id,
+                memory.user_id,
+                ModelRole::Embedding,
+            )
+            .await
+        {
+            Ok(model) => model,
+            Err(err)
+                if matches!(
+                    err.code(),
+                    "model_configuration_required" | "model_configuration_unavailable"
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let mut vectors = resolved
+            .provider
+            .embed(EmbedRequest {
+                model: resolved.reference.model().to_owned(),
+                input: vec![memory.content.clone()],
+            })
+            .await
+            .map_err(|err| err.to_string())?;
+        let Some(vector) = vectors
+            .drain(..)
+            .next()
+            .filter(|vector| vector.len() == lanting_knowledge::SCHEMA_EMBEDDING_DIM)
+        else {
+            return Err("embedding provider returned an invalid memory vector".to_owned());
+        };
+        let mut tx = store
+            .begin_tenant(tenant_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        memories::set_embedding(&mut tx, memory.id, &vector)
+            .await
+            .map_err(|err| err.to_string())?;
+        tx.commit().await.map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 /// Polls `documents.status = 'pending'` and ingests them until `shutdown` is
 /// set.
 ///
@@ -3839,7 +3987,7 @@ async fn mark_audit_delivery_failed(
 async fn ingest_loop(
     store: Store,
     tenant_ids: Vec<TenantId>,
-    provider: Arc<dyn ModelProvider>,
+    resolver: Arc<ModelResolver>,
     object_store: Option<S3Store>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -3849,12 +3997,37 @@ async fn ingest_loop(
     while !shutdown.load(Ordering::SeqCst) {
         match claim_pending_round_robin(&store, &tenant_ids, &mut next_tenant).await {
             Ok(Some((tenant_id, document))) => {
+                let resolved_model = match resolver
+                    .resolve_role(
+                        tenant_id,
+                        document.document.space_id,
+                        None,
+                        ModelRole::Embedding,
+                    )
+                    .await
+                {
+                    Ok(model) => model,
+                    Err(err) => {
+                        let message = format!("{}: {err}", err.code());
+                        tracing::warn!(
+                            document_id = %document.document.id,
+                            error = %message,
+                            "embedding model is not configured"
+                        );
+                        let _ =
+                            mark_failed(&store, tenant_id, document.document.id, &message).await;
+                        continue;
+                    }
+                };
+                let mut document_options = options.clone();
+                document_options.embedding_model = resolved_model.reference.model().to_owned();
+                document_options.embedding_dim = lanting_knowledge::SCHEMA_EMBEDDING_DIM;
                 ingest_one(
                     &store,
                     tenant_id,
                     &document,
-                    provider.as_ref(),
-                    &options,
+                    resolved_model.provider.as_ref(),
+                    &document_options,
                     object_store.as_ref(),
                 )
                 .await;
@@ -4107,6 +4280,22 @@ async fn execute(
     }
 }
 
+/// Advances a durable goal after its current run has reached a terminal state.
+///
+/// The run loop calls this before summary generation so a queued continuation
+/// can be claimed by another worker immediately.
+async fn finish_goal_run(
+    store: &Store,
+    tenant_id: TenantId,
+    run_id: RunId,
+    status: lanting_types::RunStatus,
+) -> Result<(), lanting_store::StoreError> {
+    let mut tx = store.begin_tenant(tenant_id).await?;
+    goals::finish_run(&mut tx, run_id, status).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Installs the tracing subscriber with the configured filter directive.
 fn init_tracing(log_level: &str) {
     let filter = EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("info"));
@@ -4137,68 +4326,12 @@ async fn open_redis(redis_url: &str) -> Option<redis::Client> {
 }
 
 struct WorkerProviderResolver {
-    store: Store,
-    cipher: Option<Cipher>,
-}
-
-#[derive(Deserialize)]
-struct StoredModelMetadata {
-    id: String,
-    #[serde(default)]
-    capabilities: ModelCapabilities,
+    resolver: Arc<ModelResolver>,
 }
 
 impl WorkerProviderResolver {
-    fn new(store: Store) -> Self {
-        let cipher = match Cipher::from_env() {
-            Ok(cipher) => Some(cipher),
-            Err(lanting_store::crypto::CryptoError::MissingKey) => {
-                tracing::info!(
-                    "LANTING_MASTER_KEY is unset; worker BYOK lookup falls back to provider environment variables"
-                );
-                None
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "invalid LANTING_MASTER_KEY; worker BYOK is disabled");
-                None
-            }
-        };
-        Self { store, cipher }
-    }
-
-    async fn byok_key(
-        &self,
-        tenant_id: TenantId,
-        space_id: SpaceId,
-        provider: &str,
-    ) -> Result<Option<String>, String> {
-        let aliases = provider_aliases(provider)
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect::<Vec<_>>();
-        let mut tx = self.store.begin_tenant(tenant_id).await.map_err(|err| {
-            format!("could not open tenant transaction for provider credential: {err}")
-        })?;
-        let secret = credentials::find_live_by_providers(&mut tx, space_id, &aliases)
-            .await
-            .map_err(|err| format!("could not load provider credential: {err}"))?;
-        tx.commit()
-            .await
-            .map_err(|err| format!("could not commit provider credential lookup: {err}"))?;
-        let Some(secret) = secret else {
-            return Ok(None);
-        };
-        let cipher = self.cipher.as_ref().ok_or_else(|| {
-            format!(
-                "space has a BYOK credential for {provider}, but LANTING_MASTER_KEY is unavailable"
-            )
-        })?;
-        let plaintext = cipher
-            .decrypt(&secret.ciphertext, &secret.nonce)
-            .map_err(|err| format!("could not decrypt BYOK credential: {err}"))?;
-        let key = String::from_utf8(plaintext)
-            .map_err(|_| "decrypted BYOK credential is not UTF-8".to_owned())?;
-        Ok(Some(key))
+    fn new(resolver: Arc<ModelResolver>) -> Self {
+        Self { resolver }
     }
 }
 
@@ -4208,169 +4341,28 @@ impl ModelProviderResolver for WorkerProviderResolver {
         &self,
         tenant_id: TenantId,
         space_id: SpaceId,
+        actor_user_id: Option<UserId>,
         model: &str,
     ) -> Result<Arc<dyn ModelProvider>, String> {
-        if let Some((config_id, model_id)) = lanting_provider::parse_model_config_selector(model) {
-            let config_id = uuid::Uuid::parse_str(config_id)
-                .map_err(|err| format!("invalid model configuration selector: {err}"))?;
-            let mut tx =
-                self.store.begin_tenant(tenant_id).await.map_err(|err| {
-                    format!("could not open model configuration transaction: {err}")
-                })?;
-            let secret = model_configs::get_secret(&mut tx, config_id)
-                .await
-                .map_err(|err| format!("could not load model configuration: {err}"))?;
-            tx.commit()
-                .await
-                .map_err(|err| format!("could not commit model configuration lookup: {err}"))?;
-            let cipher = self.cipher.as_ref().ok_or_else(|| {
-                "model configuration requires LANTING_MASTER_KEY to decrypt its token".to_owned()
-            })?;
-            let plaintext = cipher
-                .decrypt(&secret.ciphertext, &secret.nonce)
-                .map_err(|err| format!("could not decrypt model configuration token: {err}"))?;
-            let token = String::from_utf8(plaintext)
-                .map_err(|_| "decrypted model configuration token is not UTF-8".to_owned())?;
-            let models = serde_json::from_value::<Vec<StoredModelMetadata>>(secret.row.models)
-                .unwrap_or_default();
-            let capabilities = models
-                .iter()
-                .find(|entry| entry.id == model_id)
-                .map(|entry| entry.capabilities);
-            return lanting_provider::build_provider_with_capabilities(
-                &secret.row.provider,
-                token,
-                Some(secret.row.base_url),
-                capabilities,
-            )
-            .map_err(|err| {
-                format!(
-                    "could not build configured provider {}: {err}",
-                    secret.row.provider
-                )
-            });
-        }
-        let provider = select_provider(model, |key| std::env::var(key).ok())?;
-        if provider == "mock" {
-            return Ok(mock_provider());
-        }
-        if provider_api_key_env(&provider).is_empty() {
-            return Err(format!(
-                "unsupported provider {provider}; use openai, anthropic, gemini, openai-compat or mock"
-            ));
-        }
-        let api_key = match self.byok_key(tenant_id, space_id, &provider).await? {
-            Some(key) => key,
-            None => std::env::var(provider_api_key_env(&provider))
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    format!(
-                        "no API key configured for provider {provider} in space {space_id}; add a BYOK credential or set {}",
-                        provider_api_key_env(&provider)
-                    )
-                })?,
-        };
-        let base_url = provider_base_url_env(&provider)
-            .and_then(|name| std::env::var(name).ok())
-            .filter(|value| !value.trim().is_empty());
-        lanting_provider::build_provider(&provider, api_key, base_url)
-            .map_err(|err| format!("could not build provider {provider}: {err}"))
+        self.resolver
+            .resolve_reference(tenant_id, space_id, actor_user_id, model, ModelRole::Chat)
+            .await
+            .map(|resolved| resolved.provider)
+            .map_err(|err| format!("{}: {err}", err.code()))
     }
-}
 
-fn select_provider(model: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
-    if model.trim() == "mock-model" {
-        return Ok("mock".to_owned());
-    }
-    match lanting_provider::provider_for_model(model) {
-        Some(provider) => Ok(provider.to_owned()),
-        None => lookup(ENV_DEFAULT_PROVIDER)
-            .map(|value| normalize_provider(&value))
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "model {model:?} is not in the catalogue; set {ENV_DEFAULT_PROVIDER} to select a provider"
-                )
-            }),
-    }
-}
-
-fn provider_aliases(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "anthropic" => &["anthropic", "claude"],
-        "gemini" => &["gemini", "google"],
-        "openai-compat" => &[
-            "openai-compat",
-            "openai_compat",
-            "openai-compatible",
-            "compat",
-        ],
-        "openai" => &["openai"],
-        _ => &[],
-    }
-}
-
-fn normalize_provider(provider: &str) -> String {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" => "anthropic".to_owned(),
-        "google" => "gemini".to_owned(),
-        "compat" | "openai_compat" | "openai-compatible" => "openai-compat".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn provider_api_key_env(provider: &str) -> &'static str {
-    match provider {
-        "openai" => ENV_OPENAI_API_KEY,
-        "anthropic" => ENV_ANTHROPIC_API_KEY,
-        "gemini" => ENV_GEMINI_API_KEY,
-        "openai-compat" => ENV_OPENAI_COMPAT_API_KEY,
-        _ => "",
-    }
-}
-
-fn provider_base_url_env(provider: &str) -> Option<&'static str> {
-    match provider {
-        "openai" => Some(ENV_OPENAI_BASE_URL),
-        "anthropic" => Some(ENV_ANTHROPIC_BASE_URL),
-        "gemini" => Some(ENV_GEMINI_BASE_URL),
-        "openai-compat" => Some(ENV_OPENAI_COMPAT_BASE_URL),
-        _ => None,
-    }
-}
-
-fn mock_provider() -> Arc<dyn ModelProvider> {
-    Arc::new(MockProvider::new(vec![ScriptedTurn::text(
-        "lanting dev worker: mock-model is selected.",
-    )]))
-}
-
-/// Builds the model provider.
-///
-/// This startup provider serves embeddings/ingestion and acts as the
-/// `RunExecutor` fallback. Production runs are resolved per model, space and
-/// BYOK credential by [`WorkerProviderResolver`].
-fn build_provider() -> Arc<dyn ModelProvider> {
-    let api_key = std::env::var(ENV_OPENAI_API_KEY)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-
-    match api_key {
-        Some(api_key) => {
-            let base_url = std::env::var(ENV_OPENAI_BASE_URL)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
-            tracing::info!(base_url = %base_url, "using the OpenAI compatible provider");
-            Arc::new(OpenAiProvider::new(api_key, base_url))
-        }
-        None => {
-            tracing::info!("LANTING_OPENAI_API_KEY is not set; using the offline mock provider");
-            Arc::new(MockProvider::new(vec![ScriptedTurn::text(
-                "lanting dev worker: no upstream model is configured.",
-            )]))
-        }
+    async fn resolve_embedding(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        actor_user_id: Option<UserId>,
+    ) -> Result<(Arc<dyn ModelProvider>, String), String> {
+        let resolved = self
+            .resolver
+            .resolve_role(tenant_id, space_id, actor_user_id, ModelRole::Embedding)
+            .await
+            .map_err(|err| format!("{}: {err}", err.code()))?;
+        Ok((resolved.provider, resolved.reference.model().to_owned()))
     }
 }
 
@@ -4603,32 +4595,15 @@ mod tests {
     }
 
     #[test]
-    fn provider_selection_uses_the_catalogue_then_the_default() {
-        let none = |_key: &str| None;
-        assert_eq!(select_provider("mock-model", none).unwrap(), "mock");
-        assert_eq!(
-            select_provider("claude-sonnet-4-5", none).unwrap(),
-            "anthropic"
+    fn model_resolution_requires_an_exact_database_reference() {
+        assert!(lanting_provider::parse_model_reference("gpt-4o").is_none());
+        assert!(lanting_provider::parse_model_reference("openai:gpt-4o").is_none());
+        assert!(
+            lanting_provider::parse_model_reference(
+                "credential:00000000-0000-0000-0000-000000000001:gpt-4o"
+            )
+            .is_some()
         );
-        assert_eq!(
-            select_provider("anthropic:custom-model", none).unwrap(),
-            "anthropic"
-        );
-        assert_eq!(
-            select_provider("custom-model", |key| {
-                (key == ENV_DEFAULT_PROVIDER).then(|| "openai-compatible".to_owned())
-            })
-            .unwrap(),
-            "openai-compat"
-        );
-        assert!(select_provider("custom-model", none).is_err());
-    }
-
-    #[test]
-    fn provider_aliases_cover_credential_spellings() {
-        assert!(provider_aliases("anthropic").contains(&"claude"));
-        assert!(provider_aliases("gemini").contains(&"google"));
-        assert!(provider_aliases("openai-compat").contains(&"openai_compat"));
     }
 
     #[test]
@@ -4742,6 +4717,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _actor_user_id: Option<UserId>,
             _model: &str,
         ) -> Result<Arc<dyn ModelProvider>, String> {
             Ok(Arc::new(ImageProvider))
@@ -4846,6 +4822,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _actor_user_id: Option<UserId>,
             _model: &str,
         ) -> Result<Arc<dyn ModelProvider>, String> {
             Ok(Arc::new(VideoProvider))
@@ -5045,6 +5022,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _actor_user_id: Option<UserId>,
             _model: &str,
         ) -> Result<Arc<dyn ModelProvider>, String> {
             Ok(Arc::new(EditProvider))
@@ -5686,6 +5664,7 @@ mod tests {
             &self,
             _tenant_id: TenantId,
             _space_id: SpaceId,
+            _actor_user_id: Option<UserId>,
             _model: &str,
         ) -> Result<Arc<dyn ModelProvider>, String> {
             Ok(Arc::new(MockProvider::new(vec![ScriptedTurn::text(

@@ -24,11 +24,6 @@ data:
   LANTING_STREAM_URL: {{ .Values.config.streamUrl | quote }}
   LANTING_MAX_CONCURRENT_RUNS: {{ .Values.config.maxConcurrentRuns | quote }}
   LANTING_WORKER_TENANT_IDS: {{ .Values.config.workerTenantIds | quote }}
-  LANTING_DEFAULT_PROVIDER: {{ .Values.config.defaultProvider | quote }}
-  LANTING_OPENAI_BASE_URL: {{ .Values.config.openaiBaseUrl | quote }}
-  LANTING_ANTHROPIC_BASE_URL: {{ .Values.config.anthropicBaseUrl | quote }}
-  LANTING_GEMINI_BASE_URL: {{ .Values.config.geminiBaseUrl | quote }}
-  LANTING_OPENAI_COMPAT_BASE_URL: {{ .Values.config.openaiCompatBaseUrl | quote }}
   LANTING_COMPUTER_RUNTIME: {{ .Values.config.computerRuntime | quote }}
   LANTING_FIRECRACKER_BIN: {{ .Values.config.firecrackerBin | quote }}
   LANTING_FIRECRACKER_KERNEL: {{ .Values.config.firecrackerKernel | quote }}

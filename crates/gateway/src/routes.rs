@@ -123,27 +123,27 @@ use crate::state::{
     CreatedArtifactShareView, CreatedInvitationView, CreatedProjectShareView,
     CreatedSessionShareView, CreatedTaskShareView, CreatedTaskWebhookView, CredentialView,
     DocumentView, EnvironmentProfileInput, EnvironmentProfileView, EnvironmentSecretView,
-    FileExportInput, FileExportView, ImportChat, ImportMessage, ImportMessageRole,
-    ImportScanSessionView, ImportedArtifactShareView, InvitationView, KnowledgeSearchRequest,
-    LockedChatPinView, LockedChatUnlockView, McpServerPatchInput, McpServerView, MeView,
-    MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView, MessageAuthorView,
-    MessageFeedbackView, ModelConfigModel, ModelConfigPatchInput, ModelConfigView, ModelView,
-    MyPublicProfileView, NewAgentInput, NewArtifactInput, NewDocumentInput, NewMcpServerInput,
-    NewMemoryInput, NewModelConfigInput, NewProjectInput, NewSkillInput, NewTaskInput,
-    NewUserFileInput, NotificationView, PatView, ProjectMemberView, ProjectPatch, ProjectShareView,
-    ProjectView, PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileView,
+    FileExportInput, FileExportView, GoalInputView, GoalView, ImportChat, ImportMessage,
+    ImportMessageRole, ImportScanSessionView, ImportedArtifactShareView, InvitationView,
+    KnowledgeSearchRequest, LockedChatPinView, LockedChatUnlockView, McpServerPatchInput,
+    McpServerView, MeView, MediaItemView, MemberView, MembershipView, MemoryPatch, MemoryView,
+    MessageAuthorView, MessageFeedbackView, ModelConfigModel, ModelConfigPatchInput,
+    ModelConfigView, ModelView, MyPublicProfileView, NewAgentInput, NewArtifactInput,
+    NewDocumentInput, NewMcpServerInput, NewMemoryInput, NewModelConfigInput, NewProjectInput,
+    NewSkillInput, NewTaskInput, NewUserFileInput, NotificationView, PatView, PlanGoalView,
+    PlanInputView, PlanView, ProjectMemberView, ProjectPatch, ProjectShareView, ProjectView,
+    PromptView, PublicAgentShareView, PublicArtifactShareView, PublicProfileView,
     PublicProjectShareView, PublicSessionShareView, PublicSiteView, PublicTaskShareView,
     PublishSiteInput, PulseDigestView, RunOptions, RunTreeNodeView, RunView, SamlAuthRequestInput,
     SamlLoginCompletion, ScheduledTaskView, SearchHitView, ServiceAccountTokenView,
     ServiceAccountView, SessionBranchView, SessionBulkAction, SessionBulkInput,
     SessionBulkResultView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
     SessionParticipantView, SessionPatch, SessionReadCursorView, SessionShareView,
-    SessionTurnPageView, SessionView,
-    SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView,
-    TaskWebhookView, TeamConfigView, UsageBreakdownView, UsageView, UserFileView,
-    WorkspaceDomainView, WorkspaceImportBundle, WorkspaceImportInput, WorkspaceImportPreview,
-    WorkspaceImportResult, WorkspacePluginView, WorkspaceSearchView, mcp_server_view, skill_view,
-    space_view, workspace_plugin_view,
+    SessionTurnPageView, SessionView, SiteView, SkillPatchInput, SkillView, SpaceSettingsView,
+    SpaceView, TaskPatch, TaskShareView, TaskWebhookView, TeamConfigView, UsageBreakdownView,
+    UsageView, UserFileView, WorkspaceDomainView, WorkspaceImportBundle, WorkspaceImportInput,
+    WorkspaceImportPreview, WorkspaceImportResult, WorkspacePluginView, WorkspaceSearchView,
+    mcp_server_view, skill_view, space_view, workspace_plugin_view,
 };
 
 /// Maximum length of one per-session composer draft.
@@ -1949,15 +1949,9 @@ fn validate_space_models(
     default_model: Option<&str>,
     allowed_models: Option<&[String]>,
 ) -> Result<(Option<String>, Option<Vec<String>>), ApiError> {
-    let catalogue = lanting_provider::known_models();
     let find = |raw: &str| {
         let raw = raw.trim();
-        catalogue
-            .iter()
-            .find(|candidate| {
-                candidate.id == raw || format!("{}:{}", candidate.provider, candidate.id) == raw
-            })
-            .map(|candidate| candidate.id.clone())
+        lanting_provider::parse_model_reference(raw).map(|_| raw.to_owned())
     };
     let default_model = match default_model
         .map(str::trim)
@@ -7092,6 +7086,9 @@ pub struct CreateRunRequest {
     /// Optional run mode (`chat` or `search`).
     #[serde(default)]
     pub mode: Option<String>,
+    /// Existing durable goal this run advances.
+    #[serde(default)]
+    pub goal_id: Option<Uuid>,
     /// Optional MCP account overrides for this run.
     #[serde(default)]
     pub mcp_accounts: Vec<McpAccountSelection>,
@@ -7749,6 +7746,229 @@ fn valid_image_url(url: &str) -> bool {
     .any(|prefix| url.starts_with(prefix))
 }
 
+/// Run preferences accepted when confirming or resuming a goal.
+#[derive(Debug, Default, Deserialize)]
+pub struct GoalRunRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<lanting_store::AgentId>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub mcp_accounts: Vec<McpAccountSelection>,
+    #[serde(default)]
+    pub knowledge_collection_ids: Vec<CollectionId>,
+}
+
+async fn resolve_goal_run_options(
+    state: &AppState,
+    principal: Principal,
+    request: GoalRunRequest,
+) -> Result<RunOptions, ApiError> {
+    let budget = parse_run_budget(
+        request.reasoning_effort.as_deref(),
+        Some("goal"),
+        request.permission_mode.as_deref(),
+        request.max_steps,
+        request.workspace_root,
+        &request.mcp_accounts,
+        &request.knowledge_collection_ids,
+    )?;
+    let model = resolve_run_model(state, principal, request.model.as_deref()).await?;
+    Ok(RunOptions {
+        model,
+        agent_id: request.agent_id,
+        budget,
+        actor_user_id: Some(principal.user_id),
+    })
+}
+
+/// `GET /sessions/{id}/plans` — lists editable and confirmed plans.
+pub async fn list_plans(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<PlanView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_plans(principal.tenant_id, principal.space_id, session_id)
+            .await?,
+    ))
+}
+
+/// `PATCH /plans/{id}` — replaces an editable plan draft.
+pub async fn update_plan(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(plan_id): Path<Uuid>,
+    Json(input): Json<PlanInputView>,
+) -> Result<Json<PlanView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .update_plan(principal.tenant_id, principal.space_id, plan_id, input)
+            .await?,
+    ))
+}
+
+/// `POST /plans/{id}/confirm` — confirms a snapshot and queues goal step 1.
+pub async fn confirm_plan(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(plan_id): Path<Uuid>,
+    Json(request): Json<GoalRunRequest>,
+) -> Result<(StatusCode, Json<PlanGoalView>), ApiError> {
+    authorize(&state, principal, Action::CreateRun)?;
+    enforce_quota(&state, principal).await?;
+    let options = resolve_goal_run_options(&state, principal, request).await?;
+    let result = state
+        .backend
+        .confirm_plan(principal.tenant_id, principal.space_id, plan_id, options)
+        .await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+/// `GET /sessions/{id}/goals` — lists proposed, active, and archived goals.
+pub async fn list_goals(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+) -> Result<Json<Vec<GoalView>>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    Ok(Json(
+        state
+            .backend
+            .list_goals(principal.tenant_id, principal.space_id, session_id)
+            .await?,
+    ))
+}
+
+/// `PATCH /goals/{id}` — edits a proposal or pending steps of a paused goal.
+pub async fn update_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+    Json(input): Json<GoalInputView>,
+) -> Result<Json<GoalView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    Ok(Json(
+        state
+            .backend
+            .update_goal(principal.tenant_id, principal.space_id, goal_id, input)
+            .await?,
+    ))
+}
+
+/// `POST /goals/{id}/start` — confirms a proposal and queues step 1.
+pub async fn start_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+    Json(request): Json<GoalRunRequest>,
+) -> Result<(StatusCode, Json<GoalView>), ApiError> {
+    authorize(&state, principal, Action::CreateRun)?;
+    enforce_quota(&state, principal).await?;
+    let options = resolve_goal_run_options(&state, principal, request).await?;
+    let goal = state
+        .backend
+        .start_goal(principal.tenant_id, principal.space_id, goal_id, options)
+        .await?;
+    Ok((StatusCode::CREATED, Json(goal)))
+}
+
+/// `POST /goals/{id}/resume` — resolves a pause or checkpoint and queues a run.
+pub async fn resume_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+    Json(request): Json<GoalRunRequest>,
+) -> Result<(StatusCode, Json<GoalView>), ApiError> {
+    authorize(&state, principal, Action::CreateRun)?;
+    enforce_quota(&state, principal).await?;
+    let options = resolve_goal_run_options(&state, principal, request).await?;
+    let goal = state
+        .backend
+        .resume_goal(principal.tenant_id, principal.space_id, goal_id, options)
+        .await?;
+    Ok((StatusCode::CREATED, Json(goal)))
+}
+
+/// `POST /goals/{id}/pause` — pauses automatic continuation.
+pub async fn pause_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+) -> Result<Json<GoalView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let goal = state
+        .backend
+        .pause_goal(
+            principal.tenant_id,
+            principal.space_id,
+            goal_id,
+            principal.user_id,
+        )
+        .await?;
+    if let Some(run_id) = goal.active_run_id {
+        state.cancel.mark(run_id).await;
+    }
+    Ok(Json(goal))
+}
+
+/// `POST /goals/{id}/cancel` — permanently cancels a goal.
+pub async fn cancel_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+) -> Result<Json<GoalView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let goal = state
+        .backend
+        .cancel_goal(
+            principal.tenant_id,
+            principal.space_id,
+            goal_id,
+            principal.user_id,
+        )
+        .await?;
+    if let Some(run_id) = goal.active_run_id {
+        state.cancel.mark(run_id).await;
+    }
+    Ok(Json(goal))
+}
+
+/// `POST /goals/{id}/complete` — records the user's completion decision.
+pub async fn complete_goal(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(goal_id): Path<Uuid>,
+) -> Result<Json<GoalView>, ApiError> {
+    authorize(&state, principal, Action::WriteSession)?;
+    let goal = state
+        .backend
+        .complete_goal(
+            principal.tenant_id,
+            principal.space_id,
+            goal_id,
+            principal.user_id,
+        )
+        .await?;
+    if let Some(run_id) = goal.active_run_id {
+        state.cancel.mark(run_id).await;
+    }
+    Ok(Json(goal))
+}
+
 /// `POST /sessions/{id}/runs` — queues a run and stores its user message.
 ///
 /// Before the run is created the daily run quota
@@ -7773,7 +7993,7 @@ pub async fn create_run(
 
     enforce_quota(&state, principal).await?;
 
-    let budget = parse_run_budget(
+    let mut budget = parse_run_budget(
         body.reasoning_effort.as_deref(),
         body.mode.as_deref(),
         body.permission_mode.as_deref(),
@@ -7782,6 +8002,22 @@ pub async fn create_run(
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
+    if let Some(goal_id) = body.goal_id {
+        if body.mode.as_deref() != Some("goal") {
+            return Err(ApiError::bad_request(
+                "goal_id_requires_goal_mode",
+                "goal_id can only be supplied when mode is goal",
+            ));
+        }
+        let value = budget.get_or_insert_with(|| serde_json::json!({}));
+        let Some(object) = value.as_object_mut() else {
+            return Err(ApiError::bad_request(
+                "invalid_run_options",
+                "run options must be a JSON object",
+            ));
+        };
+        object.insert("goal_id".to_owned(), serde_json::json!(goal_id));
+    }
     let selected_model = resolve_run_model(&state, principal, body.model.as_deref()).await?;
     let run = state
         .backend
@@ -7895,11 +8131,11 @@ fn parse_run_budget(
         let mode = raw.to_ascii_lowercase();
         if !matches!(
             mode.as_str(),
-            "chat" | "search" | "study" | "code" | "shopping"
+            "chat" | "search" | "study" | "code" | "shopping" | "plan" | "goal"
         ) {
             return Err(ApiError::bad_request(
                 "invalid_run_mode",
-                "mode must be chat, search, study, code or shopping",
+                "mode must be chat, search, study, code, shopping, plan or goal",
             ));
         }
         if mode != "chat" {
@@ -8826,11 +9062,33 @@ async fn available_model_views(
                     || model.selector.as_deref() == Some(entry.as_str())
             })
     };
-    let mut models: Vec<ModelView> = lanting_provider::known_models()
-        .into_iter()
-        .map(ModelView::from)
-        .filter(|model| !apply_allowlist || matches_allowed(model))
-        .collect();
+    let credentials = state
+        .backend
+        .list_credentials(principal.tenant_id, principal.space_id)
+        .await?;
+    let mut models = Vec::new();
+    for model in lanting_provider::known_models() {
+        for credential in credentials
+            .iter()
+            .filter(|credential| credential.provider == model.provider)
+        {
+            let selector = format!("credential:{}:{}", credential.id, model.id);
+            let view = ModelView {
+                id: model.id.clone(),
+                provider: model.provider.clone(),
+                display_name: model.display_name.clone(),
+                capabilities: model.capabilities,
+                selector: Some(selector),
+                source: Some("team".to_owned()),
+                config_id: None,
+                config_name: Some(credential.label.clone()),
+                credential_id: Some(credential.id),
+            };
+            if !apply_allowlist || matches_allowed(&view) {
+                models.push(view);
+            }
+        }
+    }
     let configs = state
         .backend
         .list_model_configs(principal.tenant_id, principal.space_id, principal.user_id)
@@ -8840,6 +9098,9 @@ async fn available_model_views(
             continue;
         }
         for model in config.models {
+            if !model.roles.contains(&lanting_provider::ModelRole::Chat) {
+                continue;
+            }
             let selector =
                 lanting_provider::model_config_selector(&config.id.to_string(), &model.id);
             let view = ModelView {
@@ -8851,8 +9112,11 @@ async fn available_model_views(
                 source: Some(config.scope.clone()),
                 config_id: Some(config.id),
                 config_name: Some(config.name.clone()),
+                credential_id: None,
             };
-            models.push(view);
+            if !apply_allowlist || matches_allowed(&view) {
+                models.push(view);
+            }
         }
     }
     Ok(models)
@@ -9015,6 +9279,13 @@ pub async fn delete_model_config(
     } else {
         authorize(&state, principal, Action::CreateRun)?;
     }
+    ensure_model_resource_not_default(
+        &state,
+        principal,
+        config_id,
+        lanting_provider::ModelReferenceKind::Config,
+    )
+    .await?;
     state
         .backend
         .delete_model_config(
@@ -9161,6 +9432,8 @@ pub async fn fetch_model_config_models(
             id,
             display_name,
             capabilities,
+            roles: vec![lanting_provider::ModelRole::Chat],
+            embedding_dimension: None,
         });
         if models.len() >= 200 {
             break;
@@ -9251,6 +9524,30 @@ fn normalize_model_config_models(
                 "invalid_model_config",
                 format!("duplicate model id {}", model.id),
             ));
+        }
+        if model.roles.is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_model_config",
+                "each model must enable at least one usage role",
+            ));
+        }
+        model.roles.sort_by_key(|role| role.as_str());
+        model.roles.dedup();
+        if model
+            .roles
+            .contains(&lanting_provider::ModelRole::Embedding)
+        {
+            match model.embedding_dimension {
+                Some(value) if value == lanting_knowledge::SCHEMA_EMBEDDING_DIM as u32 => {}
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "invalid_model_config",
+                        "embedding models must declare dimension 1536",
+                    ));
+                }
+            }
+        } else {
+            model.embedding_dimension = None;
         }
         if model.capabilities.max_context_tokens == 0 {
             model.capabilities.max_context_tokens =
@@ -9364,6 +9661,9 @@ fn parse_timestamp(field: &str, raw: &str) -> Result<DateTime<Utc>, ApiError> {
 pub struct CreateCredentialRequest {
     /// Provider the key is for, e.g. `openai`.
     pub provider: String,
+    /// Upstream endpoint; provider defaults are used when omitted.
+    #[serde(default)]
+    pub base_url: Option<String>,
     /// Human readable label chosen by the user.
     #[serde(default)]
     pub label: Option<String>,
@@ -9417,18 +9717,91 @@ pub async fn create_credential(
     }
 
     let label = body.label.unwrap_or_default();
+    let base_url = normalize_credential_base_url(&provider, body.base_url.as_deref())?;
     let credential = state
         .backend
         .create_credential(
             principal.tenant_id,
             principal.space_id,
             &provider,
+            &base_url,
             label.trim(),
             api_key,
         )
         .await?;
 
     Ok((StatusCode::CREATED, Json(credential)))
+}
+
+/// Request body of `PATCH /credentials/{id}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateCredentialRequest {
+    /// Replacement upstream endpoint.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Replacement label; omitted keeps the current value.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Replacement token; omitted keeps the encrypted value.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// `PATCH /credentials/{id}` — edits endpoint metadata and optionally rotates a token.
+pub async fn update_credential(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(credential_id): Path<Uuid>,
+    Json(body): Json<UpdateCredentialRequest>,
+) -> Result<Json<CredentialView>, ApiError> {
+    authorize(&state, principal, Action::WriteCredential)?;
+    let existing = state
+        .backend
+        .list_credentials(principal.tenant_id, principal.space_id)
+        .await?
+        .into_iter()
+        .find(|credential| credential.id == credential_id)
+        .ok_or_else(|| ApiError::not_found("credential not found"))?;
+    let base_url = normalize_credential_base_url(
+        &existing.provider,
+        body.base_url.as_deref().or(Some(&existing.base_url)),
+    )?;
+    let label = body.label.unwrap_or(existing.label);
+    let api_key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let credential = state
+        .backend
+        .update_credential(
+            principal.tenant_id,
+            credential_id,
+            &base_url,
+            label.trim(),
+            api_key,
+        )
+        .await?;
+    Ok(Json(credential))
+}
+
+fn normalize_credential_base_url(provider: &str, raw: Option<&str>) -> Result<String, ApiError> {
+    if let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) {
+        return normalize_model_config_base_url(raw);
+    }
+    let default = match provider {
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com",
+        "gemini" => "https://generativelanguage.googleapis.com",
+        _ => "",
+    };
+    if default.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_credential",
+            "base_url is required for this provider",
+        ));
+    }
+    Ok(default.to_owned())
 }
 
 /// `GET /credentials` — lists the live credentials of the caller's space,
@@ -9454,13 +9827,53 @@ pub async fn delete_credential(
     Path(credential_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     authorize(&state, principal, Action::WriteCredential)?;
+    ensure_model_resource_not_default(
+        &state,
+        principal,
+        credential_id,
+        lanting_provider::ModelReferenceKind::Credential,
+    )
+    .await?;
 
     state
         .backend
-        .revoke_credential(principal.tenant_id, credential_id)
+        .revoke_credential(principal.tenant_id, principal.space_id, credential_id)
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ensure_model_resource_not_default(
+    state: &AppState,
+    principal: Principal,
+    resource_id: Uuid,
+    kind: lanting_provider::ModelReferenceKind,
+) -> Result<(), ApiError> {
+    let settings = state
+        .backend
+        .get_space_settings(principal.tenant_id, principal.space_id)
+        .await?;
+    for selector in [
+        settings.default_model.as_deref(),
+        settings.embedding_model.as_deref(),
+        settings.speech_model.as_deref(),
+        settings.transcription_model.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(reference) = lanting_provider::parse_model_reference(selector)
+            && reference.kind() == kind
+            && reference.id() == resource_id
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "model_in_use",
+                "replace this workspace model default before deleting the configuration",
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -10403,6 +10816,8 @@ pub async fn draft_agent(
 /// Request body of `POST /agents`.
 #[derive(Debug, Deserialize)]
 pub struct CreateAgentRequest {
+    #[serde(default)]
+    pub role: String,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -10414,6 +10829,8 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
+    pub mcp_server_ids: Vec<lanting_store::McpServerId>,
+    #[serde(default)]
     pub budget: Option<serde_json::Value>,
     #[serde(default)]
     pub conversation_starters: Vec<String>,
@@ -10421,15 +10838,63 @@ pub struct CreateAgentRequest {
     pub knowledge_collection_ids: Vec<CollectionId>,
     #[serde(default)]
     pub actions: Vec<AgentActionInput>,
+    #[serde(default = "default_agent_visibility")]
+    pub visibility: String,
 }
 
+const MAX_AGENT_ROLE_CHARS: usize = 120;
 const MAX_AGENT_DESCRIPTION_CHARS: usize = 2000;
+const MAX_AGENT_MCP_SERVERS: usize = 20;
 const MAX_AGENT_STARTERS: usize = 6;
 const MAX_AGENT_STARTER_CHARS: usize = 200;
 const MAX_AGENT_KNOWLEDGE_COLLECTIONS: usize = 20;
 const MAX_AGENT_ACTIONS: usize = 20;
 const MAX_AGENT_ACTION_PARAMETERS: usize = 30;
 const MAX_AGENT_ACTION_DESCRIPTION_CHARS: usize = 1000;
+
+fn default_agent_visibility() -> String {
+    "team".to_owned()
+}
+
+fn normalize_agent_role(raw: String) -> Result<String, ApiError> {
+    let role = raw.trim().to_owned();
+    if role.chars().count() > MAX_AGENT_ROLE_CHARS {
+        return Err(ApiError::bad_request(
+            "invalid_agent_role",
+            format!("agent role must be at most {MAX_AGENT_ROLE_CHARS} characters"),
+        ));
+    }
+    Ok(role)
+}
+
+fn normalize_agent_visibility(raw: String) -> Result<String, ApiError> {
+    let visibility = raw.trim().to_ascii_lowercase();
+    if !matches!(visibility.as_str(), "private" | "team") {
+        return Err(ApiError::bad_request(
+            "invalid_agent_visibility",
+            "agent visibility must be private or team",
+        ));
+    }
+    Ok(visibility)
+}
+
+fn normalize_agent_mcp_servers(
+    raw: Vec<lanting_store::McpServerId>,
+) -> Result<Vec<lanting_store::McpServerId>, ApiError> {
+    let mut servers = Vec::new();
+    for server_id in raw {
+        if !servers.contains(&server_id) {
+            servers.push(server_id);
+        }
+    }
+    if servers.len() > MAX_AGENT_MCP_SERVERS {
+        return Err(ApiError::bad_request(
+            "too_many_agent_mcp_servers",
+            format!("an agent may bind at most {MAX_AGENT_MCP_SERVERS} MCP servers"),
+        ));
+    }
+    Ok(servers)
+}
 
 fn normalize_agent_description(raw: String) -> Result<String, ApiError> {
     let description = raw.trim().to_owned();
@@ -10868,6 +11333,8 @@ pub async fn create_agent(
     Json(body): Json<CreateAgentRequest>,
 ) -> Result<(StatusCode, Json<AgentView>), ApiError> {
     authorize(&state, principal, Action::WriteAgent)?;
+    let role = normalize_agent_role(body.role)?;
+    let visibility = normalize_agent_visibility(body.visibility)?;
     let name = body.name.trim();
     let model = body.model.trim();
     if name.is_empty() || model.is_empty() {
@@ -10879,6 +11346,7 @@ pub async fn create_agent(
     let description = normalize_agent_description(body.description)?;
     let conversation_starters = normalize_agent_starters(body.conversation_starters)?;
     let knowledge_collection_ids = normalize_agent_collections(body.knowledge_collection_ids)?;
+    let mcp_server_ids = normalize_agent_mcp_servers(body.mcp_server_ids)?;
     let actions = normalize_agent_actions(body.actions)?;
     let agent = state
         .backend
@@ -10887,16 +11355,19 @@ pub async fn create_agent(
             principal.space_id,
             principal.user_id,
             NewAgentInput {
+                role,
                 name: name.to_owned(),
                 description,
                 system_prompt: body.system_prompt,
                 model: model.to_owned(),
                 tools: body.tools,
                 skills: body.skills,
+                mcp_server_ids,
                 budget: body.budget,
                 conversation_starters,
                 knowledge_collection_ids,
                 actions,
+                visibility,
             },
         )
         .await?;
@@ -10906,6 +11377,8 @@ pub async fn create_agent(
 /// Request body of `PATCH /agents/{id}`.
 #[derive(Debug, Default, Deserialize)]
 pub struct UpdateAgentRequest {
+    #[serde(default)]
+    pub role: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -10919,6 +11392,8 @@ pub struct UpdateAgentRequest {
     #[serde(default)]
     pub skills: Option<Vec<String>>,
     #[serde(default)]
+    pub mcp_server_ids: Option<Vec<lanting_store::McpServerId>>,
+    #[serde(default)]
     pub budget: Option<serde_json::Value>,
     #[serde(default)]
     pub conversation_starters: Option<Vec<String>>,
@@ -10928,6 +11403,8 @@ pub struct UpdateAgentRequest {
     pub actions: Option<Vec<AgentActionInput>>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub visibility: Option<String>,
 }
 
 /// `PATCH /agents/{id}` — applies a partial update to an agent.
@@ -10938,6 +11415,11 @@ pub async fn update_agent(
     Json(body): Json<UpdateAgentRequest>,
 ) -> Result<Json<AgentView>, ApiError> {
     authorize(&state, principal, Action::WriteAgent)?;
+    let role = body.role.map(normalize_agent_role).transpose()?;
+    let visibility = body
+        .visibility
+        .map(normalize_agent_visibility)
+        .transpose()?;
     let name = body.name.map(|value| value.trim().to_owned());
     let model = body.model.map(|value| value.trim().to_owned());
     if name.as_deref().is_some_and(str::is_empty) || model.as_deref().is_some_and(str::is_empty) {
@@ -10958,6 +11440,10 @@ pub async fn update_agent(
         .knowledge_collection_ids
         .map(normalize_agent_collections)
         .transpose()?;
+    let mcp_server_ids = body
+        .mcp_server_ids
+        .map(normalize_agent_mcp_servers)
+        .transpose()?;
     let actions = body.actions.map(normalize_agent_actions).transpose()?;
     Ok(Json(
         state
@@ -10968,17 +11454,20 @@ pub async fn update_agent(
                 principal.user_id,
                 agent_id,
                 AgentPatch {
+                    role,
                     name,
                     description,
                     system_prompt: body.system_prompt,
                     model,
                     tools: body.tools,
                     skills: body.skills,
+                    mcp_server_ids,
                     budget: body.budget,
                     conversation_starters,
                     knowledge_collection_ids,
                     actions,
                     enabled: body.enabled,
+                    visibility,
                 },
             )
             .await?,
@@ -11486,7 +11975,12 @@ pub async fn list_agent_versions(
     Ok(Json(
         state
             .backend
-            .list_agent_versions(principal.tenant_id, principal.space_id, agent_id)
+            .list_agent_versions(
+                principal.tenant_id,
+                principal.space_id,
+                principal.user_id,
+                agent_id,
+            )
             .await?,
     ))
 }
@@ -11750,7 +12244,12 @@ pub async fn delete_agent(
     authorize(&state, principal, Action::WriteAgent)?;
     state
         .backend
-        .delete_agent(principal.tenant_id, principal.space_id, agent_id)
+        .delete_agent(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            agent_id,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -12080,6 +12579,12 @@ pub async fn public_agent_store_json(
 
 fn render_public_agent_store_page(listing: &AgentStoreListingView) -> String {
     let name = escape_html(&listing.name);
+    let role = listing.role.trim();
+    let role = if role.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", escape_html(role))
+    };
     let description = escape_html(&listing.description);
     let creator = escape_html(&listing.creator_name);
     let category = escape_html(&listing.category);
@@ -12138,6 +12643,12 @@ fn render_public_agent_store_page(listing: &AgentStoreListingView) -> String {
         )
         .chain(
             listing
+                .mcp_servers
+                .iter()
+                .map(|server| format!("mcp:{}", escape_html(server))),
+        )
+        .chain(
+            listing
                 .actions
                 .iter()
                 .map(|action| format!("action:{}", escape_html(action))),
@@ -12164,7 +12675,7 @@ fn render_public_agent_store_page(listing: &AgentStoreListingView) -> String {
          h2{{font-size:14px;margin:0 0 10px}}p{{margin:8px 0}}ul{{margin:0;padding-left:20px}}\
          a{{color:#2563eb}}footer{{color:#6b7280;font-size:13px;margin-top:28px}}</style></head><body><main>\
          <p class=\"eyebrow\">Lanting Agent Store · v{version}</p><h1>{name}</h1><p>{description}</p>\
-         <p class=\"meta\">By {creator}{verified}{website} · {category} · {installs} installs · {runs} runs</p>\
+         <p class=\"meta\">By {creator}{verified}{website}{role} · {category} · {installs} installs · {runs} runs</p>\
          {starters}{tags}<section><h2>Capabilities</h2><p>{capabilities}</p></section>\
          <footer>Published on Lanting Agent Store. Private instructions and knowledge remain hidden.</footer>\
          </main></body></html>",
@@ -13581,6 +14092,15 @@ pub struct UpdateSpaceSettingsRequest {
     /// Workspace fallback model; `null` clears it, omitting keeps it.
     #[serde(default, deserialize_with = "double_option")]
     pub default_model: Option<Option<String>>,
+    /// Workspace embedding model reference; `null` clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub embedding_model: Option<Option<String>>,
+    /// Workspace speech synthesis model reference; `null` clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub speech_model: Option<Option<String>>,
+    /// Workspace audio transcription model reference; `null` clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    pub transcription_model: Option<Option<String>>,
     /// Instructions injected into every run in the workspace.
     #[serde(default)]
     pub workspace_instructions: Option<String>,
@@ -13611,13 +14131,10 @@ pub async fn update_space_settings(
     let allowed = body.allowed_models.map(normalize_names);
     if let Some(allowed) = &allowed {
         for model in allowed {
-            if !lanting_provider::known_models().iter().any(|candidate| {
-                candidate.id == *model
-                    || format!("{}:{}", candidate.provider, candidate.id) == *model
-            }) {
+            if lanting_provider::parse_model_reference(model).is_none() {
                 return Err(ApiError::bad_request(
                     "unknown_model",
-                    format!("unknown model {model}"),
+                    format!("model {model} must reference a configured model"),
                 ));
             }
         }
@@ -13628,21 +14145,35 @@ pub async fn update_space_settings(
             if raw.is_empty() {
                 Some(None)
             } else {
-                let selected = lanting_provider::known_models()
-                    .into_iter()
-                    .find(|candidate| {
-                        candidate.id == raw
-                            || format!("{}:{}", candidate.provider, candidate.id) == raw
-                    })
-                    .ok_or_else(|| {
-                        ApiError::bad_request("unknown_model", format!("unknown model {raw}"))
-                    })?;
-                Some(Some(selected.id))
+                if lanting_provider::parse_model_reference(raw).is_none() {
+                    return Err(ApiError::bad_request(
+                        "unknown_model",
+                        "default_model must reference a configured model",
+                    ));
+                }
+                Some(Some(raw.to_owned()))
             }
         }
         Some(None) => Some(None),
         None => None,
     };
+    let normalize_function_model = |value: Option<Option<String>>, field: &str| match value {
+        Some(Some(raw)) if !raw.trim().is_empty() => {
+            if lanting_provider::parse_model_reference(raw.trim()).is_none() {
+                return Err(ApiError::bad_request(
+                    "unknown_model",
+                    format!("{field} must reference a configured model"),
+                ));
+            }
+            Ok(Some(Some(raw.trim().to_owned())))
+        }
+        Some(_) => Ok(Some(None)),
+        None => Ok(None),
+    };
+    let embedding_model = normalize_function_model(body.embedding_model, "embedding_model")?;
+    let speech_model = normalize_function_model(body.speech_model, "speech_model")?;
+    let transcription_model =
+        normalize_function_model(body.transcription_model, "transcription_model")?;
     let workspace_instructions = body
         .workspace_instructions
         .map(|value| value.trim().to_owned());
@@ -13761,6 +14292,26 @@ pub async fn update_space_settings(
         }
         Err(error) => return Err(error.into()),
     };
+    if embedding_model.is_some() || speech_model.is_some() || transcription_model.is_some() {
+        view = state
+            .backend
+            .update_workspace_models(
+                principal.tenant_id,
+                principal.space_id,
+                embedding_model,
+                speech_model,
+                transcription_model,
+            )
+            .await
+            .map_err(|err| match err {
+                lanting_store::StoreError::Conflict(message)
+                    if message.starts_with("model_configuration_") =>
+                {
+                    ApiError::new(StatusCode::CONFLICT, "model_configuration", message)
+                }
+                other => ApiError::from(other),
+            })?;
+    }
     let agent_store_policy_changed = body
         .agent_store_browsing_enabled
         .is_some_and(|enabled| enabled != previous.agent_store_browsing_enabled)
@@ -14377,16 +14928,19 @@ pub async fn install_agent_template(
                 principal.space_id,
                 principal.user_id,
                 NewAgentInput {
+                    role: agent.role.to_owned(),
                     name: agent.name.to_owned(),
                     description: format!("{} · {template_description}", agent.role),
                     system_prompt: agent.system_prompt.to_owned(),
                     model: agent.model.to_owned(),
                     tools: agent.tools.into_iter().map(str::to_owned).collect(),
                     skills: Vec::new(),
+                    mcp_server_ids: Vec::new(),
                     budget: Some(budget),
                     conversation_starters: Vec::new(),
                     knowledge_collection_ids: Vec::new(),
                     actions: Vec::new(),
+                    visibility: "team".to_owned(),
                 },
             )
             .await?;

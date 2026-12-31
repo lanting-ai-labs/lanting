@@ -544,6 +544,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/family", get(routes::session_family))
         .route("/sessions/{id}/runs", post(routes::create_run))
         .route("/sessions/{id}/branches", post(routes::create_branch))
+        .route("/sessions/{id}/plans", get(routes::list_plans))
+        .route("/plans/{id}", patch(routes::update_plan))
+        .route("/plans/{id}/confirm", post(routes::confirm_plan))
+        .route("/sessions/{id}/goals", get(routes::list_goals))
+        .route("/goals/{id}", patch(routes::update_goal))
+        .route("/goals/{id}/start", post(routes::start_goal))
+        .route("/goals/{id}/resume", post(routes::resume_goal))
+        .route("/goals/{id}/pause", post(routes::pause_goal))
+        .route("/goals/{id}/cancel", post(routes::cancel_goal))
+        .route("/goals/{id}/complete", post(routes::complete_goal))
         .route(
             "/sessions/{id}/feedback",
             get(routes::list_message_feedback),
@@ -717,7 +727,10 @@ pub fn build_router(state: AppState) -> Router {
             "/credentials",
             get(routes::list_credentials).post(routes::create_credential),
         )
-        .route("/credentials/{id}", delete(routes::delete_credential))
+        .route(
+            "/credentials/{id}",
+            patch(routes::update_credential).delete(routes::delete_credential),
+        )
         .route(
             "/collections",
             get(routes::list_collections).post(routes::create_collection),

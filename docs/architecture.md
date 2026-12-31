@@ -76,7 +76,7 @@ flowchart LR
 | `lanting-computer` | lib | 远程电脑生命周期：`ComputerRuntime` trait 同时提供 `DockerRuntime` 与 `FirecrackerRuntime`（microVM 配置、vCPU/内存限额、无网络接口、工作区保留）；`LANTING_COMPUTER_RUNTIME=microvm` 切换；`MemoryRuntime` 用于单测 | 已实现，带 Docker 安全基线、microVM 配置与生命周期测试 |
 | `lanting-computerd` | bin | 跑在远程电脑容器里的 daemon：PTY WebSocket、工作区受限的 `exec`（可选 stdin，最长 600 秒）、目录/文件读写接口，拒绝路径穿越与越界 symlink；`POST /browser` 懒启动无头 Chromium 并通过 CDP 执行浏览器动作；默认监听 `0.0.0.0:7777` | 已实现，带帧、PTY、文件、exec stdin 与浏览器协议单测 |
 | `lanting-gateway` | lib | NSH 网关：REST/SSE/公开分享路由（见 §5）、auth/authz（平台账号 + OIDC/SAML 同时可用）、PAT、Service Accounts 与可过期 token 生命周期、SCIM 2.0 目录同步、已验证工作区域名与自动加入、Legal Hold 与合规 eDiscovery 导出、限流、SSE、配额、模型服务密钥与受支持 Provider 目录、团队/个人模型配置与动态模型目录、知识库、云电脑/环境 profile/串流与浏览器控制、Webhook 数据源连接器、语音合成、画布实时协作（`collab` 房间 hub）、会话项目迁移与批量会话管理、Pulse 摘要、通知中心、账号数据导出/删除、Agent 会话扫描与不覆盖式导入、用量分析、审计导出、审批、MCP（含 OAuth 发起/回调/多账号与默认账号管理、run 级账号选择与 MCP App Widget 工具调用代理）、GitHub/GitLab Token 验证与加密连接管理、Managed Hook CRUD、记忆、反馈、Agent Builder 自然语言草稿、发布者资料/域名验证、公开账号资料与 Sites 展示、Argon2 PIN 锁定会话与 RLS 解锁传播、不可变版本历史 | 已实现：完整路由面 + 各子系统 |
-| `lanting-server` | bin | API 服务进程入口：读配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；新 run 的默认模型取 `LANTING_DEFAULT_MODEL`（缺省 `mock-model`） | 已实现 |
+| `lanting-server` | bin | API 服务进程入口：读基础设施配置、连库、建 router、优雅退出；连不上库打印错误并以退出码 1 结束；模型从工作区设置解析 | 已实现 |
 | `lanting-worker` | bin | 后台 worker 进程入口，同一进程里跑三个循环（各自一个 task）：① run 循环——按配置的租户轮询，claim 时在同一条 SQL 内按候选 run 自己的 space 检查每日配额，逐 run 解析 provider（支持团队/个人模型配置 selector 与模型服务密钥）、space 级 MCP/Skill 与 ready 电脑（未找到且启用 `LANTING_LOCAL_COMPUTER_ENABLED` 时回退到内置本机 computer id），在首个模型请求前读取根级 `AGENTS.md` 仓库指令，为 `computer_exec` 读取 `.codex/rules/*.rules` 并按具体参数调整审批，按 run 的 `mcp_accounts` 或用户默认账号加载对应 OAuth 令牌，按 run 发起者解密 GitHub Token 注册仓库工具，并并发执行匹配的 Managed Hooks（MCP Tool 或经 `computerd /exec` 的 Command），执行并写 `run_events`；run 结束后按 `covered_messages` 之后的下一批最多 24 条消息更新滚动摘要，并按实际摘要数量推进覆盖游标；② 摄取循环——轮询各租户 `documents.status = 'pending'`，置 `indexing`、分块、嵌入、写 `chunks`、置 `ready`（失败写 `error`），空轮询退避 500 ms；③ 审计外送循环——领取 `audit_webhook_deliveries`，解密工作区签名密钥并 HMAC 签名投递，失败指数退避最多 8 次；另每 10 分钟清理临时会话、保留策略会话和 30 天前完成的审计投递；Ctrl-C 等当前 run、文档和投递收尾再退出 | 已实现：多租户轮询、上下文摘要推进、按 space/用户账号隔离工具与电脑、run 循环 + 文档摄取循环 + 审计外送循环 + 保留策略清理 |
 
 上表与 `Cargo.toml` 的 workspace 成员一一对应。
@@ -166,6 +166,8 @@ flowchart LR
 | `0079_gitlab_connections.sql` | RLS 保护的 `gitlab_connections`：按用户保存加密 GitLab Token、登录名与头像，主键为 tenant/space/user |
 | `0080_connectors.sql` | 复用 `scheduled_tasks` 保存自定义 Webhook 连接器：新增可选 `agent_id` 与 `source_kind`（`task` / `connector`），并为连接器列表建立租户空间索引 |
 | `0081_project_sources_and_connection_urls.sql` | 项目增加可选 `repository_url`；GitHub/GitLab 连接增加规范化 `base_url`，保留原表与 RLS，兼容未传 URL 的旧客户端 |
+| `0082_workspace_model_settings.sql` | 平台凭据保存显式 Base URL；`space_settings` 增加嵌入、语音合成和语音转写模型引用 |
+| `0085_backfill_exact_model_references.sql` | 将数据库已有的 Provider 模型名一次性绑定到当时生效的具体工作区凭据；不读取也不导入环境变量，历史运行不重写 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -204,13 +206,8 @@ flowchart LR
 | `LANTING_DEV_ROLE` | `lanting-auth` | 缺省 `owner` |
 | `LANTING_MASTER_KEY` | `lanting-store::crypto` | 32 字节（64 位 hex 或 base64）；缺失 / 非法时 **模型服务密钥与模型配置禁用**，`POST /credentials` 返回 `503 byok_disabled`，`POST /model-configs` 返回 `503 model_config_disabled` |
 | `LANTING_QUOTA_MAX_RUNS_PER_DAY` | `lanting-agent::quota`（网关与 worker 都读） | 每 space 每 UTC 日的 run 上限；未设 / `0` 为不限 |
-| `LANTING_DEFAULT_MODEL` | `lanting-server` | 新 run 的模型；缺省 `mock-model` |
 | `LANTING_WORKER_TENANT_IDS` | `lanting-worker` | 逗号分隔的租户 UUID 白名单；一个 worker 按轮询顺序处理这些租户的 run、文档与审计外送。未设置时沿用 dev principal 的单个租户 |
-| `LANTING_DEFAULT_PROVIDER` | `lanting-worker` | 模型不在目录中时使用的 provider；已知模型按模型目录自动选择 |
-| `LANTING_OPENAI_API_KEY` / `LANTING_OPENAI_BASE_URL` | `lanting-worker`（摄取/嵌入与 OpenAI 回退）、`lanting-gateway`（查询嵌入） | 未配 key 时 worker 的嵌入用离线 `MockProvider`，网关的 `/knowledge/search` 退化为纯全文检索；聊天 run 优先使用 space 模型服务密钥 |
-| `LANTING_ANTHROPIC_API_KEY` / `LANTING_ANTHROPIC_BASE_URL`、`LANTING_GEMINI_API_KEY` / `LANTING_GEMINI_BASE_URL`、`LANTING_OPENAI_COMPAT_API_KEY` / `LANTING_OPENAI_COMPAT_BASE_URL` | `lanting-worker` | 对应 provider 的部署级默认凭据与可选 base URL；space 没有模型配置或模型服务密钥时回退到这些变量 |
-| `LANTING_EMBEDDING_MODEL` | `lanting-knowledge`（worker 与网关都读） | 嵌入模型名，缺省 `text-embedding-3-small`；worker 写 `chunks` 与网关查查询向量必须用同一个模型 |
-| `LANTING_EMBEDDING_DIM` | `lanting-knowledge`（worker 与网关都读） | 查询嵌入维度，缺省 `1536`，**必须与 `0003_knowledge.sql` 里的 `vector(1536)` 一致**；不一致时启动打 `warn` 日志（见 ADR 0009 的维度耦合代价） |
+| 模型配置 | `lanting-model-resolver` | 聊天、嵌入、语音合成和语音转写均从设置页数据库配置解析；不再读取 Provider Key、Base URL、默认模型、额外模型或嵌入模型环境变量 |
 | `LANTING_MAX_COMPUTERS_PER_SPACE` | `lanting-computer`（网关构造 `ComputerManager` 时读取） | 每个 space 同时存活的电脑上限，缺省 `2`；非法值打 warning 后按缺省；`POST /computers` 超限回 `409 computer_quota_exceeded` |
 | `LANTING_COMPUTERD_ADDR` | `lanting-computerd` | daemon 监听地址，缺省 `0.0.0.0:7777` |
 | `LANTING_COMPUTERD_URL` | `lanting-gateway`（`WsTerminalConnector`） | 终端代理连接 `computerd` 的 WebSocket URL，缺省 `ws://127.0.0.1:7777/terminal`；URL 里的 `{computer_id}` 会替换成电脑 id |
@@ -308,7 +305,7 @@ sequenceDiagram
     W->>P: claim：FOR UPDATE SKIP LOCKED 按候选 run 自己的 space 检查今日配额<br/>选中 eligible queued 并置 streaming
     W->>P: 写 run.started
     W->>P: 按 run 的 space 加载 MCP/Skill 与 ready 电脑
-    W->>P: 解析模型对应 provider；优先解密该 space 最新 BYOK，否则回退部署环境变量
+    W->>P: 按精确模型引用解析团队/个人模型配置或平台凭据
     W->>M: stream_chat（规范 parts，按模型能力降级）
     loop 每个增量
         M-->>W: delta chunk
@@ -373,9 +370,9 @@ sequenceDiagram
 
     W->>P: claim：FOR UPDATE SKIP LOCKED 选中 pending 并置 indexing
     W->>W: chunk_text(content, ChunkOptions) —— 结构感知分块 + 重叠窗口
-    W->>M: embed（每批 ≤ 64 条，LANTING_EMBEDDING_MODEL）
+    W->>M: embed（每批 ≤ 64 条，工作区嵌入模型）
     alt 全部成功
-        M-->>W: 向量（维度 = LANTING_EMBEDDING_DIM，须为 1536）
+        M-->>W: 向量（数据库固定维度 1536）
         W->>P: DELETE 旧 chunks；INSERT chunks（content / page / char_offset / embedding / tsv 生成列）
         W->>P: UPDATE documents SET status = 'ready', error = NULL
     else 分块 / 嵌入 / 写库任一步失败
@@ -385,7 +382,7 @@ sequenceDiagram
 
     C->>G: GET /knowledge/search?q=&collection_id=&project_id=&top_k=
     G->>G: auth → authz::can(role, Action::ReadKnowledge)
-    G->>M: embed([q])（未配 LANTING_OPENAI_API_KEY 或失败时跳过，退化为纯全文）
+    G->>M: embed([q])（未配置或失败时跳过，退化为纯全文）
     G->>P: 一条 SQL：semantic CTE（embedding <=> $q，ROW_NUMBER）∪ fulltext CTE<br/>（tsv @@ websearch_to_tsquery('english', q)，ts_rank_cd）<br/>→ RRF：SUM(1.0 / (60 + rank))，按 score 倒序取 top_k
     G-->>C: SearchHit[]（chunk_id / document_id / document_name / content / page / char_offset / score）
 ```
@@ -397,8 +394,8 @@ sequenceDiagram
    和 `collection_id` 过滤都只有一处（ADR 0009）。
 2. **`embedding` 允许为 NULL**：嵌入服务不可用时文档仍入库，只是停在 `failed`；
    向量列为 NULL 的行不会进入 semantic 路，只会被全文路捞到。
-3. **查询向量与入库向量必须同模型同维度**：`LANTING_EMBEDDING_DIM` 与迁移里的
-   `vector(1536)` 不一致时，worker 与网关启动都会打 `warn` 日志。
+3. **查询向量与入库向量必须同模型同维度**：模型由工作区设置页选择；维度固定为
+   迁移里的 `vector(1536)`，切换模型时会清空旧向量并重新索引。
 4. **`chunks` 与业务表同一层 RLS**：两条 CTE 都带 `tenant_id` + `space_id` 过滤，
    租户上下文由 `store.begin_tenant` 设定，没有绕过 RLS 的检索通道。
 
@@ -572,12 +569,13 @@ sequenceDiagram
 | `GET` | `/runs/{id}/approvals` | — | `Approval[]` | `ReadSession` |
 | `POST` | `/approvals/{id}` | `{decision: "approved"\|"denied"}` | `Approval` | `WriteSession` |
 | `GET` | `/models` | `?all=true` | 内置 + 团队 + 个人模型列表（含能力矩阵、来源与配置 selector） | `ReadSession` |
-| `GET` / `POST` | `/model-configs` | `{scope, name, provider?, base_url, token?, models}` | 团队/个人模型配置列表 / 新配置（201） | `ReadSession` / `WriteCredential`（团队）或 `CreateRun`（个人） |
+| `GET` / `POST` | `/model-configs` | `{scope, name, provider?, base_url, token?, models[{id,display_name,capabilities,roles?,embedding_dimension?}]}` | 团队/个人模型配置列表 / 新配置（201） | `ReadSession` / `WriteCredential`（团队）或 `CreateRun`（个人） |
 | `PATCH` / `DELETE` | `/model-configs/{id}` | 配置字段；Token 留空表示保持不变 | 更新后的配置 / 204 | 同上 |
 | `POST` | `/model-configs/fetch-models` | `{base_url, token?, config_id?}` | 从 OpenAI 兼容 `/models` 拉取的模型列表 | `ReadSession` |
 | `GET` | `/usage` | `?from=&to=`（RFC 3339，缺省今日） | `{input_tokens, output_tokens, runs}` | `ReadUsage` |
 | `GET` | `/credentials` | — | `Credential[]`（脱敏，永不含密钥） | `ReadCredential` |
-| `POST` | `/credentials` | `{provider, label?, api_key}` | `Credential`（201）／`503 byok_disabled` | `WriteCredential` |
+| `POST` | `/credentials` | `{provider, base_url?, label?, api_key}` | `Credential`（201）／`503 byok_disabled` | `WriteCredential` |
+| `PATCH` | `/credentials/{id}` | `{base_url?, label?, api_key?}` | 更新后的 `Credential` | `WriteCredential` |
 | `DELETE` | `/credentials/{id}` | — | 204（吊销，行保留） | `WriteCredential` |
 | `GET` | `/collections` | `?project_id=` | `Collection[]` = `{id, project_id?, name, created_at}` | `ReadKnowledge` |
 | `POST` | `/collections` | `{name, project_id?}` | `Collection`（201） | `WriteKnowledge` |
