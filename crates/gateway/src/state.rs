@@ -12880,6 +12880,15 @@ impl Backend for PgBackend {
                 .map(StoredAgentAction::without_secret)
                 .collect::<Vec<_>>(),
         );
+        let installed_model =
+            if lanting_provider::parse_model_reference(&source_agent.model).is_some() {
+                lanting_store::space_config::effective_space_settings(&mut target, space_id)
+                    .await?
+                    .default_model
+                    .unwrap_or_default()
+            } else {
+                source_agent.model.clone()
+            };
         let row = agents::create(
             &mut target,
             agents::NewAgent {
@@ -12888,7 +12897,7 @@ impl Backend for PgBackend {
                 name: &name,
                 description: &source_agent.description,
                 system_prompt: &source_agent.system_prompt,
-                model: &source_agent.model,
+                model: &installed_model,
                 tools: &source_agent.tools,
                 skills: &source_agent.skills,
                 mcp_server_ids: &[],
@@ -13088,6 +13097,15 @@ impl Backend for PgBackend {
                 .map(StoredAgentAction::without_secret)
                 .collect::<Vec<_>>(),
         );
+        let installed_model =
+            if lanting_provider::parse_model_reference(&source_agent.model).is_some() {
+                lanting_store::space_config::effective_space_settings(&mut target, space_id)
+                    .await?
+                    .default_model
+                    .unwrap_or_default()
+            } else {
+                source_agent.model.clone()
+            };
         let row = agents::create(
             &mut target,
             agents::NewAgent {
@@ -13096,7 +13114,7 @@ impl Backend for PgBackend {
                 name: &name,
                 description: &source_agent.description,
                 system_prompt: &source_agent.system_prompt,
-                model: &source_agent.model,
+                model: &installed_model,
                 tools: &source_agent.tools,
                 skills: &source_agent.skills,
                 mcp_server_ids: &[],

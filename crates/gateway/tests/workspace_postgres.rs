@@ -5,9 +5,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lanting_agent::CancelRegistry;
@@ -22,19 +25,79 @@ use lanting_gateway::{
     SessionFilter, SkillPatchInput, WorkspaceImportInput, build_router,
 };
 use lanting_store::{
-    DocumentStatus, Store, agents, artifacts, audit, audit_webhooks, chunks, collections,
+    DocumentStatus, Store, TenantTx, agents, artifacts, audit, audit_webhooks, chunks, collections,
     computers, crypto::Cipher, documents, environment_secrets, github_connections, hooks,
-    identities, integrations, locked_chat, memberships, memories, messages, notifications,
-    project_members, projects, prompts, runs, schedule, service_accounts, sessions, spaces,
-    task_webhooks, tasks, tenants, user_files, users, workspace_domains,
+    identities, integrations, locked_chat, memberships, memories, messages, model_configs,
+    notifications, project_members, projects, prompts, runs, schedule, service_accounts, sessions,
+    spaces, task_webhooks, tasks, tenants, user_files, users, workspace_domains,
 };
-use lanting_types::{Part, RunStatus, SessionId, TenantId, UserId};
+use lanting_types::{Part, RunStatus, SessionId, SpaceId, TenantId, UserId};
 use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const TEST_DATABASE_URL_ENV: &str = "LANTING_TEST_DATABASE_URL";
 const TEST_APP_DATABASE_URL_ENV: &str = "LANTING_TEST_APP_DATABASE_URL";
+const TEST_MODEL_KEY_BYTE: u8 = 0x42;
+
+async fn insert_test_chat_model(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    base_url: &str,
+) -> String {
+    let cipher = Cipher::from_bytes(&[TEST_MODEL_KEY_BYTE; 32]).expect("test cipher");
+    let (ciphertext, nonce) = cipher
+        .encrypt(b"test-model-token")
+        .expect("encrypt test token");
+    let models = json!([{
+        "id": "test-model",
+        "display_name": "Test Model",
+        "roles": ["chat"],
+        "capabilities": {
+            "tools": false,
+            "vision": false,
+            "reasoning": false,
+            "prompt_cache": false,
+            "max_context_tokens": 8192,
+            "max_output_tokens": 1024
+        }
+    }]);
+    let row = model_configs::insert(
+        tx,
+        model_configs::NewModelConfig {
+            space_id,
+            user_id: None,
+            scope: "team",
+            name: "Test model",
+            provider: "openai-compat",
+            base_url,
+            ciphertext: &ciphertext,
+            nonce: &nonce,
+            models: &models,
+        },
+    )
+    .await
+    .expect("insert test model configuration");
+    format!("config:{}:test-model", row.id)
+}
+
+async fn mock_chat_completion() -> Response {
+    let body = concat!(
+        "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",",
+        "\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"role\":\"assistant\",\"content\":\"Turn that into an action list\"},",
+        "\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-test\",\"object\":\"chat.completion.chunk\",",
+        "\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,",
+        "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
 
 fn gateway_request(
     method: &str,
@@ -1236,6 +1299,7 @@ async fn mcp_multi_account_state_roundtrips_and_validates_run_selection() {
     )
     .await
     .expect("create session");
+    let model = insert_test_chat_model(&mut tx, space.id, "http://127.0.0.1:9/v1").await;
     tx.commit().await.expect("commit tenant");
 
     let backend = PgBackend::new(store.clone())
@@ -1331,6 +1395,7 @@ async fn mcp_multi_account_state_roundtrips_and_validates_run_selection() {
             &parts,
             RunOptions {
                 actor_user_id: Some(user.id),
+                model: Some(model.clone()),
                 budget: Some(json!({
                     "mcp_accounts": selected_accounts
                 })),
@@ -1357,6 +1422,7 @@ async fn mcp_multi_account_state_roundtrips_and_validates_run_selection() {
             &parts,
             RunOptions {
                 actor_user_id: Some(user.id),
+                model: Some(model),
                 budget: Some(json!({
                     "mcp_accounts": invalid_accounts
                 })),
@@ -1508,9 +1574,26 @@ async fn group_chat_human_messages_and_read_cursors_roundtrip_with_postgres() {
     memberships::upsert(&mut tx, space.id, member.id, Role::Member)
         .await
         .expect("member membership");
+    let model = insert_test_chat_model(&mut tx, space.id, "http://127.0.0.1:9/v1").await;
     tx.commit().await.expect("commit fixture");
 
     let backend = Arc::new(PgBackend::new(store.clone()));
+    backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(model)),
+            None,
+        )
+        .await
+        .expect("set group chat default model");
     let group = backend
         .create_session(
             tenant,
@@ -1555,13 +1638,14 @@ async fn group_chat_human_messages_and_read_cursors_roundtrip_with_postgres() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let status = response.status();
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "unexpected response: {body}");
     assert_eq!(body["run"], json!(null));
     let message_id: lanting_types::MessageId =
         serde_json::from_value(body["message"]["id"].clone()).unwrap();
@@ -1644,13 +1728,14 @@ async fn group_chat_human_messages_and_read_cursors_roundtrip_with_postgres() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let status = response.status();
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "unexpected response: {body}");
     assert_eq!(body["message"], json!(null));
     let run_id: lanting_types::RunId = serde_json::from_value(body["run"]["id"].clone()).unwrap();
 
@@ -2300,6 +2385,14 @@ async fn composer_prediction_reads_pg_messages_and_uses_the_mock_model() {
         return;
     };
     let store = Store::connect(&url).await.expect("connect test database");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock model server");
+    let address = listener.local_addr().expect("mock model address");
+    let app = Router::new().route("/v1/chat/completions", post(mock_chat_completion));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
     let tenant = TenantId::new(Uuid::new_v4());
     let mut tx = store.begin_tenant(tenant).await.expect("begin tenant");
     tenants::create(&mut tx, &format!("prediction-{tenant}"), "Prediction Test")
@@ -2321,6 +2414,7 @@ async fn composer_prediction_reads_pg_messages_and_uses_the_mock_model() {
     )
     .await
     .expect("create session");
+    let model = insert_test_chat_model(&mut tx, space.id, &format!("http://{address}/v1")).await;
     tx.commit().await.expect("commit tenant");
 
     for (role, text) in [
@@ -2352,12 +2446,14 @@ async fn composer_prediction_reads_pg_messages_and_uses_the_mock_model() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
-    let backend = PgBackend::new(store);
+    let backend = PgBackend::new(store).with_cipher(Some(
+        Cipher::from_bytes(&[TEST_MODEL_KEY_BYTE; 32]).expect("test cipher"),
+    ));
     let prediction = backend
-        .predict_session_message(tenant, space.id, session.id, Some("mock-model"))
+        .predict_session_message(tenant, space.id, session.id, Some(&model))
         .await
         .expect("predict next message");
-    assert_eq!(prediction.model, "mock-model");
+    assert_eq!(prediction.model, model);
     assert_eq!(
         prediction.suggestion.as_deref(),
         Some("Turn that into an action list")
@@ -2578,6 +2674,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let owner = users::upsert_by_email(&mut tx, &owner_email, "Owner")
         .await
         .expect("create owner");
+    let model = insert_test_chat_model(&mut tx, space.id, "http://127.0.0.1:9/v1").await;
     let empty: Vec<String> = Vec::new();
     let agent = agents::create(
         &mut tx,
@@ -2587,7 +2684,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             name: "researcher",
             description: "research helper",
             system_prompt: "be concise",
-            model: "mock-model",
+            model: &model,
             tools: &empty,
             skills: &empty,
             mcp_server_ids: &[],
@@ -2630,6 +2727,8 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     let store_space = spaces::create(&mut store_tx, "Store General")
         .await
         .expect("create store space");
+    let store_model =
+        insert_test_chat_model(&mut store_tx, store_space.id, "http://127.0.0.1:9/v1").await;
     store_tx.commit().await.expect("commit store tenant");
 
     for (index, text) in ["first", "second", "third"].into_iter().enumerate() {
@@ -2772,6 +2871,22 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
     memory_tx.commit().await.expect("commit sourced memory");
 
     let backend = PgBackend::new(store.clone());
+    backend
+        .update_space_settings(
+            store_tenant,
+            store_space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(store_model.clone())),
+            None,
+        )
+        .await
+        .expect("set Agent Store workspace default model");
     let me = backend.me(&owner_identity).await.expect("load me");
     assert_eq!(me.user_id, owner.id);
     assert_eq!(me.memberships.len(), 1);
@@ -2964,12 +3079,12 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             None,
             None,
             None,
-            Some(Some("openai:gpt-4o".to_owned())),
+            Some(Some(model.clone())),
             Some("Use approved workspace terminology"),
         )
         .await
         .expect("set workspace defaults");
-    assert_eq!(defaults.default_model.as_deref(), Some("openai:gpt-4o"));
+    assert_eq!(defaults.default_model.as_deref(), Some(model.as_str()));
     assert_eq!(
         defaults.workspace_instructions,
         "Use approved workspace terminology"
@@ -3013,7 +3128,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
             .await
             .expect("read defaulted run")
             .model,
-        "openai:gpt-4o"
+        model
     );
     run_tx.commit().await.expect("commit run read");
     let cleared_defaults = backend
@@ -3356,6 +3471,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .expect("install agent share");
     assert_eq!(installed.name, "researcher");
     assert_eq!(installed.system_prompt, "be concise");
+    assert_eq!(installed.model, "");
     backend
         .revoke_agent_share(tenant, space.id, share.id)
         .await
@@ -3450,6 +3566,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
         .expect("install Agent Store listing");
     assert_eq!(store_install.name, "researcher");
     assert_eq!(store_install.system_prompt, "be concise");
+    assert_eq!(store_install.model, store_model);
     assert_eq!(
         backend
             .install_agent_store_listing(store_tenant, store_space.id, owner.id, listing.id)
@@ -4652,6 +4769,7 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
     )
     .await
     .expect("create user");
+    let model = insert_test_chat_model(&mut tx, space.id, "http://127.0.0.1:9/v1").await;
     tx.commit().await.expect("commit tenant");
 
     let backend = PgBackend::new(store.clone());
@@ -4662,7 +4780,7 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
             NewProjectInput {
                 name: "Webhook project".to_owned(),
                 instructions: String::new(),
-                default_model: Some("project-default-model".to_owned()),
+                default_model: Some(model.clone()),
                 repository_url: None,
                 visibility: "space".to_owned(),
             },
@@ -4741,7 +4859,7 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
     let run_id = stored_task.last_run_id.expect("task run id");
     let run = runs::get(&mut tx, run_id).await.expect("load run");
     assert_eq!(run.created_by_user_id, Some(user.id));
-    assert_eq!(run.model, "project-default-model");
+    assert_eq!(run.model, model);
     let messages = messages::list_recent_by_session(&mut tx, run.session_id, 10)
         .await
         .expect("list messages");
@@ -5597,6 +5715,7 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
     )
     .await
     .expect("create cross-space collection");
+    let model = insert_test_chat_model(&mut tx, space.id, "http://127.0.0.1:9/v1").await;
     let empty_strings: Vec<String> = Vec::new();
     let agent = agents::create(
         &mut tx,
@@ -5606,7 +5725,7 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
             name: "knowledge-agent",
             description: "test",
             system_prompt: "",
-            model: "mock-model",
+            model: &model,
             tools: &empty_strings,
             skills: &empty_strings,
             mcp_server_ids: &[],
@@ -5653,6 +5772,22 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
             .await
             .expect("connect application test database"),
     ));
+    backend
+        .update_space_settings(
+            tenant,
+            space.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Some(model)),
+            None,
+        )
+        .await
+        .expect("set knowledge test default model");
     let owner_token = "postgres-knowledge-owner-token";
     let outsider_token = "postgres-knowledge-outsider-token";
     let owner_app = build_router(AppState::new(
@@ -5700,13 +5835,14 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let status = response.status();
     let body: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "unexpected response: {body}");
     let run_id: lanting_types::RunId = serde_json::from_value(body["id"].clone()).expect("run id");
     let mut run_tx = store.begin_tenant(tenant).await.expect("begin run read");
     let stored_run = runs::get(&mut run_tx, run_id)
