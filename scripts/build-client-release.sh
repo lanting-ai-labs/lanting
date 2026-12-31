@@ -295,12 +295,12 @@ for target in "${targets[@]}"; do
       ;;
     web)
       if ! command -v wasm-bindgen >/dev/null 2>&1; then
-        echo "wasm-bindgen-cli 0.2.131 is required for the web target: cargo install wasm-bindgen-cli --version 0.2.131 --locked" >&2
+        echo "wasm-bindgen-cli 0.2.132 is required for the web target: cargo install wasm-bindgen-cli --version 0.2.132 --locked" >&2
         exit 1
       fi
       bindgen_version="$(wasm-bindgen --version | awk '{print $2}')"
-      if [[ "$bindgen_version" != "0.2.131" ]]; then
-        echo "wasm-bindgen-cli 0.2.131 is required for the web target (found $bindgen_version)" >&2
+      if [[ "$bindgen_version" != "0.2.132" ]]; then
+        echo "wasm-bindgen-cli 0.2.132 is required for the web target (found $bindgen_version)" >&2
         exit 1
       fi
       args=("${common[@]}" --target web --out "$target_out")

@@ -6611,12 +6611,7 @@ fn session_turn_view(row: lanting_store::messages::TurnRow) -> SessionTurnView {
         if !preview.is_empty() {
             preview.push(' ');
         }
-        preview.extend(
-            text.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars(),
-        );
+        preview.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
         if preview.chars().count() >= 80 {
             break;
         }

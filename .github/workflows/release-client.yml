@@ -121,7 +121,7 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: sudo apt-get update && sudo apt-get install -y clang lld llvm
       - name: Install wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.131 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.132 --locked
       - uses: jdx/mise-action@v2
       - run: mise install nsh@0.11.1
       - name: Build web

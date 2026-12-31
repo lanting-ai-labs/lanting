@@ -326,7 +326,7 @@ async fn main() -> ExitCode {
             last_temporary_cleanup = Some(Instant::now());
         }
         if last_task_scan.is_none_or(|last| last.elapsed() >= TASK_SCAN_INTERVAL) {
-            enqueue_due_tasks(&store, &tenant_ids, &default_run_model).await;
+            enqueue_due_tasks(&store, &tenant_ids, default_run_model).await;
             last_task_scan = Some(Instant::now());
         }
         let permit = match permits.clone().acquire_owned().await {
@@ -352,7 +352,7 @@ async fn main() -> ExitCode {
                 tasks.spawn(async move {
                     let _permit = permit;
                     let outcome = execute(executor.as_ref(), &store, &run, run_tenant).await;
-                    if outcome.is_some_and(|status| {
+                    if let Some(status) = outcome.filter(|status| {
                         matches!(
                             status,
                             lanting_types::RunStatus::Completed
@@ -360,16 +360,13 @@ async fn main() -> ExitCode {
                                 | lanting_types::RunStatus::Cancelled
                         )
                     }) {
-                        if let Some(status) = outcome {
-                            if let Err(err) =
-                                finish_goal_run(&store, run_tenant, run.id, status).await
-                            {
-                                tracing::warn!(
-                                    run_id = %run.id,
-                                    error = %err,
-                                    "could not update the goal after the run finished"
-                                );
-                            }
+                        if let Err(err) = finish_goal_run(&store, run_tenant, run.id, status).await
+                        {
+                            tracing::warn!(
+                                run_id = %run.id,
+                                error = %err,
+                                "could not update the goal after the run finished"
+                            );
                         }
                         refresh_summary(
                             &store,

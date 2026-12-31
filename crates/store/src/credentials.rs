@@ -20,6 +20,8 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 const REDACTED_COLUMNS: &str =
     "id, tenant_id, space_id, provider, base_url, label, created_at, revoked_at";
 
+type CredentialSecretRow = (Uuid, Uuid, String, String, Vec<u8>, Vec<u8>);
+
 /// Fields required to store a sealed credential.
 #[derive(Clone, Debug)]
 pub struct NewCredential<'a> {
@@ -130,7 +132,7 @@ pub async fn list_redacted(
 pub async fn get_ciphertext(tx: &mut TenantTx<'_>, id: Uuid) -> Result<CredentialSecret> {
     let tenant_id = tx.tenant_id();
 
-    let row: Option<(Uuid, Uuid, String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    let row: Option<CredentialSecretRow> = sqlx::query_as(
         "SELECT id, space_id, provider, base_url, ciphertext, nonce
            FROM provider_credentials
           WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL",
@@ -163,7 +165,7 @@ pub async fn find_live_by_providers(
     providers: &[String],
 ) -> Result<Option<CredentialSecret>> {
     let tenant_id = tx.tenant_id();
-    let row: Option<(Uuid, Uuid, String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    let row: Option<CredentialSecretRow> = sqlx::query_as(
         "SELECT id, space_id, provider, base_url, ciphertext, nonce
            FROM provider_credentials
           WHERE tenant_id = $1

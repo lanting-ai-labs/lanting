@@ -2704,6 +2704,9 @@ function ReasoningDetail(props: { message: Accessor<ChatMessage> }) {
 
   return (
     <View class="relative overflow-hidden rounded-[6px] border border-border bg-background">
+      <View class="border-b border-border px-2.5 py-1.5">
+        <Text class="text-[11px] font-medium text-muted-foreground">思考日志</Text>
+      </View>
       <Scroll
         ref={(node) => {
           scrollRef = node;

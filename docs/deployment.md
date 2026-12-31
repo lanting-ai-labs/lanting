@@ -80,7 +80,7 @@ scripts/build-client-release.sh android
 ```
 
 Web 目标启用了 `nsh-extra` 的 `speech` 模块，需要与 `nsh-extra 0.11.1` 匹配的
-`wasm-bindgen-cli 0.2.131`：`cargo install wasm-bindgen-cli --version 0.2.131 --locked`。
+`wasm-bindgen-cli 0.2.132`：`cargo install wasm-bindgen-cli --version 0.2.132 --locked`。
 容器镜像构建与统一发布流程的客户端 `web` job 已自动安装。
 
 `build-client-release.sh` accepts `LANTING_CLIENT_VERSION` and
