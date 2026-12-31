@@ -1,0 +1,23 @@
+crates/worker/src/main.rs
+  s_232cd95569cbd7::t_5b5456524c2510 363
+apps/client/src/components/ChatPanel.tsx
+  s_232cd95569cbd7::t_4b6985cb4d8419 2707-2709
+crates/gateway/src/state.rs
+  s_232cd95569cbd7::t_5b5456524c2510 6614
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "88b701ba89d6d7892cefc178a0d4d57310e78a28",
+  "prompts": {},
+  "sessions": {
+    "s_232cd95569cbd7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca09-19bc-7f82-aa71-68e5fa49b17c",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
