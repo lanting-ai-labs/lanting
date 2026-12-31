@@ -26,6 +26,8 @@ pub struct NewProject<'a> {
     pub instructions: &'a str,
     /// Default model for runs started in the project.
     pub default_model: Option<&'a str>,
+    /// Optional shared repository URL associated with the project.
+    pub repository_url: Option<&'a str>,
     /// `space` or `private`.
     pub visibility: &'a str,
     /// User creating the project.
@@ -45,6 +47,8 @@ pub struct ProjectUpdate {
     pub instructions: Option<String>,
     /// New default model; `Some(None)` clears it.
     pub default_model: Option<Option<String>>,
+    /// New repository URL; `Some(None)` clears it.
+    pub repository_url: Option<Option<String>>,
     /// New visibility.
     pub visibility: Option<String>,
 }
@@ -57,8 +61,8 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewProject<'_>) -> Result<Projec
     let row = sqlx::query_as::<_, ProjectRow>(
         "INSERT INTO projects
              (id, tenant_id, space_id, name, instructions, default_model,
-              visibility, created_by_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              repository_url, visibility, created_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *",
     )
     .bind(id.into_inner())
@@ -67,6 +71,7 @@ pub async fn create(tx: &mut TenantTx<'_>, new: NewProject<'_>) -> Result<Projec
     .bind(new.name)
     .bind(new.instructions)
     .bind(new.default_model)
+    .bind(new.repository_url)
     .bind(new.visibility)
     .bind(new.created_by_user_id.map(UserId::into_inner))
     .fetch_one(tx.conn())
@@ -132,13 +137,18 @@ pub async fn update(
         Some(value) => (true, value.as_deref()),
         None => (false, None),
     };
+    let (set_repository_url, repository_url) = match &patch.repository_url {
+        Some(value) => (true, value.as_deref()),
+        None => (false, None),
+    };
 
     let row = sqlx::query_as::<_, ProjectRow>(
         "UPDATE projects
             SET name = COALESCE($3, name),
                 instructions = COALESCE($4, instructions),
                 default_model = CASE WHEN $5 THEN $6 ELSE default_model END,
-                visibility = COALESCE($7, visibility)
+                repository_url = CASE WHEN $7 THEN $8 ELSE repository_url END,
+                visibility = COALESCE($9, visibility)
           WHERE tenant_id = $1 AND id = $2
          RETURNING *",
     )
@@ -148,6 +158,8 @@ pub async fn update(
     .bind(patch.instructions.as_deref())
     .bind(set_default_model)
     .bind(default_model)
+    .bind(set_repository_url)
+    .bind(repository_url)
     .bind(patch.visibility.as_deref())
     .fetch_optional(tx.conn())
     .await?;

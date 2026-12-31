@@ -246,6 +246,7 @@ test("重新生成会创建分支会话并复用上一条用户消息", async ()
   expect(JSON.parse(branch?.body ?? "{}")).toEqual({
     before_message_id: USER_MESSAGE_ID,
     input: { type: "text", text: "original question" },
+    max_steps: 0,
   });
 });
 

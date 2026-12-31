@@ -19,6 +19,8 @@ pub struct NewGitLabConnection<'a> {
     pub display_name: &'a str,
     /// Optional avatar URL returned by GitLab.
     pub avatar_url: &'a str,
+    /// Normalized GitLab API base URL.
+    pub base_url: &'a str,
     /// AEAD ciphertext of the access token.
     pub ciphertext: &'a [u8],
     /// Nonce used to seal the token.
@@ -30,6 +32,8 @@ pub struct NewGitLabConnection<'a> {
 pub struct GitLabConnectionSecret {
     /// GitLab login for diagnostics.
     pub login: String,
+    /// Normalized GitLab API base URL.
+    pub base_url: String,
     /// AEAD ciphertext of the access token.
     pub ciphertext: Vec<u8>,
     /// Nonce used to seal the token.
@@ -44,7 +48,7 @@ pub async fn get(
 ) -> Result<Option<GitLabConnectionRow>> {
     let tenant_id = tx.tenant_id();
     sqlx::query_as::<_, GitLabConnectionRow>(
-        "SELECT tenant_id, space_id, user_id, login, display_name, avatar_url,
+        "SELECT tenant_id, space_id, user_id, login, display_name, avatar_url, base_url,
                 created_at, updated_at
            FROM gitlab_connections
           WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3",
@@ -64,8 +68,8 @@ pub async fn get_secret(
     user_id: UserId,
 ) -> Result<Option<GitLabConnectionSecret>> {
     let tenant_id = tx.tenant_id();
-    let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT login, token_ciphertext, token_nonce
+    let row: Option<(String, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT login, base_url, token_ciphertext, token_nonce
            FROM gitlab_connections
           WHERE tenant_id = $1 AND space_id = $2 AND user_id = $3",
     )
@@ -74,13 +78,14 @@ pub async fn get_secret(
     .bind(user_id.into_inner())
     .fetch_optional(tx.conn())
     .await?;
-    Ok(
-        row.map(|(login, ciphertext, nonce)| GitLabConnectionSecret {
+    Ok(row.map(
+        |(login, base_url, ciphertext, nonce)| GitLabConnectionSecret {
             login,
+            base_url,
             ciphertext,
             nonce,
-        }),
-    )
+        },
+    ))
 }
 
 /// Creates or replaces one user's GitLab connection.
@@ -92,18 +97,19 @@ pub async fn upsert(
     let row = sqlx::query_as::<_, GitLabConnectionRow>(
         "INSERT INTO gitlab_connections
              (tenant_id, space_id, user_id, login, display_name, avatar_url,
-              token_ciphertext, token_nonce)
-         SELECT $1, s.id, $3, $4, $5, $6, $7, $8
+              base_url, token_ciphertext, token_nonce)
+         SELECT $1, s.id, $3, $4, $5, $6, $7, $8, $9
            FROM spaces AS s
           WHERE s.tenant_id = $1 AND s.id = $2
          ON CONFLICT (tenant_id, space_id, user_id) DO UPDATE
             SET login = EXCLUDED.login,
                 display_name = EXCLUDED.display_name,
                 avatar_url = EXCLUDED.avatar_url,
+                base_url = EXCLUDED.base_url,
                 token_ciphertext = EXCLUDED.token_ciphertext,
                 token_nonce = EXCLUDED.token_nonce,
                 updated_at = now()
-         RETURNING tenant_id, space_id, user_id, login, display_name, avatar_url,
+         RETURNING tenant_id, space_id, user_id, login, display_name, avatar_url, base_url,
                    created_at, updated_at",
     )
     .bind(tenant_id.into_inner())
@@ -112,6 +118,7 @@ pub async fn upsert(
     .bind(new.login)
     .bind(new.display_name)
     .bind(new.avatar_url)
+    .bind(new.base_url)
     .bind(new.ciphertext)
     .bind(new.nonce)
     .fetch_optional(tx.conn())

@@ -29,8 +29,10 @@ using tools, and preserving traceable results in one place. See
 - **Conversation and collaboration**: streaming responses, stop and queue,
   multi-model selection, branches, message feedback, persistent drafts, session
   export, and inline `@agent` selection. Model and reasoning effort are configured
-  together, while reasoning and tool interactions stay collapsed behind an emoji
-  entry showing status and step progress; expanding reveals the detailed log.
+  together, while paired tool calls and results are grouped behind a compact
+  execution entry showing status and progress. Shell steps expose the command,
+  separate output and success/failure state; reasoning, MCP Apps, sources and
+  approvals remain available in place.
 - **Command line client**: `lanting-cli` shares the desktop client's server config
   and OS credential store, supports streaming chat, sessions, spaces, models,
   projects, agents, knowledge, files, tasks, artifacts, MCP/Skills, plugins,
@@ -46,6 +48,10 @@ using tools, and preserving traceable results in one place. See
   edit context size, output limit, multimodal input, tool use, and reasoning
   capabilities. Platform credentials choose from the server's supported provider
   catalogue, and every model picker reads from the configured model list.
+- **Projects and code authorization**: projects can reference GitHub/GitLab
+  repositories, while desktop clients can bind a device-local folder that becomes
+  the default workspace for interactive local-computer runs. Personal
+  authorization manages GitHub and GitLab together through a service URL and token.
 - **Plugin extensions**: team-distributed plugins, custom JSON manifests and
   composer commands, signed `.nshpkg` extensions, and configurable plugin markets.
 - **Knowledge and memory**: object storage uploads, document parsing,

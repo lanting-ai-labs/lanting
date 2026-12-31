@@ -24,6 +24,13 @@ const fieldStyle = {
   borderRadius: 8,
 };
 
+type GitProvider = "github" | "gitlab";
+
+const GIT_PROVIDER_DEFAULTS: Record<GitProvider, string> = {
+  github: "https://github.com",
+  gitlab: "https://gitlab.com",
+};
+
 export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
   const canManageWorkspaceKeys = (): boolean =>
     props.canManageWorkspaceKeys !== false;
@@ -34,13 +41,13 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
   const message = signal<string | null>(null);
   const busy = signal(false);
   const githubConnection = signal<GitHubConnection>({ connected: false });
-  const githubToken = signal("");
-  const githubMessage = signal<string | null>(null);
-  const githubBusy = signal(false);
   const gitlabConnection = signal<GitLabConnection>({ connected: false });
-  const gitlabToken = signal("");
-  const gitlabMessage = signal<string | null>(null);
-  const gitlabBusy = signal(false);
+  const gitProvider = signal<GitProvider>("github");
+  const gitBaseUrl = signal(GIT_PROVIDER_DEFAULTS.github);
+  const gitToken = signal("");
+  const gitMessage = signal<string | null>(null);
+  const gitBusy = signal(false);
+  const gitEditing = signal(false);
 
   const load = async (): Promise<void> => {
     try {
@@ -49,27 +56,52 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
       message.set(describeError(error));
     }
   };
-  const loadGitHub = async (): Promise<void> => {
-    try {
-      githubConnection.set(await getGitHubConnection());
-    } catch {
-      githubConnection.set({ connected: false });
-    }
+  const loadGitConnections = async (): Promise<void> => {
+    await Promise.all([
+      getGitHubConnection()
+        .then((connection) => githubConnection.set(connection))
+        .catch(() => githubConnection.set({ connected: false })),
+      getGitLabConnection()
+        .then((connection) => gitlabConnection.set(connection))
+        .catch(() => gitlabConnection.set({ connected: false })),
+    ]);
   };
-  const saveGitHub = async (): Promise<void> => {
-    const value = githubToken().trim();
-    if (!value) return;
-    githubMessage.set(null);
-    githubBusy.set(true);
+  const selectGitProvider = (provider: GitProvider): void => {
+    gitProvider.set(provider);
+    gitBaseUrl.set(GIT_PROVIDER_DEFAULTS[provider]);
+    gitToken.set("");
+    gitMessage.set(null);
+    gitEditing.set(false);
+  };
+  const selectedGitConnected = (): boolean =>
+    gitProvider() === "github"
+      ? githubConnection().connected
+      : gitlabConnection().connected;
+  const saveGitConnection = async (): Promise<void> => {
+    const value = gitToken().trim();
+    const baseUrl = gitBaseUrl().trim();
+    if (!value || !baseUrl) {
+      gitMessage.set("请填写服务 URL 和 Token");
+      return;
+    }
+    gitMessage.set(null);
+    gitBusy.set(true);
     try {
-      const connection = await connectGitHub(value);
-      githubConnection.set(connection);
-      githubToken.set("");
-      githubMessage.set(`已连接 @${connection.login ?? "github"}`);
+      if (gitProvider() === "github") {
+        const connection = await connectGitHub(value, baseUrl);
+        githubConnection.set(connection);
+        gitMessage.set(`已连接 @${connection.login ?? "github"}`);
+      } else {
+        const connection = await connectGitLab(value, baseUrl);
+        gitlabConnection.set(connection);
+        gitMessage.set(`已连接 @${connection.login ?? "gitlab"}`);
+      }
+      gitToken.set("");
+      gitEditing.set(false);
     } catch (error) {
-      githubMessage.set(describeError(error));
+      gitMessage.set(describeError(error));
     } finally {
-      githubBusy.set(false);
+      gitBusy.set(false);
     }
   };
   const removeGitHub = async (): Promise<void> => {
@@ -85,32 +117,10 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
     if (result.action !== "delete") return;
     try {
       githubConnection.set(await disconnectGitHub());
-      githubMessage.set("已断开 GitHub");
+      gitEditing.set(false);
+      gitMessage.set("已断开 GitHub");
     } catch (error) {
-      githubMessage.set(describeError(error));
-    }
-  };
-  const loadGitLab = async (): Promise<void> => {
-    try {
-      gitlabConnection.set(await getGitLabConnection());
-    } catch {
-      gitlabConnection.set({ connected: false });
-    }
-  };
-  const saveGitLab = async (): Promise<void> => {
-    const value = gitlabToken().trim();
-    if (!value) return;
-    gitlabMessage.set(null);
-    gitlabBusy.set(true);
-    try {
-      const connection = await connectGitLab(value);
-      gitlabConnection.set(connection);
-      gitlabToken.set("");
-      gitlabMessage.set(`已连接 @${connection.login ?? "gitlab"}`);
-    } catch (error) {
-      gitlabMessage.set(describeError(error));
-    } finally {
-      gitlabBusy.set(false);
+      gitMessage.set(describeError(error));
     }
   };
   const removeGitLab = async (): Promise<void> => {
@@ -126,9 +136,10 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
     if (result.action !== "delete") return;
     try {
       gitlabConnection.set(await disconnectGitLab());
-      gitlabMessage.set("已断开 GitLab");
+      gitEditing.set(false);
+      gitMessage.set("已断开 GitLab");
     } catch (error) {
-      gitlabMessage.set(describeError(error));
+      gitMessage.set(describeError(error));
     }
   };
 
@@ -181,74 +192,172 @@ export function ApiKeysPanel(props: { canManageWorkspaceKeys?: boolean } = {}) {
   };
 
   void load();
-  void loadGitHub();
-  void loadGitLab();
+  void loadGitConnections();
 
   return (
     <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
       <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
         <View class="flex-row items-center justify-between">
           <View>
-            <Text class="text-sm font-semibold text-foreground">GitHub 授权</Text>
-            <Text class="text-xs text-muted-foreground">用于 Coding Agent 访问仓库、Issue 与 Pull Request</Text>
+            <Text class="text-sm font-semibold text-foreground">代码仓库授权</Text>
+            <Text class="text-xs text-muted-foreground">
+              通过服务 URL 和 Token 连接 GitHub 或 GitLab
+            </Text>
           </View>
-          <Button onPress={() => { void loadGitHub(); }} class="rounded-(--radius) border border-border px-3 py-1.5">
+          <Button onPress={() => { void loadGitConnections(); }} class="rounded-(--radius) border border-border px-3 py-1.5">
             <Text class="text-xs text-foreground">刷新</Text>
           </Button>
         </View>
-        <If when={githubConnection().connected} else={
-          <View class="gap-2">
-            <Input testID="github-token-input" value={githubToken()} onChange={({ value }) => githubToken.set(value)} placeholder="GitHub Personal Access Token" masked style={fieldStyle} />
-            <Button testID="github-connect" disabled={githubBusy() || !githubToken().trim()} onPress={() => { void saveGitHub(); }} class="items-center rounded-(--radius) bg-primary px-3 py-2.5">
-              <Text class="text-sm text-primary-foreground">连接 GitHub</Text>
-            </Button>
-          </View>
-        }>
-          <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
-            <View class="flex-1">
-              <Text testID="github-connected-account" class="text-sm text-foreground">@{githubConnection().login}</Text>
-              <Text class="text-xs text-muted-foreground">{githubConnection().display_name || "GitHub 已授权"}</Text>
-            </View>
-            <Button testID="github-disconnect" onPress={() => { void removeGitHub(); }} class="px-3 py-1.5">
-              <Text class="text-xs text-destructive">断开</Text>
-            </Button>
-          </View>
-        </If>
-        <If when={githubMessage()}>
-          {(text) => <Text testID="github-message" class="text-xs text-muted-foreground">{text()}</Text>}
-        </If>
-      </View>
 
-      <View class="gap-3 rounded-(--radius) border border-border bg-card p-4">
-        <View class="flex-row items-center justify-between">
-          <View>
-            <Text class="text-sm font-semibold text-foreground">GitLab 授权</Text>
-            <Text class="text-xs text-muted-foreground">用于访问代码仓库、Merge Request 与流水线</Text>
-          </View>
-          <Button onPress={() => { void loadGitLab(); }} class="rounded-(--radius) border border-border px-3 py-1.5">
-            <Text class="text-xs text-foreground">刷新</Text>
-          </Button>
-        </View>
-        <If when={gitlabConnection().connected} else={
+        <If when={githubConnection().connected || gitlabConnection().connected}>
           <View class="gap-2">
-            <Input testID="gitlab-token-input" value={gitlabToken()} onChange={({ value }) => gitlabToken.set(value)} placeholder="GitLab Personal Access Token" masked style={fieldStyle} />
-            <Button testID="gitlab-connect" disabled={gitlabBusy() || !gitlabToken().trim()} onPress={() => { void saveGitLab(); }} class="items-center rounded-(--radius) bg-primary px-3 py-2.5">
-              <Text class="text-sm text-primary-foreground">连接 GitLab</Text>
-            </Button>
-          </View>
-        }>
-          <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
-            <View class="flex-1">
-              <Text testID="gitlab-connected-account" class="text-sm text-foreground">@{gitlabConnection().login}</Text>
-              <Text class="text-xs text-muted-foreground">{gitlabConnection().display_name || "GitLab 已授权"}</Text>
-            </View>
-            <Button testID="gitlab-disconnect" onPress={() => { void removeGitLab(); }} class="px-3 py-1.5">
-              <Text class="text-xs text-destructive">断开</Text>
-            </Button>
+            <If when={githubConnection().connected}>
+              <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
+                <View class="flex-1">
+                  <Text class="text-xs font-medium text-foreground">GitHub</Text>
+                  <Text testID="github-connected-account" class="text-sm text-foreground">
+                    @{githubConnection().login}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+                    {githubConnection().base_url || "https://api.github.com"}
+                  </Text>
+                </View>
+                <Button
+                  testID="github-replace"
+                  onPress={() => {
+                    gitProvider.set("github");
+                    gitBaseUrl.set(
+                      githubConnection().base_url || "https://github.com",
+                    );
+                    gitEditing.set(true);
+                  }}
+                  class="px-2 py-1.5"
+                >
+                  <Text class="text-xs text-primary">更新</Text>
+                </Button>
+                <Button testID="github-disconnect" onPress={() => { void removeGitHub(); }} class="px-2 py-1.5">
+                  <Text class="text-xs text-destructive">断开</Text>
+                </Button>
+              </View>
+            </If>
+            <If when={gitlabConnection().connected}>
+              <View class="flex-row items-center gap-2 rounded-(--radius) bg-muted/50 p-3">
+                <View class="flex-1">
+                  <Text class="text-xs font-medium text-foreground">GitLab</Text>
+                  <Text testID="gitlab-connected-account" class="text-sm text-foreground">
+                    @{gitlabConnection().login}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 1 }}>
+                    {gitlabConnection().base_url || "https://gitlab.com/api/v4"}
+                  </Text>
+                </View>
+                <Button
+                  testID="gitlab-replace"
+                  onPress={() => {
+                    gitProvider.set("gitlab");
+                    gitBaseUrl.set(
+                      gitlabConnection().base_url ||
+                        "https://gitlab.com",
+                    );
+                    gitEditing.set(true);
+                  }}
+                  class="px-2 py-1.5"
+                >
+                  <Text class="text-xs text-primary">更新</Text>
+                </Button>
+                <Button testID="gitlab-disconnect" onPress={() => { void removeGitLab(); }} class="px-2 py-1.5">
+                  <Text class="text-xs text-destructive">断开</Text>
+                </Button>
+              </View>
+            </If>
           </View>
         </If>
-        <If when={gitlabMessage()}>
-          {(text) => <Text testID="gitlab-message" class="text-xs text-muted-foreground">{text()}</Text>}
+
+        <View class="gap-2">
+          <Text class="text-xs font-medium text-foreground">
+            {selectedGitConnected() && !gitEditing() ? "已连接" : "添加或替换授权"}
+          </Text>
+          <If when={!selectedGitConnected() || gitEditing()}>
+            <View class="flex-row gap-1.5">
+              <Button
+                testID="git-provider-github"
+                onPress={() => selectGitProvider("github")}
+                class={
+                  gitProvider() === "github"
+                    ? "rounded-(--radius) bg-primary px-3 py-1.5"
+                    : "rounded-(--radius) border border-border px-3 py-1.5"
+                }
+              >
+                <Text
+                  class={
+                    gitProvider() === "github"
+                      ? "text-xs text-primary-foreground"
+                      : "text-xs text-foreground"
+                  }
+                >
+                  GitHub
+                </Text>
+              </Button>
+              <Button
+                testID="git-provider-gitlab"
+                onPress={() => selectGitProvider("gitlab")}
+                class={
+                  gitProvider() === "gitlab"
+                    ? "rounded-(--radius) bg-primary px-3 py-1.5"
+                    : "rounded-(--radius) border border-border px-3 py-1.5"
+                }
+              >
+                <Text
+                  class={
+                    gitProvider() === "gitlab"
+                      ? "text-xs text-primary-foreground"
+                      : "text-xs text-foreground"
+                  }
+                >
+                  GitLab
+                </Text>
+              </Button>
+            </View>
+            <Input
+              testID="git-base-url-input"
+              value={gitBaseUrl()}
+              onChange={({ value }) => gitBaseUrl.set(value)}
+              placeholder={
+                gitProvider() === "github"
+                  ? "https://github.com"
+                  : "https://gitlab.com"
+              }
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID={`${gitProvider()}-token-input`}
+              value={gitToken()}
+              onChange={({ value }) => gitToken.set(value)}
+              placeholder={
+                gitProvider() === "github"
+                  ? "GitHub Personal Access Token"
+                  : "GitLab Personal Access Token"
+              }
+              masked
+              style={fieldStyle}
+            />
+            <Button
+              testID={`${gitProvider()}-connect`}
+              disabled={gitBusy() || !gitToken().trim() || !gitBaseUrl().trim()}
+              onPress={() => { void saveGitConnection(); }}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">
+                {gitBusy() ? "验证中…" : "验证并连接"}
+              </Text>
+            </Button>
+          </If>
+        </View>
+
+        <If when={gitMessage()}>
+          {(text) => <Text testID="git-auth-message" class="text-xs text-muted-foreground">{text()}</Text>}
         </If>
       </View>
 

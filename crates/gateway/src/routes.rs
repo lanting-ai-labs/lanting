@@ -106,8 +106,8 @@ use uuid::Uuid;
 use crate::agent_builder::AgentDraftView;
 use crate::builder_profile::{normalize_builder_website, normalize_domain};
 use crate::error::ApiError;
-use crate::github::GitHubConnectionView;
-use crate::gitlab::GitLabConnectionView;
+use crate::github::{GitHubConnectionView, normalize_github_base_url};
+use crate::gitlab::{GitLabConnectionView, normalize_gitlab_base_url};
 use crate::mcp_oauth::McpOAuthStartInput;
 use crate::network_policy::normalize_ip_allowlist;
 use crate::predictions::PredictionView;
@@ -3792,6 +3792,7 @@ pub async fn create_session_message(
             body.mode.as_deref(),
             body.permission_mode.as_deref(),
             body.max_steps,
+            None,
             &body.mcp_accounts,
             &body.knowledge_collection_ids,
         )?;
@@ -7062,9 +7063,12 @@ pub struct CreateRunRequest {
     /// Optional knowledge collections scoped to this run.
     #[serde(default)]
     pub knowledge_collection_ids: Vec<CollectionId>,
-    /// Maximum tool-loop steps; `0` removes the limit, omitted uses the default.
+    /// Maximum tool-loop steps; `0` or omitted removes the limit.
     #[serde(default)]
     pub max_steps: Option<u32>,
+    /// Optional client-local project workspace root for interactive runs.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 /// One run-level MCP OAuth account selection.
@@ -7108,9 +7112,12 @@ pub struct CreateBranchRequest {
     /// Optional knowledge collections scoped to this run.
     #[serde(default)]
     pub knowledge_collection_ids: Vec<CollectionId>,
-    /// Maximum tool-loop steps; `0` removes the limit, omitted uses the default.
+    /// Maximum tool-loop steps; `0` or omitted removes the limit.
     #[serde(default)]
     pub max_steps: Option<u32>,
+    /// Optional client-local project workspace root for interactive runs.
+    #[serde(default)]
+    pub workspace_root: Option<String>,
 }
 
 const MAX_RUN_ATTACHMENTS: usize = 8;
@@ -7736,6 +7743,7 @@ pub async fn create_run(
         body.mode.as_deref(),
         body.permission_mode.as_deref(),
         body.max_steps,
+        body.workspace_root,
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -7780,6 +7788,7 @@ pub async fn create_branch(
         body.mode.as_deref(),
         body.permission_mode.as_deref(),
         body.max_steps,
+        body.workspace_root,
         &body.mcp_accounts,
         &body.knowledge_collection_ids,
     )?;
@@ -7808,6 +7817,7 @@ fn parse_run_budget(
     mode: Option<&str>,
     permission_mode: Option<&str>,
     max_steps: Option<u32>,
+    workspace_root: Option<String>,
     mcp_accounts: &[McpAccountSelection],
     knowledge_collection_ids: &[CollectionId],
 ) -> Result<Option<serde_json::Value>, ApiError> {
@@ -7869,6 +7879,17 @@ fn parse_run_budget(
             ));
         }
         budget.insert("max_steps".to_owned(), serde_json::json!(steps));
+    }
+    if let Some(root) = workspace_root.map(|value| value.trim().to_owned())
+        && !root.is_empty()
+    {
+        if root.chars().count() > 2048 || root.contains('\0') {
+            return Err(ApiError::bad_request(
+                "invalid_workspace_root",
+                "workspace_root must be at most 2048 characters and contain no NUL",
+            ));
+        }
+        budget.insert("workspace_root".to_owned(), serde_json::json!(root));
     }
     if mcp_accounts.len() > 20 {
         return Err(ApiError::bad_request(
@@ -8191,6 +8212,9 @@ pub struct CreateProjectRequest {
     /// Default model for runs started in the project.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Optional shared repository URL.
+    #[serde(default)]
+    pub repository_url: Option<String>,
     /// `space` (default) or `private`.
     #[serde(default)]
     pub visibility: Option<String>,
@@ -8211,6 +8235,44 @@ fn normalize_project_visibility(raw: Option<String>) -> Result<String, ApiError>
             "project visibility must be space or private",
         )),
     }
+}
+
+fn normalize_repository_url(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(value) = raw.map(|value| value.trim().to_owned()) else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 2048 || value.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid_repository_url",
+            "repository_url must be at most 2048 characters and contain no NUL",
+        ));
+    }
+    let valid_url = url::Url::parse(&value).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https" | "ssh")
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host_str().is_some()
+    });
+    let valid_scp = value
+        .strip_prefix("git@")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(host, path)| {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+                && !path.trim_matches('/').is_empty()
+        });
+    if !valid_url && !valid_scp {
+        return Err(ApiError::bad_request(
+            "invalid_repository_url",
+            "repository_url must be an http(s), ssh or git@host:path URL without embedded credentials",
+        ));
+    }
+    Ok(Some(value))
 }
 
 /// `POST /projects` — creates a project in the caller's space.
@@ -8236,6 +8298,7 @@ pub async fn create_project(
                 name: name.to_owned(),
                 instructions: body.instructions.unwrap_or_default(),
                 default_model: normalize_optional(body.default_model),
+                repository_url: normalize_repository_url(body.repository_url)?,
                 visibility,
             },
         )
@@ -8256,6 +8319,9 @@ pub struct UpdateProjectRequest {
     /// New default model; `null` clears it, omitting the field leaves it alone.
     #[serde(default, deserialize_with = "double_option")]
     pub default_model: Option<Option<String>>,
+    /// New repository URL; `null` clears it, omitting leaves it alone.
+    #[serde(default, deserialize_with = "double_option")]
+    pub repository_url: Option<Option<String>>,
     /// New visibility.
     #[serde(default)]
     pub visibility: Option<String>,
@@ -8294,6 +8360,10 @@ pub async fn update_project(
                 name,
                 instructions: body.instructions,
                 default_model: body.default_model.map(normalize_optional),
+                repository_url: body
+                    .repository_url
+                    .map(normalize_repository_url)
+                    .transpose()?,
                 visibility,
             },
         )
@@ -12569,6 +12639,9 @@ pub async fn get_github_connection(
 /// Request body of `PUT /github/connection`.
 #[derive(Debug, Deserialize)]
 pub struct ConnectGitHubRequest {
+    /// Optional GitHub site root or REST API URL.
+    #[serde(default)]
+    pub base_url: Option<String>,
     /// GitHub personal access token or OAuth token.
     pub token: String,
 }
@@ -12580,12 +12653,18 @@ pub async fn connect_github_connection(
     Json(body): Json<ConnectGitHubRequest>,
 ) -> Result<Json<GitHubConnectionView>, ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
+    let base_url = normalize_github_base_url(
+        body.base_url
+            .as_deref()
+            .unwrap_or(crate::github::DEFAULT_GITHUB_API_URL),
+    )?;
     let connection = state
         .backend
         .connect_github_connection(
             principal.tenant_id,
             principal.space_id,
             principal.user_id,
+            Some(&base_url),
             &body.token,
         )
         .await?;
@@ -12640,6 +12719,9 @@ pub async fn get_gitlab_connection(
 /// Request body of `PUT /gitlab/connection`.
 #[derive(Debug, Deserialize)]
 pub struct ConnectGitLabRequest {
+    /// Optional GitLab site root or v4 API URL.
+    #[serde(default)]
+    pub base_url: Option<String>,
     /// GitLab personal, project, or OAuth access token.
     pub token: String,
 }
@@ -12651,12 +12733,18 @@ pub async fn connect_gitlab_connection(
     Json(body): Json<ConnectGitLabRequest>,
 ) -> Result<Json<GitLabConnectionView>, ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
+    let base_url = normalize_gitlab_base_url(
+        body.base_url
+            .as_deref()
+            .unwrap_or(crate::gitlab::DEFAULT_GITLAB_API_URL),
+    )?;
     let connection = state
         .backend
         .connect_gitlab_connection(
             principal.tenant_id,
             principal.space_id,
             principal.user_id,
+            Some(&base_url),
             &body.token,
         )
         .await?;
@@ -14236,8 +14324,7 @@ pub async fn install_agent_template(
         .find(|template| template.id == template_id)
         .ok_or_else(|| ApiError::not_found(format!("agent template {template_id}")))?;
     let default_budget = serde_json::json!({
-        "max_steps": 8,
-        "max_tool_calls": 16,
+        "max_steps": 0,
         "max_tokens": 32000,
         "max_wall_time_secs": 300
     });

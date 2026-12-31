@@ -26,6 +26,22 @@ export interface ChatMessage {
   collapsed?: boolean;
   /** Structured MCP app data attached to a tool result. */
   app?: ChatAppData;
+  /** Stable tool-call identifier used to pair calls and results. */
+  toolCallId?: string;
+  /** Tool name reported by the model or persisted message. */
+  toolName?: string;
+  /** Short command/query/path summary shown in a compact step row. */
+  toolSummary?: string;
+  /** Formatted tool input. */
+  toolInput?: string;
+  /** Formatted tool output. */
+  toolOutput?: string;
+  /** Whether the paired tool call failed. */
+  toolError?: boolean;
+  /** Current tool lifecycle status. */
+  toolStatus?: "pending" | "running" | "success" | "error" | "approval";
+  /** Consecutive execution steps grouped into one transcript row. */
+  toolGroup?: ChatMessage[];
 }
 
 export interface McpResourceLink {

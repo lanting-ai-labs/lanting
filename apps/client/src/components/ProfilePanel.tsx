@@ -80,17 +80,15 @@ const speechLanguageItems: SelectItem[] = SPEECH_LANGUAGES.map((value) => ({
 }));
 
 const toolStepItems: SelectItem[] = [
-  { value: "default", title: "默认（8 步）" },
+  { value: "unlimited", title: "不限制（默认）" },
   { value: "16", title: "16 步" },
   { value: "32", title: "32 步" },
   { value: "64", title: "64 步" },
   { value: "128", title: "128 步" },
-  { value: "unlimited", title: "不限制" },
 ];
 
 function toolStepLabel(value: string): string {
-  if (value === "default") return "默认（8 步）";
-  if (value === "unlimited") return "不限制";
+  if (value === "unlimited") return "不限制（默认）";
   return `${value} 步`;
 }
 
@@ -111,7 +109,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
   const responseStyle = signal<ResponseStyle>("default");
   const ttsVoice = signal<TtsVoice>("alloy");
   const speechLanguage = signal<SpeechLanguage>("auto");
-  const toolMaxSteps = signal("default");
+  const toolMaxSteps = signal("unlimited");
   const showArchived = signal(false);
   const saveMemories = signal(true);
   const referenceSavedMemories = signal(true);
@@ -180,7 +178,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
               Number.isInteger(configuredToolSteps) &&
               configuredToolSteps > 0
             ? String(configuredToolSteps)
-            : "default",
+            : "unlimited",
       );
       showArchived.set(Boolean(preferences.show_archived));
       saveMemories.set(preferences.save_memories !== false);
@@ -257,9 +255,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
       } else {
         preferences.speech_language = speechLanguage();
       }
-      if (toolMaxSteps() === "default") {
-        delete preferences.tool_max_steps;
-      } else if (toolMaxSteps() === "unlimited") {
+      if (toolMaxSteps() === "unlimited") {
         preferences.tool_max_steps = 0;
       } else {
         preferences.tool_max_steps = Number(toolMaxSteps());
@@ -511,7 +507,7 @@ export function ProfilePanel(props: ProfilePanelProps = {}) {
             }
           />
           <Text class="text-[11px] text-muted-foreground">
-            单次回复中模型调用工具的最大步数；选择“不限制”可避免长任务提前中止。
+            默认不限制单次回复中的工具调用步数；需要时可按 16/32/64/128 步设置上限。
           </Text>
         </View>
         <View class="gap-1">

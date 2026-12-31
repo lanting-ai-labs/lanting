@@ -241,7 +241,7 @@ test("停止当前回复后可以保留队列并手动继续发送", async () =>
   await app.waitFor("id:voice-mode");
 });
 
-test("个人偏好为不限制工具步数时请求携带 max_steps=0", async () => {
+test("未配置工具步数偏好时默认请求不限制", async () => {
   const runBodies: Record<string, unknown>[] = [];
   const network = workspace(
     () => "",
@@ -253,7 +253,7 @@ test("个人偏好为不限制工具步数时请求携带 max_steps=0", async ()
           display_name: "Member",
           tenant_id: "00000000-0000-0000-0000-0000000008f0",
           memberships: [{ space_id: SPACE_ID, space_name: "General", role: "owner" }],
-          preferences: { tool_max_steps: 0 },
+          preferences: {},
         },
       },
       [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (request: StubRequest) => {
@@ -285,4 +285,77 @@ test("个人偏好为不限制工具步数时请求携带 max_steps=0", async ()
   await app.press("id:send-message");
   await app.waitUntil(() => runBodies.length === 1);
   expect(runBodies[0]?.max_steps).toBe(0);
+});
+
+test("选择绑定了本机文件夹的项目后 run 携带 workspace_root", async () => {
+  const runBodies: Record<string, unknown>[] = [];
+  const localPath = "/home/member/code/lanting-demo";
+  const projectKey = `${BASE}|${USER_ID}|${PROJECT_ALPHA.id}`;
+  const network = workspace(
+    () => "",
+    {
+      [`GET ${BASE}/me`]: {
+        body: {
+          user_id: USER_ID,
+          email: "member@example.invalid",
+          display_name: "Member",
+          tenant_id: "00000000-0000-0000-0000-0000000008f0",
+          memberships: [
+            { space_id: SPACE_ID, space_name: "General", role: "owner" },
+          ],
+          preferences: {},
+        },
+      },
+      [`GET ${BASE}/sessions?project_id=${PROJECT_ALPHA.id}`]: { body: [] },
+      [`POST ${BASE}/sessions`]: {
+        status: 201,
+        body: SESSION_ALPHA,
+      },
+      [`POST ${BASE}/sessions/${SESSION_ALPHA_ID}/runs`]: (
+        request: StubRequest,
+      ) => {
+        runBodies.push(JSON.parse(request.body ?? "{}"));
+        return {
+          status: 201,
+          body: { id: RUN_ID, session_id: SESSION_ALPHA_ID, status: "queued" },
+        };
+      },
+      [`GET ${BASE}/runs/${RUN_ID}/events?from_seq=0`]: {
+        headers: { "content-type": "text/event-stream" },
+        body: RUN_COMPLETED_FRAME,
+      },
+    },
+  );
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "web",
+    storage: {
+      "auth.token": "test-token",
+      "workspace.active_space": SPACE_ID,
+      "client.config": JSON.stringify({
+        localProjects: {
+          [projectKey]: { path: localPath, name: "lanting-demo" },
+        },
+      }),
+    },
+    network,
+  });
+
+  await app.waitFor("id:project-trigger");
+  await app.press("id:project-trigger");
+  await app.press("text:研究项目");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.url ===
+          `${BASE}/sessions?project_id=${PROJECT_ALPHA.id}`,
+      ),
+  );
+  await app.type("id:message-input", "inspect the project");
+  await app.press("id:send-message");
+  await app.waitUntil(() => runBodies.length === 1);
+  expect(runBodies[0]?.workspace_root).toBe(localPath);
 });

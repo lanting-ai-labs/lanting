@@ -147,8 +147,8 @@ test("MCP App UI 资源在工具结果中渲染为沙箱 WebView", async () => {
     },
   });
 
-  await app.waitFor("text:tool.result · call-ui");
-  await app.press("text:tool.result · call-ui");
-  await app.waitFor("id:tool-app-widget-mcp-1:result:call-ui:1");
-  expect(app.shows("id:tool-app-webview-mcp-1:result:call-ui:1")).toBe(true);
+  await app.waitFor("text:mcp:weather:forecast");
+  await app.press("text:mcp:weather:forecast");
+  await app.waitFor("id:tool-app-widget-mcp-1:call:call-ui:0");
+  expect(app.shows("id:tool-app-webview-mcp-1:call:call-ui:0")).toBe(true);
 });

@@ -1428,7 +1428,7 @@ async fn github_connection_validates_and_encrypts_the_access_token() {
         .with_cipher(Some(cipher.clone()))
         .with_github_api_url(format!("http://{address}"));
     let connected = backend
-        .connect_github_connection(tenant, space.id, user.id, "placeholder-github-token")
+        .connect_github_connection(tenant, space.id, user.id, None, "placeholder-github-token")
         .await
         .expect("connect GitHub");
     assert!(connected.connected);
@@ -3152,6 +3152,7 @@ async fn oidc_membership_and_invitation_flow_uses_postgres() {
                 name: "Research".to_owned(),
                 instructions: "Cite every source".to_owned(),
                 default_model: Some("mock-model".to_owned()),
+                repository_url: None,
                 visibility: "space".to_owned(),
             },
         )
@@ -3805,6 +3806,7 @@ async fn private_projects_enforce_collaborator_rls() {
                 name: "Private research".to_owned(),
                 instructions: "Private instructions".to_owned(),
                 default_model: Some("mock-model".to_owned()),
+                repository_url: None,
                 visibility: "private".to_owned(),
             },
         ),
@@ -3995,6 +3997,7 @@ async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
             name: "Source",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "space",
             created_by_user_id: Some(owner.id),
         },
@@ -4008,6 +4011,7 @@ async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
             name: "Target",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "space",
             created_by_user_id: Some(owner.id),
         },
@@ -4021,6 +4025,7 @@ async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
             name: "Second target",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "space",
             created_by_user_id: Some(owner.id),
         },
@@ -4034,6 +4039,7 @@ async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
             name: "Private",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "private",
             created_by_user_id: Some(owner.id),
         },
@@ -4050,6 +4056,7 @@ async fn session_moves_preserve_families_scope_and_project_acl_with_postgres() {
             name: "Other space",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "space",
             created_by_user_id: Some(owner.id),
         },
@@ -4650,6 +4657,7 @@ async fn webhook_task_creates_run_with_payload_and_can_be_revoked() {
                 name: "Webhook project".to_owned(),
                 instructions: String::new(),
                 default_model: Some("project-default-model".to_owned()),
+                repository_url: None,
                 visibility: "space".to_owned(),
             },
         )
@@ -4851,6 +4859,7 @@ async fn workspace_search_aggregates_chats_projects_pages_files_and_knowledge() 
             name: "Needle project",
             instructions: "Track release work",
             default_model: None,
+            repository_url: None,
             visibility: "space",
             created_by_user_id: Some(user.id),
         },
@@ -5535,6 +5544,7 @@ async fn run_knowledge_scope_enforces_space_rls_and_agent_bindings_with_postgres
             name: "Private knowledge",
             instructions: "",
             default_model: None,
+            repository_url: None,
             visibility: "private",
             created_by_user_id: Some(owner.id),
         },

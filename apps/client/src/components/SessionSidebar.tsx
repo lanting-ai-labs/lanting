@@ -3,10 +3,12 @@ import type { Accessor } from "nsh";
 import { Button, Checkbox, Dialog, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 import { Application } from "nsh/desktop";
+import { LocalWorkspace } from "client-native";
 import { checkForUpdate, downloadUpdate, installAndRestart, shellInfo } from "nsh/updater";
 import type { AppUpdate } from "nsh/updater";
 
 import type { Project, Session } from "../api";
+import { isNativeDesktop } from "../config";
 import type { StoredAccount } from "../vault";
 import { UiIcon } from "./UiIcon";
 
@@ -20,6 +22,43 @@ const projectVisibilityItems: SelectItem[] = [
   { value: "space", title: "空间成员可见" },
   { value: "private", title: "仅协作者可见" },
 ];
+type ProjectSource = "none" | "local" | "git";
+const projectSourceItems: SelectItem[] = [
+  { value: "none", title: "不关联" },
+  { value: "local", title: "本机文件夹" },
+  { value: "git", title: "Git 仓库" },
+];
+
+function folderName(path: string): string {
+  return path.trim().split(/[\\/]/).filter(Boolean).pop() ?? "";
+}
+
+function repositoryName(url: string): string {
+  const trimmed = url.trim().replace(/[\\/]+$/, "").replace(/\.git$/i, "");
+  if (!trimmed) return "";
+  const scp = /^git@[^:]+:(.+)$/.exec(trimmed);
+  const path = scp?.[1] ?? trimmed;
+  return folderName(path);
+}
+
+function validRepositoryUrl(url: string): boolean {
+  const value = url.trim();
+  if (!value || value.length > 2048 || value.includes("\0")) return false;
+  if (/^git@[A-Za-z0-9.-]+:[^/].+/.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "http:" ||
+        parsed.protocol === "https:" ||
+        parsed.protocol === "ssh:") &&
+      !parsed.username &&
+      !parsed.password &&
+      Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 const fieldStyle = () => ({
   paddingHorizontal: 10,
@@ -34,6 +73,7 @@ export interface SessionSidebarProps {
   activeSessionId: Accessor<string | null>;
   projects: Accessor<Project[]>;
   activeProjectId: Accessor<string | null>;
+  activeLocalProjectPath?: Accessor<string | null>;
   showArchived: Accessor<boolean>;
   accounts: Accessor<StoredAccount[]>;
   activeAccountId: Accessor<string | null>;
@@ -61,12 +101,16 @@ export interface SessionSidebarProps {
     name: string,
     instructions: string,
     visibility: "space" | "private",
+    repositoryUrl: string | null,
+    localPath: string | null,
   ) => Promise<boolean>;
   onUpdateProject: (
     id: string,
     name: string,
     instructions: string,
     visibility: "space" | "private",
+    repositoryUrl: string | null,
+    localPath: string | null,
   ) => Promise<boolean>;
   onShareProject: (project: Project) => void;
   onManageProjectMembers: (project: Project) => void;
@@ -93,6 +137,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
   const projectName = signal("");
   const projectInstructions = signal("");
   const projectVisibility = signal<"space" | "private">("space");
+  const projectSource = signal<ProjectSource>("none");
+  const projectRepositoryUrl = signal("");
+  const projectLocalPath = signal("");
+  const projectSourceMessage = signal<string | null>(null);
   const importDialogOpen = signal(false);
   const importInput = signal("");
   const importBusy = signal(false);
@@ -310,8 +358,30 @@ export function SessionSidebar(props: SessionSidebarProps) {
   };
 
   const submitProject = async (): Promise<void> => {
-    const name = projectName().trim();
-    if (!name) return;
+    const source = projectSource();
+    const repositoryUrl =
+      source === "git" ? projectRepositoryUrl().trim() : null;
+    const localPath = source === "local" ? projectLocalPath().trim() : null;
+    if (source === "git" && !validRepositoryUrl(repositoryUrl ?? "")) {
+      projectSourceMessage.set("请输入有效的 GitHub、GitLab 或 SSH 仓库地址");
+      return;
+    }
+    if (source === "local" && !localPath) {
+      projectSourceMessage.set("请选择本机项目文件夹");
+      return;
+    }
+    const name =
+      projectName().trim() ||
+      (source === "local"
+        ? folderName(localPath ?? "")
+        : source === "git"
+          ? repositoryName(repositoryUrl ?? "")
+          : "");
+    if (!name) {
+      projectSourceMessage.set("请输入项目名称");
+      return;
+    }
+    projectSourceMessage.set(null);
     const id = editingProjectId();
     const ok = id
       ? await props.onUpdateProject(
@@ -319,16 +389,24 @@ export function SessionSidebar(props: SessionSidebarProps) {
           name,
           projectInstructions().trim(),
           projectVisibility(),
+          repositoryUrl,
+          localPath,
         )
       : await props.onCreateProject(
           name,
           projectInstructions().trim(),
           projectVisibility(),
+          repositoryUrl,
+          localPath,
         );
     if (!ok) return;
     projectName.set("");
     projectInstructions.set("");
     projectVisibility.set("space");
+    projectSource.set("none");
+    projectRepositoryUrl.set("");
+    projectLocalPath.set("");
+    projectSourceMessage.set(null);
     editingProjectId.set(null);
     projectDialogOpen.set(false);
   };
@@ -338,6 +416,10 @@ export function SessionSidebar(props: SessionSidebarProps) {
     projectName.set("");
     projectInstructions.set("");
     projectVisibility.set("space");
+    projectSource.set("none");
+    projectRepositoryUrl.set("");
+    projectLocalPath.set("");
+    projectSourceMessage.set(null);
     projectDialogOpen.set(true);
   };
 
@@ -348,7 +430,41 @@ export function SessionSidebar(props: SessionSidebarProps) {
     projectName.set(project.name);
     projectInstructions.set(project.instructions ?? "");
     projectVisibility.set(project.visibility ?? "space");
+    const localPath = props.activeLocalProjectPath?.() ?? "";
+    projectLocalPath.set(localPath);
+    projectRepositoryUrl.set(project.repository_url ?? "");
+    projectSource.set(
+      localPath ? "local" : project.repository_url ? "git" : "none",
+    );
+    projectSourceMessage.set(null);
     projectDialogOpen.set(true);
+  };
+
+  const pickLocalProjectFolder = (): void => {
+    projectSourceMessage.set(null);
+    try {
+      const picked = LocalWorkspace.pickFolder();
+      if (!picked) return;
+      projectLocalPath.set(picked);
+      if (!projectName().trim()) {
+        projectName.set(folderName(picked));
+      }
+    } catch (error) {
+      projectSourceMessage.set(
+        error instanceof Error
+          ? error.message
+          : "无法打开文件夹选择器，请手工填写路径",
+      );
+    }
+  };
+
+  const projectCanSubmit = (): boolean => {
+    if (projectName().trim()) return true;
+    if (projectSource() === "local") return Boolean(projectLocalPath().trim());
+    if (projectSource() === "git") {
+      return validRepositoryUrl(projectRepositoryUrl());
+    }
+    return false;
   };
 
   const closeProjectDialog = (): void => {
@@ -1032,6 +1148,92 @@ export function SessionSidebar(props: SessionSidebarProps) {
             placeholder="项目名称"
             style={fieldStyle()}
           />
+          <View class="gap-1">
+            <Text class="text-xs text-muted-foreground">项目来源</Text>
+            <Select
+              testID="project-source-select"
+              items={projectSourceItems}
+              value={projectSource()}
+              onChange={({ value }) => {
+                const next: ProjectSource =
+                  value === "local" || value === "git" ? value : "none";
+                projectSource.set(next);
+                projectSourceMessage.set(null);
+                if (next === "git" && !projectName().trim() && projectRepositoryUrl()) {
+                  projectName.set(repositoryName(projectRepositoryUrl()));
+                }
+                if (next === "local" && !projectName().trim() && projectLocalPath()) {
+                  projectName.set(folderName(projectLocalPath()));
+                }
+              }}
+              accessibilityLabel="项目来源"
+              popupClass="rounded-(--radius) border border-border bg-popover p-1 shadow-md"
+              backdropClass="bg-black/30"
+              itemClass="rounded-(--radius) px-2 py-1.5 text-sm text-popover-foreground focus:bg-accent selected:font-medium"
+              trigger={
+                <View class="flex-row items-center justify-between gap-2 rounded-(--radius) border border-input bg-background px-2 py-2 active:bg-accent">
+                  <Text class="text-sm text-foreground">
+                    {projectSource() === "local"
+                      ? "本机文件夹"
+                      : projectSource() === "git"
+                        ? "Git 仓库"
+                        : "不关联"}
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">▾</Text>
+                </View>
+              }
+            />
+          </View>
+          <If when={projectSource() === "local"}>
+            <View class="gap-1">
+              <View class="flex-row items-center gap-1.5">
+                <Input
+                  testID="project-local-path-input"
+                  value={projectLocalPath()}
+                  onChange={({ value }) => {
+                    projectLocalPath.set(value);
+                  }}
+                  placeholder="本机文件夹绝对路径"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={fieldStyle()}
+                />
+                <Button
+                  testID="project-pick-folder"
+                  disabled={!isNativeDesktop()}
+                  onPress={pickLocalProjectFolder}
+                  class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-40"
+                >
+                  <Text class="text-xs text-foreground">选择</Text>
+                </Button>
+              </View>
+              <Text class="text-[11px] text-muted-foreground">
+                {isNativeDesktop()
+                  ? "文件夹仅保存在当前设备，不会同步给其他成员。"
+                  : "仅桌面客户端支持选择本机文件夹。"}
+              </Text>
+            </View>
+          </If>
+          <If when={projectSource() === "git"}>
+            <Input
+              testID="project-repository-url-input"
+              value={projectRepositoryUrl()}
+              onChange={({ value }) => {
+                projectRepositoryUrl.set(value);
+              }}
+              placeholder="https://github.com/org/repo 或 git@host:org/repo.git"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle()}
+            />
+          </If>
+          <If when={projectSourceMessage()}>
+            {(text) => (
+              <Text testID="project-source-message" class="text-xs text-destructive">
+                {text()}
+              </Text>
+            )}
+          </If>
           <Input
             testID="project-instructions-input"
             value={projectInstructions()}
@@ -1090,7 +1292,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                   onPress={() => {
                     void submitProject();
                   }}
-                  disabled={projectName().trim().length === 0}
+                  disabled={!projectCanSubmit()}
                   class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
                 >
                   <Text class="text-sm text-primary-foreground">创建</Text>
@@ -1118,7 +1320,7 @@ export function SessionSidebar(props: SessionSidebarProps) {
                 onPress={() => {
                   void submitProject();
                 }}
-                disabled={projectName().trim().length === 0}
+                disabled={!projectCanSubmit()}
                 class="rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
               >
                 <Text class="text-sm text-primary-foreground">保存</Text>

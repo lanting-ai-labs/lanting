@@ -43,15 +43,15 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - `icon.svg`：Lanting 应用图标（桌面/移动打包通过 `--icon` 使用）。
 - `App.tsx`：入口模块，只做 `mount(App)`。
 - `src/App.tsx`：应用编排。启动时加载 `GET /sessions`、`GET /projects`、`GET /models`、`GET /usage` 与本地记住的模型；维护当前会话、项目过滤、归档视图、错误条/状态条、运行订阅与清理；支持首页定时任务主视图；按窗口宽度在桌面双栏与移动三栏之间切换。
-- `src/components/SessionSidebar.tsx`：侧栏。顶部「新会话」、「内容中心」、「定时任务」与「导入分享」入口（定时任务位于导入分享上方）；项目选择器与新建项目对话框；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认）；底部为左右分布的账号与设置入口，点击账号弹出切换账号、添加账号、关于 Lanting、退出登录和退出应用操作列表。关于弹窗内提供统一风格的检查更新、下载并安装或前往下载操作。
+- `src/components/SessionSidebar.tsx`：侧栏。顶部「新会话」、「内容中心」、「定时任务」与「导入分享」入口（定时任务位于导入分享上方）；项目选择器与新建/编辑项目对话框，可关联 Git 仓库地址或桌面端本机文件夹；归档箱切换；会话 `List`（行内重命名、置顶/取消置顶、归档/取消归档、删除二次确认）；底部为左右分布的账号与设置入口，点击账号弹出切换账号、添加账号、关于 Lanting、退出登录和退出应用操作列表。添加账号进入独立登录流程，可取消并保持当前账号。
 - `src/components/GlobalSearchPanel.tsx`：全局搜索对话框，按会话、项目、页面、文件与知识库分组展示 `GET /search` 结果，可跳转到会话、项目、Canvas、文件库或知识库。
 - `src/components/SitePanel.tsx`：Canvas Sites 发布面板，支持发布/更新/下线、复制/打开公开网址；内容中心面板的“网站”页签列出已发布站点。
 - `src/components/PublicProfilePanel.tsx`：公开资料设置面板，维护 slug、简介与公开开关，并从本人已发布 Sites 中选择展示项；支持复制/打开公开资料链接。
 - `src/components/LockedChatPanel.tsx` / `LockedChatsPanel.tsx`：设置与更换 4 位锁定会话 PIN；侧栏“锁定”入口验证 PIN 后展示锁定会话，可打开、解除单个锁定或关闭整个 PIN。
 - `src/components/SpacePanel.tsx`：空间内容中心（左侧入口名称为「内容中心」）。页面页签调用 `GET /artifacts?limit=` 跨会话列出画布页面并可直接打开或新建，媒体/文件页签复用 `MediaPanel` 与 `FileLibraryPanel`。
-- `src/components/ProfilePanel.tsx`：个人资料与偏好设置，包含显示名称、默认模型、工具调用步数上限（默认 8 步、16/32/64/128 步或不限制）、称呼、回复风格、记忆与归档偏好；保存后同步到 `/me` 并随 run 发送 `max_steps`。
+- `src/components/ProfilePanel.tsx`：个人资料与偏好设置，包含显示名称、默认模型、工具调用步数上限（默认不限制，也可选择 16/32/64/128 步）、称呼、回复风格、记忆与归档偏好；保存后同步到 `/me` 并随 run 发送 `max_steps`。
 - `src/components/TopBar.tsx`：顶栏。边栏开关、当前空间切换、活动/通知/Pulse 入口；不再承载模型、Agent、账号或设置。
-- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令），不再平铺；输入框右侧提供统一的“模型与思考强度”选择器，在同一面板内按「内置 / 团队 / 个人」模型列表分组选择模型并配置思考强度，展示上下文、多模态、思考与工具能力徽标；权限模式保持独立选择器；智能体统一通过输入框内 `@智能体` 选择。思考过程、工具调用与工具结果统一默认折叠，入口展示 emoji 图标、状态与步骤进度，点击后展开等宽明细日志；助手消息提供带选中态与结果提示的“有帮助 / 需改进”反馈 UI。
+- `src/components/ChatPanel.tsx`：消息流与底部输入框/发送/停止。`+` 打开垂直下拉菜单（附件、搜索/学习/代码等模式、插件命令）；输入框下方是紧凑的模型与权限控制行，模型与思考强度在同一面板配置，权限保持独立选择器，智能体通过输入框内 `@智能体` 选择。连续思考/工具步骤按调用 ID 配对并聚合为默认折叠的执行区域，Shell 步骤展示 `Shell`、`$ command`、独立输出和成功/失败页脚，其余工具展示对应输入输出，MCP App、来源和审批继续保留。
 - `src/components/ModelSelect.tsx`：统一的模型选择器，从 `GET /models` 读取内置、团队与个人模型列表，供定时任务、Agent、个人默认模型、空间默认模型等位置复用，不再人工输入模型名称。
 - `src/components/ModelConfigPanel.tsx`：模型配置管理面板。支持团队/个人模型配置、Base URL + Token、下拉选择受支持的 Provider、一键拉取模型、编辑模型上下文窗口/最大输出/多模态/工具调用/思考能力，以及删除配置；保存后立即刷新模型选择器。
 - `src/composer-context.ts`：Composer 上下文纯函数，按 NSH `Input` 光标位置识别 `@query`，排除邮箱，负责过滤/分组、精确移除 token 与 ID 去重。
@@ -125,8 +125,8 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `GET /sessions/{id}/messages?limit=&before=<message_id>` → 最近一页或更早一页 `Message[]`（时间正序）
   - `GET /artifacts?limit=` → 当前空间最近画布页面（默认 100，最大 200）
   - `POST /sessions/{id}/prediction` `{model?}` → `{suggestion, model}`；最新消息不是助手消息时 `suggestion` 为 `null`
-  - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,visibility,created_by_user_id,role,created_at}`
-  - `POST /projects` `{name, instructions?, default_model?, visibility?}` → 201 `Project`
+  - `GET /projects` → `Project[]` = `{id,name,instructions,default_model,repository_url,visibility,created_by_user_id,role,created_at}`
+  - `POST /projects` `{name, instructions?, default_model?, repository_url?, visibility?}` → 201 `Project`
   - `PATCH /projects/{id}`（任意子集）→ 200 `Project`
   - `DELETE /projects/{id}` → 204
   - `GET/POST /projects/{id}/shares` → 项目分享记录 / `{share, token, path}`
@@ -167,7 +167,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
   - `DELETE /agents/{id}` → 204
   - `GET/POST /mcp-servers`、`PATCH/DELETE /mcp-servers/{id}`
   - `POST /mcp-servers/{id}/oauth/start` `{label?, account_hint?}`、`GET /mcp-servers/oauth/callback`、`PUT /mcp-servers/{id}/oauth/{connection_id}/default`、`DELETE /mcp-servers/{id}/oauth/{connection_id}`、`DELETE /mcp-servers/{id}/oauth` → 多账号 OAuth 连接管理
-  - `GET/PUT/DELETE /github/connection` → 查询、验证并加密保存或断开当前用户的 GitHub Token
+  - `GET/PUT/DELETE /github/connection` → 查询、验证并加密保存或断开当前用户的 GitHub Token；`PUT` 可带 `base_url`
   - `GET/POST /hooks`、`PUT/DELETE /hooks/{id}` → 管理受信任的 MCP Tool / Command 生命周期 Hook
   - `GET /skills`、`POST /skills/import`、`DELETE /skills/{id}`
   - `GET/PATCH /space/settings` → 模型白名单、默认模型、工作区统一指令、工作区 IP CIDR 允许列表、run 配额、保留策略与 Legal Hold
@@ -248,7 +248,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 侧栏“定时任务”打开独立主视图，可选择一次性、固定间隔、每天、工作日、每周指定星期或每月指定日期，并配置 IANA 时区与本地执行时间；新建/编辑任务使用结构化弹窗，模型从模型配置列表中选择。
 - 设置 → 策略可启用/关闭 Legal Hold 并填写原因；设置 → 审计可按关键词导出 JSONL/CSV 合规会话，保全期间删除入口返回 `409 legal_hold`。
 - 设置 → 工具：HTTP MCP 注册时可勾选“使用 OAuth 授权”（可选填 Client ID，留空自动注册）；OAuth 令牌按用户与连接隔离，列表显示当前账号的全部连接，支持新增命名账号（可填写非敏感账号提示）、“刷新”、切换默认账号和单独断开；删除默认账号后自动提升剩余账号。Composer `@MCP` 可为每个 Server 单选连接账号或打开「管理连接器」，选择随 run/branch 的 `mcp_accounts` 发送。
-- 设置 → 工具：GitHub 卡片支持填写 Personal Access Token，网关验证后加密保存并显示 `@login` 与显示名称，可随时替换或断开；连接令牌只供当前用户发起的 run 使用，Coding Agent 可通过 `github_read` 搜索仓库并检查 Issue/PR/源码，并通过需审批的 `github_write` 创建分支、原子提交多文件、创建 PR 或评论。
+- 设置 → 个人授权：统一代码仓库授权表单支持选择 GitHub/GitLab、填写服务 URL 与 Token，网关验证后加密保存并显示 `@login` 与服务地址，可随时更新或断开；GitHub 工具使用连接记录中的 API 地址，Coding Agent 可继续使用 `github_read` / `github_write`。
 - 设置 → 工具：Agent Hooks 卡片支持选择 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` 与 `mcp_tool` / `command` handler，填写正则 matcher、MCP Server/Tool 与 JSON 参数模板，或填写由已连接云电脑执行的 Shell 命令；支持 1–600 秒超时、启停和删除，Hook 由 worker 在对应生命周期并发执行。
 - MCP 工具结果含 `structuredContent` 或资源链接时，工具卡片展开后显示结构化字段与可打开资源；图片块作为助手图片展示。
 - TopBar “Pulse” 打开每日摘要面板：列出最近会话、长期记忆与待办任务卡片，支持“生成今日 Pulse”和“标记已读”。
@@ -290,7 +290,7 @@ mise x nsh@0.11.1 -- nsh build apps/client
 - 设置 → 知识库顶部“项目范围”选择器可按项目过滤集合/文档并在该项目下新建集合；Composer `@知识` 可选择多个集合作为本次 run/branch 的检索范围，以 `knowledge_collection_ids` 发送（空值不发送），芯片可逐个移除。
 - 编辑/重新生成后进入同一会话的隐藏分支；消息区上方显示 `分支 i/N` 切换器（`branch-prev` / `branch-next`），侧栏只显示根会话，`GET /sessions/{id}/family` 提供分支列表。
 - 标题栏“提示词”打开提示词库对话框：列出当前空间已保存的提示词，支持“使用”填入输入框、删除，以及把当前输入保存为新提示词（`GET/POST /prompts`、`DELETE /prompts/{id}`）。
-- 新建项目对话框提交 `POST /projects`，成功后自动切到新项目并刷新会话列表；选中项目后可编辑名称/指令（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
+- 新建项目对话框提交 `POST /projects`，可填写 Git 仓库地址或在桌面端选择本机文件夹；成功后自动切到新项目并刷新会话列表。本机路径按服务端/用户/项目保存在客户端配置目录，交互式 run 以 `workspace_root` 发送；选中项目后可编辑名称/指令/来源（`PATCH /projects/{id}`）或二次确认删除（`DELETE /projects/{id}`，会话保留并转为无项目）。
 - 编辑项目时可打开“分享”对话框，生成、复制并撤销可过期的项目模板链接；公开页只展示项目指令、默认模型、会话标题与文件名，不泄露消息正文和文件内容。
 - 新建/编辑项目可选择“空间成员可见”或“仅协作者可见”；编辑私有项目时可管理协作者，设置“可编辑”或“只读”权限并移除成员。
 - 模型与思考强度选择器渲染 `GET /models` 返回的内置、团队与个人模型列表，模型选择记在 `ui.model`，思考强度记在 `ui.reasoning_effort`；团队/个人模型通过配置 selector 发送，内置模型以 `provider:id` 发送，服务端按 space 白名单与配置可见性校验。

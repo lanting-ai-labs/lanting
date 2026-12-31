@@ -1758,11 +1758,47 @@ impl ToolExecutor for SpaceScopedTools {
     }
 
     async fn context_for(&self, mut ctx: ToolContext) -> ToolContext {
-        if ctx.computer_id.is_none() {
+        if ctx.workspace_root.is_some() && local_computer_enabled() {
+            ctx.computer_id = Some(local_computer_id());
+        } else if ctx.computer_id.is_none() {
             ctx.computer_id =
                 find_attached_computer(&self.store, ctx.tenant_id, ctx.space_id).await;
         }
         ctx
+    }
+
+    async fn validate_context(&self, ctx: &ToolContext) -> Result<(), String> {
+        let Some(root) = ctx.workspace_root.as_deref() else {
+            return Ok(());
+        };
+        if !local_computer_enabled() {
+            return Err(
+                "this project is bound to a local folder, but the local computer is disabled"
+                    .to_owned(),
+            );
+        }
+        let computer = ctx.computer_id.ok_or_else(|| {
+            "the local computer is unavailable for this project folder".to_owned()
+        })?;
+        if computer != local_computer_id() {
+            return Err("the project folder can only run on the local computer".to_owned());
+        }
+        let base = self
+            .computerd_url
+            .replace("{computer_id}", &computer.to_string());
+        let response = lanting_tools::computerd_client()
+            .get(format!("{}/fs", base.trim_end_matches('/')))
+            .query(&[("path", root)])
+            .send()
+            .await
+            .map_err(|error| format!("could not validate the project folder: {error}"))?;
+        if !response.status().is_success() {
+            return Err(
+                "the project folder does not exist or is outside the local computer workspace"
+                    .to_owned(),
+            );
+        }
+        Ok(())
     }
 
     async fn specs_for(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
@@ -1887,9 +1923,12 @@ impl ComputerProjectDocs {
 #[async_trait::async_trait]
 impl ProjectDocProvider for ComputerProjectDocs {
     async fn load(&self, context: &ProjectDocContext) -> Result<Vec<ProjectDoc>, String> {
-        let Some(computer_id) =
+        let computer_id = if context.workspace_root.is_some() && local_computer_enabled() {
+            Some(local_computer_id())
+        } else {
             find_attached_computer(&self.store, context.tenant_id, context.space_id).await
-        else {
+        };
+        let Some(computer_id) = computer_id else {
             return Ok(Vec::new());
         };
         let base = self
@@ -1898,6 +1937,13 @@ impl ProjectDocProvider for ComputerProjectDocs {
             .trim_end_matches('/')
             .to_owned();
         let filenames = project_doc_filenames(&self.fallback_filenames);
+        let filenames: Vec<String> = filenames
+            .into_iter()
+            .map(|filename| match context.workspace_root.as_deref() {
+                Some(root) => format!("{}/{}", root.trim_end_matches(['/', '\\']), filename),
+                None => filename,
+            })
+            .collect();
         Ok(
             fetch_project_doc(&self.http, &base, &filenames, self.max_bytes)
                 .await
@@ -2654,7 +2700,7 @@ async fn build_space_tool_executor(
         run_id,
     } = scope;
     let mcp_accounts = load_run_mcp_accounts(store, tenant_id, run_id).await;
-    let github_token = match user_id {
+    let github_connection = match user_id {
         Some(user_id) => load_github_token(store, tenant_id, space_id, user_id).await,
         None => None,
     };
@@ -2685,12 +2731,7 @@ async fn build_space_tool_executor(
             provider_resolver,
             store.clone(),
         )));
-    if let Some(token) = github_token {
-        let api_base_url = std::env::var(lanting_tools::ENV_GITHUB_API_URL)
-            .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| lanting_tools::DEFAULT_GITHUB_API_URL.to_owned());
+    if let Some((token, api_base_url)) = github_connection {
         local = local.with_github_tools(token, api_base_url);
     }
     if let Some(object_store) = S3Store::from_env() {
@@ -2841,7 +2882,7 @@ async fn load_github_token(
     tenant_id: TenantId,
     space_id: SpaceId,
     user_id: UserId,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut tx = match store.begin_tenant(tenant_id).await {
         Ok(tx) => tx,
         Err(err) => {
@@ -2877,7 +2918,7 @@ async fn load_github_token(
         }
     };
     match String::from_utf8(plaintext) {
-        Ok(token) if !token.trim().is_empty() => Some(token),
+        Ok(token) if !token.trim().is_empty() => Some((token, secret.base_url)),
         Ok(_) => None,
         Err(_) => {
             tracing::warn!(login = %secret.login, "GitHub token is not valid UTF-8");
@@ -4725,6 +4766,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 serde_json::json!({"prompt": "a fox"}),
             )
@@ -4864,6 +4906,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 serde_json::json!({"prompt": "a fox running through snow"}),
             )
@@ -4896,6 +4939,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 serde_json::json!({
                     "prompt": "make it rain",
@@ -4928,6 +4972,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 serde_json::json!({
                     "scenes": [
@@ -5019,6 +5064,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 serde_json::json!({
                     "prompt": "add a hat",
@@ -5571,6 +5617,7 @@ mod tests {
                 name: "Scheduled project",
                 instructions: "",
                 default_model: Some("project-default-model"),
+                repository_url: None,
                 visibility: "space",
                 created_by_user_id: Some(user.id),
             },

@@ -53,10 +53,8 @@ pub const CODE_PROVIDER_ERROR: &str = "provider_error";
 pub const CODE_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 /// Stable error code when the tool loop exhausts its step budget.
 pub const CODE_BUDGET_EXCEEDED: &str = "budget_exceeded";
-/// Maximum model/tool iterations in one run.
-pub const MAX_TOOL_STEPS: usize = 8;
-/// Maximum tool calls in one run.
-pub const MAX_TOOL_CALLS: usize = 16;
+/// Stable error code when a project-local workspace cannot be used.
+pub const CODE_WORKSPACE_UNAVAILABLE: &str = "workspace_unavailable";
 /// Poll interval while waiting for an approval.
 pub const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum time a run waits for one approval.
@@ -189,6 +187,13 @@ impl RunExecutor {
     ) -> Result<RunOutcome, AgentError> {
         let mut run = storage.load_run(tenant_id, run_id).await?;
         let budget = RunBudget::from_value(&run.budget);
+        let workspace_root = run
+            .budget
+            .get("workspace_root")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let started_at = Instant::now();
         let stored = storage
             .load_messages(tenant_id, run.session_id, run.summary_covered_messages)
@@ -240,10 +245,38 @@ impl RunExecutor {
                 user_id: run.user_id,
                 session_id: run.session_id,
                 project_id: run.project_id,
+                workspace_root: workspace_root.clone(),
             })
             .await
             .unwrap_or_default();
         let mut system = build_system_prompt(&run, &recalled, &past_history, &project_docs);
+        let tool_context = self
+            .tools
+            .context_for(ToolContext {
+                tenant_id,
+                space_id: run.space_id,
+                session_id: run.session_id,
+                run_id,
+                user_id: run.user_id,
+                agent_id: run.agent_id,
+                computer_id: self.computer_id,
+                workspace_root,
+            })
+            .await;
+        if let Err(message) = self.tools.validate_context(&tool_context).await {
+            return self
+                .fail(
+                    storage,
+                    tenant_id,
+                    run_id,
+                    &run,
+                    CODE_WORKSPACE_UNAVAILABLE,
+                    message,
+                    appended,
+                    None,
+                )
+                .await;
+        }
 
         let provider = match &self.provider_resolver {
             Some(resolver) => match resolver.resolve(tenant_id, run.space_id, &run.model).await {
@@ -270,18 +303,6 @@ impl RunExecutor {
         run.model = upstream_model_id(&run.model).to_owned();
         let model_capabilities = provider.capabilities(&run.model);
 
-        let tool_context = self
-            .tools
-            .context_for(ToolContext {
-                tenant_id,
-                space_id: run.space_id,
-                session_id: run.session_id,
-                run_id,
-                user_id: run.user_id,
-                agent_id: run.agent_id,
-                computer_id: self.computer_id,
-            })
-            .await;
         if let Some(computer_id) = tool_context.computer_id {
             appended += self
                 .append_and_publish(
@@ -700,7 +721,9 @@ impl RunExecutor {
             messages.push(ChatMessage::new(Role::Assistant, step_parts));
             for (call_id, name, mut args) in calls {
                 tool_calls += 1;
-                if budget.max_steps.is_some() && tool_calls > budget.max_tool_calls {
+                if let Some(max_tool_calls) = budget.max_tool_calls
+                    && tool_calls > max_tool_calls
+                {
                     return self
                         .fail(
                             storage,
@@ -708,7 +731,7 @@ impl RunExecutor {
                             run_id,
                             &run,
                             CODE_BUDGET_EXCEEDED,
-                            format!("tool call budget of {} exceeded", budget.max_tool_calls),
+                            format!("tool call budget of {max_tool_calls} exceeded"),
                             appended,
                             usage,
                         )
@@ -1341,9 +1364,10 @@ fn part_text(parts: &[Part]) -> String {
 
 #[derive(Clone, Copy, Debug)]
 struct RunBudget {
-    /// `None` means no tool-loop step limit.
+    /// `None` means no tool-loop step limit. This is also the default.
     max_steps: Option<usize>,
-    max_tool_calls: usize,
+    /// `None` means no tool-call count limit.
+    max_tool_calls: Option<usize>,
     max_tokens: Option<u64>,
     max_wall_time: Option<Duration>,
 }
@@ -1352,14 +1376,10 @@ impl RunBudget {
     fn from_value(value: &serde_json::Value) -> Self {
         let integer = |key: &str| value.get(key).and_then(serde_json::Value::as_u64);
         Self {
-            max_steps: match integer("max_steps") {
-                Some(0) => None,
-                Some(value) => Some(value as usize),
-                None => Some(MAX_TOOL_STEPS),
-            },
-            max_tool_calls: integer("max_tool_calls")
-                .map(|value| value as usize)
-                .unwrap_or(MAX_TOOL_CALLS),
+            max_steps: integer("max_steps")
+                .filter(|value| *value > 0)
+                .map(|value| value as usize),
+            max_tool_calls: integer("max_tool_calls").map(|value| value as usize),
             max_tokens: integer("max_tokens"),
             max_wall_time: integer("max_wall_time_secs").map(Duration::from_secs),
         }
@@ -1402,6 +1422,17 @@ fn build_system_prompt(
         sections.push(format!(
             "Project instructions:\n{}",
             run.project_instructions.trim()
+        ));
+    }
+    if let Some(workspace_root) = run
+        .budget
+        .get("workspace_root")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        sections.push(format!(
+            "Project workspace root: {workspace_root}\nUse this directory as the default working directory for computer_exec, computer_fs and repository guidance. Keep file operations inside this workspace unless the user explicitly requests otherwise."
         ));
     }
     for doc in project_docs {
@@ -2684,6 +2715,36 @@ mod tests {
                 video_urls: Vec::new(),
                 file_outputs: Vec::new(),
             })
+        }
+    }
+
+    struct RejectWorkspaceTool;
+
+    #[async_trait]
+    impl ToolExecutor for RejectWorkspaceTool {
+        fn specs(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn approval(&self, _name: &str) -> ApprovalPolicy {
+            ApprovalPolicy::Deny
+        }
+
+        async fn validate_context(&self, ctx: &ToolContext) -> Result<(), String> {
+            if ctx.workspace_root.is_some() {
+                Err("project folder is unavailable".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ToolContext,
+            name: &str,
+            _args: Value,
+        ) -> Result<ToolOutput, lanting_tools::ToolError> {
+            Err(lanting_tools::ToolError::Unknown(name.to_owned()))
         }
     }
 
@@ -3991,6 +4052,63 @@ mod tests {
                 .iter()
                 .any(|part| matches!(part, Part::Text { text } if text.contains("done")))
         }));
+    }
+
+    #[tokio::test]
+    async fn omitted_max_steps_is_unlimited_by_default() {
+        let run_id = run_id();
+        let mut turns: Vec<ScriptedTurn> = (0..10)
+            .map(|_| ScriptedTurn::tool_call("computer_exec", json!({"command": "pwd"})))
+            .collect();
+        turns.push(ScriptedTurn::text("done"));
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "keep working")
+            .with_agent(vec!["computer_exec".to_owned()], Vec::new())
+            .with_budget(json!({"permission_mode": "full_access"}));
+        let provider = Arc::new(MockProvider::new(turns));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(EchoTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert!(storage.inserted_messages().iter().any(|message| {
+            message
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Text { text } if text.contains("done")))
+        }));
+    }
+
+    #[tokio::test]
+    async fn workspace_validation_failure_stops_the_run_before_the_provider() {
+        let run_id = run_id();
+        let storage = MockStorage::new(session_id(), "mock-model")
+            .with_user_message(run_id, "inspect the project")
+            .with_budget(json!({"workspace_root": "/missing/project"}));
+        let provider = Arc::new(MockProvider::new(Vec::<ScriptedTurn>::new()));
+        let executor = RunExecutor::new(
+            provider,
+            Arc::new(MemoryPublisher::new()),
+            Arc::new(NeverCancel),
+        )
+        .with_tools(Arc::new(RejectWorkspaceTool));
+
+        let outcome = executor
+            .execute(&storage, run_id, tenant_id())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert!(storage.event_kinds().iter().any(|event| matches!(
+            event,
+            RunEventKind::RunError { code, .. } if code == CODE_WORKSPACE_UNAVAILABLE
+        )));
     }
 
     #[tokio::test]

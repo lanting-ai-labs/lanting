@@ -838,6 +838,7 @@ impl MockBackend {
             name: name.to_owned(),
             instructions: String::new(),
             default_model: None,
+            repository_url: None,
             visibility: "space".to_owned(),
             created_by_user_id: None,
             role: "owner".to_owned(),
@@ -4154,6 +4155,7 @@ impl Backend for MockBackend {
             name: new.name,
             instructions: new.instructions,
             default_model: new.default_model,
+            repository_url: new.repository_url,
             visibility: new.visibility,
             created_by_user_id: actor.map(|principal| principal.user_id),
             role: "owner".to_owned(),
@@ -4503,6 +4505,7 @@ impl Backend for MockBackend {
             name,
             instructions: snapshot.instructions,
             default_model: snapshot.default_model,
+            repository_url: None,
             visibility: "space".to_owned(),
             created_by_user_id: crate::state::current_actor().map(|actor| actor.user_id),
             role: "owner".to_owned(),
@@ -6547,6 +6550,7 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         _user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitHubConnectionView, GitHubConnectionError> {
         let token = token.trim();
@@ -6565,6 +6569,7 @@ impl Backend for MockBackend {
             login: Some("mock-github-user".to_owned()),
             display_name: Some("Mock GitHub User".to_owned()),
             avatar_url: Some("https://avatars.example.invalid/mock".to_owned()),
+            base_url: base_url.map(str::to_owned),
             created_at: Some(timestamp()),
             updated_at: Some(timestamp()),
         };
@@ -6597,6 +6602,7 @@ impl Backend for MockBackend {
         _tenant_id: TenantId,
         _space_id: SpaceId,
         _user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitLabConnectionView, GitLabConnectionError> {
         let token = token.trim();
@@ -6615,6 +6621,7 @@ impl Backend for MockBackend {
             login: Some("mock-gitlab-user".to_owned()),
             display_name: Some("Mock GitLab User".to_owned()),
             avatar_url: Some("https://gitlab.example.invalid/mock".to_owned()),
+            base_url: base_url.map(str::to_owned),
             created_at: Some(timestamp()),
             updated_at: Some(timestamp()),
         };
@@ -7862,6 +7869,7 @@ impl Backend for MockBackend {
                         name: project.name.trim().to_owned(),
                         instructions: project.instructions.trim().to_owned(),
                         default_model: project.default_model,
+                        repository_url: None,
                         visibility: "space".to_owned(),
                     },
                 )
@@ -10309,6 +10317,7 @@ async fn shared_projects_expose_safe_templates_and_import_as_copies() {
         name: "Research".to_owned(),
         instructions: "Cite every source".to_owned(),
         default_model: Some("mock-model".to_owned()),
+        repository_url: None,
         visibility: "space".to_owned(),
         created_by_user_id: None,
         role: "owner".to_owned(),
@@ -10569,6 +10578,7 @@ async fn private_project_access_is_enforced_for_collaborators() {
                 name: "Private".to_owned(),
                 instructions: String::new(),
                 default_model: None,
+                repository_url: None,
                 visibility: "private".to_owned(),
             },
         ),
@@ -10696,6 +10706,47 @@ async fn a_project_without_a_name_is_400() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(response).await["code"], json!("empty_name"));
+}
+
+#[tokio::test]
+async fn project_repository_url_is_validated_and_returned() {
+    let app = router(Role::Owner, MockBackend::default());
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Lanting",
+                "repository_url": "git@github.com:lanting-ai-labs/lanting.git"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        body_json(response).await["repository_url"],
+        json!("git@github.com:lanting-ai-labs/lanting.git")
+    );
+
+    let invalid = app
+        .oneshot(request(
+            "POST",
+            "/projects",
+            Some(TOKEN),
+            Some(json!({
+                "name": "Lanting",
+                "repository_url": "https://user:secret@github.com/org/repo"
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(invalid).await["code"],
+        json!("invalid_repository_url")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -18592,6 +18643,7 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
                 "permission_mode": "approve_for_me",
                 "mode": "search",
                 "max_steps": 32,
+                "workspace_root": "/home/member/code/lanting",
             })),
         ))
         .await
@@ -18605,7 +18657,8 @@ async fn run_accepts_agent_and_reasoning_effort_options() {
             "reasoning_effort": "high",
             "permission_mode": "approve_for_me",
             "mode": "search",
-            "max_steps": 32
+            "max_steps": 32,
+            "workspace_root": "/home/member/code/lanting"
         }))
     );
 

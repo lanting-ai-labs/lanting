@@ -37,8 +37,8 @@ pub use cancel::{
 pub use context::{ContextPlan, ContextPlanError, plan_context};
 pub use error::AgentError;
 pub use executor::{
-    CODE_CANCELLED, CODE_CONTEXT_LENGTH_EXCEEDED, CODE_PROVIDER_ERROR, DEFAULT_BATCH_BYTES,
-    DEFAULT_BATCH_DELAY, RunExecutor, RunOutcome, split_turn,
+    CODE_CANCELLED, CODE_CONTEXT_LENGTH_EXCEEDED, CODE_PROVIDER_ERROR, CODE_WORKSPACE_UNAVAILABLE,
+    DEFAULT_BATCH_BYTES, DEFAULT_BATCH_DELAY, RunExecutor, RunOutcome, split_turn,
 };
 pub use hooks::{HookContext, HookEvent, HookExecutor, HookResult, NoHooks};
 pub use map::{SessionContext, build_chat_request, fold_parts, map_stream_event};

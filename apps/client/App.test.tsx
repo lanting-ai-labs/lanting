@@ -126,7 +126,29 @@ test("tool_result 的 is_error 渲染成失败提示", async () => {
   await app.press("id:send-message");
   await app.waitFor("id:voice-mode");
 
-  expect(app.texts()).toContain("tool.result · call_1 · 失败");
+  expect(app.texts()).toContain("call_1");
+  expect(app.texts()).toContain("失败");
+});
+
+test("实时 tool_call 与 tool_result 会配对成 Shell 步骤", async () => {
+  const successResult =
+    "id: 3\nevent: tool.result\ndata: " +
+    '{"run_id":"00000000-0000-0000-0000-00000000000d","seq":3,"kind":{"type":"tool_result","id":"call_1","content":"/workspace","is_error":false},"created_at":"2023-11-14T22:13:20Z"}' +
+    "\n\n";
+  const app = await open("./App.tsx", {
+    storage: { "auth.token": "test-token" },
+    network: routes({
+      body: RUN_STARTED_FRAME + TOOL_CALL_FRAME + successResult + RUN_COMPLETED_FRAME,
+    }),
+  });
+
+  await app.type("id:message-input", "run pwd");
+  await app.press("id:send-message");
+  await app.waitFor("text:pwd");
+  await app.press("id:tool-toggle-tool-call-call_1");
+  await app.waitFor("text:Shell");
+  await app.waitFor("text:$ pwd");
+  await app.waitFor("text:/workspace");
 });
 
 test("需要审批的工具调用显示批准与拒绝按钮", async () => {
@@ -257,14 +279,20 @@ test("思考过程与工具调用默认折叠，点击后展开", async () => {
     },
   });
 
-  await app.waitFor("text:思考过程");
-  expect(app.texts()).toContain("🧠");
+  await app.waitFor("text:执行过程 · 2 步");
+  expect(app.texts()).toContain("🛠️");
   expect(app.texts()).toContain("已完成");
-  await app.waitFor("text:步骤 1/3");
   expect(app.shows("text:先分析风险")).toBe(false);
   expect(app.shows("text:/workspace")).toBe(false);
+  await app.press("id:tool-group-toggle-tool-group:assistant-1:reasoning:0:assistant-1:call:call-1:1");
+  await app.waitFor("text:思考过程");
+  await app.press("id:tool-toggle-assistant-1:call:call-1:1");
+  await app.waitFor("text:Shell");
+  await app.waitFor("text:$ pwd");
+  await app.waitFor("text:/workspace");
   await app.press("id:tool-toggle-assistant-1:reasoning:0");
   await app.waitFor("text:思考日志");
   await app.waitFor("text:先分析风险");
   expect(app.shows("id:tool-detail-assistant-1:reasoning:0")).toBe(true);
+  expect(app.shows("text:Shell")).toBe(false);
 });

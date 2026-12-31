@@ -143,6 +143,8 @@ const MIGRATION: &str = concat!(
     include_str!("../migrations/0079_gitlab_connections.sql"),
     "\n",
     include_str!("../migrations/0080_connectors.sql"),
+    "\n",
+    include_str!("../migrations/0081_project_sources_and_connection_urls.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");

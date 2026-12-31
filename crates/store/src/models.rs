@@ -1002,6 +1002,8 @@ pub struct GitHubConnectionRow {
     pub display_name: String,
     /// Optional GitHub avatar URL.
     pub avatar_url: String,
+    /// Normalized GitHub REST API base URL.
+    pub base_url: String,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
@@ -1015,6 +1017,7 @@ pg_row!(GitHubConnectionRow, |row| {
     login: row.try_get("login")?,
     display_name: row.try_get("display_name")?,
     avatar_url: row.try_get("avatar_url")?,
+    base_url: row.try_get("base_url")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });
@@ -1034,6 +1037,8 @@ pub struct GitLabConnectionRow {
     pub display_name: String,
     /// Optional GitLab avatar URL.
     pub avatar_url: String,
+    /// Normalized GitLab API base URL.
+    pub base_url: String,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last update timestamp.
@@ -1047,6 +1052,7 @@ pg_row!(GitLabConnectionRow, |row| {
     login: row.try_get("login")?,
     display_name: row.try_get("display_name")?,
     avatar_url: row.try_get("avatar_url")?,
+    base_url: row.try_get("base_url")?,
     created_at: row.try_get("created_at")?,
     updated_at: row.try_get("updated_at")?,
 });
@@ -2306,6 +2312,8 @@ pub struct ProjectRow {
     pub instructions: String,
     /// Default model for runs started in the project, when one is chosen.
     pub default_model: Option<String>,
+    /// Optional shared repository URL associated with the project.
+    pub repository_url: Option<String>,
     /// `space` or `private`.
     pub visibility: String,
     /// User who created the project, when known.
@@ -2368,6 +2376,7 @@ pg_row!(ProjectRow, |row| {
     name: row.try_get("name")?,
     instructions: row.try_get("instructions")?,
     default_model: row.try_get("default_model")?,
+    repository_url: row.try_get("repository_url")?,
     visibility: row.try_get("visibility")?,
     created_by_user_id: row
         .try_get::<Option<Uuid>, _>("created_by_user_id")?

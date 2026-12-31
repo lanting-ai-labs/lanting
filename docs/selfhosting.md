@@ -120,6 +120,12 @@ required for every endpoint except `/healthz`; keep it out of logs and version
 control. Narrow `LANTING_COMPUTERD_WORKSPACE` if the model should not see the
 entire home directory.
 
+Desktop clients can bind a project to a local folder. The absolute path stays
+in the client's own config directory and is sent as `workspace_root` only for
+interactive runs. The worker validates it through `computerd` and rejects
+paths outside `LANTING_COMPUTERD_WORKSPACE`; repository URLs stored on the
+project are shared metadata and are not automatically cloned.
+
 If you do not want host execution, leave `LANTING_LOCAL_COMPUTER_ENABLED=false`
 and do not install the daemon; cloud computers created through the API continue
 to work as before.

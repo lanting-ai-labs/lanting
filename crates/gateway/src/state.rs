@@ -82,9 +82,11 @@ use crate::collab::CollabHub;
 use crate::computer_ops::{ComputerOps, HttpComputerOps};
 use crate::github::{
     GitHubConnectionError, GitHubConnectionView, fetch_github_profile, github_api_url_from_env,
+    normalize_github_base_url,
 };
 use crate::gitlab::{
     GitLabConnectionError, GitLabConnectionView, fetch_gitlab_profile, gitlab_api_url_from_env,
+    normalize_gitlab_base_url,
 };
 use crate::mcp_app::McpAppCallError;
 use crate::mcp_oauth::{McpOAuthCompletion, McpOAuthError, McpOAuthStart, McpOAuthStartInput};
@@ -1166,6 +1168,8 @@ pub struct ProjectView {
     pub instructions: String,
     /// Default model for runs started in the project.
     pub default_model: Option<String>,
+    /// Optional shared repository URL associated with the project.
+    pub repository_url: Option<String>,
     /// `space` or `private`.
     pub visibility: String,
     /// User who created the project, when known.
@@ -2664,6 +2668,8 @@ pub struct NewProjectInput {
     pub instructions: String,
     /// Default model for runs started in the project.
     pub default_model: Option<String>,
+    /// Optional shared repository URL.
+    pub repository_url: Option<String>,
     /// `space` or `private`.
     pub visibility: String,
 }
@@ -2679,6 +2685,8 @@ pub struct ProjectPatch {
     pub instructions: Option<String>,
     /// New default model.
     pub default_model: Option<Option<String>>,
+    /// New repository URL.
+    pub repository_url: Option<Option<String>>,
     /// New visibility.
     pub visibility: Option<String>,
 }
@@ -4729,6 +4737,7 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitHubConnectionView, GitHubConnectionError>;
 
@@ -4754,6 +4763,7 @@ pub trait Backend: Send + Sync {
         tenant_id: TenantId,
         space_id: SpaceId,
         user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitLabConnectionView, GitLabConnectionError>;
 
@@ -6467,6 +6477,7 @@ fn project_view(row: lanting_store::ProjectRow) -> ProjectView {
         name: row.name,
         instructions: row.instructions,
         default_model: row.default_model,
+        repository_url: row.repository_url,
         visibility: row.visibility,
         created_by_user_id: row.created_by_user_id,
         role: "owner".to_owned(),
@@ -10507,6 +10518,7 @@ impl Backend for PgBackend {
                 name: &new.name,
                 instructions: &new.instructions,
                 default_model: new.default_model.as_deref(),
+                repository_url: new.repository_url.as_deref(),
                 visibility: &new.visibility,
                 created_by_user_id: actor.map(|principal| principal.user_id),
             },
@@ -10544,6 +10556,7 @@ impl Backend for PgBackend {
                 name: patch.name,
                 instructions: patch.instructions,
                 default_model: patch.default_model,
+                repository_url: patch.repository_url,
                 visibility: patch.visibility,
             },
         )
@@ -10753,6 +10766,7 @@ impl Backend for PgBackend {
                 name: &name,
                 instructions: &snapshot.instructions,
                 default_model: snapshot.default_model.as_deref(),
+                repository_url: None,
                 visibility: "space",
                 created_by_user_id: current_actor().map(|principal| principal.user_id),
             },
@@ -13078,10 +13092,15 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitHubConnectionView, GitHubConnectionError> {
         let token = token.trim();
-        let profile = fetch_github_profile(&self.github_api_url, token).await?;
+        let base_url = match base_url.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => normalize_github_base_url(raw)?,
+            None => self.github_api_url.clone(),
+        };
+        let profile = fetch_github_profile(&base_url, token).await?;
         let cipher = self.cipher.as_ref().ok_or_else(|| {
             GitHubConnectionError::Config(
                 "LANTING_MASTER_KEY is required to store GitHub tokens".to_owned(),
@@ -13099,6 +13118,7 @@ impl Backend for PgBackend {
                 login: &profile.login,
                 display_name: &profile.display_name,
                 avatar_url: &profile.avatar_url,
+                base_url: &base_url,
                 ciphertext: &ciphertext,
                 nonce: &nonce,
             },
@@ -13139,10 +13159,15 @@ impl Backend for PgBackend {
         tenant_id: TenantId,
         space_id: SpaceId,
         user_id: UserId,
+        base_url: Option<&str>,
         token: &str,
     ) -> Result<GitLabConnectionView, GitLabConnectionError> {
         let token = token.trim();
-        let profile = fetch_gitlab_profile(&self.gitlab_api_url, token).await?;
+        let base_url = match base_url.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => normalize_gitlab_base_url(raw)?,
+            None => self.gitlab_api_url.clone(),
+        };
+        let profile = fetch_gitlab_profile(&base_url, token).await?;
         let cipher = self.cipher.as_ref().ok_or_else(|| {
             GitLabConnectionError::Config(
                 "LANTING_MASTER_KEY is required to store GitLab tokens".to_owned(),
@@ -13160,6 +13185,7 @@ impl Backend for PgBackend {
                 login: &profile.login,
                 display_name: &profile.display_name,
                 avatar_url: &profile.avatar_url,
+                base_url: &base_url,
                 ciphertext: &ciphertext,
                 nonce: &nonce,
             },
@@ -14354,6 +14380,7 @@ impl Backend for PgBackend {
                     name: project.name.trim(),
                     instructions: project.instructions.trim(),
                     default_model: project.default_model.as_deref(),
+                    repository_url: None,
                     visibility: "space",
                     created_by_user_id: Some(user_id),
                 },

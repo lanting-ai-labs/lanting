@@ -38,6 +38,8 @@ pub struct GitLabConnectionView {
     pub display_name: Option<String>,
     /// GitLab avatar URL, when available.
     pub avatar_url: Option<String>,
+    /// Normalized GitLab API base URL.
+    pub base_url: Option<String>,
     /// When the connection was first created.
     pub created_at: Option<DateTime<Utc>>,
     /// When the connection was last updated.
@@ -57,6 +59,7 @@ impl GitLabConnectionView {
             login: Some(row.login),
             display_name: (!row.display_name.is_empty()).then_some(row.display_name),
             avatar_url: (!row.avatar_url.is_empty()).then_some(row.avatar_url),
+            base_url: Some(row.base_url),
             created_at: Some(row.created_at),
             updated_at: Some(row.updated_at),
         }
@@ -81,6 +84,37 @@ pub fn gitlab_api_url_from_env() -> String {
         .map(|value| value.trim().trim_end_matches('/').to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_GITLAB_API_URL.to_owned())
+}
+
+/// Normalizes a GitLab web or API URL to the v4 API base.
+pub fn normalize_gitlab_base_url(raw: &str) -> Result<String, GitLabConnectionError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(GitLabConnectionError::Config(
+            "GitLab URL is required".to_owned(),
+        ));
+    }
+    let mut parsed = url::Url::parse(trimmed)
+        .map_err(|_| GitLabConnectionError::Config("GitLab URL is invalid".to_owned()))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(GitLabConnectionError::Config(
+            "GitLab URL must be an http(s) URL without credentials, query or fragment".to_owned(),
+        ));
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty() {
+        parsed.set_path("/api/v4");
+    } else if path != "/api/v4" {
+        return Err(GitLabConnectionError::Config(
+            "GitLab URL must be the site root or its /api/v4 endpoint".to_owned(),
+        ));
+    }
+    Ok(parsed.to_string().trim_end_matches('/').to_owned())
 }
 
 /// Validates the supplied token and returns the authenticated GitLab profile.
@@ -111,10 +145,9 @@ pub async fn fetch_gitlab_profile(
         .build()
         .map_err(|err| GitLabConnectionError::Protocol(err.to_string()))?
         .get(format!("{base}/user"))
-        .bearer_auth(token)
-        .header(reqwest::header::ACCEPT, "application/vnd.gitlab+json")
+        .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::USER_AGENT, "lanting-gateway")
-        .header("x-gitlab-api-version", "2022-11-28")
+        .header("PRIVATE-TOKEN", token)
         .send()
         .await
         .map_err(|err| GitLabConnectionError::Protocol(err.to_string()))?;
@@ -170,4 +203,23 @@ pub async fn fetch_gitlab_profile(
         display_name,
         avatar_url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_web_and_api_urls() {
+        assert_eq!(
+            normalize_gitlab_base_url("https://gitlab.com").unwrap(),
+            "https://gitlab.com/api/v4"
+        );
+        assert_eq!(
+            normalize_gitlab_base_url("https://gitlab.example.invalid/api/v4").unwrap(),
+            "https://gitlab.example.invalid/api/v4"
+        );
+        assert!(normalize_gitlab_base_url("ftp://gitlab.example.invalid").is_err());
+        assert!(normalize_gitlab_base_url("https://gitlab.com/group").is_err());
+    }
 }

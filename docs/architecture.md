@@ -165,6 +165,7 @@ flowchart LR
 | `0078_model_configs.sql` | RLS 保护的 `model_configs`：团队/个人模型配置、加密 Token、Base URL 与模型能力 JSON；按 tenant/space/scope 与 tenant/user 建索引 |
 | `0079_gitlab_connections.sql` | RLS 保护的 `gitlab_connections`：按用户保存加密 GitLab Token、登录名与头像，主键为 tenant/space/user |
 | `0080_connectors.sql` | 复用 `scheduled_tasks` 保存自定义 Webhook 连接器：新增可选 `agent_id` 与 `source_kind`（`task` / `connector`），并为连接器列表建立租户空间索引 |
+| `0081_project_sources_and_connection_urls.sql` | 项目增加可选 `repository_url`；GitHub/GitLab 连接增加规范化 `base_url`，保留原表与 RLS，兼容未传 URL 的旧客户端 |
 
 迁移按**文件名顺序**执行，只在一个全新的数据卷上跑一次；新增迁移只要放进
 `crates/store/migrations/` 就会被 `deploy/docker-compose.yml` 与 CI 自动带上。
@@ -507,7 +508,7 @@ sequenceDiagram
 | `GET` | `/compliance/conversations` | `?q=&from=&to=&user_id=&session_id=&limit=` | 合规检索结果（含完整消息、作者与保全状态） | `ReadAudit`（owner/admin） |
 | `GET` | `/compliance/export` | 同上 + `format=json\|jsonl\|csv` | 附件下载并记录 `compliance.export` 审计 | `ReadAudit`（owner/admin） |
 | `GET` | `/projects` | — | `Project[]` | `ReadProject` |
-| `POST` | `/projects` | `{name, instructions?, default_model?, visibility?}` | `Project`（201） | `WriteProject` |
+| `POST` | `/projects` | `{name, instructions?, default_model?, repository_url?, visibility?}` | `Project`（201）；仓库地址支持 HTTP(S)、SSH 与 `git@host:path`，拒绝内嵌凭据 | `WriteProject` |
 | `PATCH` | `/projects/{id}` | 同上，任意子集 | `Project` | `WriteProject` |
 | `DELETE` | `/projects/{id}` | — | 204（会话转为无项目） | `WriteProject` |
 | `GET` / `POST` | `/projects/{id}/shares` | `{expires_in_hours?}` | 分享记录 / `{share, token, path}`（201） | `ReadProject` / `WriteProject` |
@@ -528,7 +529,7 @@ sequenceDiagram
 | `GET` / `POST` | `/sessions/{id}/messages` | `GET`：`?limit=&before=<message_id>`；`POST`：与 run 相同的 `input` / `attachments` / 模型与模式字段 | `GET`：最近一页或锚点之前的 `Message[]`；`POST`：`{message, run}`，普通群聊消息只保存，显式 `@ChatGPT` 才创建 run（201） | `ReadSession` / `WriteSession`（触发 run 时另需 `CreateRun`） |
 | `GET` / `POST` | `/sessions/{id}/reads` | `POST`：`{message_id}` | 群聊参与者已读游标列表 / 当前用户推进后的游标 | `ReadSession` |
 | `GET` | `/sessions/{id}/export` | `?format=markdown\|json` | 完整会话文件（`text/markdown` 或 `application/json`） | `ReadSession` |
-| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids?}`；`permission_mode` 为 `request` / `approve_for_me` / `full_access`；attachments 支持 `text` / `image` / `document` / `audio` / `video` / `file` | `Run`（201）／`429 quota_exceeded`；知识集合按空间、项目 ACL 与 Agent 绑定校验；权限模式写入 run budget 并由 Worker 工具审批链路执行 | `CreateRun` |
+| `POST` | `/sessions/{id}/runs` | `{input:{type:"text", text}, model?, attachments?, agent_id?, reasoning_effort?, permission_mode?, mode?, mcp_accounts?, knowledge_collection_ids?, workspace_root?}`；`workspace_root` 仅用于桌面端绑定的本机项目目录 | `Run`（201）／`429 quota_exceeded`；知识集合按空间、项目 ACL 与 Agent 绑定校验；权限模式与本机工作目录写入 run budget 并由 Worker 校验执行 | `CreateRun` |
 | `POST` | `/sessions/{id}/branches` | `{before_message_id?, input, model?, attachments?, agent_id?, reasoning_effort?, mode?, mcp_accounts?, knowledge_collection_ids?}` | `{session, run}`（201） | `CreateRun` |
 | `GET` | `/sessions/{id}/family` | — | 根会话与全部隐藏分支（`SessionFamilyView[]`，根在前） | `ReadSession` |
 | `GET` | `/sessions/{id}/feedback` | — | 当前用户的 `MessageFeedback[]` | `ReadSession` |
@@ -603,7 +604,7 @@ sequenceDiagram
 | `DELETE` | `/mcp-servers/{id}/oauth/{connection_id}` | — | 断开指定账号，必要时自动提升默认账号 | `WriteTooling` |
 | `DELETE` | `/mcp-servers/{id}/oauth` | — | 断开当前用户全部 OAuth 账号 | `WriteTooling` |
 | `GET` | `/github/connection` | — | 当前用户的 GitHub 登录名、显示名、头像与连接时间（不含 token） | `ReadTooling` |
-| `PUT` | `/github/connection` | `{token}` | 验证 GitHub Token、加密保存并返回脱敏连接状态 | `WriteTooling` |
+| `PUT` | `/github/connection` | `{token, base_url?}` | 将站点或 API URL 规范化为 GitHub API 基址，验证 Token、加密保存并返回脱敏连接状态 | `WriteTooling` |
 | `DELETE` | `/github/connection` | — | 删除当前用户保存的 GitHub Token | `WriteTooling` |
 | `GET` / `POST` | `/hooks` | Hook 配置 / `{name, event, matcher?, handler_type?, server_name?, tool_name?, command?, input_template?, timeout_secs?, enabled?}` | 当前空间 Hook 列表 / 新建 Hook（201）；`handler_type` 缺省为 `mcp_tool` | `ReadTooling` / `WriteTooling` |
 | `PUT` / `DELETE` | `/hooks/{id}` | 替换 Hook 配置 | 更新后的 Hook / 204 | `WriteTooling` |

@@ -280,7 +280,18 @@ impl RunStorage for PgRunStorage {
         let row = runs::get(&mut tx, run_id).await?;
         let session = sessions::get(&mut tx, row.session_id).await?;
         let project_instructions = match session.project_id {
-            Some(project_id) => projects::get(&mut tx, project_id).await?.instructions,
+            Some(project_id) => {
+                let project = projects::get(&mut tx, project_id).await?;
+                match project.repository_url {
+                    Some(url) if project.instructions.trim().is_empty() => {
+                        format!("Repository URL: {url}")
+                    }
+                    Some(url) => {
+                        format!("{}\n\nRepository URL: {url}", project.instructions)
+                    }
+                    None => project.instructions,
+                }
+            }
             None => String::new(),
         };
         let workspace_instructions = integrations::get_space_settings(&mut tx, row.space_id)

@@ -23,6 +23,7 @@ import {
   ApiError,
   cancelRun,
   bulkSessions,
+  clearToken,
   createArtifact,
   createArtifactComment,
   createArtifactExport,
@@ -102,6 +103,7 @@ import {
   updateProject,
   updateSession,
   writeActiveSpace,
+  writeToken,
 } from "./api";
 import type {
   Agent,
@@ -150,6 +152,8 @@ import {
   REASONING_STORAGE_KEY,
   apiBaseUrl,
   ensureClientConfigLoaded,
+  loadLocalProjectWorkspace,
+  saveLocalProjectWorkspace,
 } from "./config";
 import { openArtifactCollab } from "./collab";
 import type { ArtifactCollabConnection } from "./collab";
@@ -162,7 +166,11 @@ import type { CollabParticipant, CursorPosition } from "./collab-protocol";
 import { describeError, formatDetail, modelKey, sortSessions } from "./format";
 import type { ChatAttachment, ChatMessage } from "./format";
 import { audioMime, documentMime, isDocumentMime, videoMime } from "./file-types";
-import { storedMessagesToChat } from "./messages";
+import {
+  storedMessagesToChat,
+  toolResultFields,
+  toolSummaryFromArgs,
+} from "./messages";
 import { activateExtensions } from "./extensions";
 import { workspacePluginCommands } from "./plugins";
 import type { PluginCommand } from "./plugins";
@@ -186,8 +194,11 @@ import type { SpeechLanguage, TtsVoice } from "./personalization";
 import {
   getActiveAccountId,
   loadAccounts,
+  loadRefreshToken,
   rememberActiveAccount,
+  removeRefreshToken,
   removeStoredAccount,
+  storeRefreshToken,
   switchStoredAccount,
 } from "./vault";
 import type { StoredAccount } from "./vault";
@@ -213,6 +224,8 @@ import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
 const MAX_QUEUED_MESSAGES = 20;
+let addAccountBackupToken: string | null = null;
+let addAccountBackupRefresh: string | null = null;
 
 interface QueuedMessage extends QueuedChatMessage {
   model: string | null;
@@ -395,6 +408,7 @@ export function App() {
   const branchFamily = signal<SessionFamilyMember[]>([]);
   const projects = signal<Project[]>([]);
   const activeProjectId = signal<string | null>(null);
+  const activeLocalProjectPath = signal<string | null>(null);
   const projectShareOpen = signal(false);
   const projectShareTarget = signal<Project | null>(null);
   const projectShares = signal<ProjectShare[]>([]);
@@ -426,6 +440,7 @@ export function App() {
   const spaces = signal<Membership[]>([]);
   const activeSpace = signal<string | null>(null);
   const needsAuth = signal(false);
+  const authGateMode = signal<"login" | "add-account">("login");
   const experimental = signal(true);
   const selectedModel = signal<string | null>(null);
   const workspaceDefaultModel = signal<string | null>(null);
@@ -433,7 +448,7 @@ export function App() {
   const selectedAgentId = signal<string | null>(null);
   const reasoningEffort = signal<ReasoningEffort | null>(null);
   const permissionMode = signal<PermissionMode>("request");
-  const maxToolSteps = signal<number | null>(null);
+  const maxToolSteps = signal<number>(0);
   const pluginExtensionApi = {
     version: "1.0",
     registerComposerCommand(input: {
@@ -1727,6 +1742,7 @@ export function App() {
             updateMessage(id, (message) => ({
               ...message,
               detail: `${message.detail ?? ""}${event.text}`,
+              toolInput: `${message.toolInput ?? ""}${event.text}`,
             }));
           } else {
             appendMessage({
@@ -1736,36 +1752,86 @@ export function App() {
               streaming: false,
               title: "reasoning",
               detail: event.text,
+              toolName: "reasoning",
+              toolSummary: "思考过程",
+              toolInput: event.text,
+              toolStatus: "running",
               collapsed: true,
             });
           }
         }
         break;
       case "tool.call":
+        {
+          const callId = event.id ?? localId("call");
+          const name = event.name ?? "tool";
         appendMessage({
-          id: `tool-call-${event.id ?? localId("call")}`,
+          id: `tool-call-${callId}`,
           role: "tool",
           text: "",
           streaming: false,
-          title: `tool.call ${event.name ?? "tool"}${event.id ? ` · ${event.id}` : ""}`,
+          title: `tool.call ${name}${event.id ? ` · ${event.id}` : ""}`,
           detail: formatDetail(event.args),
+          toolCallId: callId,
+          toolName: name,
+          toolSummary: toolSummaryFromArgs(name, event.args),
+          toolInput: formatDetail(event.args),
+          toolStatus: "running",
           collapsed: true,
         });
+        }
         {
           const runId = event.runId ?? currentRunId();
           if (runId) void refreshApprovals(runId);
         }
         break;
       case "tool.result":
-        appendMessage({
-          id: `tool-result-${event.id ?? localId("result")}`,
-          role: "tool",
-          text: "",
-          streaming: false,
-          title: `tool.result${event.id ? ` · ${event.id}` : ""}${event.isError ? " · 失败" : ""}`,
-          detail: formatDetail(event.content),
-          collapsed: true,
-        });
+        {
+          const callId = event.id ?? localId("result");
+          const existing = messages().find(
+            (message) =>
+              message.role === "tool" &&
+              message.toolCallId === callId,
+          );
+          if (existing) {
+            const fields = toolResultFields(
+              existing.toolName,
+              event.content ?? "",
+              Boolean(event.isError),
+            );
+            updateMessage(existing.id, (message) => ({
+              ...message,
+              detail: fields.detail,
+              toolOutput: fields.detail,
+              toolError: Boolean(event.isError),
+              toolStatus: event.isError ? "error" : "success",
+              app: fields.app,
+              ...(fields.sources ? { sources: fields.sources } : {}),
+            }));
+          } else {
+            const fields = toolResultFields(
+              undefined,
+              event.content ?? "",
+              Boolean(event.isError),
+            );
+            appendMessage({
+              id: `tool-result-${callId}`,
+              role: "tool",
+              text: "",
+              streaming: false,
+              title: `tool.result${event.id ? ` · ${event.id}` : ""}${event.isError ? " · 失败" : ""}`,
+              detail: fields.detail,
+              toolCallId: callId,
+              toolSummary: event.id ?? "工具结果",
+              toolOutput: fields.detail,
+              toolError: Boolean(event.isError),
+              toolStatus: event.isError ? "error" : "success",
+              app: fields.app,
+              sources: fields.sources,
+              collapsed: true,
+            });
+          }
+        }
         break;
       case "subrun.started": {
         const child = String(event.subrunRunId ?? event.run_id ?? event.runId ?? localId("subrun"));
@@ -1961,6 +2027,7 @@ export function App() {
         mcpAccounts,
         knowledgeCollectionIds,
         maxSteps: maxToolSteps(),
+        workspaceRoot: activeLocalProjectPath(),
         mode:
           mode === "search" ||
           mode === "study" ||
@@ -2100,6 +2167,7 @@ export function App() {
         mcpAccounts: selectedMcpAccountOverrides(),
         knowledgeCollectionIds: selectedKnowledgeCollectionIds(),
         maxSteps: maxToolSteps(),
+        workspaceRoot: activeLocalProjectPath(),
       });
       branchRootId.set(branchRootId() ?? sessionId);
       activeSessionId.set(branch.session.id);
@@ -3692,6 +3760,20 @@ export function App() {
     activeAccountId.set(await getActiveAccountId());
   };
 
+  const refreshActiveLocalProject = async (
+    projectId: string | null = activeProjectId(),
+  ): Promise<void> => {
+    const userId = activeAccountId();
+    if (!projectId || !userId) {
+      activeLocalProjectPath.set(null);
+      return;
+    }
+    const binding = await loadLocalProjectWorkspace(projectId, userId).catch(
+      () => null,
+    );
+    activeLocalProjectPath.set(binding?.path ?? null);
+  };
+
   const refreshWorkspace = async (): Promise<void> => {
     await refreshAccountState();
     const token = await readToken();
@@ -3723,7 +3805,7 @@ export function App() {
           configuredMaxSteps >= 0 &&
           configuredMaxSteps <= 1000
           ? configuredMaxSteps
-          : null,
+          : 0,
       );
       if (
         !selectedModel() &&
@@ -3740,6 +3822,7 @@ export function App() {
       activeSpace.set(selected);
       if (selected) {
         await loadWorkspaceData();
+        await refreshActiveLocalProject();
         startNotificationPolling();
       } else {
         sessions.set([]);
@@ -3786,6 +3869,7 @@ export function App() {
     clearComposerContextData();
     mcpAccountsOpen.set(false);
     activeSpace.set(spaceId);
+    activeLocalProjectPath.set(null);
     void writeActiveSpace(spaceId).then(() => {
       resetDraftState();
       activeSessionId.set(null);
@@ -3807,6 +3891,9 @@ export function App() {
 
   const logout = async (): Promise<void> => {
     stop();
+    addAccountBackupToken = null;
+    addAccountBackupRefresh = null;
+    authGateMode.set("login");
     setLockedChatUnlockToken(null);
     lockedSessions.set([]);
     lockedChatsOpen.set(false);
@@ -3848,6 +3935,7 @@ export function App() {
     branchRootId.set(null);
     branchFamily.set([]);
     activeProjectId.set(null);
+    activeLocalProjectPath.set(null);
     settingsOpen.set(false);
     exportOpen.set(false);
     shareOpen.set(false);
@@ -3916,6 +4004,7 @@ export function App() {
       branchRootId.set(null);
       branchFamily.set([]);
       activeProjectId.set(null);
+      activeLocalProjectPath.set(null);
       workspaceDefaultModel.set(null);
       selectedModel.set(null);
       selectedAgentId.set(null);
@@ -3936,14 +4025,37 @@ export function App() {
   };
 
   const addAccount = (): void => {
-    settingsInitialTab.set("credentials");
-    if (settingsOpen()) {
+    void (async () => {
+      addAccountBackupToken = await readToken();
+      addAccountBackupRefresh = await loadRefreshToken().catch(() => null);
       settingsOpen.set(false);
-      setTimeout(() => settingsOpen.set(true), 0);
+      authGateMode.set("add-account");
+      needsAuth.set(true);
+    })();
+  };
+
+  const cancelAddAccount = async (): Promise<void> => {
+    if (addAccountBackupToken) await writeToken(addAccountBackupToken);
+    else await clearToken();
+    if (addAccountBackupRefresh) {
+      await storeRefreshToken(addAccountBackupRefresh).catch(() => {});
     } else {
-      settingsOpen.set(true);
+      await removeRefreshToken().catch(() => {});
     }
-    statusText.set("请在设置中登录另一个账号");
+    addAccountBackupToken = null;
+    addAccountBackupRefresh = null;
+    authGateMode.set("login");
+    needsAuth.set(false);
+    await refreshWorkspace();
+    statusText.set("已取消添加账号");
+  };
+
+  const finishAddAccount = async (): Promise<void> => {
+    addAccountBackupToken = null;
+    addAccountBackupRefresh = null;
+    authGateMode.set("login");
+    needsAuth.set(false);
+    await refreshWorkspace();
   };
 
   const selectModel = (value: string | null): void => {
@@ -4359,6 +4471,7 @@ export function App() {
 
   const selectProject = (projectId: string | null): void => {
     activeProjectId.set(projectId);
+    void refreshActiveLocalProject(projectId);
     searchQuery.set("");
     errorText.set(null);
     void loadSessions();
@@ -4368,16 +4481,28 @@ export function App() {
     name: string,
     instructions: string,
     visibility: "space" | "private",
+    repositoryUrl: string | null,
+    localPath: string | null,
   ): Promise<boolean> => {
     errorText.set(null);
     try {
       const created = await createProject({
         name,
         instructions: instructions.length > 0 ? instructions : undefined,
+        repository_url: repositoryUrl,
         visibility,
       });
       projects.update((list) => [...list, created]);
       activeProjectId.set(created.id);
+      const userId = activeAccountId();
+      if (userId) {
+        await saveLocalProjectWorkspace(
+          created.id,
+          userId,
+          localPath,
+        );
+      }
+      activeLocalProjectPath.set(localPath);
       searchQuery.set("");
       await loadSessions();
       return true;
@@ -4392,13 +4517,27 @@ export function App() {
     name: string,
     instructions: string,
     visibility: "space" | "private",
+    repositoryUrl: string | null,
+    localPath: string | null,
   ): Promise<boolean> => {
     errorText.set(null);
     try {
-      const updated = await updateProject(id, { name, instructions, visibility });
+      const updated = await updateProject(id, {
+        name,
+        instructions,
+        repository_url: repositoryUrl,
+        visibility,
+      });
       projects.update((list) =>
         list.map((project) => (project.id === id ? { ...project, ...updated } : project)),
       );
+      const userId = activeAccountId();
+      if (userId) {
+        await saveLocalProjectWorkspace(id, userId, localPath);
+      }
+      if (activeProjectId() === id) {
+        activeLocalProjectPath.set(localPath);
+      }
       return true;
     } catch (error) {
       errorText.set(describeError(error));
@@ -4421,9 +4560,14 @@ export function App() {
     try {
       if (projectMembersTarget()?.id === project.id) closeProjectMembers();
       await deleteProject(project.id);
+      const userId = activeAccountId();
+      if (userId) {
+        await saveLocalProjectWorkspace(project.id, userId, null);
+      }
       projects.update((list) => list.filter((item) => item.id !== project.id));
       if (activeProjectId() === project.id) {
         activeProjectId.set(null);
+        activeLocalProjectPath.set(null);
       }
       searchQuery.set("");
       await loadSessions();
@@ -4543,10 +4687,16 @@ export function App() {
     <View class="flex-1 bg-background">
       <If when={needsAuth()}>
         <AccessGate
-          onAuthenticated={async () => {
-            needsAuth.set(false);
-            await refreshWorkspace();
-          }}
+          mode={authGateMode()}
+          onCancel={authGateMode() === "add-account" ? cancelAddAccount : undefined}
+          onAuthenticated={
+            authGateMode() === "add-account"
+              ? finishAddAccount
+              : async () => {
+                  needsAuth.set(false);
+                  await refreshWorkspace();
+                }
+          }
         />
       </If>
       <If when={!needsAuth()}>
@@ -4589,6 +4739,7 @@ export function App() {
             activeSessionId={activeRootId}
             projects={projects}
             activeProjectId={activeProjectId}
+            activeLocalProjectPath={activeLocalProjectPath}
             showArchived={showArchived}
             accounts={accounts}
             activeAccountId={activeAccountId}

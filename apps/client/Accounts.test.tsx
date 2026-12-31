@@ -120,3 +120,93 @@ test("可以在已保存账号之间切换，登出仅移除当前账号", async
   });
   await app.waitUntil(() => app.texts().includes("alice@example.invalid"), { timeout: 10000 });
 });
+
+test("添加账号会进入独立登录流程并切换到新账号", async () => {
+  const accounts = [
+    {
+      user_id: USER_A,
+      email: "alice@example.invalid",
+      display_name: "Alice",
+    },
+  ];
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "web",
+    storage: {
+      "auth.token": "token-a",
+      "auth.active_account": USER_A,
+      "auth.accounts": JSON.stringify(accounts),
+      [`auth.token.${USER_A}`]: "token-a",
+      "workspace.active_space": SPACE_A,
+    },
+    network: {
+      ...workspace(),
+      [`GET ${BASE}/auth/config`]: {
+        body: {
+          mode: "password",
+          password_login: true,
+          features: { experimental: true },
+        },
+      },
+      [`POST ${BASE}/auth/password/login`]: {
+        body: {
+          access_token: "token-b",
+          token_type: "Bearer",
+          expires_in: 3600,
+          user_id: USER_B,
+          email: "bob@example.invalid",
+          display_name: "Bob",
+          tenant_id: "00000000-0000-0000-0000-000000000bf0",
+        },
+      },
+    },
+  });
+
+  await app.waitUntil(() => app.texts().includes("alice@example.invalid"));
+  await app.press("id:account-select");
+  await app.press("text:添加账号");
+  await app.waitFor("id:auth-email");
+  await app.waitFor("id:add-account-cancel");
+  await app.type("id:auth-email", "bob@example.invalid");
+  await app.type("id:auth-password", "correct horse battery staple");
+  await app.press("id:auth-login");
+
+  await app.waitUntil(() => app.texts().includes("bob@example.invalid"));
+  expect(app.storage()["auth.token"]).toBe("token-b");
+  expect(app.storage()["auth.active_account"]).toBe(USER_B);
+  expect(app.storage()[`auth.token.${USER_A}`]).toBe("token-a");
+  expect(JSON.parse(app.storage()["auth.accounts"] ?? "[]")).toHaveLength(2);
+});
+
+test("取消添加账号会保持当前账号不变", async () => {
+  const accounts = [
+    {
+      user_id: USER_A,
+      email: "alice@example.invalid",
+      display_name: "Alice",
+    },
+  ];
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 800,
+    platform: "web",
+    storage: {
+      "auth.token": "token-a",
+      "auth.active_account": USER_A,
+      "auth.accounts": JSON.stringify(accounts),
+      [`auth.token.${USER_A}`]: "token-a",
+      "workspace.active_space": SPACE_A,
+    },
+    network: workspace(),
+  });
+
+  await app.waitUntil(() => app.texts().includes("alice@example.invalid"));
+  await app.press("id:account-select");
+  await app.press("text:添加账号");
+  await app.waitFor("id:add-account-cancel");
+  await app.press("id:add-account-cancel");
+  await app.waitUntil(() => app.texts().includes("alice@example.invalid"));
+  expect(app.storage()["auth.token"]).toBe("token-a");
+  expect(app.storage()["auth.active_account"]).toBe(USER_A);
+});

@@ -853,7 +853,7 @@ export function AgentsPanel() {
           testID="agent-budget-input"
           value={budget()}
           onChange={({ value }) => budget.set(value)}
-          placeholder='预算 JSON（如 {"max_steps":8}）'
+          placeholder='预算 JSON（如 {"max_steps":0}，0 为不限制）'
           autoCapitalize="none"
           autoCorrect={false}
           style={fieldStyle}

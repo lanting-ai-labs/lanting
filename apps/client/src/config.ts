@@ -63,6 +63,13 @@ export interface ClientConfigData {
   serverUrl?: string;
   serverName?: string;
   pluginMarketUrl?: string;
+  localProjects?: Record<string, LocalProjectWorkspace>;
+}
+
+export interface LocalProjectWorkspace {
+  path: string;
+  name?: string;
+  updatedAt?: string;
 }
 
 const CLIENT_CONFIG_STORAGE_KEY = "client.config";
@@ -99,6 +106,40 @@ function normalizeServerUrl(raw: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function normalizeLocalPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.length > 2048) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function sanitizeLocalProjects(
+  raw: unknown,
+): Record<string, LocalProjectWorkspace> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const result: Record<string, LocalProjectWorkspace> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !value || typeof value !== "object" || Array.isArray(value)) {
+      continue;
+    }
+    const item = value as Record<string, unknown>;
+    const path = normalizeLocalPath(item.path);
+    if (!path) continue;
+    result[key] = {
+      path,
+      name:
+        typeof item.name === "string" && item.name.trim()
+          ? item.name.trim().slice(0, 200)
+          : undefined,
+      updatedAt:
+        typeof item.updatedAt === "string" ? item.updatedAt : undefined,
+    };
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /** Whether the client is the browser build served by the Rust gateway. */
@@ -179,6 +220,7 @@ export function loadClientConfig(): Promise<ClientConfigData> {
                 ? parsed.serverName.trim()
                 : undefined,
             pluginMarketUrl: normalizeServerUrl(parsed.pluginMarketUrl),
+            localProjects: sanitizeLocalProjects(parsed.localProjects),
           };
         }
       } catch {
@@ -213,6 +255,10 @@ export async function saveClientConfig(
         ? patch.pluginMarketUrl
         : clientConfig.pluginMarketUrl,
     ),
+    localProjects:
+      patch.localProjects !== undefined
+        ? sanitizeLocalProjects(patch.localProjects)
+        : clientConfig.localProjects,
   };
   clientConfig = next;
   clientConfigLoaded = true;
@@ -258,6 +304,55 @@ export async function clientConfigFilePath(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+function localProjectKey(
+  serverUrl: string,
+  userId: string,
+  projectId: string,
+): string {
+  return `${serverUrl}|${userId}|${projectId}`;
+}
+
+/** Reads one device-local project folder binding. */
+export async function loadLocalProjectWorkspace(
+  projectId: string,
+  userId: string,
+): Promise<LocalProjectWorkspace | null> {
+  await loadClientConfig();
+  const server =
+    normalizeServerUrl(clientConfig.serverUrl) ?? defaultApiBaseUrl();
+  return (
+    clientConfig.localProjects?.[
+      localProjectKey(server, userId, projectId)
+    ] ?? null
+  );
+}
+
+/** Saves or clears one device-local project folder binding. */
+export async function saveLocalProjectWorkspace(
+  projectId: string,
+  userId: string,
+  path: string | null,
+): Promise<LocalProjectWorkspace | null> {
+  await loadClientConfig();
+  const server =
+    normalizeServerUrl(clientConfig.serverUrl) ?? defaultApiBaseUrl();
+  const key = localProjectKey(server, userId, projectId);
+  const next = { ...(clientConfig.localProjects ?? {}) };
+  const normalized = normalizeLocalPath(path);
+  if (!normalized) {
+    delete next[key];
+  } else {
+    const trimmed = normalized.replace(/[\\/]+$/, "") || normalized;
+    next[key] = {
+      path: trimmed,
+      name: trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  await saveClientConfig({ localProjects: next });
+  return next[key] ?? null;
 }
 
 /**

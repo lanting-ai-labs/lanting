@@ -1065,6 +1065,7 @@ mod tests {
             user_id: Some(UserId::new(Uuid::new_v4())),
             agent_id: None,
             computer_id: None,
+            workspace_root: None,
         }
     }
 

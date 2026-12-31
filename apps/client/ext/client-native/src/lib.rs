@@ -12,6 +12,7 @@ fn native(registry: &mut Registry) {
     registry.module::<Keychain>();
     registry.module::<Loopback>();
     registry.module::<ClientConfig>();
+    registry.module::<LocalWorkspace>();
 }
 
 /// Per-user Lanting client configuration file.
@@ -48,6 +49,18 @@ impl ClientConfig {
         }
         platform::write_file(&path, contents.as_bytes())?;
         Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Native project-folder picker.
+#[module]
+pub struct LocalWorkspace;
+
+#[module]
+impl LocalWorkspace {
+    /// Opens the system folder picker and returns the absolute path, or null.
+    pub fn pick_folder() -> Result<Option<String>, String> {
+        platform::pick_folder()
     }
 }
 
@@ -175,6 +188,7 @@ impl Loopback {
 mod platform {
     use keyring::{Entry, Error};
     use std::path::PathBuf;
+    use std::process::Command;
 
     pub fn config_path() -> Result<PathBuf, String> {
         if let Ok(dir) = std::env::var("LANTING_CONFIG_DIR") {
@@ -256,6 +270,86 @@ mod platform {
             Err(err) => Err(err.to_string()),
         }
     }
+
+    pub fn pick_folder() -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("osascript")
+                .args([
+                    "-e",
+                    "POSIX path of (choose folder with prompt \"Select project folder\")",
+                ])
+                .output()
+                .map_err(|err| err.to_string())?;
+            return parse_folder_output(output, true);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }";
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|err| err.to_string())?;
+            return parse_folder_output(output, false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let attempts = [
+                (
+                    "zenity",
+                    vec!["--file-selection", "--directory", "--title=Select project folder"],
+                ),
+                (
+                    "kdialog",
+                    vec!["--getexistingdirectory", ".", "Select project folder"],
+                ),
+            ];
+            let mut missing = true;
+            for (program, args) in attempts {
+                match Command::new(program).args(args).output() {
+                    Ok(output) => {
+                        missing = false;
+                        let parsed = parse_folder_output(output, false)?;
+                        if parsed.is_some() {
+                            return Ok(parsed);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+            if missing {
+                return Err(
+                    "no native folder picker is installed; enter the path manually".to_owned(),
+                );
+            }
+            return Ok(None);
+        }
+        #[allow(unreachable_code)]
+        Ok(None)
+    }
+
+    fn parse_folder_output(
+        output: std::process::Output,
+        apple_script: bool,
+    ) -> Result<Option<String>, String> {
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                return Ok(None);
+            }
+            return Err(if stderr.trim().is_empty() {
+                "folder picker failed".to_owned()
+            } else {
+                stderr.trim().to_owned()
+            });
+        }
+        let mut value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if apple_script && value.len() > 1 {
+            value = value.trim_end_matches('/').to_owned();
+        }
+        Ok((!value.is_empty()).then_some(value))
+    }
 }
 
 #[cfg(not(all(
@@ -287,5 +381,9 @@ mod platform {
 
     pub fn delete(_service: &str, _account: &str) -> Result<bool, String> {
         Err("OS credential store is unavailable on this platform".to_owned())
+    }
+
+    pub fn pick_folder() -> Result<Option<String>, String> {
+        Err("the native folder picker is unavailable on this platform".to_owned())
     }
 }

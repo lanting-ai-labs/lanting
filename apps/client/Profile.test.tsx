@@ -143,6 +143,7 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
       response_style: "efficient",
       tts_voice: "coral",
       speech_language: "en-US",
+      tool_max_steps: 0,
       show_archived: true,
       save_memories: false,
       reference_saved_memories: false,
@@ -151,7 +152,7 @@ test("可以保存显示名称和偏好设置并保留未知字段", async () =>
   });
 });
 
-test("工具调用步数上限可以选择不限制", async () => {
+test("工具调用步数上限默认不限制", async () => {
   const current = {
     value: baseMe(),
   };
@@ -174,9 +175,7 @@ test("工具调用步数上限可以选择不限制", async () => {
   await app.waitFor("id:settings-tab-profile");
   await app.press("id:settings-tab-profile");
   await app.waitFor("id:profile-tool-max-steps-trigger");
-  await app.press("id:profile-tool-max-steps-trigger");
-  await app.waitFor("text:不限制");
-  await app.press("text:不限制");
+  await app.waitFor("text:不限制（默认）");
   await app.press("id:profile-save");
   await app.waitFor("id:profile-saved");
 

@@ -5,6 +5,7 @@ import {
   MODELS,
   PROJECT_ALPHA,
   PROJECT_ID,
+  PROJECT_ID_SECOND,
   QUOTA_EXCEEDED_BODY,
   SESSION_ALPHA,
   SESSION_ALPHA_ID,
@@ -328,6 +329,7 @@ test("项目可以编辑并二次确认删除", async () => {
   expect(JSON.parse(patch?.body ?? "{}")).toEqual({
     name: "改名项目",
     instructions: "新指令",
+    repository_url: null,
     visibility: "space",
   });
 
@@ -518,6 +520,7 @@ test("可以创建私有项目并管理协作者权限", async () => {
   expect(JSON.parse(create?.body ?? "{}")).toEqual({
     name: "私有研究",
     instructions: "仅团队可见",
+    repository_url: null,
     visibility: "private",
   });
 
@@ -556,6 +559,106 @@ test("可以创建私有项目并管理协作者权限", async () => {
   );
 });
 
+test("新建项目可以关联 Git 仓库地址并自动生成名称", async () => {
+  let createdBody: Record<string, unknown> = {};
+  const app = await openDesktop({
+    [`POST ${BASE}/projects`]: (request) => {
+      createdBody = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          ...PROJECT_ALPHA,
+          id: PROJECT_ID_SECOND,
+          name: String(createdBody.name ?? ""),
+          repository_url: createdBody.repository_url,
+        },
+      };
+    },
+  });
+  await app.press("id:new-project");
+  await app.waitFor("id:project-dialog");
+  await app.press("id:project-source-select");
+  await app.press("text:Git 仓库");
+  await app.type(
+    "id:project-repository-url-input",
+    "https://github.com/lanting-ai-labs/lanting.git",
+  );
+  await app.press("id:project-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/projects`,
+      ),
+  );
+  expect(createdBody.repository_url).toBe(
+    "https://github.com/lanting-ai-labs/lanting.git",
+  );
+  expect(createdBody.name).toBe("lanting");
+});
+
+test("本机文件夹映射保存在当前客户端配置中", async () => {
+  const userId = "00000000-0000-0000-0000-000000000d01";
+  let createdBody: Record<string, unknown> = {};
+  const app = await openDesktop({
+    [`GET ${BASE}/auth/config`]: {
+      body: { mode: "dev", features: { experimental: true } },
+    },
+    [`GET ${BASE}/me`]: {
+      body: {
+        user_id: userId,
+        email: "member@example.invalid",
+        display_name: "Member",
+        tenant_id: "00000000-0000-0000-0000-000000000d00",
+        memberships: [
+          {
+            space_id: "00000000-0000-0000-0000-000000000d02",
+            space_name: "General",
+            role: "owner",
+          },
+        ],
+        preferences: {},
+      },
+    },
+    [`POST ${BASE}/projects`]: (request) => {
+      createdBody = JSON.parse(request.body ?? "{}");
+      return {
+        status: 201,
+        body: {
+          ...PROJECT_ALPHA,
+          id: PROJECT_ID_SECOND,
+          name: String(createdBody.name ?? ""),
+          repository_url: null,
+        },
+      };
+    },
+  });
+  await app.waitFor("id:new-project");
+  await app.press("id:new-project");
+  await app.waitFor("id:project-dialog");
+  await app.press("id:project-source-select");
+  await app.press("text:本机文件夹");
+  await app.type("id:project-local-path-input", "/home/member/code/lanting-demo");
+  await app.press("id:project-create");
+  await app.waitUntil(() =>
+    app
+      .requests()
+      .some(
+        (request) =>
+          request.method === "POST" && request.url === `${BASE}/projects`,
+      ),
+  );
+  expect(createdBody.repository_url).toBeNull();
+  const config = JSON.parse(app.storage()["client.config"] ?? "{}") as {
+    localProjects?: Record<string, { path?: string }>;
+  };
+  const mapping = Object.values(config.localProjects ?? {}).find(
+    (item) => item.path === "/home/member/code/lanting-demo",
+  );
+  expect(mapping?.path).toBe("/home/member/code/lanting-demo");
+});
+
 test("模型选择器按 provider 分组并记住选择", async () => {
   const app = await openDesktop();
   await app.waitFor("id:model-trigger");
@@ -578,6 +681,17 @@ test("模型选择器按 provider 分组并记住选择", async () => {
   expect(app.texts()).toContain("默认");
   await app.waitUntil(() => app.storage()["ui.model"] === "anthropic:claude-sonnet-4-5");
   expect(app.storage()["ui.model"]).toBe("anthropic:claude-sonnet-4-5");
+});
+
+test("模型与权限控制行保持紧凑并分居左右", async () => {
+  const app = await openDesktop();
+  await app.waitFor("id:model-trigger");
+  await app.waitFor("id:permission-trigger");
+  const model = app.layout("id:model-trigger");
+  const permission = app.layout("id:permission-trigger");
+  expect(model?.height).toBeLessThanOrEqual(24);
+  expect(permission?.height).toBeLessThanOrEqual(24);
+  expect(model!.x).toBeLessThan(permission!.x);
 });
 
 test("未显式选择模型时采用工作区默认模型", async () => {
@@ -636,6 +750,7 @@ test("创建 run 时发送选中的模型", async () => {
   expect(JSON.parse(request?.body ?? "{}")).toEqual({
     input: { type: "text", text: "hello" },
     model: "anthropic:claude-sonnet-4-5",
+    max_steps: 0,
   });
 });
 

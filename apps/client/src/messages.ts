@@ -76,6 +76,59 @@ function fileIdFromUrl(url: string): string | undefined {
   return match?.[1];
 }
 
+/** Builds a compact one-line summary for a tool call. */
+export function toolSummaryFromArgs(name: string, args: unknown): string {
+  const value =
+    args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+  const text = (key: string): string =>
+    typeof value[key] === "string" ? value[key].trim() : "";
+  switch (name) {
+    case "computer_exec":
+      return text("command") || name;
+    case "computer_fs":
+      return `${text("action") || "file"} ${text("path")}`.trim();
+    case "browser":
+      return `${text("action") || "browser"} ${text("url") || text("selector")}`.trim();
+    case "web_search":
+    case "deep_research":
+    case "search_knowledge":
+      return text("query") || name;
+    case "web_fetch":
+      return text("url") || name;
+    case "github_read":
+    case "github_write":
+      return `${text("operation")} ${text("repo") || text("repository")}`.trim();
+    case "spawn_agent":
+    case "handoff":
+      return text("agent") || name;
+    default:
+      return name;
+  }
+}
+
+export interface ToolResultFields {
+  detail: string;
+  app?: ChatAppData;
+  sources?: ChatSource[];
+}
+
+/** Parses one persisted or streamed tool result for the timeline UI. */
+export function toolResultFields(
+  toolName: string | undefined,
+  content: string,
+  _isError: boolean,
+): ToolResultFields {
+  const parsed = parseToolApp(content);
+  const sources = extractSources(toolName, content);
+  return {
+    detail: parsed.detail,
+    app: parsed.app,
+    ...(sources.length > 0 ? { sources } : {}),
+  };
+}
+
 /** Convert persisted message parts into the client's chat transcript rows. */
 export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
   const out: ChatMessage[] = [];
@@ -132,6 +185,7 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
     let text = "";
     let chunk = 0;
     const callNames = new Map<string, string>();
+    const callRows = new Map<string, ChatMessage>();
 
     const flushText = (): void => {
       if (!text) return;
@@ -176,13 +230,18 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             runId: message.run_id,
             title: "reasoning",
             detail: part.text,
+            toolName: "reasoning",
+            toolSummary: "思考过程",
+            toolInput: part.text,
+            toolStatus: "success",
             collapsed: true,
           });
           break;
         case "tool_call":
           callNames.set(part.id, part.name);
           flushText();
-          out.push({
+          {
+            const row: ChatMessage = {
             id: `${message.id}:call:${part.id}:${chunk++}`,
             role: "tool",
             text: "",
@@ -191,42 +250,52 @@ export function storedMessagesToChat(messages: Message[]): ChatMessage[] {
             runId: message.run_id,
             title: `tool.call ${part.name} · ${part.id}`,
             detail: formatDetail(part.args),
+            toolCallId: part.id,
+            toolName: part.name,
+            toolSummary: toolSummaryFromArgs(part.name, part.args),
+            toolInput: formatDetail(part.args),
+            toolStatus: "pending",
             collapsed: true,
-          });
+            };
+            callRows.set(part.id, row);
+            out.push(row);
+          }
           break;
         case "tool_result":
           flushText();
           {
-            const sources = extractSources(callNames.get(part.id), part.content);
-            if (sources.length > 0) {
-              out.push({
-                id: `${message.id}:sources:${part.id}:${chunk++}`,
+            const toolName = callNames.get(part.id);
+            const fields = toolResultFields(toolName, part.content, part.is_error);
+            const existing = callRows.get(part.id);
+            if (existing) {
+              existing.toolOutput = fields.detail;
+              existing.toolError = part.is_error;
+              existing.toolStatus = part.is_error ? "error" : "success";
+              existing.detail = fields.detail;
+              existing.app = fields.app;
+              if (fields.sources) existing.sources = fields.sources;
+              break;
+            }
+            out.push({
+                id: `${message.id}:result:${part.id}:${chunk++}`,
                 role: "tool",
                 text: "",
                 streaming: false,
                 messageId: message.id,
                 runId: message.run_id,
-                title: `sources · ${callNames.get(part.id) ?? "web"}`,
-                detail: part.content,
+                title: `tool.result · ${part.id}${part.is_error ? " · 失败" : ""}`,
+                detail: fields.detail,
+                app: fields.app,
+                toolCallId: part.id,
+                toolName,
+                toolSummary: toolName ?? part.id,
+                toolOutput: fields.detail,
+                toolError: part.is_error,
+                toolStatus: part.is_error ? "error" : "success",
+                sources: fields.sources,
                 collapsed: true,
-                sources,
               });
-              break;
-            }
           }
-          const parsed = parseToolApp(part.content);
-          out.push({
-            id: `${message.id}:result:${part.id}:${chunk++}`,
-            role: "tool",
-            text: "",
-            streaming: false,
-            messageId: message.id,
-            runId: message.run_id,
-            title: `tool.result · ${part.id}${part.is_error ? " · 失败" : ""}`,
-            detail: parsed.detail,
-            app: parsed.app,
-            collapsed: true,
-          });
           break;
         case "image":
           flushText();

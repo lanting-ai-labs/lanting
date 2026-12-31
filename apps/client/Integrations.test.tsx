@@ -400,6 +400,7 @@ test("可以连接、替换并断开 GitHub Token", async () => {
     [`PUT ${BASE}/github/connection`]: (request) => {
       const body = JSON.parse(request.body ?? "{}");
       expect(body.token).toBe("placeholder-github-token");
+      expect(body.base_url).toBe("https://ghe.example.invalid");
       connection = {
         connected: true,
         login: "octo-test",
@@ -414,6 +415,8 @@ test("可以连接、替换并断开 GitHub Token", async () => {
   });
 
   await app.waitFor("id:github-token-input");
+  await app.clear("id:git-base-url-input");
+  await app.type("id:git-base-url-input", "https://ghe.example.invalid");
   await app.type("id:github-token-input", "placeholder-github-token");
   await app.press("id:github-connect");
   await app.waitFor("id:github-connected-account");
@@ -444,6 +447,7 @@ test("可以连接并断开 GitLab Token", async () => {
     [`PUT ${BASE}/gitlab/connection`]: (request) => {
       const body = JSON.parse(request.body ?? "{}");
       expect(body.token).toBe("placeholder-gitlab-token");
+      expect(body.base_url).toBe("https://gitlab.com");
       connection = {
         connected: true,
         login: "gitlab-test",
@@ -457,6 +461,7 @@ test("可以连接并断开 GitLab Token", async () => {
     },
   });
 
+  await app.press("id:git-provider-gitlab");
   await app.waitFor("id:gitlab-token-input");
   await app.type("id:gitlab-token-input", "placeholder-gitlab-token");
   await app.press("id:gitlab-connect");

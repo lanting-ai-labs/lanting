@@ -1052,6 +1052,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "mcp:docs:search",
                 json!({"q":"x"}),
@@ -1198,6 +1199,7 @@ mod tests {
             user_id: None,
             agent_id: None,
             computer_id: None,
+            workspace_root: None,
         };
 
         let resources = set
@@ -1287,6 +1289,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "mcp:weather:forecast",
                 json!({}),
@@ -1348,6 +1351,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "mcp:weather:forecast",
                 json!({"city": "Shanghai"}),

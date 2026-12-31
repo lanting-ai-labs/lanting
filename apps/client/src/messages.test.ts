@@ -31,16 +31,16 @@ test("持久化消息按 parts 还原为聊天气泡与工具卡片", () => {
   ];
 
   const rows = storedMessagesToChat(messages);
-  expect(rows.map((row) => row.role)).toEqual(["user", "tool", "tool", "tool", "assistant"]);
+  expect(rows.map((row) => row.role)).toEqual(["user", "tool", "tool", "assistant"]);
   expect(rows[0].text).toBe("查一下状态");
   expect(rows[1].title).toBe("reasoning");
   expect(rows[1].detail).toBe("先检查");
   expect(rows[1].collapsed).toBe(true);
   expect(rows[2].title).toContain("computer_exec");
   expect(rows[2].collapsed).toBe(true);
-  expect(rows[3].title).toContain("tool.result");
-  expect(rows[3].detail).toBe("/workspace");
-  expect(rows[4].text).toBe("当前目录是 /workspace");
+  expect(rows[2].toolOutput).toBe("/workspace");
+  expect(rows[2].toolStatus).toBe("success");
+  expect(rows[3].text).toBe("当前目录是 /workspace");
 });
 
 test("assistant 图片 part 还原为带附件的气泡", () => {
@@ -231,7 +231,7 @@ test("MCP 结构化结果解析为工具卡片数据与资源链接", () => {
       ],
     },
   ]);
-  const result = rows.find((row) => row.title?.includes("tool.result"));
+  const result = rows.find((row) => row.toolCallId === "call-app");
   expect(result?.detail).toBe("Weather card");
   expect(result?.app?.structured).toEqual({ temperature: 21, unit: "C" });
   expect(result?.app?.resources?.[0].uri).toBe("ui://weather/card");

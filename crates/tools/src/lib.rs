@@ -81,7 +81,7 @@ pub struct ToolApproval {
 }
 
 /// Per-run execution context passed to tools.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ToolContext {
     /// Tenant of the run.
     pub tenant_id: TenantId,
@@ -97,6 +97,8 @@ pub struct ToolContext {
     pub agent_id: Option<AgentId>,
     /// Optional cloud computer attached to the run.
     pub computer_id: Option<ComputerId>,
+    /// Optional project-local workspace root selected by the desktop client.
+    pub workspace_root: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +167,11 @@ pub trait ToolExecutor: Send + Sync {
     /// executors can attach the remote computer selected for this run.
     async fn context_for(&self, ctx: ToolContext) -> ToolContext {
         ctx
+    }
+
+    /// Rejects an unusable run context before the first model request.
+    async fn validate_context(&self, _ctx: &ToolContext) -> Result<(), String> {
+        Ok(())
     }
 
     /// Tool specifications for one run context.
@@ -2676,6 +2683,11 @@ fn inherit_budget(parent: Value, child: Value) -> Value {
     let Some(parent) = parent.as_object() else {
         return Value::Object(merged);
     };
+    if let Some(workspace_root) = parent.get("workspace_root").and_then(Value::as_str) {
+        merged
+            .entry("workspace_root".to_owned())
+            .or_insert_with(|| Value::String(workspace_root.to_owned()));
+    }
     for key in [
         "max_steps",
         "max_tokens",
@@ -2683,10 +2695,17 @@ fn inherit_budget(parent: Value, child: Value) -> Value {
         "max_tool_calls",
     ] {
         if let Some(parent_limit) = parent.get(key).and_then(Value::as_u64) {
-            let limit = merged
-                .get(key)
-                .and_then(Value::as_u64)
-                .map_or(parent_limit, |child_limit| child_limit.min(parent_limit));
+            let child_limit = merged.get(key).and_then(Value::as_u64);
+            let limit = if key == "max_steps" {
+                match (parent_limit, child_limit) {
+                    (0, Some(child_limit)) => child_limit,
+                    (0, None) => continue,
+                    (parent_limit, Some(0) | None) => parent_limit,
+                    (parent_limit, Some(child_limit)) => child_limit.min(parent_limit),
+                }
+            } else {
+                child_limit.map_or(parent_limit, |child_limit| child_limit.min(parent_limit))
+            };
             merged.insert(key.to_owned(), Value::from(limit));
         }
     }
@@ -2779,6 +2798,26 @@ impl ToolExecutor for ToolRegistry {
     }
 }
 
+fn resolve_workspace_path(root: &str, requested: Option<&str>) -> String {
+    let root = root.trim().trim_end_matches(['/', '\\']);
+    let requested = requested.unwrap_or_default().trim();
+    if requested.is_empty() || requested == "." {
+        return root.to_owned();
+    }
+    let bytes = requested.as_bytes();
+    let absolute = requested.starts_with('/')
+        || requested.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'));
+    if absolute {
+        requested.to_owned()
+    } else {
+        format!("{root}/{requested}")
+    }
+}
+
 struct ComputerExecTool {
     client: reqwest::Client,
     template: String,
@@ -2817,8 +2856,11 @@ impl Tool for ComputerExecTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
-        let request: ExecRequest = serde_json::from_value(args)
+        let mut request: ExecRequest = serde_json::from_value(args)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        if let Some(root) = ctx.workspace_root.as_deref() {
+            request.cwd = Some(resolve_workspace_path(root, request.cwd.as_deref()));
+        }
         let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
         let base = self
             .template
@@ -2895,6 +2937,11 @@ impl Tool for ComputerFsTool {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("path is required".to_owned()))?;
+        let path = ctx
+            .workspace_root
+            .as_deref()
+            .map(|root| resolve_workspace_path(root, Some(path)))
+            .unwrap_or_else(|| path.to_owned());
         let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
         let base = self
             .template
@@ -2904,7 +2951,7 @@ impl Tool for ComputerFsTool {
             "list" => self
                 .client
                 .get(format!("{base}/fs"))
-                .query(&[("path", path)])
+                .query(&[("path", path.as_str())])
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
@@ -2915,7 +2962,7 @@ impl Tool for ComputerFsTool {
             "read" => self
                 .client
                 .get(format!("{base}/fs/read"))
-                .query(&[("path", path)])
+                .query(&[("path", path.as_str())])
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
@@ -2930,14 +2977,14 @@ impl Tool for ComputerFsTool {
                 self.client
                     .put(format!("{base}/fs/write"))
                     .json(&FsWriteRequest {
-                        path: path.to_owned(),
+                        path: path.clone(),
                         content: content.to_owned(),
                     })
                     .send()
                     .await
                     .and_then(reqwest::Response::error_for_status)
                     .map_err(|err| ToolError::Daemon(err.to_string()))?;
-                format!("wrote {}", path)
+                format!("wrote {path}")
             }
             other => {
                 return Err(ToolError::InvalidArguments(format!(
@@ -3053,6 +3100,52 @@ impl Tool for BrowserTool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inherited_budget_preserves_a_child_step_limit_under_an_unlimited_parent() {
+        assert_eq!(
+            inherit_budget(json!({"max_steps": 0}), json!({"max_steps": 16})),
+            json!({"max_steps": 16})
+        );
+    }
+
+    #[test]
+    fn inherited_budget_caps_unlimited_child_steps_with_the_parent_limit() {
+        assert_eq!(
+            inherit_budget(json!({"max_steps": 32}), json!({"max_steps": 0})),
+            json!({"max_steps": 32})
+        );
+    }
+
+    #[test]
+    fn inherited_budget_keeps_the_parent_workspace_root() {
+        assert_eq!(
+            inherit_budget(
+                json!({"workspace_root": "/home/member/project"}),
+                json!({"max_steps": 8})
+            ),
+            json!({
+                "max_steps": 8,
+                "workspace_root": "/home/member/project"
+            })
+        );
+    }
+
+    #[test]
+    fn workspace_paths_default_and_resolve_relative_paths() {
+        assert_eq!(
+            resolve_workspace_path("/home/member/project", None),
+            "/home/member/project"
+        );
+        assert_eq!(
+            resolve_workspace_path("/home/member/project", Some("src")),
+            "/home/member/project/src"
+        );
+        assert_eq!(
+            resolve_workspace_path("/home/member/project", Some("/tmp/other")),
+            "/tmp/other"
+        );
+    }
+
     async fn insert_searchable_document(
         store: &Store,
         tenant: TenantId,
@@ -3118,6 +3211,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "browser",
                 json!({"action": "snapshot"}),
@@ -3163,6 +3257,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: Some(ComputerId::new(uuid::Uuid::from_u128(0x55))),
+                    workspace_root: None,
                 },
                 "browser",
                 json!({"action": "open", "url": "https://example.com"}),
@@ -3281,6 +3376,7 @@ mod tests {
                     user_id: Some(user.id),
                     agent_id: Some(agent.id),
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "search_knowledge",
                 json!({
@@ -3331,6 +3427,7 @@ mod tests {
                 name: "Scoped project",
                 instructions: "",
                 default_model: None,
+                repository_url: None,
                 visibility: "space",
                 created_by_user_id: Some(user.id),
             },
@@ -3480,6 +3577,7 @@ mod tests {
             user_id: Some(user.id),
             agent_id,
             computer_id: None,
+            workspace_root: None,
         };
         let hit_names = |output: &ToolOutput| {
             let hits: Vec<Value> =
@@ -3614,6 +3712,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 "skill_load",
                 json!({"name": "demo"}),
@@ -3729,6 +3828,7 @@ mod tests {
                     user_id: None,
                     agent_id: None,
                     computer_id: None,
+                    workspace_root: None,
                 },
                 json!({"query": "rust async", "depth": 2, "max_sources": 3}),
             )
@@ -4027,6 +4127,7 @@ mod tests {
                 name: "Weekly planning",
                 instructions: "",
                 default_model: None,
+                repository_url: None,
                 visibility: "space",
                 created_by_user_id: Some(user.id),
             },
@@ -4060,6 +4161,7 @@ mod tests {
             user_id: Some(user.id),
             agent_id: None,
             computer_id: None,
+            workspace_root: None,
         };
         let output = registry
             .execute(

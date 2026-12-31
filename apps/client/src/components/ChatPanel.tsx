@@ -1,4 +1,5 @@
 import {
+  computed,
   Image,
   keymap,
   List,
@@ -61,6 +62,53 @@ export type ChatSendMode =
   | "study"
   | "code"
   | "shopping";
+
+function isGroupableExecution(message: ChatMessage): boolean {
+  return (
+    message.role === "tool" &&
+    !message.toolGroup &&
+    !message.title?.startsWith("sources")
+  );
+}
+
+function groupToolMessages(messages: ChatMessage[]): ChatMessage[] {
+  const grouped: ChatMessage[] = [];
+  let index = 0;
+  while (index < messages.length) {
+    const current = messages[index];
+    if (!isGroupableExecution(current)) {
+      grouped.push(current);
+      index += 1;
+      continue;
+    }
+    const steps: ChatMessage[] = [];
+    while (
+      index < messages.length &&
+      isGroupableExecution(messages[index])
+    ) {
+      steps.push(messages[index]);
+      index += 1;
+    }
+    if (steps.length < 2) {
+      grouped.push(steps[0]);
+      continue;
+    }
+    const first = steps[0];
+    const last = steps[steps.length - 1];
+    grouped.push({
+      id: `tool-group:${first.id}:${last.id}`,
+      role: "tool",
+      text: "",
+      streaming: false,
+      messageId: first.messageId,
+      runId: first.runId,
+      title: "tool.group",
+      toolGroup: steps,
+      collapsed: true,
+    });
+  }
+  return grouped;
+}
 
 export interface QueuedChatMessage {
   id: string;
@@ -220,6 +268,7 @@ export function ChatPanel(props: ChatPanelProps) {
   const dismissedContextKey = signal<string | null>(null);
   const toolsOpen = signal(false);
   const modelConfigOpen = signal(false);
+  const displayMessages = computed(() => groupToolMessages(props.messages()));
   let composerInputRef: InputRef | null = null;
 
   const readReceipt = (): string | null =>
@@ -510,7 +559,7 @@ export function ChatPanel(props: ChatPanelProps) {
 
       <List
         testID="messages"
-        each={props.messages()}
+        each={displayMessages()}
         keyExtractor={(message) => message.id}
         estimatedItemSize={88}
         style={{ flex: 1 }}
@@ -780,8 +829,8 @@ export function ChatPanel(props: ChatPanelProps) {
         <View
           class={
             toolsOpen() || modelConfigOpen()
-              ? "relative z-50 w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm"
-              : "relative w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-3 pt-2 shadow-sm"
+              ? "relative z-50 w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-1.5 pt-2 shadow-sm"
+              : "relative w-full max-w-[820px] self-center rounded-2xl border border-input bg-card px-3 pb-1.5 pt-2 shadow-sm"
           }
         >
           <If when={toolsOpen() || modelConfigOpen()}>
@@ -797,7 +846,7 @@ export function ChatPanel(props: ChatPanelProps) {
           <If when={toolsOpen()}>
             <View
               testID="composer-tools"
-              class="absolute bottom-[88px] left-2 z-50 w-60 gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-lg"
+              class="absolute bottom-[76px] left-2 z-50 w-60 gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-lg"
               accessibilityLabel="添加到对话"
             >
               <Text class="px-2 pb-1 pt-1 text-[11px] font-medium text-muted-foreground">
@@ -960,8 +1009,8 @@ export function ChatPanel(props: ChatPanelProps) {
               testID="model-config-panel"
               class={
                 props.narrow()
-                  ? "absolute bottom-[88px] right-1 z-50 w-[280px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
-                  : "absolute bottom-[88px] right-2 z-50 w-[360px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+                  ? "absolute bottom-[76px] right-1 z-50 w-[280px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
+                  : "absolute bottom-[76px] right-2 z-50 w-[360px] gap-2 rounded-2xl border border-border bg-popover p-2.5 shadow-lg"
               }
               accessibilityLabel="模型与思考强度"
             >
@@ -1266,7 +1315,7 @@ export function ChatPanel(props: ChatPanelProps) {
               />
             </Button>
           </View>
-          <View class="relative z-50 mt-1.5 flex-row items-center justify-between gap-2 border-t border-border/60 px-1 pt-1.5">
+          <View class="relative z-50 h-6 flex-row items-center justify-between gap-2 px-0.5">
             <Button
               testID="model-trigger"
               accessibilityLabel="模型与思考强度"
@@ -1275,7 +1324,7 @@ export function ChatPanel(props: ChatPanelProps) {
                 toolsOpen.set(false);
                 modelConfigOpen.update((open) => !open);
               }}
-              class="h-7 min-w-0 max-w-[55%] flex-row items-center gap-1 rounded-[6px] px-1.5 active:bg-accent"
+              class="h-6 min-w-0 max-w-[55%] flex-row items-center gap-1 rounded-[6px] px-1 active:bg-accent"
             >
               <Text
                 class="min-w-0 flex-1 text-[11px] font-medium text-muted-foreground"
@@ -1325,7 +1374,7 @@ export function ChatPanel(props: ChatPanelProps) {
               trigger={
                 <View
                   testID="permission-trigger"
-                  class="h-7 flex-row items-center gap-1 rounded-[6px] px-1.5 active:bg-accent"
+                  class="h-6 flex-row items-center gap-1 rounded-[6px] px-1 active:bg-accent"
                 >
                   <UiIcon
                     name={
@@ -1670,15 +1719,30 @@ function MessageRow(props: {
           </View>
         }
       >
+        <If when={Boolean(props.message().toolGroup)}>
+          <ToolGroupRow
+            message={props.message}
+            messages={props.messages}
+            running={props.running}
+            onToggleTool={props.onToggleTool}
+          />
+        </If>
         <If
-          when={(props.message().sources?.length ?? 0) > 0}
-          else={
-            <ToolRow
-              message={props.message}
-              messages={props.messages}
-              running={props.running}
-              onToggle={props.onToggleTool}
-            />
+          when={
+            !props.message().toolGroup
+          }
+        >
+          <ToolRow
+            message={props.message}
+            messages={props.messages}
+            running={props.running}
+            onToggle={props.onToggleTool}
+          />
+        </If>
+        <If
+          when={
+            !props.message().toolGroup &&
+            (props.message().sources?.length ?? 0) > 0
           }
         >
           <SourcesRow message={props.message} />
@@ -1689,12 +1753,33 @@ function MessageRow(props: {
 }
 
 function toolDisplayTitle(message: ChatMessage): string {
+  const tool = message.toolName ?? "";
+  if (tool === "reasoning") return "思考过程";
+  if (message.toolSummary?.trim()) return message.toolSummary.trim();
+  if (tool === "computer_exec") return "执行命令";
+  if (tool === "computer_fs") return "文件操作";
+  if (tool === "browser") return "浏览器操作";
+  if (tool === "web_search" || tool === "deep_research") return "搜索";
+  if (tool === "web_fetch") return "读取网页";
+  if (tool.startsWith("github_")) return "GitHub 操作";
   const title = message.title ?? "执行过程";
   if (title === "reasoning") return "思考过程";
   return title;
 }
 
 function toolEmoji(message: ChatMessage): string {
+  const tool = message.toolName ?? "";
+  if (tool === "reasoning") return "🧠";
+  if (tool === "computer_exec" || tool === "computer_fs") return "💻";
+  if (tool === "browser") return "🌐";
+  if (tool === "web_search" || tool === "deep_research" || tool === "web_fetch") {
+    return "🔍";
+  }
+  if (tool.startsWith("github_")) return "🐙";
+  if (tool.includes("image") || tool.includes("video")) return "🎨";
+  if (tool.includes("knowledge") || tool === "search_knowledge") return "📚";
+  if (tool.includes("memory")) return "🧩";
+  if (tool.includes("mcp")) return "🔌";
   const title = message.title ?? "";
   if (title === "reasoning") return "🧠";
   if (title.startsWith("tool.call")) {
@@ -1741,6 +1826,23 @@ function interactionStatus(
   messages: ChatMessage[],
   running: boolean,
 ): { label: string; tone: "active" | "success" | "error" | "idle" } {
+  if (message.toolStatus === "error") {
+    return { label: "失败", tone: "error" };
+  }
+  if (message.toolStatus === "success") {
+    return { label: "已完成", tone: "success" };
+  }
+  if (message.toolStatus === "approval") {
+    return { label: "等待批准", tone: "idle" };
+  }
+  if (message.toolStatus === "running") {
+    return message.toolName === "reasoning"
+      ? { label: "思考中", tone: "active" }
+      : { label: "调用中", tone: "active" };
+  }
+  if (message.toolStatus === "pending") {
+    return { label: running ? "调用中" : "待返回", tone: running ? "active" : "idle" };
+  }
   const title = message.title ?? "";
   if (title === "reasoning") {
     const live = running && message.id.startsWith("reasoning-");
@@ -1796,6 +1898,15 @@ function interactionStatus(
 }
 
 function interactionDetailLabel(message: ChatMessage): string {
+  const tool = message.toolName ?? "";
+  if (tool === "computer_exec") return "Shell";
+  if (tool === "computer_fs") return "文件";
+  if (tool === "browser") return "浏览器";
+  if (tool === "web_search" || tool === "deep_research" || tool === "web_fetch") {
+    return "搜索";
+  }
+  if (tool === "reasoning") return "思考日志";
+  if (tool.startsWith("github_")) return "GitHub";
   const title = message.title ?? "";
   if (title === "reasoning") return "思考日志";
   if (title.startsWith("tool.call")) return "调用参数";
@@ -1804,19 +1915,157 @@ function interactionDetailLabel(message: ChatMessage): string {
   return "明细日志";
 }
 
+function markdownCodeBlock(language: string, content: string): string {
+  const runs = content.match(/`+/g) ?? [];
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}${language}\n${content}\n${fence}`;
+}
+
+function ToolGroupRow(props: {
+  message: () => ChatMessage;
+  messages: Accessor<ChatMessage[]>;
+  running: Accessor<boolean>;
+  onToggleTool: (id: string) => void;
+}) {
+  const expanded = signal(false);
+  const openStepId = signal<string | null>(null);
+  const steps = (): ChatMessage[] => props.message().toolGroup ?? [];
+  const active = (): boolean =>
+    steps().some(
+      (step) =>
+        step.toolStatus === "pending" ||
+        step.toolStatus === "running" ||
+        step.toolStatus === "approval",
+    );
+  const hasError = (): boolean =>
+    steps().some((step) => step.toolError || step.toolStatus === "error");
+  const completed = (): number =>
+    steps().filter(
+      (step) =>
+        step.toolStatus !== "pending" &&
+        step.toolStatus !== "running" &&
+        step.toolStatus !== "approval",
+    ).length;
+  const allShell = (): boolean =>
+    steps().length > 0 &&
+    steps().every((step) => step.toolName === "computer_exec");
+  const allReasoning = (): boolean =>
+    steps().length > 0 &&
+    steps().every((step) => step.toolName === "reasoning");
+  const title = (): string => {
+    if (active()) {
+      return allShell()
+        ? `正在运行 ${completed()}/${steps().length} 条命令`
+        : `正在执行 ${completed()}/${steps().length} 步`;
+    }
+    if (allShell()) return `已运行 ${steps().length} 条命令`;
+    if (allReasoning()) return `思考过程 · ${steps().length} 步`;
+    return `执行过程 · ${steps().length} 步`;
+  };
+  const statusLabel = (): string => {
+    if (active()) return "执行中";
+    return hasError() ? "部分失败" : "已完成";
+  };
+
+  return (
+    <View testID={`tool-group-${props.message().id}`} class="gap-1">
+      <Button
+        testID={`tool-group-toggle-${props.message().id}`}
+        accessibilityState={{ expanded: expanded() }}
+        onPress={() => expanded.update((value) => !value)}
+        class="w-full flex-row items-center gap-2 rounded-[8px] px-1 py-1 text-left active:bg-muted"
+      >
+        <Text class="text-[13px]">
+          {allShell() ? "💻" : allReasoning() ? "🧠" : "🛠️"}
+        </Text>
+        <Text
+          class="min-w-0 flex-1 text-xs font-medium text-muted-foreground"
+          style={{ numberOfLines: 1 }}
+        >
+          {title()}
+        </Text>
+        <Text
+          testID={`tool-group-status-${props.message().id}`}
+          class={
+            hasError()
+              ? "text-[10px] text-destructive"
+              : active()
+                ? "text-[10px] text-primary"
+                : "text-[10px] text-muted-foreground"
+          }
+        >
+          {statusLabel()}
+        </Text>
+        <Text class="text-xs text-muted-foreground">
+          {expanded() ? "▾" : "▸"}
+        </Text>
+      </Button>
+      <If when={expanded()}>
+        <View class="ml-2 gap-1 border-l border-border/70 pl-2">
+          <Each
+            of={steps()}
+            key={(step) => step.id}
+          >
+            {(step, index) => (
+              <ToolRow
+                message={step}
+                messages={props.messages}
+                running={props.running}
+                onToggle={(id) =>
+                  openStepId.update((current) =>
+                    current === id ? null : id,
+                  )
+                }
+                grouped
+                stepIndex={index() + 1}
+                stepTotal={steps().length}
+                forceExpanded={openStepId() === step().id}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 function ToolRow(props: {
   message: () => ChatMessage;
   messages: Accessor<ChatMessage[]>;
   running: Accessor<boolean>;
   onToggle: (id: string) => void;
+  grouped?: boolean;
+  stepIndex?: number;
+  stepTotal?: number;
+  forceExpanded?: boolean;
 }) {
   const appMessage = signal<string | null>(null);
   let webView: WebViewRef | null = null;
-  const collapsed = (): boolean => props.message().collapsed !== false;
+  const collapsed = (): boolean =>
+    props.forceExpanded !== undefined
+      ? !props.forceExpanded
+      : props.message().collapsed !== false;
   const step = (): { index: number; total: number } =>
-    interactionStep(props.message(), props.messages());
+    props.stepIndex && props.stepTotal
+      ? { index: props.stepIndex, total: props.stepTotal }
+      : interactionStep(props.message(), props.messages());
   const status = (): { label: string; tone: "active" | "success" | "error" | "idle" } =>
     interactionStatus(props.message(), props.messages(), props.running());
+  const isShell = (): boolean =>
+    props.message().toolName === "computer_exec" ||
+    props.message().title?.includes("computer_exec") === true;
+  const shellCommand = (): string =>
+    props.message().toolSummary?.trim() ||
+    props.message().toolInput?.trim() ||
+    props.message().detail?.trim() ||
+    "";
+  const toolInput = (): string =>
+    props.message().toolInput?.trim() ||
+    (isShell() ? "" : props.message().detail?.trim() || "");
+  const toolOutput = (): string =>
+    props.message().toolOutput?.trim() ||
+    (isShell() ? props.message().detail?.trim() || "" : "");
 
   const respondApp = (
     id: string,
@@ -1957,16 +2206,26 @@ function ToolRow(props: {
   };
 
   return (
-    <View class="rounded-(--radius) border border-border bg-muted/35">
+    <View
+      class={
+        props.grouped
+          ? "bg-transparent"
+          : "rounded-(--radius) border border-border bg-muted/35"
+      }
+    >
       <Button
         testID={`tool-toggle-${props.message().id}`}
         onPress={() => props.onToggle(props.message().id)}
         accessibilityState={{ expanded: !collapsed() }}
-        class="w-full flex-row items-center gap-2.5 px-3 py-2.5 text-left active:bg-muted"
+        class={
+          props.grouped
+            ? "w-full flex-row items-center gap-2 px-1.5 py-1.5 text-left active:bg-muted"
+            : "w-full flex-row items-center gap-2.5 px-3 py-2 text-left active:bg-muted"
+        }
       >
-        <Text class="text-[15px]">{toolEmoji(props.message())}</Text>
+        <Text class="text-[13px]">{toolEmoji(props.message())}</Text>
         <Text
-          class="min-w-0 flex-1 text-xs font-medium text-foreground"
+          class="min-w-0 flex-1 text-[11px] font-medium text-foreground"
           style={{ numberOfLines: 1 }}
         >
           {toolDisplayTitle(props.message())}
@@ -1993,41 +2252,129 @@ function ToolRow(props: {
             {status().label}
           </Text>
         </View>
-        <Text
-          testID={`tool-progress-${props.message().id}`}
-          class="text-[10px] text-muted-foreground"
-        >
-          步骤 {step().index}/{step().total}
-        </Text>
+        <If when={!props.grouped}>
+          <Text
+            testID={`tool-progress-${props.message().id}`}
+            class="text-[10px] text-muted-foreground"
+          >
+            步骤 {step().index}/{step().total}
+          </Text>
+        </If>
         <Text class="text-xs text-muted-foreground">
           {collapsed() ? "▸" : "▾"}
         </Text>
       </Button>
       <If when={!collapsed()}>
-        <View class="gap-2 border-t border-border px-3 py-3">
-          <View class="flex-row items-center gap-2">
-            <Text class="text-[11px] font-medium text-muted-foreground">
-              {interactionDetailLabel(props.message())}
-            </Text>
-            <View class="flex-1" />
-            <Text class="text-[10px] text-muted-foreground">
-              {status().label} · 步骤 {step().index}/{step().total}
-            </Text>
-          </View>
+        <View
+          class={
+            props.grouped
+              ? "gap-2 px-1.5 pb-2 pt-1"
+              : "gap-2 border-t border-border px-3 py-3"
+          }
+        >
           <If
-            when={Boolean(props.message().detail)}
+            when={isShell()}
             else={
-              <Text class="text-[11px] text-muted-foreground">暂无明细日志</Text>
+              <View class="gap-2">
+                <View class="flex-row items-center gap-2">
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    {interactionDetailLabel(props.message())}
+                  </Text>
+                  <View class="flex-1" />
+                  <Text class="text-[10px] text-muted-foreground">
+                    {status().label}
+                  </Text>
+                </View>
+                <If when={Boolean(toolInput())}>
+                  <View class="rounded-[6px] border border-border bg-background p-2.5">
+                    <Text
+                      testID={`tool-detail-${props.message().id}`}
+                      class="font-mono text-[11px] leading-relaxed text-foreground"
+                    >
+                      {toolInput()}
+                    </Text>
+                  </View>
+                </If>
+                <If when={Boolean(toolOutput())}>
+                  <View class="rounded-[6px] border border-border bg-background p-2.5">
+                    <Text
+                      testID={`tool-output-${props.message().id}`}
+                      class="font-mono text-[11px] leading-relaxed text-foreground"
+                    >
+                      {toolOutput()}
+                    </Text>
+                  </View>
+                </If>
+                <If
+                  when={
+                    !toolInput() &&
+                    !toolOutput() &&
+                    Boolean(props.message().detail)
+                  }
+                >
+                  <View class="rounded-[6px] border border-border bg-background p-2.5">
+                    <Text
+                      testID={`tool-detail-${props.message().id}`}
+                      class="font-mono text-[11px] leading-relaxed text-foreground"
+                    >
+                      {props.message().detail ?? ""}
+                    </Text>
+                  </View>
+                </If>
+              </View>
             }
           >
-            <View class="rounded-[6px] border border-border bg-background p-2.5">
-              <Text
-                testID={`tool-detail-${props.message().id}`}
-                class="font-mono text-[11px] leading-relaxed text-foreground"
-              >
-                {props.message().detail ?? ""}
-              </Text>
+            <View class="overflow-hidden rounded-[8px] border border-border bg-muted/35">
+              <View class="flex-row items-center justify-between gap-2 border-b border-border bg-muted/60 px-2.5 py-1.5">
+                <Text class="text-[11px] font-medium text-foreground">Shell</Text>
+                <Text class="text-[10px] text-muted-foreground">
+                  {status().label}
+                </Text>
+              </View>
+              <View class="bg-background/80 px-2 py-1.5">
+                <TextView
+                  markdown={markdownCodeBlock(
+                    "sh",
+                    `$ ${shellCommand()}`,
+                  )}
+                  options={{ streaming: false }}
+                  selectable
+                />
+              </View>
+              <If when={Boolean(toolOutput())}>
+                <View class="border-t border-border bg-background px-2 py-1.5">
+                  <TextView
+                    markdown={markdownCodeBlock("text", toolOutput())}
+                    options={{ streaming: false }}
+                    selectable
+                  />
+                </View>
+              </If>
+              <View class="flex-row items-center justify-end gap-1 border-t border-border bg-muted/25 px-2.5 py-1.5">
+                <Text
+                  testID={`tool-detail-${props.message().id}`}
+                  class={
+                    status().tone === "error"
+                      ? "text-[10px] text-destructive"
+                      : "text-[10px] text-muted-foreground"
+                  }
+                >
+                  {status().tone === "error"
+                    ? "✕ 失败"
+                    : status().tone === "active"
+                      ? "… 执行中"
+                      : "✓ 成功"}
+                </Text>
+              </View>
             </View>
+          </If>
+          <If
+            when={
+              Boolean(props.grouped) &&
+              (props.message().sources?.length ?? 0) > 0
+            }
+          >
+            <SourcesRow message={props.message} />
           </If>
           <If when={Boolean(props.message().app?.ui?.html)}>
             <View

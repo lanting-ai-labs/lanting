@@ -32,6 +32,8 @@ import { ServerPanel } from "./ServerPanel";
 
 export interface AccessGateProps {
   onAuthenticated: () => void | Promise<void>;
+  mode?: "login" | "add-account";
+  onCancel?: () => void | Promise<void>;
 }
 
 type GatePhase = "loading" | "server" | "login" | "change" | "setup";
@@ -139,7 +141,11 @@ export function AccessGate(props: AccessGateProps) {
     try {
       const config = await getAuthConfig();
       authConfig.set(config);
-      await checkSession();
+      if (props.mode === "add-account") {
+        phase.set("login");
+      } else {
+        await checkSession();
+      }
     } catch (err) {
       if (isNativeDesktop()) {
         phase.set("server");
@@ -326,6 +332,8 @@ export function AccessGate(props: AccessGateProps) {
     switch (phase()) {
       case "server":
         return "连接服务端";
+      case "login":
+        return props.mode === "add-account" ? "添加账号" : "登录工作区";
       case "change":
         return "首次登录 · 修改初始密码";
       case "setup":
@@ -397,6 +405,17 @@ export function AccessGate(props: AccessGateProps) {
                   : "gap-5 py-4"
               }
             >
+              <If when={props.mode === "add-account" && Boolean(props.onCancel)}>
+                <Button
+                  testID="add-account-cancel"
+                  onPress={() => {
+                    void props.onCancel?.();
+                  }}
+                  class="self-start rounded-(--radius) px-2 py-1 active:bg-accent"
+                >
+                  <Text class="text-xs text-muted-foreground">返回当前账号</Text>
+                </Button>
+              </If>
               <If when={narrow()}>
                 <View class="items-center gap-2">
                   <View class="h-12 w-12 items-center justify-center rounded-2xl bg-primary">

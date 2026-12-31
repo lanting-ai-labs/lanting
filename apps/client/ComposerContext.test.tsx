@@ -506,5 +506,6 @@ test("群聊 @ChatGPT 不被选择器劫持，并把当前知识集合随 messag
       text: "@ChatGPT summarize with handbook",
     },
     knowledge_collection_ids: [COLLECTION_A],
+    max_steps: 0,
   });
 });

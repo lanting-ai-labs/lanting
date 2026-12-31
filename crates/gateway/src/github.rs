@@ -38,6 +38,8 @@ pub struct GitHubConnectionView {
     pub display_name: Option<String>,
     /// GitHub avatar URL, when available.
     pub avatar_url: Option<String>,
+    /// Normalized GitHub REST API base URL.
+    pub base_url: Option<String>,
     /// When the connection was first created.
     pub created_at: Option<DateTime<Utc>>,
     /// When the connection was last updated.
@@ -57,6 +59,7 @@ impl GitHubConnectionView {
             login: Some(row.login),
             display_name: (!row.display_name.is_empty()).then_some(row.display_name),
             avatar_url: (!row.avatar_url.is_empty()).then_some(row.avatar_url),
+            base_url: Some(row.base_url),
             created_at: Some(row.created_at),
             updated_at: Some(row.updated_at),
         }
@@ -81,6 +84,44 @@ pub fn github_api_url_from_env() -> String {
         .map(|value| value.trim().trim_end_matches('/').to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_API_URL.to_owned())
+}
+
+/// Normalizes a GitHub web or REST API URL to the REST API base.
+pub fn normalize_github_base_url(raw: &str) -> Result<String, GitHubConnectionError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(GitHubConnectionError::Config(
+            "GitHub URL is required".to_owned(),
+        ));
+    }
+    let mut parsed = url::Url::parse(trimmed)
+        .map_err(|_| GitHubConnectionError::Config("GitHub URL is invalid".to_owned()))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(GitHubConnectionError::Config(
+            "GitHub URL must be an http(s) URL without credentials, query or fragment".to_owned(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = parsed.path().trim_end_matches('/');
+    if host == "github.com" {
+        return Ok(DEFAULT_GITHUB_API_URL.to_owned());
+    }
+    if host == "api.github.com" && path.is_empty() {
+        return Ok(DEFAULT_GITHUB_API_URL.to_owned());
+    }
+    if path.is_empty() {
+        parsed.set_path("/api/v3");
+    } else if path != "/api/v3" {
+        return Err(GitHubConnectionError::Config(
+            "GitHub URL must be the site root or its /api/v3 endpoint".to_owned(),
+        ));
+    }
+    Ok(parsed.to_string().trim_end_matches('/').to_owned())
 }
 
 /// Validates the supplied token and returns the authenticated GitHub profile.
@@ -169,4 +210,26 @@ pub async fn fetch_github_profile(
         display_name,
         avatar_url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_public_and_enterprise_urls() {
+        assert_eq!(
+            normalize_github_base_url("https://github.com").unwrap(),
+            "https://api.github.com"
+        );
+        assert_eq!(
+            normalize_github_base_url("https://ghe.example.invalid").unwrap(),
+            "https://ghe.example.invalid/api/v3"
+        );
+        assert_eq!(
+            normalize_github_base_url("https://ghe.example.invalid/api/v3").unwrap(),
+            "https://ghe.example.invalid/api/v3"
+        );
+        assert!(normalize_github_base_url("https://user:secret@github.com").is_err());
+    }
 }

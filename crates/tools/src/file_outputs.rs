@@ -609,6 +609,7 @@ mod tests {
             user_id: Some(UserId::new(user.id.into_inner())),
             agent_id: None,
             computer_id: Some(ComputerId::new(Uuid::new_v4())),
+            workspace_root: None,
         };
         let output = tool
             .execute(&context, json!({"path": "output/report.csv"}))

@@ -176,6 +176,7 @@ export interface Project {
   name: string;
   instructions?: string;
   default_model?: string | null;
+  repository_url?: string | null;
   visibility: "space" | "private";
   created_by_user_id?: string | null;
   role: "owner" | "editor" | "viewer";
@@ -812,6 +813,7 @@ export interface GitHubConnection {
   login?: string | null;
   display_name?: string | null;
   avatar_url?: string | null;
+  base_url?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -821,6 +823,7 @@ export interface GitLabConnection {
   login?: string | null;
   display_name?: string | null;
   avatar_url?: string | null;
+  base_url?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -1083,8 +1086,10 @@ export interface CreateRunOptions extends ApiOptions {
   mcpAccounts?: Array<{ server_id: string; connection_id: string }>;
   /** Knowledge collections explicitly scoped to this run. */
   knowledgeCollectionIds?: string[];
-  /** Maximum tool-loop steps; `0` removes the limit, omitted uses the server default. */
+  /** Maximum tool-loop steps; `0` or omitted removes the limit. */
   maxSteps?: number | null;
+  /** Device-local project folder used by the local computer. */
+  workspaceRoot?: string | null;
 }
 
 export type RunAttachment =
@@ -1518,6 +1523,7 @@ export interface CreateProjectInput {
   name: string;
   instructions?: string;
   default_model?: string | null;
+  repository_url?: string | null;
   visibility?: "space" | "private";
 }
 
@@ -1526,6 +1532,8 @@ export interface UpdateProjectInput {
   instructions?: string;
   /** `null` clears the default model; omitted leaves it alone. */
   default_model?: string | null;
+  /** `null` clears the repository URL; omitted leaves it alone. */
+  repository_url?: string | null;
   visibility?: "space" | "private";
 }
 
@@ -2867,6 +2875,7 @@ export function createProject(
     name: input.name,
     instructions: input.instructions,
     default_model: input.default_model,
+    repository_url: input.repository_url,
     visibility: input.visibility,
   });
   return request<Project>("POST", "/projects", body, options);
@@ -2882,6 +2891,7 @@ export function updateProject(
     name: patch.name,
     instructions: patch.instructions,
     default_model: patch.default_model,
+    repository_url: patch.repository_url,
     visibility: patch.visibility,
   });
   return request<Project>(
@@ -3361,6 +3371,7 @@ function runOptionsBody(
     knowledge_collection_ids:
       knowledgeCollectionIds.length > 0 ? knowledgeCollectionIds : undefined,
     max_steps: options.maxSteps ?? undefined,
+    workspace_root: options.workspaceRoot ?? undefined,
   });
 }
 
@@ -4953,12 +4964,13 @@ export function getGitHubConnection(
 /** Validate and encrypt a GitHub personal access token. */
 export function connectGitHub(
   token: string,
+  baseUrl?: string | null,
   options: ApiOptions = {},
 ): Promise<GitHubConnection> {
   return request<GitHubConnection>(
     "PUT",
     "/github/connection",
-    { token },
+    { token, base_url: baseUrl || undefined },
     options,
   );
 }
@@ -4985,12 +4997,13 @@ export function getGitLabConnection(
 /** Validate and store a personal GitLab access token. */
 export function connectGitLab(
   token: string,
+  baseUrl?: string | null,
   options: ApiOptions = {},
 ): Promise<GitLabConnection> {
   return request<GitLabConnection>(
     "PUT",
     "/gitlab/connection",
-    { token },
+    { token, base_url: baseUrl || undefined },
     options,
   );
 }

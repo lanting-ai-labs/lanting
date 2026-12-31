@@ -16,6 +16,8 @@ pub struct ProjectDocContext {
     pub session_id: SessionId,
     /// Project attached to the session, when any.
     pub project_id: Option<ProjectId>,
+    /// Optional local project workspace selected by the desktop client.
+    pub workspace_root: Option<String>,
 }
 
 /// One non-empty repository instruction file.
