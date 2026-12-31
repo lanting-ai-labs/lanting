@@ -519,6 +519,7 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}/messages",
             get(routes::list_messages).post(routes::create_session_message),
         )
+        .route("/sessions/{id}/turns", get(routes::list_session_turns))
         .route(
             "/sessions/{id}/prediction",
             post(routes::predict_session_message),

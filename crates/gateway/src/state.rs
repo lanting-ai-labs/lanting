@@ -310,6 +310,28 @@ pub struct MessageAuthorView {
     pub user_id: UserId,
 }
 
+/// One user-authored turn in a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTurnView {
+    /// One-based turn number in the session.
+    pub number: i64,
+    /// User message that starts the turn.
+    pub message_id: MessageId,
+    /// Short plain-text preview of the user message.
+    pub preview: String,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
+}
+
+/// A page of session turns plus the session-wide turn count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTurnPageView {
+    /// Number of user-authored turns in the session.
+    pub total: i64,
+    /// Newest requested page, ordered oldest-first within the page.
+    pub turns: Vec<SessionTurnView>,
+}
+
 /// Last message a group participant has marked as read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReadCursorView {
@@ -3300,6 +3322,16 @@ pub trait Backend: Send + Sync {
         before_message_id: MessageId,
         limit: i64,
     ) -> Result<Vec<Message>, StoreError>;
+
+    /// Lists a page of user-authored turns and the session's total turn count.
+    async fn list_session_turns(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        limit: i64,
+    ) -> Result<SessionTurnPageView, StoreError>;
 
     /// Predicts one natural next user message for the latest assistant turn.
     async fn predict_session_message(
@@ -6429,6 +6461,43 @@ fn message_view(row: lanting_store::MessageRow) -> Message {
     }
 }
 
+fn session_turn_view(row: lanting_store::messages::TurnRow) -> SessionTurnView {
+    let mut preview = String::new();
+    for part in &row.parts {
+        let text = match part {
+            lanting_types::Part::Text { text } => text.as_str(),
+            lanting_types::Part::Attachment { name, .. }
+            | lanting_types::Part::File { name, .. } => name.as_str(),
+            _ => continue,
+        };
+        if !preview.is_empty() {
+            preview.push(' ');
+        }
+        preview.extend(
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars(),
+        );
+        if preview.chars().count() >= 80 {
+            break;
+        }
+    }
+    let preview = if preview.is_empty() {
+        "附件消息".to_owned()
+    } else if preview.chars().count() > 80 {
+        format!("{}…", preview.chars().take(79).collect::<String>())
+    } else {
+        preview
+    };
+    SessionTurnView {
+        number: row.number,
+        message_id: row.message_id,
+        preview,
+        created_at: row.created_at,
+    }
+}
+
 async fn notify_group_message(
     tx: &mut TenantTx<'_>,
     session_id: SessionId,
@@ -8459,6 +8528,30 @@ impl Backend for PgBackend {
                 .await?;
         tx.commit().await?;
         Ok(rows.into_iter().map(message_view).collect())
+    }
+
+    async fn list_session_turns(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        limit: i64,
+    ) -> Result<SessionTurnPageView, StoreError> {
+        let mut tx = self.begin(tenant_id).await?;
+        let session = sessions::get(&mut tx, session_id).await?;
+        if session.space_id != space_id {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let total = messages::count_turns_by_session(&mut tx, session_id).await?;
+        let rows =
+            messages::list_recent_turns_before(&mut tx, session_id, before_message_id, limit)
+                .await?;
+        tx.commit().await?;
+        Ok(SessionTurnPageView {
+            total,
+            turns: rows.into_iter().map(session_turn_view).collect(),
+        })
     }
 
     async fn predict_session_message(

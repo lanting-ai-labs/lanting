@@ -1,5 +1,6 @@
 //! Repository for `messages`.
 
+use chrono::{DateTime, Utc};
 use lanting_types::{MessageId, Part, Role, RunId, SessionId, UserId};
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -36,6 +37,19 @@ pub struct NewMessage<'a> {
     pub parts: &'a [Part],
     /// Run that produced the message, when applicable.
     pub run_id: Option<RunId>,
+}
+
+/// One user-authored turn in a session, with its session-wide ordinal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnRow {
+    /// One-based position among the session's user messages.
+    pub number: i64,
+    /// User message that starts the turn.
+    pub message_id: MessageId,
+    /// Content of the user message.
+    pub parts: Vec<Part>,
+    /// Creation timestamp (UTC).
+    pub created_at: DateTime<Utc>,
 }
 
 /// Appends a message to a session and returns the stored row.
@@ -248,6 +262,115 @@ pub async fn list_recent_before_message(
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
+}
+
+/// Counts the user-authored turns in a session.
+pub async fn count_turns_by_session(tx: &mut TenantTx<'_>, session_id: SessionId) -> Result<i64> {
+    let tenant_id = tx.tenant_id();
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)
+           FROM messages
+          WHERE tenant_id = $1
+            AND session_id = $2
+            AND role = 'user'",
+    )
+    .bind(tenant_id.into_inner())
+    .bind(session_id.into_inner())
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(count)
+}
+
+/// Lists the newest user-authored turns, oldest-first within the returned page.
+///
+/// Turn numbers are session-wide, so they remain stable when older pages are
+/// loaded. `before_message_id` must identify a user message in the session.
+pub async fn list_recent_turns_before(
+    tx: &mut TenantTx<'_>,
+    session_id: SessionId,
+    before_message_id: Option<MessageId>,
+    limit: i64,
+) -> Result<Vec<TurnRow>> {
+    let tenant_id = tx.tenant_id();
+    let anchor = match before_message_id {
+        Some(message_id) => Some(
+            sqlx::query_as::<_, (DateTime<Utc>, Uuid)>(
+                "SELECT created_at, id
+                   FROM messages
+                  WHERE tenant_id = $1
+                    AND session_id = $2
+                    AND id = $3
+                    AND role = 'user'",
+            )
+            .bind(tenant_id.into_inner())
+            .bind(session_id.into_inner())
+            .bind(message_id.into_inner())
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or_else(|| StoreError::not_found("turn", message_id))?,
+        ),
+        None => None,
+    };
+    let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let rows = match anchor {
+        Some((created_at, id)) => {
+            sqlx::query_as::<_, (i64, Uuid, Json<Vec<Part>>, DateTime<Utc>)>(
+                "SELECT number, id, parts, created_at
+                   FROM (
+                     SELECT id,
+                            parts,
+                            created_at,
+                            ROW_NUMBER() OVER (ORDER BY created_at, id) AS number
+                       FROM messages
+                      WHERE tenant_id = $1
+                        AND session_id = $2
+                        AND role = 'user'
+                   ) numbered
+                  WHERE (created_at, id) < ($3, $4)
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT $5",
+            )
+            .bind(tenant_id.into_inner())
+            .bind(session_id.into_inner())
+            .bind(created_at)
+            .bind(id)
+            .bind(limit)
+            .fetch_all(tx.conn())
+            .await?
+        }
+        None => {
+            sqlx::query_as::<_, (i64, Uuid, Json<Vec<Part>>, DateTime<Utc>)>(
+                "SELECT number, id, parts, created_at
+                   FROM (
+                     SELECT id,
+                            parts,
+                            created_at,
+                            ROW_NUMBER() OVER (ORDER BY created_at, id) AS number
+                       FROM messages
+                      WHERE tenant_id = $1
+                        AND session_id = $2
+                        AND role = 'user'
+                   ) numbered
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT $3",
+            )
+            .bind(tenant_id.into_inner())
+            .bind(session_id.into_inner())
+            .bind(limit)
+            .fetch_all(tx.conn())
+            .await?
+        }
+    };
+    Ok(rows
+        .into_iter()
+        .rev()
+        .map(|(number, message_id, parts, created_at)| TurnRow {
+            number,
+            message_id: MessageId::new(message_id),
+            parts: parts.0,
+            created_at,
+        })
+        .collect())
 }
 
 /// Lists every message of a session in chronological order, for exports.

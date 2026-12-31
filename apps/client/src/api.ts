@@ -171,6 +171,18 @@ export interface Message {
   created_at?: string;
 }
 
+export interface SessionTurn {
+  number: number;
+  message_id: string;
+  preview: string;
+  created_at: string;
+}
+
+export interface SessionTurnPage {
+  total: number;
+  turns: SessionTurn[];
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -2787,6 +2799,23 @@ export function listMessages(
     ]),
     undefined,
     options,
+  );
+}
+
+/** List user-authored turns and the exact session-wide turn count. */
+export function listSessionTurns(
+  sessionId: string,
+  options: { limit?: number; before?: string } = {},
+  apiOptions: ApiOptions = {},
+): Promise<SessionTurnPage> {
+  return request<SessionTurnPage>(
+    "GET",
+    withQuery(`/sessions/${encodeURIComponent(sessionId)}/turns`, [
+      ["limit", options.limit ?? 100],
+      ["before", options.before],
+    ]),
+    undefined,
+    apiOptions,
   );
 }
 

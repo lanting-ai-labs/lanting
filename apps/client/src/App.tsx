@@ -61,6 +61,7 @@ import {
   listArtifactShares,
   listArtifactVersions,
   listCollections,
+  listGoals,
   listMessageAuthors,
   listMessageFeedback,
   listMcpServers,
@@ -71,7 +72,9 @@ import {
   listSessionParticipants,
   listSessionReads,
   listMessages,
+  listSessionTurns,
   listModels,
+  listPlans,
   markAllNotificationsRead,
   markNotificationRead,
   markSessionRead,
@@ -114,6 +117,8 @@ import type {
   ArtifactVersion,
   Collection,
   FeedbackRating,
+  Goal,
+  GoalRunOptions,
   Membership,
   Member,
   Message as StoredMessage,
@@ -126,6 +131,7 @@ import type {
   ProjectShare,
   PromptTemplate,
   PermissionMode,
+  Plan,
   ReasoningEffort,
   Run,
   RunAttachment,
@@ -135,6 +141,7 @@ import type {
   SessionParticipant,
   SessionReadCursor,
   SessionShare,
+  SessionTurn,
   UsageSummary,
   UserFile,
   WorkspacePlugin,
@@ -220,6 +227,7 @@ import { SpacePanel } from "./components/SpacePanel";
 import type { SpaceTab } from "./components/SpacePanel";
 import { SitePanel } from "./components/SitePanel";
 import { TasksPanel } from "./components/TasksPanel";
+import { PlanGoalPanel } from "./components/PlanGoalPanel";
 import { TopBar } from "./components/TopBar";
 
 const NARROW_BREAKPOINT = 720;
@@ -237,6 +245,7 @@ interface QueuedMessage extends QueuedChatMessage {
 }
 
 type DispatchResult = "started" | "cancelled" | "failed";
+type MessageLoadOutcome = "loaded" | "exhausted" | "failed" | "cancelled";
 
 function shareTokenFromInput(raw: string): string | null {
   const path = (raw.trim().split(/[?#]/, 1)[0] ?? "").replace(/\/+$/, "");
@@ -483,6 +492,9 @@ export function App() {
   const section = signal<MobileSection>("chat");
   const sidebarCollapsed = signal(false);
   const settingsOpen = signal(false);
+  const planGoalOpen = signal(false);
+  const plans = signal<Plan[]>([]);
+  const goals = signal<Goal[]>([]);
   const settingsInitialTab = signal<SettingsTab>("credentials");
   const toolPanel = signal<"chat" | "tasks">("chat");
   const hasMoreSessions = signal(false);
@@ -565,6 +577,10 @@ export function App() {
   const messages = signal<ChatMessage[]>([]);
   const messageHasMore = signal(false);
   const messageLoadingMore = signal(false);
+  const sessionTurns = signal<SessionTurn[]>([]);
+  const sessionTurnTotal = signal(0);
+  const sessionTurnsHasMore = signal(false);
+  const sessionTurnsLoading = signal(false);
   const draft = signal("");
   const pendingAttachments = signal<ChatAttachment[]>([]);
   const queuedMessages = signal<QueuedMessage[]>([]);
@@ -598,6 +614,7 @@ export function App() {
   let dictationBargeIn = false;
   let sendGeneration = 0;
   let groupPollTimer: number | null = null;
+  let goalPollTimer: number | null = null;
   let notificationPollTimer: number | null = null;
   let seenNotificationIds: Set<string> | null = null;
   let collab: ArtifactCollabConnection | null = null;
@@ -632,6 +649,7 @@ export function App() {
   let latestMessageRows: StoredMessage[] = [];
   let messageCursor: string | null = null;
   let olderMessagesExhausted = false;
+  let messagePageLoad: Promise<MessageLoadOutcome> | null = null;
   let participantNamesById = new Map<string, string>();
   let messageAuthorById = new Map<string, string>();
   const sessionDrafts = new Map<string, string>();
@@ -988,6 +1006,9 @@ export function App() {
 
   const appendMessage = (message: ChatMessage): void => {
     messages.update((list) => [...list, message]);
+    if (message.role === "user") {
+      sessionTurnTotal.update((total) => total + 1);
+    }
   };
 
   const updateMessage = (id: string, patch: (message: ChatMessage) => ChatMessage): void => {
@@ -1040,6 +1061,11 @@ export function App() {
     messages.set([]);
     messageHasMore.set(false);
     messageLoadingMore.set(false);
+    sessionTurns.set([]);
+    sessionTurnTotal.set(0);
+    sessionTurnsHasMore.set(false);
+    sessionTurnsLoading.set(false);
+    messagePageLoad = null;
     runTree.set([]);
     feedback.set({});
     contextNotice.set(null);
@@ -1049,6 +1075,10 @@ export function App() {
     if (groupPollTimer !== null) {
       clearTimeout(groupPollTimer);
       groupPollTimer = null;
+    }
+    if (goalPollTimer !== null) {
+      clearTimeout(goalPollTimer);
+      goalPollTimer = null;
     }
   };
 
@@ -1165,6 +1195,48 @@ export function App() {
     return merged;
   };
 
+  const loadPlanGoals = async (sessionId = activeSessionId()): Promise<void> => {
+    if (!sessionId) {
+      plans.set([]);
+      goals.set([]);
+      if (goalPollTimer !== null) {
+        clearTimeout(goalPollTimer);
+        goalPollTimer = null;
+      }
+      return;
+    }
+    try {
+      const [planRows, goalRows] = await Promise.all([
+        listPlans(sessionId).catch(() => [] as Plan[]),
+        listGoals(sessionId).catch(() => [] as Goal[]),
+      ]);
+      if (activeSessionId() !== sessionId) return;
+      plans.set(planRows);
+      goals.set(goalRows);
+      if (goalPollTimer !== null) {
+        clearTimeout(goalPollTimer);
+        goalPollTimer = null;
+      }
+      if (
+        goalRows.some((goal) => goal.status === "active" || Boolean(goal.active_run_id))
+      ) {
+        goalPollTimer = setTimeout(() => {
+          goalPollTimer = null;
+          if (activeSessionId() === sessionId) void loadPlanGoals(sessionId);
+        }, 2500);
+      }
+    } catch (error) {
+      console.warn("load plan/goal state failed:", describeError(error));
+    }
+  };
+
+  const activeGoal = (): Goal | null =>
+    goals().find((goal) =>
+      ["proposed", "active", "paused", "waiting_user", "awaiting_completion"].includes(
+        goal.status,
+      ),
+    ) ?? null;
+
   const loadSessionMessages = async (
     sessionId: string | null,
     force = false,
@@ -1213,6 +1285,8 @@ export function App() {
         sessionReadCursors.set([]);
       }
       loadedSessionId = sessionId;
+      void refreshSessionTurns(sessionId, seq);
+      void loadPlanGoals(sessionId);
       void refreshPrediction(sessionId);
       void loadMessageFeedback(sessionId);
       if (groupChat) {
@@ -1232,31 +1306,118 @@ export function App() {
     }
   };
 
-  const loadOlderMessages = async (): Promise<void> => {
-    const sessionId = activeSessionId();
-    const before = messageCursor;
-    if (!sessionId || !before || messageLoadingMore()) return;
-    const seq = messagesSeq;
-    messageLoadingMore.set(true);
+  const refreshSessionTurns = async (
+    sessionId: string,
+    seq: number,
+  ): Promise<boolean> => {
     try {
-      const rows = await listMessages(sessionId, 200, { before });
-      if (seq !== messagesSeq || activeSessionId() !== sessionId) return;
-      const known = new Set(olderMessageRows.map((row) => row.id));
-      const additions = rows.filter((row) => !known.has(row.id));
-      olderMessageRows = [...additions, ...olderMessageRows];
-      if (additions.length > 0) {
-        messageCursor = additions[0]?.id ?? null;
-        messages.update((list) => [...storedRowsToChat(additions), ...list]);
-      } else {
-        messageCursor = null;
-      }
-      olderMessagesExhausted = rows.length < 200 || additions.length === 0;
-      messageHasMore.set(!olderMessagesExhausted);
+      const page = await listSessionTurns(sessionId, { limit: 100 });
+      if (seq !== messagesSeq || activeSessionId() !== sessionId) return false;
+      sessionTurns.set(page.turns);
+      sessionTurnTotal.set(page.total);
+      sessionTurnsHasMore.set(
+        page.turns.length > 0 && page.turns[0].number > 1,
+      );
+      return true;
+    } catch (error) {
+      console.warn("load session turns failed:", describeError(error));
+      return false;
+    }
+  };
+
+  const loadOlderSessionTurns = async (): Promise<boolean> => {
+    const sessionId = activeSessionId();
+    const before = sessionTurns()[0]?.message_id;
+    if (!sessionId || !before || sessionTurnsLoading()) return false;
+    const seq = messagesSeq;
+    sessionTurnsLoading.set(true);
+    try {
+      const page = await listSessionTurns(sessionId, { limit: 100, before });
+      if (seq !== messagesSeq || activeSessionId() !== sessionId) return false;
+      sessionTurns.update((turns) => [...page.turns, ...turns]);
+      sessionTurnTotal.set(page.total);
+      sessionTurnsHasMore.set(
+        page.turns.length > 0 && page.turns[0].number > 1,
+      );
+      return true;
     } catch (error) {
       if (seq === messagesSeq) errorText.set(describeError(error));
+      return false;
     } finally {
-      if (seq === messagesSeq) messageLoadingMore.set(false);
+      if (seq === messagesSeq) sessionTurnsLoading.set(false);
     }
+  };
+
+  const loadOlderMessagePage = async (): Promise<MessageLoadOutcome> => {
+    if (messagePageLoad) return messagePageLoad;
+    const sessionId = activeSessionId();
+    const before = messageCursor;
+    if (!sessionId || !before || olderMessagesExhausted) return "exhausted";
+    const seq = messagesSeq;
+    const task = (async (): Promise<MessageLoadOutcome> => {
+      messageLoadingMore.set(true);
+      try {
+        const rows = await listMessages(sessionId, 200, { before });
+        if (seq !== messagesSeq || activeSessionId() !== sessionId) {
+          return "cancelled";
+        }
+        const known = new Set(olderMessageRows.map((row) => row.id));
+        const additions = rows.filter((row) => !known.has(row.id));
+        olderMessageRows = [...additions, ...olderMessageRows];
+        if (additions.length > 0) {
+          messageCursor = additions[0]?.id ?? null;
+          messages.update((list) => [...storedRowsToChat(additions), ...list]);
+        } else {
+          messageCursor = null;
+        }
+        olderMessagesExhausted = rows.length < 200 || additions.length === 0;
+        messageHasMore.set(!olderMessagesExhausted);
+        return olderMessagesExhausted ? "exhausted" : "loaded";
+      } catch (error) {
+        if (seq === messagesSeq) errorText.set(describeError(error));
+        return "failed";
+      } finally {
+        if (seq === messagesSeq) messageLoadingMore.set(false);
+      }
+    })();
+    messagePageLoad = task;
+    try {
+      return await task;
+    } finally {
+      if (messagePageLoad === task) messagePageLoad = null;
+    }
+  };
+
+  const loadOlderMessages = async (): Promise<void> => {
+    await loadOlderMessagePage();
+  };
+
+  const loadMessagesThrough = async (messageId: string): Promise<boolean> => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return false;
+    while (activeSessionId() === sessionId) {
+      if (
+        messages().some(
+          (message) => message.messageId === messageId || message.id === messageId,
+        )
+      ) {
+        return true;
+      }
+      if (!messageHasMore()) return false;
+      const outcome = await loadOlderMessagePage();
+      if (outcome === "failed" || outcome === "cancelled") return false;
+    }
+    return false;
+  };
+
+  const loadAllOlderMessages = async (): Promise<boolean> => {
+    const sessionId = activeSessionId();
+    if (!sessionId) return false;
+    while (activeSessionId() === sessionId && messageHasMore()) {
+      const outcome = await loadOlderMessagePage();
+      if (outcome === "failed" || outcome === "cancelled") return false;
+    }
+    return activeSessionId() === sessionId;
   };
 
   const activeRootId = (): string | null => branchRootId() ?? activeSessionId();
@@ -1683,6 +1844,7 @@ export function App() {
         void loadSessions();
         const completedSessionId = activeSessionId();
         if (completedSessionId) {
+          void loadPlanGoals(completedSessionId);
           predictionCache.delete(completedSessionId);
           predictionPending.delete(completedSessionId);
         }
@@ -2032,8 +2194,16 @@ export function App() {
           mode === "search" ||
           mode === "study" ||
           mode === "code" ||
-          mode === "shopping"
+          mode === "shopping" ||
+          mode === "plan" ||
+          mode === "goal"
             ? mode
+            : undefined,
+        goalId:
+          mode === "goal"
+            ? goals().find((goal) =>
+                ["active", "paused", "waiting_user"].includes(goal.status),
+              )?.id
             : undefined,
       };
       let run: Run | null = null;
@@ -4844,6 +5014,13 @@ export function App() {
               messages={messages}
               hasMoreMessages={messageHasMore}
               loadingMoreMessages={messageLoadingMore}
+              turns={sessionTurns}
+              turnTotal={sessionTurnTotal}
+              turnsHasMore={sessionTurnsHasMore}
+              loadingTurns={sessionTurnsLoading}
+              navigationKey={() =>
+                `${activeSessionId() ?? "none"}:${branchPosition()}`
+              }
               draft={draft}
               running={running}
               approvals={approvals}
@@ -4853,6 +5030,11 @@ export function App() {
               fallbackModel={workspaceDefaultModel}
               reasoningEffort={reasoningEffort}
               permissionMode={permissionMode}
+              activeGoal={activeGoal}
+              onOpenPlanGoal={() => {
+                void loadPlanGoals();
+                planGoalOpen.set(true);
+              }}
               pluginCommands={() => [
                 ...workspacePluginCommands(teamPlugins()),
                 ...extensionCommands(),
@@ -4878,6 +5060,9 @@ export function App() {
               onLoadMoreMessages={() => {
                 void loadOlderMessages();
               }}
+              onLoadMoreTurns={loadOlderSessionTurns}
+              onLoadMessagesThrough={loadMessagesThrough}
+              onLoadSessionStart={loadAllOlderMessages}
               onDraftChange={updateComposerDraft}
               onSelectModel={selectModel}
               onSelectReasoning={selectReasoning}
@@ -4905,6 +5090,12 @@ export function App() {
               }}
               onSendShopping={() => {
                 void send("shopping");
+              }}
+              onSendPlan={() => {
+                void send("plan");
+              }}
+              onSendGoal={() => {
+                void send("goal");
               }}
               onSendImage={() => {
                 void send("image");
@@ -5068,6 +5259,51 @@ export function App() {
                 void loadModels();
               }}
               onClose={() => settingsOpen.set(false)}
+            />
+          </View>
+        </Dialog>
+      </If>
+
+      <If when={planGoalOpen()}>
+        <Dialog
+          closeOnBackdropPress={true}
+          testID="plan-goal-dialog"
+          open={true}
+          onOpenChange={({ open }) => {
+            if (!open) planGoalOpen.set(false);
+          }}
+          animation="fade"
+          backdropClass="bg-black/30"
+          accessibilityLabel="计划与目标"
+          class="m-auto overflow-hidden rounded-xl bg-background"
+        >
+          <View
+            style={{
+              width: narrow() ? windowSize().width - 24 : 720,
+              height: narrow() ? 680 : 680,
+            }}
+          >
+            <PlanGoalPanel
+              plans={plans}
+              goals={goals}
+              runOptions={(): GoalRunOptions => ({
+                model: selectedModel(),
+                agentId: selectedAgentId(),
+                reasoningEffort: selectedReasoningEffort(),
+                permissionMode: permissionMode(),
+                mcpAccounts: selectedMcpAccountOverrides(),
+                knowledgeCollectionIds: selectedKnowledgeCollectionIds(),
+                maxSteps: maxToolSteps(),
+                workspaceRoot: activeLocalProjectPath(),
+              })}
+              onRefresh={() => loadPlanGoals()}
+              onStarted={(goal) => {
+                goals.update((rows) => [
+                  goal,
+                  ...rows.filter((row) => row.id !== goal.id),
+                ]);
+              }}
+              onClose={() => planGoalOpen.set(false)}
             />
           </View>
         </Dialog>

@@ -1710,6 +1710,66 @@ impl Backend for MockBackend {
         Ok(filtered[start..position].to_vec())
     }
 
+    async fn list_session_turns(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        session_id: SessionId,
+        before_message_id: Option<MessageId>,
+        limit: i64,
+    ) -> Result<SessionTurnPageView, StoreError> {
+        if !self.session_accessible(session_id) {
+            return Err(StoreError::not_found("session", session_id));
+        }
+        let messages = self.messages.lock().unwrap();
+        let turns: Vec<&Message> = messages
+            .iter()
+            .filter(|message| {
+                message.session_id == session_id
+                    && matches!(message.role, lanting_types::Role::User)
+            })
+            .collect();
+        let total = turns.len() as i64;
+        let end = match before_message_id {
+            Some(message_id) => turns
+                .iter()
+                .position(|message| message.id == message_id)
+                .ok_or_else(|| StoreError::not_found("turn", message_id))?,
+            None => turns.len(),
+        };
+        let start = end.saturating_sub(limit.clamp(1, 500) as usize);
+        let views = turns[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, message)| {
+                let text = message
+                    .parts
+                    .iter()
+                    .find_map(|part| match part {
+                        Part::Text { text } => Some(text.trim()),
+                        _ => None,
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("附件消息");
+                let preview = if text.chars().count() > 80 {
+                    format!("{}…", text.chars().take(79).collect::<String>())
+                } else {
+                    text.to_owned()
+                };
+                SessionTurnView {
+                    number: (start + offset + 1) as i64,
+                    message_id: message.id,
+                    preview,
+                    created_at: message.created_at,
+                }
+            })
+            .collect();
+        Ok(SessionTurnPageView {
+            total,
+            turns: views,
+        })
+    }
+
     async fn predict_session_message(
         &self,
         _tenant_id: TenantId,
@@ -11387,6 +11447,98 @@ async fn session_messages_are_restored_in_chronological_order() {
     let limited = body_json(response).await;
     assert_eq!(limited.as_array().unwrap().len(), 1);
     assert_eq!(limited[0]["role"], json!("assistant"));
+}
+
+#[tokio::test]
+async fn session_turns_count_only_user_messages_and_paginate_with_stable_numbers() {
+    let first = MessageId::new(Uuid::from_u128(0x111));
+    let second = MessageId::new(Uuid::from_u128(0x113));
+    let messages = vec![
+        Message {
+            id: first,
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "first question".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp(),
+        },
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x112)),
+            session_id: session_id(),
+            role: lanting_types::Role::Assistant,
+            parts: vec![Part::Text {
+                text: "first answer".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp() + ChronoDuration::seconds(1),
+        },
+        Message {
+            id: second,
+            session_id: session_id(),
+            role: lanting_types::Role::User,
+            parts: vec![Part::Text {
+                text: "second question".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp() + ChronoDuration::seconds(2),
+        },
+        Message {
+            id: MessageId::new(Uuid::from_u128(0x114)),
+            session_id: session_id(),
+            role: lanting_types::Role::Tool,
+            parts: vec![Part::Text {
+                text: "tool output".to_owned(),
+            }],
+            run_id: None,
+            created_at: timestamp() + ChronoDuration::seconds(3),
+        },
+    ];
+    let app = router(
+        Role::Viewer,
+        MockBackend::default()
+            .with_session(session_id())
+            .with_messages(messages),
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/sessions/{}/turns?limit=1", session_id()),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let latest = body_json(response).await;
+    assert_eq!(latest["total"], json!(2));
+    assert_eq!(latest["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["turns"][0]["number"], json!(2));
+    assert_eq!(latest["turns"][0]["message_id"], json!(second.to_string()));
+    assert_eq!(latest["turns"][0]["preview"], json!("second question"));
+
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!(
+                "/sessions/{}/turns?limit=10&before={}",
+                session_id(),
+                second
+            ),
+            Some(TOKEN),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let older = body_json(response).await;
+    assert_eq!(older["total"], json!(2));
+    assert_eq!(older["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(older["turns"][0]["number"], json!(1));
+    assert_eq!(older["turns"][0]["message_id"], json!(first.to_string()));
 }
 
 #[tokio::test]

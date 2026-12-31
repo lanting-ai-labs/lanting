@@ -4,12 +4,15 @@ export type UiIconName =
   | "activity"
   | "archive"
   | "arrow-up"
+  | "arrow-down-to-line"
+  | "arrow-up-to-line"
   | "audio-lines"
   | "bell"
   | "bookmark"
   | "bot"
   | "brain"
   | "chevron-down"
+  | "chevron-up"
   | "clapperboard"
   | "clock"
   | "code"
@@ -66,6 +69,10 @@ const PATHS: Record<UiIconName, string> = {
     '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/>',
   "arrow-up":
     '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  "arrow-down-to-line":
+    '<path d="M5 21h14M12 3v16M6 13l6 6 6-6"/>',
+  "arrow-up-to-line":
+    '<path d="M5 3h14M18 10l-6-6-6 6M12 4v16"/>',
   "audio-lines":
     '<path d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/>',
   bell:
@@ -78,6 +85,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M9.5 4A2.5 2.5 0 0 0 7 6.5v.2A2.8 2.8 0 0 0 4.5 9.4c0 1 .5 1.9 1.3 2.4a2.9 2.9 0 0 0 1.7 4.7A2.5 2.5 0 0 0 10 19V5a1 1 0 0 0-1-1ZM14.5 4A2.5 2.5 0 0 1 17 6.5v.2a2.8 2.8 0 0 1 2.5 2.7c0 1-.5 1.9-1.3 2.4a2.9 2.9 0 0 1-1.7 4.7A2.5 2.5 0 0 1 14 19V5a1 1 0 0 1 .5-1Z"/>',
   "chevron-down":
     '<path d="m6 9 6 6 6-6"/>',
+  "chevron-up":
+    '<path d="m18 15-6-6-6 6"/>',
   clapperboard:
     '<path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3ZM6.2 5.3l3.1 3.9M12.4 3.4l3.1 4M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   clock:

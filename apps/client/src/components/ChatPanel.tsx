@@ -1,5 +1,7 @@
 import {
+  cleanup,
   computed,
+  effect,
   Image,
   keymap,
   List,
@@ -12,8 +14,9 @@ import {
   Video,
   View,
   WebView,
+  windowSize,
 } from "nsh";
-import type { Accessor, InputRef, WebViewRef } from "nsh";
+import type { Accessor, InputRef, ListRef, ScrollRef, WebViewRef } from "nsh";
 import { AlertDialog, Button, Input, Select, TextView } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
@@ -22,12 +25,14 @@ import type {
   Agent,
   Approval,
   FeedbackRating,
+  Goal,
   ModelInfo,
   PermissionMode,
   ReasoningEffort,
   RunTreeNode,
   SessionParticipant,
   SessionReadCursor,
+  SessionTurn,
 } from "../api";
 import {
   detectComposerContextMention,
@@ -39,6 +44,13 @@ import type {
 } from "../composer-context";
 import { describeError, formatDetail, modelKey, truncateText } from "../format";
 import type { ChatAttachment, ChatMessage, ChatSource } from "../format";
+import {
+  localConversationTurns,
+  mergeConversationTurns,
+  turnNumberForDisplayMessage,
+  turnNumbersByMessage,
+} from "../conversation-navigation";
+import type { ConversationTurn } from "../conversation-navigation";
 import { mcpAppDocument } from "../mcp-app";
 import type { PluginCommand } from "../plugins";
 import {
@@ -61,7 +73,9 @@ export type ChatSendMode =
   | "search"
   | "study"
   | "code"
-  | "shopping";
+  | "shopping"
+  | "plan"
+  | "goal";
 
 function isGroupableExecution(message: ChatMessage): boolean {
   return (
@@ -147,6 +161,14 @@ export interface ChatPanelProps {
   onBranchPrev?: () => void;
   onBranchNext?: () => void;
   onLoadMoreMessages?: () => void;
+  turns?: Accessor<SessionTurn[]>;
+  turnTotal?: Accessor<number>;
+  turnsHasMore?: Accessor<boolean>;
+  loadingTurns?: Accessor<boolean>;
+  navigationKey?: Accessor<string>;
+  onLoadMoreTurns?: () => Promise<boolean>;
+  onLoadMessagesThrough?: (messageId: string) => Promise<boolean>;
+  onLoadSessionStart?: () => Promise<boolean>;
   onDraftChange: (value: string) => void;
   onSelectModel: (value: string | null) => void;
   onSelectReasoning: (value: ReasoningEffort | null) => void;
@@ -158,6 +180,8 @@ export interface ChatPanelProps {
   onSendStudy?: () => void;
   onSendCode?: () => void;
   onSendShopping?: () => void;
+  onSendPlan?: () => void;
+  onSendGoal?: () => void;
   onSendImage?: () => void;
   onSendEditImage?: () => void;
   onSendVideo?: () => void;
@@ -190,6 +214,8 @@ export interface ChatPanelProps {
   onToggleDictation?: () => void;
   onCancelDictation?: () => void;
   onOpenPrompts?: () => void;
+  onOpenPlanGoal?: () => void;
+  activeGoal?: Accessor<Goal | null>;
 }
 
 const keyboardDismissMode =
@@ -269,7 +295,224 @@ export function ChatPanel(props: ChatPanelProps) {
   const toolsOpen = signal(false);
   const modelConfigOpen = signal(false);
   const displayMessages = computed(() => groupToolMessages(props.messages()));
+  const currentTurnNumber = signal<number | null>(null);
+  const turnMenuOpen = signal(false);
+  const topNavigationVisible = signal(false);
+  const bottomNavigationVisible = signal(false);
+  const turnNavigationBusy = signal<"start" | "turn" | "end" | null>(null);
+  const turnNavigationError = signal<string | null>(null);
+  const highlightedMessageId = signal<string | null>(null);
+  const failedTurnTarget = signal<ConversationTurn | null>(null);
+  const failedSessionStart = signal(false);
+  let highlightTimer: number | null = null;
   let composerInputRef: InputRef | null = null;
+  let messageListRef: ListRef | null = null;
+  let activeNavigationKey = props.navigationKey?.() ?? "";
+
+  const localTurns = computed(() => localConversationTurns(props.messages()));
+  const conversationTurns = computed(() =>
+    mergeConversationTurns(
+      props.turns?.() ?? [],
+      localTurns(),
+      props.turnTotal?.() ?? localTurns().length,
+    ),
+  );
+  const conversationTurnTotal = computed(() =>
+    Math.max(
+      props.turnTotal?.() ?? 0,
+      conversationTurns().length,
+    ),
+  );
+  const turnByMessage = computed(() =>
+    turnNumbersByMessage(props.messages(), conversationTurns()),
+  );
+  const activeTurnNumber = (): number | null =>
+    currentTurnNumber() ??
+    conversationTurns()[conversationTurns().length - 1]?.number ??
+    null;
+  const currentTurn = (): ConversationTurn | null =>
+    conversationTurns().find((turn) => turn.number === activeTurnNumber()) ??
+    conversationTurns()[conversationTurns().length - 1] ??
+    null;
+  const messageViewabilityConfig = {
+    itemVisiblePercentThreshold: 1,
+    minimumViewTime: 50,
+  };
+
+  const flashMessage = (messageId: string): void => {
+    if (highlightTimer !== null) clearTimeout(highlightTimer);
+    highlightedMessageId.set(messageId);
+    highlightTimer = setTimeout(() => {
+      highlightedMessageId.set(null);
+      highlightTimer = null;
+    }, 1400);
+  };
+
+  cleanup(() => {
+    if (highlightTimer !== null) clearTimeout(highlightTimer);
+  });
+
+  const syncNavigationKey = (): void => {
+    const next = props.navigationKey?.() ?? "";
+    if (next === activeNavigationKey) return;
+    activeNavigationKey = next;
+    currentTurnNumber.set(null);
+    turnMenuOpen.set(false);
+    topNavigationVisible.set(false);
+    bottomNavigationVisible.set(false);
+    turnNavigationBusy.set(null);
+    turnNavigationError.set(null);
+    highlightedMessageId.set(null);
+    failedTurnTarget.set(null);
+    failedSessionStart.set(false);
+  };
+
+  const handleViewableMessages = (info: {
+    viewableItems: Array<{ index: number | null; isViewable: boolean }>;
+  }): void => {
+    syncNavigationKey();
+    const first = info.viewableItems
+      .filter(
+        (item): item is { index: number; isViewable: true } =>
+          item.isViewable && item.index !== null,
+      )
+      .sort((left, right) => left.index - right.index)[0];
+    if (!first) return;
+    const message = displayMessages()[first.index];
+    if (!message) return;
+    const number = turnNumberForDisplayMessage(message, turnByMessage());
+    if (number !== null) currentTurnNumber.set(number);
+  };
+
+  const displayIndexForMessage = (messageId: string): number =>
+    displayMessages().findIndex(
+      (message) =>
+        message.messageId === messageId ||
+        message.id === messageId ||
+        message.toolGroup?.some((step) => step.messageId === messageId) === true,
+    );
+
+  const navigateToTurn = async (turn: ConversationTurn): Promise<void> => {
+    syncNavigationKey();
+    if (turnNavigationBusy()) return;
+    turnNavigationBusy.set("turn");
+    turnNavigationError.set(null);
+    failedTurnTarget.set(null);
+    failedSessionStart.set(false);
+    try {
+      let index = displayIndexForMessage(turn.messageId);
+      if (index < 0) {
+        const loaded =
+          (await props.onLoadMessagesThrough?.(turn.messageId)) ?? false;
+        if (!loaded) {
+          failedTurnTarget.set(turn);
+          turnNavigationError.set("未能加载目标轮次");
+          return;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        index = displayIndexForMessage(turn.messageId);
+      }
+      if (index < 0 || !messageListRef) {
+        failedTurnTarget.set(turn);
+        turnNavigationError.set("未能定位目标轮次");
+        return;
+      }
+      messageListRef.scrollToIndex({
+        index,
+        animated: true,
+        viewOffset: 12,
+      });
+      currentTurnNumber.set(turn.number);
+      turnMenuOpen.set(false);
+      flashMessage(turn.messageId);
+    } catch {
+      failedTurnTarget.set(turn);
+      turnNavigationError.set("未能定位目标轮次");
+    } finally {
+      turnNavigationBusy.set(null);
+    }
+  };
+
+  const navigateToSessionStart = async (): Promise<void> => {
+    syncNavigationKey();
+    if (turnNavigationBusy()) return;
+    turnNavigationBusy.set("start");
+    turnNavigationError.set(null);
+    failedTurnTarget.set(null);
+    failedSessionStart.set(false);
+    try {
+      const loaded = (await props.onLoadSessionStart?.()) ?? true;
+      if (!loaded) {
+        failedSessionStart.set(true);
+        turnNavigationError.set("未能加载会话起始");
+        return;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      if (!messageListRef || displayMessages().length === 0) {
+        failedSessionStart.set(true);
+        turnNavigationError.set("未能定位会话起始");
+        return;
+      }
+      messageListRef.scrollToIndex({ index: 0, animated: true, viewOffset: 12 });
+      const firstMessage = displayMessages()[0];
+      const firstTurn = conversationTurns()[0]?.number ?? null;
+      currentTurnNumber.set(firstTurn);
+      flashMessage(firstMessage.messageId ?? firstMessage.id);
+    } catch {
+      failedSessionStart.set(true);
+      turnNavigationError.set("未能加载会话起始");
+    } finally {
+      turnNavigationBusy.set(null);
+    }
+  };
+
+  const navigateToSessionEnd = (): void => {
+    syncNavigationKey();
+    if (turnNavigationBusy()) return;
+    turnNavigationBusy.set("end");
+    turnNavigationError.set(null);
+    failedTurnTarget.set(null);
+    failedSessionStart.set(false);
+    try {
+      const messages = displayMessages();
+      const index = messages.length - 1;
+      const lastMessage = messages[index];
+      if (index < 0 || !lastMessage || !messageListRef) {
+        turnNavigationError.set("未能定位会话结束");
+        return;
+      }
+      messageListRef.scrollToIndex({
+        index,
+        animated: true,
+        viewOffset: 12,
+      });
+      currentTurnNumber.set(
+        conversationTurns()[conversationTurns().length - 1]?.number ?? null,
+      );
+      turnMenuOpen.set(false);
+      flashMessage(lastMessage.messageId ?? lastMessage.id);
+    } finally {
+      turnNavigationBusy.set(null);
+    }
+  };
+
+  const moveTurn = (offset: -1 | 1): void => {
+    const turns = conversationTurns();
+    const current = currentTurn();
+    if (!current) return;
+    const index = turns.findIndex((turn) => turn.number === current.number);
+    const target = turns[index + offset];
+    if (target) void navigateToTurn(target);
+  };
+
+  const retryTurnNavigation = (): void => {
+    if (failedSessionStart()) {
+      void navigateToSessionStart();
+      return;
+    }
+    const target = failedTurnTarget();
+    if (target) void navigateToTurn(target);
+  };
 
   const readReceipt = (): string | null =>
     props.groupChat?.()
@@ -475,6 +718,21 @@ export function ChatPanel(props: ChatPanelProps) {
           </If>
         </View>
         <View class="flex-row items-center gap-0.5">
+          <If when={Boolean(props.onOpenPlanGoal)}>
+            <Button
+              testID="open-plan-goal"
+              accessibilityLabel="计划与目标"
+              onPress={() => props.onOpenPlanGoal?.()}
+              class="h-9 flex-row items-center gap-1.5 rounded-[8px] px-2 active:bg-accent"
+            >
+              <UiIcon name="activity" size={17} color={token("foreground")} />
+              <If when={Boolean(props.activeGoal?.())}>
+                <Text class="max-w-24 text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
+                  {goalStatusLabel(props.activeGoal?.()?.status)}
+                </Text>
+              </If>
+            </Button>
+          </If>
           <If when={Boolean(props.onOpenPrompts)}>
             <Button
               testID="prompt-library"
@@ -557,74 +815,390 @@ export function ChatPanel(props: ChatPanelProps) {
         </View>
       </If>
 
-      <List
-        testID="messages"
-        each={displayMessages()}
-        keyExtractor={(message) => message.id}
-        estimatedItemSize={88}
-        style={{ flex: 1 }}
-        contentStyle={{
-          paddingHorizontal: props.narrow() ? 16 : 32,
-          paddingVertical: 24,
-          gap: 24,
-        }}
-        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 100 }}
-        keyboardDismissMode={keyboardDismissMode}
-        empty={
-          <View
-            class="items-center justify-center gap-4 px-5 py-12"
-            style={{ minHeight: 420 }}
+      <If when={Boolean(props.activeGoal?.())}>
+        <View class="w-full max-w-[820px] self-center px-4 pb-2">
+          <Button
+            testID="active-goal-banner"
+            onPress={() => props.onOpenPlanGoal?.()}
+            class="w-full flex-row items-center gap-3 rounded-[8px] border border-border bg-card px-3 py-2.5 text-left active:bg-accent"
           >
-            <Text class="text-center text-[28px] font-medium text-foreground">
-              {props.agent?.()?.name
-                ? `与 ${props.agent?.()?.name} 开始对话`
-                : "今天有什么可以帮你？"}
-            </Text>
-            <If when={props.agent?.()?.description}>
-              <Text class="max-w-[560px] text-center text-sm text-muted-foreground">
-                {props.agent?.()?.description}
+            <UiIcon name="activity" size={17} color={token("primary")} />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-xs font-semibold text-foreground" style={{ numberOfLines: 1 }}>
+                {props.activeGoal?.()?.title}
               </Text>
-            </If>
-            <If when={(props.agent?.()?.conversation_starters?.length ?? 0) > 0}>
-              <View class="mt-2 flex-row flex-wrap justify-center gap-2">
-                <Each
-                  of={props.agent?.()?.conversation_starters ?? []}
-                  key={(starter) => starter}
+              <Text class="text-[11px] text-muted-foreground" style={{ numberOfLines: 1 }}>
+                {goalBannerDetail(props.activeGoal?.() ?? null)}
+              </Text>
+            </View>
+            <Text class="text-[11px] font-medium text-primary">
+              {goalStatusLabel(props.activeGoal?.()?.status)}
+            </Text>
+          </Button>
+        </View>
+      </If>
+
+      <View class="relative flex-1">
+        <List
+          testID="messages"
+          ref={(node) => {
+            messageListRef = node;
+          }}
+          each={displayMessages()}
+          keyExtractor={(message) => message.id}
+          estimatedItemSize={88}
+          viewabilityConfig={messageViewabilityConfig}
+          onViewableItemsChange={handleViewableMessages}
+          style={{ flex: 1 }}
+          contentStyle={{
+            paddingHorizontal: props.narrow() ? 16 : 32,
+            paddingVertical: 24,
+            gap: 24,
+          }}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 100 }}
+          keyboardDismissMode={keyboardDismissMode}
+          empty={
+            <View
+              class="items-center justify-center gap-4 px-5 py-12"
+              style={{ minHeight: 420 }}
+            >
+              <Text class="text-center text-[28px] font-medium text-foreground">
+                {props.agent?.()?.name
+                  ? `与 ${props.agent?.()?.name} 开始对话`
+                  : "今天有什么可以帮你？"}
+              </Text>
+              <If when={props.agent?.()?.description}>
+                <Text class="max-w-[560px] text-center text-sm text-muted-foreground">
+                  {props.agent?.()?.description}
+                </Text>
+              </If>
+              <If when={(props.agent?.()?.conversation_starters?.length ?? 0) > 0}>
+                <View class="mt-2 flex-row flex-wrap justify-center gap-2">
+                  <Each
+                    of={props.agent?.()?.conversation_starters ?? []}
+                    key={(starter) => starter}
+                  >
+                    {(starter) => (
+                      <Button
+                        onPress={() => {
+                          props.onDraftChange(starter());
+                          props.onSend();
+                        }}
+                        class="rounded-full border border-border bg-background px-4 py-2 shadow-sm active:bg-accent"
+                      >
+                        <Text class="text-[13px] text-foreground">{starter()}</Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
+          }
+        >
+          {(message) => (
+            <MessageRow
+              message={message}
+              highlighted={
+                message().messageId === highlightedMessageId() ||
+                message().id === highlightedMessageId()
+              }
+              messages={props.messages}
+              running={props.running}
+              feedback={props.feedback}
+              onToggleTool={props.onToggleTool}
+              onCopyMessage={props.onCopyMessage}
+              onEditMessage={props.onEditMessage}
+              onRegenerate={props.onRegenerate}
+              onFeedback={props.onFeedback}
+              onSaveArtifact={props.onSaveArtifact}
+              onDownloadFile={props.onDownloadFile}
+              onSpeakMessage={props.onSpeakMessage}
+            />
+          )}
+        </List>
+
+      <If when={props.messages().length > 0}>
+        <View
+          testID="top-navigation-zone"
+          class={
+            topNavigationVisible()
+              ? "absolute left-0 right-0 top-0 z-40 h-16"
+              : "absolute left-0 right-0 top-0 z-40 h-2"
+          }
+          onMouseEnter={() => {
+            syncNavigationKey();
+            topNavigationVisible.set(true);
+          }}
+          onMouseLeave={() => {
+            topNavigationVisible.set(false);
+            turnMenuOpen.set(false);
+          }}
+        >
+          <If when={topNavigationVisible()}>
+            <View class="absolute left-0 right-0 top-2 items-center">
+              <View class="h-9 flex-row items-center gap-0.5 rounded-full border border-border bg-popover/95 px-1 shadow-lg">
+                <If when={conversationTurnTotal() > 0}>
+                  <Button
+                    testID="previous-turn"
+                    accessibilityLabel="上一轮"
+                    disabled={
+                      turnNavigationBusy() !== null ||
+                      !conversationTurns().some(
+                        (turn) =>
+                          turn.number === (activeTurnNumber() ?? 0) - 1,
+                      )
+                    }
+                    onPress={() => moveTurn(-1)}
+                    class="h-7 w-7 items-center justify-center rounded-full active:bg-accent disabled:opacity-30"
+                  >
+                    <UiIcon
+                      name="chevron-up"
+                      size={15}
+                      color={token("foreground")}
+                    />
+                  </Button>
+                  <Button
+                    testID="turn-navigator"
+                    accessibilityLabel={`第 ${activeTurnNumber() ?? 0} 轮，共 ${conversationTurnTotal()} 轮`}
+                    accessibilityState={{ expanded: turnMenuOpen() }}
+                    disabled={turnNavigationBusy() !== null}
+                    onPress={() => {
+                      syncNavigationKey();
+                      turnMenuOpen.update((open) => !open);
+                    }}
+                    class={
+                      turnMenuOpen()
+                        ? "h-7 flex-row items-center gap-1 rounded-full bg-accent px-2.5 active:bg-accent"
+                        : "h-7 flex-row items-center gap-1 rounded-full px-2.5 active:bg-accent"
+                    }
+                  >
+                    <Text class="text-[11px] font-medium text-foreground">
+                      {turnNavigationBusy() === "turn"
+                        ? "正在定位…"
+                        : `第 ${activeTurnNumber() ?? 0} / ${conversationTurnTotal()} 轮`}
+                    </Text>
+                    <UiIcon
+                      name="chevron-down"
+                      size={13}
+                      color={token("muted-foreground")}
+                    />
+                  </Button>
+                  <Button
+                    testID="next-turn"
+                    accessibilityLabel="下一轮"
+                    disabled={
+                      turnNavigationBusy() !== null ||
+                      !conversationTurns().some(
+                        (turn) =>
+                          turn.number === (activeTurnNumber() ?? 0) + 1,
+                      )
+                    }
+                    onPress={() => moveTurn(1)}
+                    class="h-7 w-7 items-center justify-center rounded-full active:bg-accent disabled:opacity-30"
+                  >
+                    <UiIcon
+                      name="chevron-down"
+                      size={15}
+                      color={token("foreground")}
+                    />
+                  </Button>
+                </If>
+              </View>
+            </View>
+
+            <Button
+              testID="jump-session-end"
+              accessibilityLabel="回到会话结束"
+              disabled={turnNavigationBusy() !== null}
+              onPress={navigateToSessionEnd}
+              class="absolute right-3 top-2 h-9 flex-row items-center gap-1.5 rounded-full border border-border bg-popover/95 px-3 shadow-lg active:bg-accent disabled:opacity-40"
+            >
+              <If when={!props.narrow()}>
+                <Text class="text-[11px] font-medium text-foreground">
+                  {turnNavigationBusy() === "end"
+                    ? "正在定位…"
+                    : "会话结束"}
+                </Text>
+              </If>
+              <UiIcon
+                name="arrow-down-to-line"
+                size={15}
+                color={token("muted-foreground")}
+              />
+            </Button>
+
+            <If when={turnMenuOpen()}>
+              <View class="absolute left-0 right-0 top-[44px] z-50 items-center">
+                <View
+                  testID="turn-menu"
+                  class="overflow-hidden rounded-2xl border border-border bg-popover shadow-lg"
+                  style={{
+                    width: props.narrow()
+                      ? Math.max(260, windowSize().width - 24)
+                      : 420,
+                  }}
                 >
-                  {(starter) => (
+                  <View class="flex-row items-center gap-2 border-b border-border px-3 py-2.5">
+                    <View class="min-w-0 flex-1">
+                      <Text class="text-xs font-medium text-foreground">
+                        会话轮次
+                      </Text>
+                      <Text class="text-[10px] text-muted-foreground">
+                        共 {conversationTurnTotal()} 轮
+                      </Text>
+                    </View>
                     <Button
-                      onPress={() => {
-                        props.onDraftChange(starter());
-                        props.onSend();
-                      }}
-                      class="rounded-full border border-border bg-background px-4 py-2 shadow-sm active:bg-accent"
+                      testID="close-turn-menu"
+                      accessibilityLabel="关闭轮次列表"
+                      onPress={() => turnMenuOpen.set(false)}
+                      class="h-7 w-7 items-center justify-center rounded-[8px] active:bg-accent"
                     >
-                      <Text class="text-[13px] text-foreground">{starter()}</Text>
+                      <UiIcon
+                        name="x"
+                        size={14}
+                        color={token("muted-foreground")}
+                      />
                     </Button>
-                  )}
-                </Each>
+                  </View>
+                  <Scroll style={{ maxHeight: 304 }}>
+                    <View class="gap-0.5 p-1.5">
+                      <Each
+                        of={conversationTurns().slice().reverse()}
+                        key={(turn) => `${turn.number}:${turn.messageId}`}
+                      >
+                        {(turn) => (
+                          <Button
+                            testID={`turn-option-${turn().number}`}
+                            accessibilityState={{
+                              selected:
+                                turn().number === activeTurnNumber(),
+                            }}
+                            onPress={() => {
+                              void navigateToTurn(turn());
+                            }}
+                            class={
+                              turn().number === activeTurnNumber()
+                                ? "w-full flex-row items-center gap-3 rounded-[8px] bg-accent px-2.5 py-2 text-left active:bg-accent"
+                                : "w-full flex-row items-center gap-3 rounded-[8px] px-2.5 py-2 text-left active:bg-muted"
+                            }
+                          >
+                            <Text
+                              class={
+                                turn().number === activeTurnNumber()
+                                  ? "w-7 text-center text-[11px] font-semibold text-primary"
+                                  : "w-7 text-center text-[11px] font-medium text-muted-foreground"
+                              }
+                            >
+                              {turn().number}
+                            </Text>
+                            <Text
+                              class="min-w-0 flex-1 text-xs text-foreground"
+                              style={{ numberOfLines: 1 }}
+                            >
+                              {turn().preview}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                      <If when={props.turnsHasMore?.() ?? false}>
+                        <Button
+                          testID="load-older-turns"
+                          disabled={props.loadingTurns?.() ?? false}
+                          onPress={() => {
+                            void props.onLoadMoreTurns?.();
+                          }}
+                          class="mt-1 rounded-[8px] px-3 py-2 active:bg-muted disabled:opacity-40"
+                        >
+                          <Text class="text-center text-[11px] text-muted-foreground">
+                            {(props.loadingTurns?.() ?? false)
+                              ? "正在加载…"
+                              : "加载更早轮次"}
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
+                  </Scroll>
+                </View>
               </View>
             </If>
-          </View>
-        }
-      >
-        {(message) => (
-          <MessageRow
-            message={message}
-            messages={props.messages}
-            running={props.running}
-            feedback={props.feedback}
-            onToggleTool={props.onToggleTool}
-            onCopyMessage={props.onCopyMessage}
-            onEditMessage={props.onEditMessage}
-            onRegenerate={props.onRegenerate}
-            onFeedback={props.onFeedback}
-            onSaveArtifact={props.onSaveArtifact}
-            onDownloadFile={props.onDownloadFile}
-            onSpeakMessage={props.onSpeakMessage}
-          />
-        )}
-      </List>
+
+            <If when={Boolean(turnNavigationError())}>
+              <View class="absolute left-0 right-0 top-[46px] items-center">
+                <View class="flex-row items-center gap-2 rounded-full border border-border bg-popover px-3 py-1.5 shadow-sm">
+                  <Text
+                    testID="turn-navigation-error"
+                    class="text-[11px] text-destructive"
+                  >
+                    {turnNavigationError()}
+                  </Text>
+                  <Button
+                    testID="retry-turn-navigation"
+                    onPress={retryTurnNavigation}
+                    class="rounded-[6px] px-2 py-0.5 active:bg-accent"
+                  >
+                    <Text class="text-[11px] font-medium text-primary">重试</Text>
+                  </Button>
+                </View>
+              </View>
+            </If>
+          </If>
+        </View>
+
+        <View
+          testID="bottom-navigation-zone"
+          class={
+            bottomNavigationVisible()
+              ? "absolute bottom-0 left-0 right-0 z-40 h-14"
+              : "absolute bottom-0 left-0 right-0 z-40 h-2"
+          }
+          onMouseEnter={() => {
+            syncNavigationKey();
+            bottomNavigationVisible.set(true);
+          }}
+          onMouseLeave={() => bottomNavigationVisible.set(false)}
+        >
+          <If when={bottomNavigationVisible()}>
+            <View class="absolute bottom-2 left-0 right-0 items-center">
+              <Button
+                testID="jump-session-start"
+                accessibilityLabel="回到会话起始"
+                disabled={turnNavigationBusy() !== null}
+                onPress={() => {
+                  void navigateToSessionStart();
+                }}
+                class="h-9 flex-row items-center gap-1.5 rounded-full border border-border bg-popover/95 px-3 shadow-lg active:bg-accent disabled:opacity-40"
+              >
+                <UiIcon
+                  name="arrow-up-to-line"
+                  size={15}
+                  color={token("muted-foreground")}
+                />
+                <Text class="text-[11px] font-medium text-foreground">
+                  {turnNavigationBusy() === "start"
+                    ? "正在回到起始…"
+                    : "会话起始"}
+                </Text>
+              </Button>
+            </View>
+            <If when={Boolean(turnNavigationError())}>
+              <View class="absolute bottom-[46px] left-0 right-0 items-center">
+                <View class="flex-row items-center gap-2 rounded-full border border-border bg-popover px-3 py-1.5 shadow-sm">
+                  <Text class="text-[11px] text-destructive">
+                    {turnNavigationError()}
+                  </Text>
+                  <Button
+                    onPress={retryTurnNavigation}
+                    class="rounded-[6px] px-2 py-0.5 active:bg-accent"
+                  >
+                    <Text class="text-[11px] font-medium text-primary">重试</Text>
+                  </Button>
+                </View>
+              </View>
+            </If>
+          </If>
+        </View>
+      </If>
+      </View>
 
       <If when={props.runTree().length > 1}>
         <View class="w-full max-w-[820px] self-center px-4 pb-2">
@@ -886,6 +1460,28 @@ export function ChatPanel(props: ChatPanelProps) {
                 >
                   <UiIcon name="video" size={15} color={token("foreground")} />
                   <Text class="text-xs text-foreground">视频</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendPlan)}>
+                <Button
+                  testID="plan-mode"
+                  onPress={() => runComposerTool(() => props.onSendPlan?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="square-pen" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">计划</Text>
+                </Button>
+              </If>
+              <If when={Boolean(props.onSendGoal)}>
+                <Button
+                  testID="goal-mode"
+                  onPress={() => runComposerTool(() => props.onSendGoal?.())}
+                  disabled={props.draft().trim().length === 0}
+                  class={toolButtonClass}
+                >
+                  <UiIcon name="activity" size={15} color={token("foreground")} />
+                  <Text class="text-xs text-foreground">目标</Text>
                 </Button>
               </If>
               <If when={Boolean(props.onSendSearch)}>
@@ -1432,10 +2028,53 @@ function queuePreview(item: QueuedChatMessage): string {
                 ? "代码"
                 : item.mode === "shopping"
                   ? "购物"
+                  : item.mode === "plan"
+                    ? "计划"
+                    : item.mode === "goal"
+                      ? "目标"
                   : "对话";
   const body = item.text || item.attachments[0]?.name || "附件消息";
   const extra = item.attachments.length > 0 ? ` · ${item.attachments.length} 个附件` : "";
   return `${label} · ${truncateText(body, 90)}${extra}`;
+}
+
+function goalStatusLabel(status?: Goal["status"]): string {
+  switch (status) {
+    case "proposed":
+      return "待确认";
+    case "active":
+      return "进行中";
+    case "paused":
+      return "已暂停";
+    case "waiting_user":
+      return "待处理";
+    case "awaiting_completion":
+      return "待完成确认";
+    case "completed":
+      return "已完成";
+    case "cancelled":
+      return "已取消";
+    default:
+      return "计划与目标";
+  }
+}
+
+function goalBannerDetail(goal: Goal | null): string {
+  if (!goal) return "";
+  const completed = goal.steps.filter((step) => step.status === "completed").length;
+  const current = goal.steps.find((step) =>
+    step.status === "in_progress" || step.status === "blocked",
+  );
+  if (current) {
+    return `第 ${current.position + 1} 步 · ${current.title}`;
+  }
+  if (goal.status === "awaiting_completion") {
+    return `已完成 ${completed}/${goal.steps.length} 步，等待确认`;
+  }
+  if (goal.status === "waiting_user" && goal.pause_reason === "checkpoint") {
+    return `检查点已到达 · 已完成 ${completed}/${goal.steps.length} 步`;
+  }
+  return `${completed}/${goal.steps.length} 步已完成`;
 }
 
 function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {
@@ -1454,6 +2093,7 @@ function runTreeDepth(node: RunTreeNode, nodes: RunTreeNode[]): number {
 
 function MessageRow(props: {
   message: () => ChatMessage;
+  highlighted?: boolean;
   messages: Accessor<ChatMessage[]>;
   running: Accessor<boolean>;
   feedback: Accessor<Record<string, FeedbackRating>>;
@@ -1472,7 +2112,13 @@ function MessageRow(props: {
   };
 
   return (
-    <View class="w-full max-w-[820px] self-center">
+    <View
+      class={
+        props.highlighted
+          ? "w-full max-w-[820px] self-center rounded-xl bg-accent/55 px-3 py-2 ring-1 ring-primary/25"
+          : "w-full max-w-[820px] self-center"
+      }
+    >
       <If
         when={props.message().role === "tool"}
         else={
@@ -2030,6 +2676,86 @@ function ToolGroupRow(props: {
   );
 }
 
+function ReasoningDetail(props: { message: Accessor<ChatMessage> }) {
+  const scrollTop = signal(0);
+  const overflowing = signal(false);
+  const follow = signal(true);
+  let scrollRef: ScrollRef | null = null;
+  let previousScrollTop = 0;
+
+  const text = (): string =>
+    props.message().toolInput?.trim() ||
+    props.message().detail?.trim() ||
+    "";
+
+  effect(() => {
+    const length = text().length;
+    if (!props.message().streaming || !follow() || length === 0) return;
+    setTimeout(() => {
+      if (follow()) scrollRef?.scrollToEnd({ animated: false });
+    }, 0);
+  });
+
+  const returnToStart = (): void => {
+    follow.set(false);
+    scrollTop.set(0);
+    scrollRef?.scrollTo({ x: 0, y: 0, animated: true });
+  };
+
+  return (
+    <View class="relative overflow-hidden rounded-[6px] border border-border bg-background">
+      <Scroll
+        ref={(node) => {
+          scrollRef = node;
+        }}
+        testID={`reasoning-scroll-${props.message().id}`}
+        style={{
+          maxHeight: Math.min(360, Math.floor(windowSize().height * 0.45)),
+        }}
+        onScroll={(event) => {
+          const y = event.offset.y;
+          scrollTop.set(y);
+          overflowing.set(
+            event.contentSize.height > event.size.height + 1,
+          );
+          if (props.message().streaming && y < previousScrollTop - 1) {
+            follow.set(false);
+          }
+          previousScrollTop = y;
+        }}
+      >
+        <View class="p-2.5 pr-28">
+          <Text
+            testID={`tool-detail-${props.message().id}`}
+            class="font-mono text-[11px] leading-relaxed text-foreground"
+          >
+            {text()}
+          </Text>
+        </View>
+      </Scroll>
+      <If when={overflowing() && scrollTop() > 24}>
+        <View class="absolute right-2 top-2">
+          <Button
+            testID={`reasoning-return-${props.message().id}`}
+            accessibilityLabel="回到思考开头"
+            onPress={returnToStart}
+            class="h-7 flex-row items-center gap-1 rounded-[6px] border border-border bg-popover px-2 shadow-sm active:bg-accent"
+          >
+            <UiIcon
+              name="arrow-up-to-line"
+              size={13}
+              color={token("foreground")}
+            />
+            <Text class="text-[10px] font-medium text-foreground">
+              回到开头
+            </Text>
+          </Button>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 function ToolRow(props: {
   message: () => ChatMessage;
   messages: Accessor<ChatMessage[]>;
@@ -2055,6 +2781,9 @@ function ToolRow(props: {
   const isShell = (): boolean =>
     props.message().toolName === "computer_exec" ||
     props.message().title?.includes("computer_exec") === true;
+  const isReasoning = (): boolean =>
+    props.message().toolName === "reasoning" ||
+    props.message().title === "reasoning";
   const shellCommand = (): string =>
     props.message().toolSummary?.trim() ||
     props.message().toolInput?.trim() ||
@@ -2275,53 +3004,60 @@ function ToolRow(props: {
           <If
             when={isShell()}
             else={
-              <View class="gap-2">
-                <View class="flex-row items-center gap-2">
-                  <Text class="text-[11px] font-medium text-muted-foreground">
-                    {interactionDetailLabel(props.message())}
-                  </Text>
-                  <View class="flex-1" />
-                  <Text class="text-[10px] text-muted-foreground">
-                    {status().label}
-                  </Text>
-                </View>
-                <If when={Boolean(toolInput())}>
-                  <View class="rounded-[6px] border border-border bg-background p-2.5">
-                    <Text
-                      testID={`tool-detail-${props.message().id}`}
-                      class="font-mono text-[11px] leading-relaxed text-foreground"
+              <If
+                when={isReasoning()}
+                else={
+                  <View class="gap-2">
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-[11px] font-medium text-muted-foreground">
+                        {interactionDetailLabel(props.message())}
+                      </Text>
+                      <View class="flex-1" />
+                      <Text class="text-[10px] text-muted-foreground">
+                        {status().label}
+                      </Text>
+                    </View>
+                    <If when={Boolean(toolInput())}>
+                      <View class="rounded-[6px] border border-border bg-background p-2.5">
+                        <Text
+                          testID={`tool-detail-${props.message().id}`}
+                          class="font-mono text-[11px] leading-relaxed text-foreground"
+                        >
+                          {toolInput()}
+                        </Text>
+                      </View>
+                    </If>
+                    <If when={Boolean(toolOutput())}>
+                      <View class="rounded-[6px] border border-border bg-background p-2.5">
+                        <Text
+                          testID={`tool-output-${props.message().id}`}
+                          class="font-mono text-[11px] leading-relaxed text-foreground"
+                        >
+                          {toolOutput()}
+                        </Text>
+                      </View>
+                    </If>
+                    <If
+                      when={
+                        !toolInput() &&
+                        !toolOutput() &&
+                        Boolean(props.message().detail)
+                      }
                     >
-                      {toolInput()}
-                    </Text>
+                      <View class="rounded-[6px] border border-border bg-background p-2.5">
+                        <Text
+                          testID={`tool-detail-${props.message().id}`}
+                          class="font-mono text-[11px] leading-relaxed text-foreground"
+                        >
+                          {props.message().detail ?? ""}
+                        </Text>
+                      </View>
+                    </If>
                   </View>
-                </If>
-                <If when={Boolean(toolOutput())}>
-                  <View class="rounded-[6px] border border-border bg-background p-2.5">
-                    <Text
-                      testID={`tool-output-${props.message().id}`}
-                      class="font-mono text-[11px] leading-relaxed text-foreground"
-                    >
-                      {toolOutput()}
-                    </Text>
-                  </View>
-                </If>
-                <If
-                  when={
-                    !toolInput() &&
-                    !toolOutput() &&
-                    Boolean(props.message().detail)
-                  }
-                >
-                  <View class="rounded-[6px] border border-border bg-background p-2.5">
-                    <Text
-                      testID={`tool-detail-${props.message().id}`}
-                      class="font-mono text-[11px] leading-relaxed text-foreground"
-                    >
-                      {props.message().detail ?? ""}
-                    </Text>
-                  </View>
-                </If>
-              </View>
+                }
+              >
+                <ReasoningDetail message={props.message} />
+              </If>
             }
           >
             <View class="overflow-hidden rounded-[8px] border border-border bg-muted/35">

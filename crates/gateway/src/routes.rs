@@ -137,7 +137,8 @@ use crate::state::{
     SamlLoginCompletion, ScheduledTaskView, SearchHitView, ServiceAccountTokenView,
     ServiceAccountView, SessionBranchView, SessionBulkAction, SessionBulkInput,
     SessionBulkResultView, SessionDraftView, SessionExportData, SessionFamilyView, SessionFilter,
-    SessionParticipantView, SessionPatch, SessionReadCursorView, SessionShareView, SessionView,
+    SessionParticipantView, SessionPatch, SessionReadCursorView, SessionShareView,
+    SessionTurnPageView, SessionView,
     SiteView, SkillPatchInput, SkillView, SpaceSettingsView, SpaceView, TaskPatch, TaskShareView,
     TaskWebhookView, TeamConfigView, UsageBreakdownView, UsageView, UserFileView,
     WorkspaceDomainView, WorkspaceImportBundle, WorkspaceImportInput, WorkspaceImportPreview,
@@ -3642,6 +3643,17 @@ pub struct MessageQuery {
     pub before: Option<MessageId>,
 }
 
+/// Query parameters of `GET /sessions/{id}/turns`.
+#[derive(Debug, Default, Deserialize)]
+pub struct TurnQuery {
+    /// Maximum number of newest turns to return.
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Return turns strictly older than this user message.
+    #[serde(default)]
+    pub before: Option<MessageId>,
+}
+
 /// `GET /sessions/{id}/messages` — restores the recent transcript of a
 /// session in chronological order.
 pub async fn list_messages(
@@ -3673,6 +3685,29 @@ pub async fn list_messages(
         }
     };
     Ok(Json(rows))
+}
+
+/// `GET /sessions/{id}/turns` — returns user-authored turns and the exact
+/// session-wide turn count.
+pub async fn list_session_turns(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(session_id): Path<SessionId>,
+    Query(query): Query<TurnQuery>,
+) -> Result<Json<SessionTurnPageView>, ApiError> {
+    authorize(&state, principal, Action::ReadSession)?;
+    let limit = query.limit.unwrap_or(100);
+    let page = state
+        .backend
+        .list_session_turns(
+            principal.tenant_id,
+            principal.space_id,
+            session_id,
+            query.before,
+            limit,
+        )
+        .await?;
+    Ok(Json(page))
 }
 
 /// Request body of `POST /sessions/{id}/prediction`.
