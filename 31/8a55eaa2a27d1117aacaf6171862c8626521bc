@@ -1,0 +1,37 @@
+crates/gateway/tests/workspace_postgres.rs
+  s_232cd95569cbd7::t_4ddbde6cee5984 2677,2687,3082,3087,3131
+  s_232cd95569cbd7::t_879f39b86053c0 2388-2395
+  s_232cd95569cbd7::t_773505629a5a52 2885,3569
+  s_232cd95569cbd7::t_6c518a18a2aa17 5775-5790
+  s_232cd95569cbd7::t_3f5c98a0ea0ce7 1641
+  s_232cd95569cbd7::t_3b38fcc451bbeb 5838,5845
+  s_232cd95569cbd7::t_27a7ff8872644f 12-13,30-31,34,41-48,52-94,100
+  s_232cd95569cbd7::t_a011bfbd205e86 1302,1398,1425
+  s_232cd95569cbd7::t_1a8edbd0cfbf77 1577,1581-1596
+  s_232cd95569cbd7::t_40be6265833655 2417,2449-2451,2453,2456
+  s_232cd95569cbd7::t_bc60d3a723593b 3474
+  s_232cd95569cbd7::t_f4c2cfafde417f 8,28,32,49-51,95-99,1648
+  s_232cd95569cbd7::t_d4c7badab1257c 1731,1738
+  s_232cd95569cbd7::t_73581ffbdae27d 5718,5728
+  s_232cd95569cbd7::t_3544e9908210c5 2730-2731,2874-2884,2886-2889
+  s_232cd95569cbd7::t_46bcfcf731df6f 4772,4783,4862
+crates/gateway/src/state.rs
+  s_232cd95569cbd7::t_f4c2cfafde417f 12883-12891,13100-13108
+  s_232cd95569cbd7::t_1b3cc8811315a1 12900,13117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.4.58-trip",
+  "base_commit_sha": "318a55eaa2a27d1117aacaf6171862c8626521bc",
+  "prompts": {},
+  "sessions": {
+    "s_232cd95569cbd7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca09-19bc-7f82-aa71-68e5fa49b17c",
+        "model": "claude-deepseek-v4.1-flash[1M]"
+      },
+      "human_author": "lanting-dev <dev@lanting.invalid>"
+    }
+  }
+}
