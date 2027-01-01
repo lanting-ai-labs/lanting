@@ -610,6 +610,7 @@ mod tests {
             agent_id: None,
             computer_id: Some(ComputerId::new(Uuid::new_v4())),
             workspace_root: None,
+            permission_mode: "request".to_owned(),
         };
         let output = tool
             .execute(&context, json!({"path": "output/report.csv"}))

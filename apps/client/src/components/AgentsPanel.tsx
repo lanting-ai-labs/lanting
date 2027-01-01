@@ -26,12 +26,15 @@ import {
   listMcpServers,
   listSkills,
   publishAgentStoreListing,
+  previewAgentStoreInstallationUpdate,
+  saveAgentStoreUpdateCopy,
   restoreAgentVersion,
   revokeAgentShare,
   startAgentActionOAuth,
   unfavoriteAgentStoreListing,
   unpublishAgentStoreListing,
   updateAgent,
+  updateAgentStoreInstallation,
 } from "../api";
 import type {
   Agent,
@@ -42,6 +45,7 @@ import type {
   AgentStoreAnalytics,
   AgentStoreCategory,
   AgentStoreListing,
+  AgentUpdatePreview,
   AgentTemplate,
   AgentVersion,
   AgentVisibility,
@@ -170,6 +174,10 @@ export function AgentsPanel() {
   const storeFavoritesOnly = signal(false);
   const storeMessage = signal<string | null>(null);
   const storeBusy = signal(false);
+  const updatePreviewListingId = signal<string | null>(null);
+  const updatePreviewChanges = signal<AgentUpdatePreview["changes"]>([]);
+  const updatePreviewCurrentVersion = signal(0);
+  const updatePreviewIncomingVersion = signal(0);
   const storeEditorAgentId = signal<string | null>(null);
   const storeEditorCategory = signal<AgentStoreCategory>("other");
   const storeEditorTags = signal("");
@@ -346,8 +354,70 @@ export function AgentsPanel() {
           : [installed, ...items];
       });
       storeMessage.set(`已安装 ${listing.name}`);
-      notice.set(`已从公共市场安装 ${listing.name}`);
+      notice.set(`已从内部市场安装 ${listing.name}`);
       await loadStore();
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const updateStoreListing = async (listing: AgentStoreListing): Promise<void> => {
+    storeBusy.set(true);
+    storeMessage.set(null);
+    try {
+      const updated = await updateAgentStoreInstallation(listing.id);
+      agents.update((rows) =>
+        rows.map((agent) => (agent.id === updated.id ? updated : agent)),
+      );
+      storeListings.update((rows) =>
+        rows.map((row) =>
+          row.id === listing.id
+            ? {
+                ...row,
+                installed_version: row.version,
+                update_available: false,
+              }
+            : row,
+        ),
+      );
+      storeMessage.set(`已更新 ${listing.name}；已有会话保留原版本`);
+      updatePreviewListingId.set(null);
+      updatePreviewChanges.set([]);
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const previewStoreUpdate = async (listing: AgentStoreListing): Promise<void> => {
+    storeBusy.set(true);
+    storeMessage.set(null);
+    try {
+      const preview = await previewAgentStoreInstallationUpdate(listing.id);
+      updatePreviewChanges.set(preview.changes);
+      updatePreviewCurrentVersion.set(preview.current_version);
+      updatePreviewIncomingVersion.set(preview.incoming_version);
+      updatePreviewListingId.set(listing.id);
+    } catch (error) {
+      storeMessage.set(describeError(error));
+    } finally {
+      storeBusy.set(false);
+    }
+  };
+
+  const saveStoreUpdateAsCopy = async (
+    listing: AgentStoreListing,
+  ): Promise<void> => {
+    storeBusy.set(true);
+    try {
+      const copy = await saveAgentStoreUpdateCopy(listing.id);
+      agents.update((rows) => [copy, ...rows]);
+      updatePreviewListingId.set(null);
+      updatePreviewChanges.set([]);
+      storeMessage.set(`已另存为 ${copy.name}`);
     } catch (error) {
       storeMessage.set(describeError(error));
     } finally {
@@ -431,8 +501,8 @@ export function AgentsPanel() {
       });
       storeEditorPublished.set(listing.published);
       storeAnalytics.set(await getAgentStoreAnalytics(agentId, 7));
-      storeMessage.set(`已发布 ${listing.name} 到公共市场`);
-      notice.set(`${listing.name} 已发布到公共市场`);
+      storeMessage.set(`已发布 ${listing.name} 到内部市场`);
+      notice.set(`${listing.name} 已发布到内部市场`);
       await loadStore();
     } catch (error) {
       storeMessage.set(describeError(error));
@@ -450,8 +520,8 @@ export function AgentsPanel() {
       await unpublishAgentStoreListing(agentId);
       storeEditorPublished.set(false);
       storeAnalytics.set(null);
-      storeMessage.set("已从公共市场下架");
-      notice.set("已从公共市场下架");
+      storeMessage.set("已从内部市场下架");
+      notice.set("已从内部市场下架");
       await loadStore();
     } catch (error) {
       storeMessage.set(describeError(error));
@@ -933,7 +1003,6 @@ export function AgentsPanel() {
   const teamAgents = (): Agent[] => {
     const query = teamQuery().trim().toLowerCase();
     return agents().filter((agent) => {
-      if (visibilityOf(agent) !== "team") return false;
       if (!query) return true;
       return [
         agent.name,
@@ -972,8 +1041,7 @@ export function AgentsPanel() {
     });
   };
 
-  const teamCount = (): number =>
-    agents().filter((agent) => visibilityOf(agent) === "team").length;
+  const teamCount = (): number => agents().length;
   const mineCount = (): number => myAgents().length;
   const mcpName = (id: string): string =>
     mcpServers().find((server) => server.id === id)?.name ?? "已移除的 MCP";
@@ -1053,7 +1121,7 @@ export function AgentsPanel() {
                     : "text-sm text-muted-foreground"
                 }
               >
-                公共市场
+                内部市场
               </Text>
               <If when={storeBrowsingEnabled()}>
                 <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
@@ -1084,7 +1152,7 @@ export function AgentsPanel() {
                     : "text-sm text-muted-foreground"
                 }
               >
-                团队 Agents
+                智能体
               </Text>
               <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                 {teamCount()}
@@ -1113,7 +1181,7 @@ export function AgentsPanel() {
                     : "text-sm text-muted-foreground"
                 }
               >
-                我的 Agents
+                我创建的
               </Text>
               <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                 {mineCount()}
@@ -1290,8 +1358,8 @@ export function AgentsPanel() {
             </View>
             <Text class="text-xs text-muted-foreground">
               {visibility() === "team"
-                ? "团队成员可以直接在对话中 @ 使用；发布到公共市场后，其他空间也可以安装。"
-                : "仅你可见。可随时共享到团队，共享后再发布到公共市场。"}
+                ? "团队成员可以直接在对话中 @ 使用；发布到内部市场后，组织内其他空间可以安装。"
+                : "仅你可见。可随时共享到团队，共享后再发布到内部市场。"}
             </Text>
             <If when={editingId()}>
               <Checkbox
@@ -1850,7 +1918,7 @@ export function AgentsPanel() {
               </Button>
               <View class="gap-0.5">
                 <Text class="text-base font-semibold text-foreground">
-                  发布到公共市场
+                  发布到内部市场
                 </Text>
                 <Text class="text-xs text-muted-foreground">
                   {agentName(storeEditorAgentId())}
@@ -2286,7 +2354,7 @@ export function AgentsPanel() {
                   />
                   <Text class="text-sm text-foreground">没有匹配的 Agent</Text>
                   <Text class="text-xs text-muted-foreground">
-                    调整关键词或分类，或稍后刷新公共市场
+                    调整关键词或分类，或稍后刷新内部市场
                   </Text>
                 </View>
               </If>
@@ -2424,23 +2492,94 @@ export function AgentsPanel() {
                         </Button>
                         <Button
                           testID={`agent-store-install-${listing().id}`}
-                          disabled={storeBusy() || listing().installed}
+                          disabled={
+                            storeBusy() ||
+                            (listing().installed && !listing().update_available)
+                          }
                           onPress={() => {
-                            void installStoreListing(listing());
+                            if (listing().update_available) {
+                              void previewStoreUpdate(listing());
+                            } else {
+                              void installStoreListing(listing());
+                            }
                           }}
                           class="flex-row items-center gap-1.5 rounded-(--radius) bg-primary px-3 py-1.5 active:bg-primary/90 disabled:opacity-50"
                         >
                           <UiIcon
-                            name={listing().installed ? "shield" : "download"}
+                            name={
+                              listing().installed && !listing().update_available
+                                ? "shield"
+                                : "download"
+                            }
                             size={13}
                             color={token("primary-foreground")}
                           />
                           <Text class="text-xs font-medium text-primary-foreground">
-                            {listing().installed ? "已安装到空间" : "安装到空间"}
+                            {listing().update_available
+                              ? `更新到 v${listing().version}`
+                              : listing().installed
+                                ? `已安装 v${listing().installed_version ?? listing().version}`
+                                : "安装到空间"}
                           </Text>
                         </Button>
                       </View>
                     </View>
+                    <If when={updatePreviewListingId() === listing().id}>
+                      {() => (
+                        <View testID={`agent-update-preview-${listing().id}`} class="gap-2 rounded-(--radius) border border-primary/30 bg-primary/5 p-3">
+                          <Text class="text-xs font-medium text-foreground">
+                            v{updatePreviewCurrentVersion()} → v{updatePreviewIncomingVersion()} 的变更
+                          </Text>
+                          <Each of={updatePreviewChanges()} key={(change) => change.field}>
+                            {(change) => (
+                              <View class="gap-0.5 border-t border-border pt-1.5">
+                                <Text class="text-xs text-foreground">
+                                  {change().field}{change().locally_modified ? " · 本地已修改" : ""}
+                                </Text>
+                                <Text class="text-[11px] text-muted-foreground">
+                                  {JSON.stringify(change().current)} → {JSON.stringify(change().incoming)}
+                                </Text>
+                              </View>
+                            )}
+                          </Each>
+                          <View class="flex-row justify-end gap-2">
+                            <Button
+                              onPress={() => {
+                                updatePreviewListingId.set(null);
+                                updatePreviewChanges.set([]);
+                              }}
+                              class="rounded-(--radius) px-2.5 py-1.5"
+                            >
+                              <Text class="text-xs text-foreground">取消</Text>
+                            </Button>
+                            <Button
+                              testID={`agent-update-copy-${listing().id}`}
+                              onPress={() => {
+                                void saveStoreUpdateAsCopy(listing());
+                              }}
+                              class="rounded-(--radius) border border-border px-2.5 py-1.5"
+                            >
+                              <Text class="text-xs text-foreground">
+                                {updatePreviewChanges().some(
+                                  (change) => change.locally_modified,
+                                )
+                                  ? "保留原版并另存副本"
+                                  : "另存副本"}
+                              </Text>
+                            </Button>
+                            <Button
+                              testID={`agent-update-confirm-${listing().id}`}
+                              onPress={() => {
+                                void updateStoreListing(listing());
+                              }}
+                              class="rounded-(--radius) bg-primary px-2.5 py-1.5"
+                            >
+                              <Text class="text-xs text-primary-foreground">确认替换</Text>
+                            </Button>
+                          </View>
+                        </View>
+                      )}
+                    </If>
                   </View>
                 )}
               </Each>
@@ -2456,7 +2595,7 @@ export function AgentsPanel() {
                 size={22}
                 color={token("muted-foreground")}
               />
-              <Text class="text-sm text-foreground">公共市场未启用</Text>
+              <Text class="text-sm text-foreground">内部市场未启用</Text>
               <Text class="text-xs text-muted-foreground">
                 当前空间策略已关闭跨空间 Agent 浏览
               </Text>
@@ -2472,14 +2611,14 @@ export function AgentsPanel() {
                   testID="agent-team-search"
                   value={teamQuery()}
                   onChange={({ value }) => teamQuery.set(value)}
-                  placeholder="搜索团队 Agent、角色或能力"
+                  placeholder="搜索本机可用 Agent、角色或能力"
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={fieldStyle}
                 />
               </View>
               <Text class="text-xs text-muted-foreground">
-                {teamAgents().length} 个团队可用
+                {teamAgents().length} 个智能体可用
               </Text>
             </View>
 
@@ -2490,9 +2629,9 @@ export function AgentsPanel() {
                   size={24}
                   color={token("muted-foreground")}
                 />
-                <Text class="text-sm text-foreground">团队还没有 Agent</Text>
+                <Text class="text-sm text-foreground">还没有可用的 Agent</Text>
                 <Text class="text-xs text-muted-foreground">
-                  新增一个 Agent，或从“我的 Agents”共享到团队
+                  新增一个 Agent，或从内部市场安装
                 </Text>
                 <Button
                   testID="agent-empty-create"

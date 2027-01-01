@@ -93,7 +93,7 @@ use lanting_store::{
     AgentId, AgentListingId, ApprovalId, ApprovalStatus, CollectionId, ComputerId, DocumentId,
     McpServerId, SkillId, UserFileId,
     agent_actions::{AgentActionAuthType, AgentActionParameter},
-    integrations, local_auth, space_config, workspace_plugins,
+    integrations, local_auth, memberships, space_config, workspace_plugins,
 };
 use lanting_types::{
     Message, MessageId, Part, ProjectId, Role as MessageRole, RunId, SessionId, SpaceId, TenantId,
@@ -2019,6 +2019,18 @@ pub async fn create_space(
     Json(body): Json<CreateSpaceRequest>,
 ) -> Result<(StatusCode, Json<MembershipView>), ApiError> {
     authorize(&state, principal, Action::WriteWorkspace)?;
+    if let Some(store) = state.store.as_ref()
+        && !store
+            .is_platform_admin(principal.user_id)
+            .await
+            .map_err(ApiError::from)?
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "platform_admin_required",
+            "only a platform administrator may create a space",
+        ));
+    }
     let name = body.name.trim();
     if name.is_empty() {
         return Err(ApiError::bad_request(
@@ -2439,6 +2451,60 @@ pub struct UpdateMemberRequest {
     pub role: Role,
 }
 
+/// Request body of `POST /members` for adding an existing account.
+#[derive(Debug, Deserialize)]
+pub struct AddMemberRequest {
+    pub user_id: lanting_types::UserId,
+    pub role: Role,
+}
+
+/// `POST /members` — immediately adds an existing user to the active space.
+pub async fn add_member(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Json(body): Json<AddMemberRequest>,
+) -> Result<(StatusCode, Json<MemberView>), ApiError> {
+    authorize(&state, principal, Action::WriteMember)?;
+    if body.role == Role::Owner {
+        return Err(ApiError::bad_request(
+            "invalid_space_role",
+            "space roles are admin, member and viewer",
+        ));
+    }
+    let store = state.store.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "store unavailable",
+        )
+    })?;
+    let mut tx = store
+        .begin_tenant(principal.tenant_id)
+        .await
+        .map_err(ApiError::from)?;
+    memberships::upsert(&mut tx, principal.space_id, body.user_id, body.role)
+        .await
+        .map_err(ApiError::from)?;
+    tx.commit().await.map_err(ApiError::from)?;
+    let view = state
+        .backend
+        .list_members(principal.tenant_id, principal.space_id)
+        .await?
+        .into_iter()
+        .find(|member| member.user_id == body.user_id)
+        .ok_or_else(|| ApiError::not_found("member not found"))?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "member.add",
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
 /// `PATCH /members/{user_id}` — changes a member role.
 pub async fn update_member(
     State(state): State<AppState>,
@@ -2452,14 +2518,35 @@ pub async fn update_member(
         .list_members(principal.tenant_id, principal.space_id)
         .await?;
     let target = members
-        .into_iter()
+        .iter()
         .find(|member| member.user_id == user_id)
+        .cloned()
         .ok_or_else(|| ApiError::not_found("member not found"))?;
     if principal.role != Role::Owner && (target.role == Role::Owner || body.role == Role::Owner) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "owner_required",
             "only an owner may grant or change an owner role",
+        ));
+    }
+    if body.role == Role::Owner {
+        return Err(ApiError::bad_request(
+            "invalid_space_role",
+            "space roles are admin, member and viewer",
+        ));
+    }
+    if matches!(target.role, Role::Admin | Role::Owner)
+        && body.role != Role::Admin
+        && members
+            .iter()
+            .filter(|member| matches!(member.role, Role::Admin | Role::Owner))
+            .count()
+            <= 1
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "last_space_admin",
+            "the last space administrator cannot be demoted",
         ));
     }
     let view = state
@@ -2490,14 +2577,28 @@ pub async fn delete_member(
         .list_members(principal.tenant_id, principal.space_id)
         .await?;
     let target = members
-        .into_iter()
+        .iter()
         .find(|member| member.user_id == user_id)
+        .cloned()
         .ok_or_else(|| ApiError::not_found("member not found"))?;
     if principal.role != Role::Owner && target.role == Role::Owner {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "owner_required",
             "only an owner may remove another owner",
+        ));
+    }
+    if matches!(target.role, Role::Admin | Role::Owner)
+        && members
+            .iter()
+            .filter(|member| matches!(member.role, Role::Admin | Role::Owner))
+            .count()
+            <= 1
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "last_space_admin",
+            "the last space administrator cannot be removed",
         ));
     }
     state
@@ -5079,7 +5180,7 @@ async fn find_connector(
         .ok_or_else(|| ApiError::not_found("connector not found"))
 }
 
-async fn validate_connector_agent(
+pub(crate) async fn validate_connector_agent(
     state: &AppState,
     principal: Principal,
     agent_id: Option<AgentId>,
@@ -8206,7 +8307,7 @@ fn parse_run_budget(
     Ok((!budget.is_empty()).then_some(serde_json::Value::Object(budget)))
 }
 
-async fn resolve_run_model(
+pub(crate) async fn resolve_run_model(
     state: &AppState,
     principal: Principal,
     requested: Option<&str>,
@@ -9119,6 +9220,48 @@ async fn available_model_views(
             }
         }
     }
+    if let Some(store) = state.store.as_ref() {
+        for service in store
+            .list_model_services(principal.tenant_id, principal.space_id, principal.user_id)
+            .await
+            .map_err(ApiError::from)?
+        {
+            if service.scope == "personal" && !include_personal {
+                continue;
+            }
+            let configured =
+                serde_json::from_value::<Vec<ModelConfigModel>>(service.models).unwrap_or_default();
+            for model in configured {
+                if !model.roles.contains(&lanting_provider::ModelRole::Chat) {
+                    continue;
+                }
+                let selector =
+                    lanting_provider::model_config_selector(&service.id.to_string(), &model.id);
+                let view = ModelView {
+                    id: model.id,
+                    provider: service.provider.clone(),
+                    display_name: model.display_name,
+                    capabilities: model.capabilities,
+                    selector: Some(selector),
+                    source: Some(service.scope.clone()),
+                    config_id: Some(service.id),
+                    config_name: Some(service.name.clone()),
+                    credential_id: None,
+                };
+                if !apply_allowlist || matches_allowed(&view) {
+                    models.push(view);
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|model| {
+        seen.insert((
+            model.selector.clone(),
+            model.provider.clone(),
+            model.id.clone(),
+        ))
+    });
     Ok(models)
 }
 
@@ -12715,6 +12858,77 @@ pub async fn install_agent_store_listing(
     Ok((StatusCode::CREATED, Json(agent)))
 }
 
+/// `POST /agent-store/{id}/update` — explicitly applies a newer internal
+/// version to the installed copy.
+pub async fn update_agent_store_installation(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Json<AgentView>, ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
+    let agent = state
+        .backend
+        .update_agent_store_installation(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            listing_id,
+        )
+        .await?;
+    let _ = state
+        .backend
+        .record_audit(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            "agent.store.update",
+        )
+        .await;
+    Ok(Json(agent))
+}
+
+/// `GET /agent-store/{id}/update-preview`
+pub async fn preview_agent_store_installation_update(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<Json<lanting_store::agent_store::AgentUpdatePreview>, ApiError> {
+    authorize(&state, principal, Action::ReadAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
+    Ok(Json(
+        state
+            .backend
+            .preview_agent_store_installation_update(
+                principal.tenant_id,
+                principal.space_id,
+                listing_id,
+            )
+            .await?,
+    ))
+}
+
+/// `POST /agent-store/{id}/update-copy` saves the upstream revision beside a
+/// locally modified installation.
+pub async fn save_agent_store_update_copy(
+    State(state): State<AppState>,
+    Auth(principal): Auth,
+    Path(listing_id): Path<AgentListingId>,
+) -> Result<(StatusCode, Json<AgentView>), ApiError> {
+    authorize(&state, principal, Action::WriteAgent)?;
+    ensure_agent_store_allowed(&state, principal, false).await?;
+    let agent = state
+        .backend
+        .save_agent_store_update_copy(
+            principal.tenant_id,
+            principal.space_id,
+            principal.user_id,
+            listing_id,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
 /// `PUT /agent-store/{id}/favorite` — adds a listing to the caller's favorites.
 pub async fn favorite_agent_store_listing(
     State(state): State<AppState>,
@@ -13827,6 +14041,10 @@ pub async fn import_skills(
     Json(body): Json<ImportSkillsRequest>,
 ) -> Result<(StatusCode, Json<Vec<SkillView>>), ApiError> {
     authorize(&state, principal, Action::WriteTooling)?;
+    let mut bundles = std::collections::HashMap::<
+        String,
+        Vec<lanting_store::skill_bundles::SkillBundleFile>,
+    >::new();
     let inputs = if let Some(zip_base64) = body.zip_base64 {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(zip_base64.trim())
@@ -13845,7 +14063,7 @@ pub async fn import_skills(
                 "ZIP 包最多包含 256 个文件",
             ));
         }
-        let mut inputs = Vec::new();
+        let mut entries = Vec::<(String, Vec<u8>)>::new();
         for index in 0..archive.len() {
             let mut entry = archive
                 .by_index(index)
@@ -13854,32 +14072,99 @@ pub async fn import_skills(
                 continue;
             }
             let path = entry.name().replace('\\', "/");
-            let lower = path.to_ascii_lowercase();
-            if lower != "skill.md" && !lower.ends_with("/skill.md") {
-                continue;
-            }
-            if entry.size() > 1024 * 1024 {
+            if entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            {
                 return Err(ApiError::bad_request(
-                    "skill_file_too_large",
-                    "SKILL.md 不能超过 1 MB",
+                    "invalid_skill_zip",
+                    "Skill ZIP 不能包含符号链接",
                 ));
             }
-            let mut markdown = String::new();
-            std::io::Read::read_to_string(&mut entry, &mut markdown).map_err(|_| {
+            if path.is_empty()
+                || path.starts_with('/')
+                || path
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_skill_zip",
+                    "Skill ZIP 包含不安全的文件路径",
+                ));
+            }
+            if entry.size() > 5 * 1024 * 1024 {
+                return Err(ApiError::bad_request(
+                    "skill_file_too_large",
+                    "Skill 文件不能超过 5 MB",
+                ));
+            }
+            let mut content = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut content)
+                .map_err(|_| ApiError::bad_request("invalid_skill_zip", "无法读取 Skill 文件"))?;
+            entries.push((path, content));
+        }
+        let total: usize = entries.iter().map(|(_, content)| content.len()).sum();
+        if total > 20 * 1024 * 1024 {
+            return Err(ApiError::bad_request(
+                "skill_zip_too_large",
+                "解压后的 Skill 文件总大小不能超过 20 MB",
+            ));
+        }
+        let manifests = entries
+            .iter()
+            .filter_map(|(path, _)| {
+                let lower = path.to_ascii_lowercase();
+                (lower == "skill.md" || lower.ends_with("/skill.md")).then(|| path.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut inputs = Vec::new();
+        for path in manifests {
+            let (_, markdown_bytes) = entries
+                .iter()
+                .find(|(candidate, _)| candidate == &path)
+                .expect("manifest was collected from entries");
+            let markdown = String::from_utf8(markdown_bytes.clone()).map_err(|_| {
                 ApiError::bad_request("invalid_skill_zip", "SKILL.md 不是有效的 UTF-8 文本")
             })?;
             let skill = lanting_skills::parse_skill_md(&markdown)
                 .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
+            let root = path
+                .strip_suffix("SKILL.md")
+                .or_else(|| path.strip_suffix("skill.md"))
+                .unwrap_or("");
+            let files = entries
+                .iter()
+                .filter_map(|(candidate, content)| {
+                    let relative = candidate.strip_prefix(root)?;
+                    (!relative.is_empty()).then(|| lanting_store::skill_bundles::SkillBundleFile {
+                        path: relative.to_owned(),
+                        mime: String::new(),
+                        kind: String::new(),
+                        content: content.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let skill_name = skill.metadata.name.clone();
             let source = body
                 .zip_name
                 .as_deref()
                 .map(|name| format!("zip://{name}#{path}"));
             inputs.push(skill_to_input(skill, source));
+            bundles.insert(skill_name, files);
         }
         inputs
     } else if let Some(markdown) = body.markdown {
         let skill = lanting_skills::parse_skill_md(&markdown)
             .map_err(|err| ApiError::bad_request("invalid_skill", err.to_string()))?;
+        bundles.insert(
+            skill.metadata.name.clone(),
+            vec![lanting_store::skill_bundles::SkillBundleFile {
+                path: "SKILL.md".to_owned(),
+                mime: "text/markdown".to_owned(),
+                kind: "text".to_owned(),
+                content: markdown.as_bytes().to_vec(),
+            }],
+        );
         vec![skill_to_input(skill, None)]
     } else if let Some(repository_url) = body.repository_url {
         import_skill_repository(repository_url.trim()).await?
@@ -13899,6 +14184,22 @@ pub async fn import_skills(
         .backend
         .import_skills(principal.tenant_id, principal.space_id, inputs)
         .await?;
+    if let Some(store) = state.store.as_ref() {
+        for view in &views {
+            let files = bundles.remove(&view.name).unwrap_or_else(|| {
+                vec![lanting_store::skill_bundles::SkillBundleFile {
+                    path: "SKILL.md".to_owned(),
+                    mime: "text/markdown".to_owned(),
+                    kind: "text".to_owned(),
+                    content: view.body.as_bytes().to_vec(),
+                }]
+            });
+            store
+                .append_skill_bundle(principal.tenant_id, view.id, principal.user_id, files)
+                .await
+                .map_err(ApiError::from)?;
+        }
+    }
     Ok((StatusCode::CREATED, Json(views)))
 }
 
@@ -14042,23 +14343,29 @@ pub async fn update_skill(
             format!("skill instructions must be 1..={MAX_SKILL_BODY_CHARS} characters"),
         ));
     }
-    Ok(Json(
-        state
-            .backend
-            .update_skill(
-                principal.tenant_id,
-                principal.space_id,
-                id,
-                SkillPatchInput {
-                    name,
-                    description,
-                    version,
-                    body: body_text,
-                    enabled: body.enabled,
-                },
-            )
-            .await?,
-    ))
+    let body_for_revision = body_text.clone();
+    let view = state
+        .backend
+        .update_skill(
+            principal.tenant_id,
+            principal.space_id,
+            id,
+            SkillPatchInput {
+                name,
+                description,
+                version,
+                body: body_text,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    if let (Some(store), Some(body)) = (state.store.as_ref(), body_for_revision) {
+        store
+            .append_skill_instructions(principal.tenant_id, id, principal.user_id, &body)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    Ok(Json(view))
 }
 
 /// `GET /space/settings` — model allowlist and other space policy.
@@ -16789,7 +17096,11 @@ pub async fn revoke_service_account_token(
 // ---------------------------------------------------------------------------
 
 /// Refuses the request unless the caller's role may perform `action`.
-fn authorize(state: &AppState, principal: Principal, action: Action) -> Result<(), ApiError> {
+pub(crate) fn authorize(
+    state: &AppState,
+    principal: Principal,
+    action: Action,
+) -> Result<(), ApiError> {
     if lanting_authz::can(principal.role, action) {
         let result = state
             .rate_limiter

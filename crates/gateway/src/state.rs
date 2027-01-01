@@ -1938,6 +1938,10 @@ pub struct AgentStoreListingView {
     pub published: bool,
     /// Whether the caller's current space has installed the listing.
     pub installed: bool,
+    /// Source version currently installed in this space.
+    pub installed_version: Option<i32>,
+    /// Whether the internal market has a newer source version.
+    pub update_available: bool,
     /// Whether the caller favorited the listing.
     pub favorited: bool,
     /// First publication timestamp.
@@ -4943,6 +4947,44 @@ pub trait Backend: Send + Sync {
         listing_id: AgentListingId,
     ) -> Result<AgentView, StoreError>;
 
+    /// Applies a newer internal-market version to an installed Agent.
+    async fn update_agent_store_installation(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        Err(StoreError::Conflict(
+            "Agent updates are not available in this backend".to_owned(),
+        ))
+    }
+
+    /// Returns the field-level upstream changes for an installed Agent.
+    async fn preview_agent_store_installation_update(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _listing_id: AgentListingId,
+    ) -> Result<agent_store::AgentUpdatePreview, StoreError> {
+        Err(StoreError::Conflict(
+            "Agent update previews are not available in this backend".to_owned(),
+        ))
+    }
+
+    /// Saves an upstream update as a new local copy.
+    async fn save_agent_store_update_copy(
+        &self,
+        _tenant_id: TenantId,
+        _space_id: SpaceId,
+        _user_id: UserId,
+        _listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        Err(StoreError::Conflict(
+            "Agent update copies are not available in this backend".to_owned(),
+        ))
+    }
+
     /// Adds or removes one listing from the caller's favorites.
     async fn set_agent_store_favorite(
         &self,
@@ -7292,7 +7334,9 @@ fn agent_store_listing_view(
     row: AgentListingRow,
     installed: bool,
     favorited: bool,
+    installed_version: Option<i32>,
 ) -> AgentStoreListingView {
+    let update_available = installed_version.is_some_and(|version| row.version > version);
     AgentStoreListingView {
         id: row.id,
         name: row.name,
@@ -7315,6 +7359,8 @@ fn agent_store_listing_view(
         run_count: row.run_count,
         published: row.published,
         installed,
+        installed_version,
+        update_available,
         favorited,
         published_at: row.published_at,
         updated_at: row.updated_at,
@@ -12947,7 +12993,7 @@ impl Backend for PgBackend {
         let row =
             agent_store::publish(&mut tx, space_id, agent_id, user_id, category, tags).await?;
         tx.commit().await?;
-        Ok(agent_store_listing_view(row, false, false))
+        Ok(agent_store_listing_view(row, false, false, None))
     }
 
     async fn get_agent_store_listing(
@@ -12959,7 +13005,7 @@ impl Backend for PgBackend {
         let mut tx = self.begin(tenant_id).await?;
         let row = agent_store::get_for_agent(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
-        Ok(row.map(|row| agent_store_listing_view(row, false, false)))
+        Ok(row.map(|row| agent_store_listing_view(row, false, false, None)))
     }
 
     async fn unpublish_agent_store_listing(
@@ -12971,7 +13017,7 @@ impl Backend for PgBackend {
         let mut tx = self.begin(tenant_id).await?;
         let row = agent_store::unpublish(&mut tx, space_id, agent_id).await?;
         tx.commit().await?;
-        Ok(agent_store_listing_view(row, false, false))
+        Ok(agent_store_listing_view(row, false, false, None))
     }
 
     async fn list_agent_store(
@@ -12983,6 +13029,7 @@ impl Backend for PgBackend {
     ) -> Result<Vec<AgentStoreListingView>, StoreError> {
         let mut tx = self.begin(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        let installed_versions = agent_store::installed_versions(&mut tx, space_id).await?;
         let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
         let favorite_ids = filter
@@ -12998,6 +13045,7 @@ impl Backend for PgBackend {
         let rows = self
             .store
             .list_agent_listings(AgentListingFilter {
+                tenant_id,
                 query: &filter.query,
                 category: filter.category.as_deref(),
                 sort,
@@ -13011,7 +13059,8 @@ impl Backend for PgBackend {
             .map(|row| {
                 let is_installed = installed.contains(&row.id);
                 let is_favorited = favorites.contains(&row.id);
-                agent_store_listing_view(row, is_installed, is_favorited)
+                let installed_version = installed_versions.get(&row.id).copied();
+                agent_store_listing_view(row, is_installed, is_favorited, installed_version)
             })
             .collect())
     }
@@ -13025,18 +13074,21 @@ impl Backend for PgBackend {
     ) -> Result<AgentStoreListingView, StoreError> {
         let row = self
             .store
-            .get_published_agent_listing(listing_id)
+            .get_internal_agent_listing(tenant_id, listing_id)
             .await?
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
         let mut tx = self.begin(tenant_id).await?;
         let installed = agent_store::installed_listing_ids(&mut tx, space_id).await?;
+        let installed_versions = agent_store::installed_versions(&mut tx, space_id).await?;
         let favorites = agent_store::list_favorite_ids(&mut tx, user_id).await?;
         tx.commit().await?;
         let id = row.id;
+        let installed_version = installed_versions.get(&id).copied();
         Ok(agent_store_listing_view(
             row,
             installed.contains(&id),
             favorites.contains(&id),
+            installed_version,
         ))
     }
 
@@ -13044,12 +13096,8 @@ impl Backend for PgBackend {
         &self,
         listing_id: AgentListingId,
     ) -> Result<AgentStoreListingView, StoreError> {
-        let row = self
-            .store
-            .get_published_agent_listing(listing_id)
-            .await?
-            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
-        Ok(agent_store_listing_view(row, false, false))
+        let _ = listing_id;
+        Err(StoreError::not_found("agent_listing", listing_id))
     }
 
     async fn install_agent_store_listing(
@@ -13061,7 +13109,7 @@ impl Backend for PgBackend {
     ) -> Result<AgentView, StoreError> {
         let listing = self
             .store
-            .get_published_agent_listing(listing_id)
+            .get_internal_agent_listing(tenant_id, listing_id)
             .await?
             .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
         let mut source = self.begin(listing.tenant_id).await?;
@@ -13128,8 +13176,62 @@ impl Backend for PgBackend {
         )
         .await?;
         agent_store::set_agent_catalog_listing(&mut target, row.id, Some(listing_id)).await?;
+        agent_store::record_installation(&mut target, space_id, row.id, &listing, user_id).await?;
         agent_store::record_install(&mut target, listing_id).await?;
         target.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn update_agent_store_installation(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        let listing = self
+            .store
+            .get_internal_agent_listing(tenant_id, listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let row = agent_store::update_installation(&mut tx, space_id, &listing, user_id).await?;
+        tx.commit().await?;
+        Ok(agent_view(row))
+    }
+
+    async fn preview_agent_store_installation_update(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        listing_id: AgentListingId,
+    ) -> Result<agent_store::AgentUpdatePreview, StoreError> {
+        let listing = self
+            .store
+            .get_internal_agent_listing(tenant_id, listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let preview = agent_store::preview_installation_update(&mut tx, space_id, &listing).await?;
+        tx.commit().await?;
+        Ok(preview)
+    }
+
+    async fn save_agent_store_update_copy(
+        &self,
+        tenant_id: TenantId,
+        space_id: SpaceId,
+        user_id: UserId,
+        listing_id: AgentListingId,
+    ) -> Result<AgentView, StoreError> {
+        let listing = self
+            .store
+            .get_internal_agent_listing(tenant_id, listing_id)
+            .await?
+            .ok_or_else(|| StoreError::not_found("agent_listing", listing_id))?;
+        let mut tx = self.begin(tenant_id).await?;
+        let row = agent_store::save_update_copy(&mut tx, space_id, &listing, user_id).await?;
+        tx.commit().await?;
         Ok(agent_view(row))
     }
 
@@ -15970,6 +16072,8 @@ pub struct AppState {
     pub video_processor: Arc<dyn VideoProcessor>,
     /// Shared HMAC secret used to authenticate egress credential broker calls.
     pub egress_policy_secret: Option<Vec<u8>>,
+    /// Encryption key for unified model-service credentials.
+    pub model_cipher: Option<Cipher>,
     /// Reverse proxies trusted to supply X-Forwarded-For.
     pub trusted_proxy_cidrs: Arc<Vec<IpNet>>,
 }
@@ -16004,6 +16108,7 @@ impl AppState {
                 .ok()
                 .map(String::into_bytes)
                 .filter(|value| value.len() >= 32),
+            model_cipher: Cipher::from_env().ok(),
             trusted_proxy_cidrs: Arc::new(crate::network_policy::trusted_proxy_cidrs_from_env()),
         }
     }
@@ -16062,6 +16167,12 @@ impl AppState {
     /// Replaces the shared egress-policy HMAC secret (tests use a fixed key).
     pub fn with_egress_policy_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
         self.egress_policy_secret = Some(secret.into());
+        self
+    }
+
+    /// Replaces the model credential encryption key.
+    pub fn with_model_cipher(mut self, cipher: Option<Cipher>) -> Self {
+        self.model_cipher = cipher;
         self
     }
 

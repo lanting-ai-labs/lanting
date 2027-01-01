@@ -221,6 +221,7 @@ import { LockedChatsPanel } from "./components/LockedChatsPanel";
 import { McpAccountPanel } from "./components/McpAccountPanel";
 import { NotificationsPanel } from "./components/NotificationsPanel";
 import { SessionSidebar } from "./components/SessionSidebar";
+import { SessionInfoPanel } from "./components/SessionInfoPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import type { SettingsTab } from "./components/SettingsPanel";
 import { SpacePanel } from "./components/SpacePanel";
@@ -491,6 +492,7 @@ export function App() {
   const activeAccountId = signal<string | null>(null);
   const section = signal<MobileSection>("chat");
   const sidebarCollapsed = signal(false);
+  const sessionInfoOpen = signal(windowSize().width >= NARROW_BREAKPOINT);
   const settingsOpen = signal(false);
   const planGoalOpen = signal(false);
   const plans = signal<Plan[]>([]);
@@ -4964,7 +4966,13 @@ export function App() {
         </If>
 
         <If when={showMain()}>
-          <View class="flex-1">
+          <View
+            class="relative min-w-0 flex-1"
+            style={{
+              paddingRight:
+                sessionInfoOpen() && !narrow() ? 320 : 0,
+            }}
+          >
             <TopBar
               spaces={spaces}
               activeSpace={activeSpace}
@@ -4973,6 +4981,10 @@ export function App() {
               }
               narrow={narrow}
               sidebarVisible={showSidebar}
+              summaryVisible={sessionInfoOpen}
+              onToggleSummary={() =>
+                sessionInfoOpen.update((open) => !open)
+              }
               onToggleSidebar={() => {
                 if (narrow()) {
                   section.set("sessions");
@@ -5161,6 +5173,23 @@ export function App() {
               onCancelDictation={() => cancelInlineDictation(true)}
               onOpenPrompts={openPromptLibrary}
             />
+            </If>
+            <If when={sessionInfoOpen()}>
+              <SessionInfoPanel
+                open={sessionInfoOpen}
+                narrow={narrow}
+                sessionId={activeSessionId}
+                sessionTitle={currentSessionTitle}
+                messages={messages}
+                plans={plans}
+                goals={goals}
+                onClose={() => sessionInfoOpen.set(false)}
+                onOpenPlanGoal={() => {
+                  void loadPlanGoals();
+                  planGoalOpen.set(true);
+                }}
+                onOpenArtifact={openArtifactFromSpace}
+              />
             </If>
           </View>
         </If>

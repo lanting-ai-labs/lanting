@@ -16,15 +16,19 @@ pub mod builder_profile;
 pub mod collab;
 pub mod computer_ops;
 pub mod error;
+pub mod feishu;
 pub mod github;
 pub mod gitlab;
+pub mod local_executor;
 pub mod mcp_app;
 pub mod mcp_oauth;
+pub mod model_services;
 pub mod network_policy;
 pub mod predictions;
 pub mod rate_limit;
 pub mod routes;
 pub mod scim;
+pub mod skill_files;
 pub mod speech;
 pub mod sse;
 pub mod state;
@@ -347,6 +351,85 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::egress_credentials),
         )
         .route("/auth/config", get(routes::auth_config))
+        .route(
+            "/local-executor/devices",
+            get(local_executor::list_devices).post(local_executor::register_device),
+        )
+        .route("/local-executor/jobs/next", get(local_executor::next_job))
+        .route(
+            "/local-executor/files",
+            get(local_executor::list_owned_files),
+        )
+        .route(
+            "/local-executor/files/read",
+            get(local_executor::read_owned_file),
+        )
+        .route(
+            "/local-executor/grants",
+            post(local_executor::register_workspace_grant),
+        )
+        .route(
+            "/local-executor/jobs/{id}/result",
+            post(local_executor::complete_job),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/exec",
+            post(local_executor::proxy_exec),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/fs",
+            get(local_executor::proxy_list),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/fs/read",
+            get(local_executor::proxy_read),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/fs/write",
+            put(local_executor::proxy_write),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/fs/write-bytes",
+            put(local_executor::proxy_write_bytes),
+        )
+        .route(
+            "/local-executor/proxy/{tenant_id}/{space_id}/{user_id}/browser",
+            post(local_executor::proxy_browser),
+        )
+        .route("/platform/me", get(local_executor::platform_status))
+        .route("/feishu-bots", get(feishu::list).post(feishu::create))
+        .route("/feishu-bots/{id}", delete(feishu::delete))
+        .route("/feishu-bots/{id}/bind", post(feishu::bind_identity))
+        .route("/feishu-bots/{id}/oauth/start", post(feishu::start_oauth))
+        .route("/feishu-oauth/callback", get(feishu::oauth_callback))
+        .route(
+            "/model-services",
+            get(model_services::list).post(model_services::create),
+        )
+        .route("/model-services/{id}", delete(model_services::revoke))
+        .route("/skills/{id}/files", get(skill_files::list))
+        .route("/skills/{id}/files/content", get(skill_files::content))
+        .route(
+            "/platform/admins",
+            get(local_executor::list_platform_admins).post(local_executor::grant_platform_admin),
+        )
+        .route(
+            "/platform/admins/{user_id}",
+            delete(local_executor::revoke_platform_admin),
+        )
+        .route(
+            "/platform/spaces",
+            get(local_executor::list_platform_spaces).post(local_executor::create_platform_space),
+        )
+        .route(
+            "/platform/spaces/{tenant_id}/{space_id}/members",
+            get(local_executor::list_platform_members)
+                .put(local_executor::set_platform_member_role),
+        )
+        .route(
+            "/platform/spaces/{tenant_id}/{space_id}/members/{user_id}",
+            delete(local_executor::remove_platform_member),
+        )
         .route("/auth/password/login", post(routes::password_login))
         .route("/auth/password/change", post(routes::change_password))
         .route("/auth/setup", post(routes::complete_initial_setup))
@@ -418,7 +501,10 @@ pub fn build_router(state: AppState) -> Router {
             "/plugins/{id}",
             patch(routes::update_plugin).delete(routes::delete_plugin),
         )
-        .route("/members", get(routes::list_members))
+        .route(
+            "/members",
+            get(routes::list_members).post(routes::add_member),
+        )
         .route(
             "/members/{user_id}",
             patch(routes::update_member).delete(routes::delete_member),
@@ -916,6 +1002,18 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/agent-store/{id}/install",
                 post(routes::install_agent_store_listing),
+            )
+            .route(
+                "/agent-store/{id}/update",
+                post(routes::update_agent_store_installation),
+            )
+            .route(
+                "/agent-store/{id}/update-preview",
+                get(routes::preview_agent_store_installation_update),
+            )
+            .route(
+                "/agent-store/{id}/update-copy",
+                post(routes::save_agent_store_update_copy),
             )
             .route(
                 "/agent-store/{id}/favorite",

@@ -5906,6 +5906,8 @@ impl Backend for MockBackend {
                 .unwrap_or(0),
             published: true,
             installed: false,
+            installed_version: None,
+            update_available: false,
             favorited: false,
             published_at: existing
                 .map(|index| listings[index].0.published_at)

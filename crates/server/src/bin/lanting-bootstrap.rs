@@ -97,7 +97,7 @@ async fn run() -> Result<(TenantId, Uuid, String), String> {
         invitations::NewInvitation {
             space_id: space.id,
             email: &owner_email,
-            role: Role::Owner,
+            role: Role::Admin,
             token_hash: &token_hash,
             created_by: None,
             expires_at: Utc::now() + Duration::days(7),
@@ -108,5 +108,9 @@ async fn run() -> Result<(TenantId, Uuid, String), String> {
     tx.commit()
         .await
         .map_err(|err| format!("could not commit bootstrap transaction: {err}"))?;
+    store
+        .bootstrap_platform_admin_email(&owner_email)
+        .await
+        .map_err(|err| format!("could not grant the first platform administrator: {err}"))?;
     Ok((tenant, space.id.into_inner(), token))
 }

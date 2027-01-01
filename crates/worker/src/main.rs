@@ -11,7 +11,7 @@
 //! The two loops are separate tasks sharing one shutdown flag: Ctrl-C finishes
 //! the run and the document in flight and then stops both loops.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,7 +52,7 @@ use lanting_tools::{
     ToolExecutor, ToolOutput, ToolRegistry,
     command_rules::{CommandRuleDecision, CommandRuleSet},
 };
-use lanting_types::{Role, RunId, SpaceId, TenantId, UserId};
+use lanting_types::{Part, Role, RunId, RunStatus, SpaceId, TenantId, UserId};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -203,7 +203,7 @@ async fn main() -> ExitCode {
             None
         }
     };
-    let model_resolver = Arc::new(ModelResolver::new(store.clone(), cipher));
+    let model_resolver = Arc::new(ModelResolver::new(store.clone(), cipher.clone()));
     // Every production run is resolved from an exact database reference. The
     // executor still needs a concrete fallback for unit-oriented construction;
     // it is never selected when the resolver below is installed.
@@ -213,7 +213,18 @@ async fn main() -> ExitCode {
     let computerd_url = std::env::var(ENV_COMPUTERD_HTTP_URL)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_COMPUTERD_HTTP_URL.to_owned());
+        .unwrap_or_else(|| {
+            let gateway = std::env::var("LANTING_GATEWAY_URL").unwrap_or_default();
+            let executor_token = std::env::var("LANTING_LOCAL_EXECUTOR_TOKEN").unwrap_or_default();
+            if !gateway.trim().is_empty() && !executor_token.trim().is_empty() {
+                format!(
+                    "{}/local-executor/proxy/{{tenant_id}}/{{space_id}}/{{user_id}}",
+                    gateway.trim_end_matches('/')
+                )
+            } else {
+                DEFAULT_COMPUTERD_HTTP_URL.to_owned()
+            }
+        });
     let provider_resolver = Arc::new(WorkerProviderResolver::new(model_resolver.clone()));
     let tools = Arc::new(SpaceScopedTools::new(
         store.clone(),
@@ -230,6 +241,11 @@ async fn main() -> ExitCode {
             .with_project_docs(project_docs)
             .with_provider_resolver(provider_resolver.clone()),
     );
+    tokio::spawn(feishu_connector_loop(
+        store.clone(),
+        tenant_ids.clone(),
+        cipher,
+    ));
     // Second line of defence for `LANTING_QUOTA_MAX_RUNS_PER_DAY`: the gateway
     // refuses to create a run over the limit, the worker refuses to claim one.
     let quota = Quota::from_env();
@@ -410,6 +426,450 @@ async fn main() -> ExitCode {
 
     tracing::info!("lanting worker stopped");
     ExitCode::SUCCESS
+}
+
+#[derive(Clone, Debug)]
+struct FeishuInbound {
+    message_id: String,
+    chat_id: String,
+    thread_id: Option<String>,
+    sender_id: String,
+    chat_type: String,
+    mentions_bot: bool,
+    text: String,
+}
+
+fn feishu_event_text(content: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return String::new();
+    };
+    if let Some(text) = value.get("text").and_then(serde_json::Value::as_str) {
+        return text
+            .split_whitespace()
+            .filter(|token| !token.starts_with("@_user_"))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    fn collect(value: &serde_json::Value, output: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(text) = object.get("text").and_then(serde_json::Value::as_str) {
+                    output.push(text.to_owned());
+                }
+                for child in object.values() {
+                    collect(child, output);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for child in values {
+                    collect(child, output);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut output = Vec::new();
+    collect(&value, &mut output);
+    output.join(" ")
+}
+
+fn parse_feishu_inbound(payload: &[u8]) -> Option<FeishuInbound> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    if value
+        .pointer("/header/event_type")
+        .and_then(serde_json::Value::as_str)
+        != Some("im.message.receive_v1")
+    {
+        return None;
+    }
+    let message = value.pointer("/event/message")?;
+    let sender_id = value
+        .pointer("/event/sender/sender_id/open_id")
+        .and_then(serde_json::Value::as_str)?
+        .to_owned();
+    let message_id = message.get("message_id")?.as_str()?.to_owned();
+    let chat_id = message.get("chat_id")?.as_str()?.to_owned();
+    let chat_type = message.get("chat_type")?.as_str()?.to_owned();
+    let message_type = message
+        .get("message_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("text");
+    let content = message
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let text = if matches!(message_type, "text" | "post") {
+        feishu_event_text(content)
+    } else {
+        String::new()
+    };
+    let mentions_bot = message
+        .get("mentions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|mentions| !mentions.is_empty());
+    Some(FeishuInbound {
+        message_id,
+        chat_id,
+        thread_id: message
+            .get("thread_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        sender_id,
+        chat_type,
+        mentions_bot,
+        text,
+    })
+}
+
+async fn feishu_connector_loop(
+    store: Store,
+    tenant_ids: Vec<TenantId>,
+    cipher: Option<lanting_store::crypto::Cipher>,
+) {
+    let Some(cipher) = cipher else {
+        return;
+    };
+    let mut running = HashMap::<
+        (TenantId, uuid::Uuid),
+        (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>),
+    >::new();
+    loop {
+        let mut active = HashSet::<(TenantId, uuid::Uuid)>::new();
+        for tenant_id in &tenant_ids {
+            let bots = match store.list_feishu_runtime_bots(*tenant_id).await {
+                Ok(bots) => bots,
+                Err(err) => {
+                    tracing::warn!(%tenant_id, error = %err, "could not list Feishu bots");
+                    continue;
+                }
+            };
+            for bot in bots {
+                let key = (*tenant_id, bot.id);
+                active.insert(key);
+                if running.contains_key(&key) {
+                    continue;
+                }
+                let secret = cipher
+                    .decrypt(&bot.app_secret_ciphertext, &bot.app_secret_nonce)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                let Some(secret) = secret else {
+                    tracing::warn!(bot_id = %bot.id, "could not decrypt Feishu app secret");
+                    continue;
+                };
+                let store = store.clone();
+                let app_id = bot.app_id.clone();
+                let (mut events, connection) =
+                    match lanting_feishu::spawn_bot(app_id.clone(), secret.clone()).await {
+                        Ok(connection) => connection,
+                        Err(err) => {
+                            tracing::warn!(%app_id, error = %err, "could not start Feishu bot");
+                            continue;
+                        }
+                    };
+                let processor = tokio::spawn(async move {
+                    let client = reqwest::Client::new();
+                    while let Some(payload) = events.recv().await {
+                        if let Some(inbound) = parse_feishu_inbound(&payload) {
+                            process_feishu_message(&store, &bot, &secret, &client, inbound).await;
+                        }
+                    }
+                });
+                running.insert(key, (connection, processor));
+            }
+        }
+        running.retain(|key, (connection, processor)| {
+            if active.contains(key) {
+                true
+            } else {
+                connection.abort();
+                processor.abort();
+                false
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
+async fn process_feishu_message(
+    store: &Store,
+    bot: &lanting_store::connector_bots::FeishuBotRuntimeRow,
+    app_secret: &str,
+    client: &reqwest::Client,
+    inbound: FeishuInbound,
+) {
+    let tenant_id = TenantId::new(bot.tenant_id);
+    let reply_in_thread = inbound.chat_type == "group";
+    if inbound.chat_type == "group" && !inbound.mentions_bot {
+        return;
+    }
+    let linked = store
+        .feishu_route_context(tenant_id, bot.id, &inbound.sender_id, bot.space_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(user_id) = linked else {
+        let text = "请先打开 Lanting 完成飞书账号绑定并加入对应空间，再与我对话。";
+        let result = send_feishu_reply(
+            client,
+            &bot.app_id,
+            app_secret,
+            &inbound.message_id,
+            text,
+            reply_in_thread,
+        )
+        .await;
+        let (reply_id, error) = match &result {
+            Ok(reply_id) => (Some(reply_id.as_str()), None),
+            Err(error) => (None, Some(error.as_str())),
+        };
+        let _ = store
+            .finish_feishu_event(tenant_id, bot.id, &inbound.message_id, reply_id, error)
+            .await;
+        return;
+    };
+    if inbound.text.trim().is_empty() {
+        let _ = send_feishu_reply(
+            client,
+            &bot.app_id,
+            app_secret,
+            &inbound.message_id,
+            "目前只支持文本和富文本消息，请直接输入问题。",
+            reply_in_thread,
+        )
+        .await;
+        return;
+    }
+    let thread = inbound.thread_id.clone().unwrap_or_else(|| {
+        if inbound.chat_type == "group" {
+            inbound.message_id.clone()
+        } else {
+            "direct".to_owned()
+        }
+    });
+    let task_id = match store
+        .prepare_feishu_run(
+            tenant_id,
+            bot,
+            &inbound.message_id,
+            &inbound.chat_id,
+            &thread,
+            user_id,
+            inbound.text.trim(),
+        )
+        .await
+    {
+        Ok(Some(task_id)) => task_id,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not prepare Feishu run");
+            return;
+        }
+    };
+    let reply = match wait_for_feishu_reply(store, tenant_id, task_id).await {
+        Ok(text) => text,
+        Err(error) => {
+            let _ = store
+                .finish_feishu_event(tenant_id, bot.id, &inbound.message_id, None, Some(&error))
+                .await;
+            let _ = send_feishu_reply(
+                client,
+                &bot.app_id,
+                app_secret,
+                &inbound.message_id,
+                "这次运行没有完成，请在 Lanting 中查看详情。",
+                reply_in_thread,
+            )
+            .await;
+            return;
+        }
+    };
+    match send_feishu_reply(
+        client,
+        &bot.app_id,
+        app_secret,
+        &inbound.message_id,
+        &reply,
+        reply_in_thread,
+    )
+    .await
+    {
+        Ok(reply_id) => {
+            let _ = store
+                .finish_feishu_event(
+                    tenant_id,
+                    bot.id,
+                    &inbound.message_id,
+                    Some(&reply_id),
+                    None,
+                )
+                .await;
+        }
+        Err(error) => {
+            let _ = store
+                .finish_feishu_event(tenant_id, bot.id, &inbound.message_id, None, Some(&error))
+                .await;
+        }
+    }
+}
+
+async fn wait_for_feishu_reply(
+    store: &Store,
+    tenant_id: TenantId,
+    task_id: uuid::Uuid,
+) -> Result<String, String> {
+    let mut run_id = None;
+    for _ in 0..300 {
+        let mut tx = store
+            .begin_tenant(tenant_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        if let Ok(task) = lanting_store::tasks::get(&mut tx, task_id).await {
+            run_id = task.last_run_id;
+        }
+        tx.commit().await.map_err(|err| err.to_string())?;
+        if run_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let run_id = run_id.ok_or_else(|| "connector task did not start".to_owned())?;
+    for _ in 0..1800 {
+        let mut tx = store
+            .begin_tenant(tenant_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let run = lanting_store::runs::get(&mut tx, run_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        match run.status {
+            RunStatus::Completed => {
+                let messages =
+                    lanting_store::messages::list_all_by_session(&mut tx, run.session_id)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                tx.commit().await.map_err(|err| err.to_string())?;
+                let text = messages
+                    .into_iter()
+                    .rev()
+                    .find(|message| {
+                        message.role == Role::Assistant && message.run_id == Some(run_id)
+                    })
+                    .map(|message| {
+                        message
+                            .parts
+                            .into_iter()
+                            .filter_map(|part| match part {
+                                Part::Text { text } => Some(text),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| "run completed without a text reply".to_owned())?;
+                return Ok(text);
+            }
+            RunStatus::Failed | RunStatus::Cancelled => {
+                return Err("connector run failed".to_owned());
+            }
+            _ => {}
+        }
+        tx.commit().await.map_err(|err| err.to_string())?;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    Err("connector run timed out".to_owned())
+}
+
+async fn feishu_tenant_token(
+    client: &reqwest::Client,
+    app_id: &str,
+    app_secret: &str,
+) -> Result<String, String> {
+    let value: serde_json::Value = client
+        .post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal")
+        .json(&serde_json::json!({
+            "app_id": app_id,
+            "app_secret": app_secret,
+        }))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| err.to_string())?
+        .json()
+        .await
+        .map_err(|err| err.to_string())?;
+    value
+        .get("tenant_access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "Feishu omitted tenant_access_token".to_owned())
+}
+
+async fn send_feishu_reply(
+    client: &reqwest::Client,
+    app_id: &str,
+    app_secret: &str,
+    message_id: &str,
+    text: &str,
+    reply_in_thread: bool,
+) -> Result<String, String> {
+    let token = feishu_tenant_token(client, app_id, app_secret).await?;
+    let chunks = text
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(3500)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect::<Vec<_>>();
+    let mut last_id = String::new();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let request_uuid =
+            hex::encode(&Sha256::digest(format!("{message_id}:{index}").as_bytes())[..16]);
+        let mut last_error = String::new();
+        let mut delivered = None;
+        for attempt in 0..3 {
+            let result: Result<reqwest::Response, String> = client
+                .post(format!(
+                    "https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reply"
+                ))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "msg_type": "text",
+                    "content": serde_json::json!({"text": chunk}).to_string(),
+                    "reply_in_thread": reply_in_thread,
+                    "uuid": request_uuid,
+                }))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|err| err.to_string());
+            match result {
+                Ok(response) => {
+                    let value: serde_json::Value =
+                        response.json().await.map_err(|err| err.to_string())?;
+                    if value.get("code").and_then(serde_json::Value::as_i64) == Some(0) {
+                        delivered = Some(
+                            value
+                                .pointer("/data/message_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                    last_error = value.to_string();
+                }
+                Err(error) => last_error = error,
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1) as u64))
+                    .await;
+            }
+        }
+        let delivered = delivered.ok_or(last_error)?;
+        last_id = delivered;
+    }
+    Ok(last_id)
 }
 
 async fn purge_temporary_sessions(store: &Store, tenant_ids: &[TenantId]) {
@@ -1796,6 +2256,11 @@ impl ToolExecutor for SpaceScopedTools {
     }
 
     async fn validate_context(&self, ctx: &ToolContext) -> Result<(), String> {
+        if ctx.workspace_root.is_some() && !self.computerd_url.contains("/local-executor/proxy/") {
+            return Err(
+                "local_executor_offline: configure and open the paired desktop executor".to_owned(),
+            );
+        }
         let Some(root) = ctx.workspace_root.as_deref() else {
             return Ok(());
         };
@@ -2884,7 +3349,7 @@ async fn build_space_tool_executor(
         match skills.import_repository(directory.trim()) {
             Ok(count) => {
                 tracing::info!(count, "loaded skills");
-                local.with_skills(Arc::new(skills))
+                local.with_skill_files(Arc::new(skills), computerd_url.to_owned())
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not import skills directory");
@@ -2894,7 +3359,7 @@ async fn build_space_tool_executor(
     } else if skills.is_empty() {
         local
     } else {
-        local.with_skills(Arc::new(skills))
+        local.with_skill_files(Arc::new(skills), computerd_url.to_owned())
     };
     build_tool_executor(
         Arc::new(local),
@@ -3517,6 +3982,13 @@ async fn load_persisted_skills(
     };
     let _ = tx.commit().await;
     for row in rows.into_iter().filter(|row| row.enabled) {
+        let files = store
+            .skill_bundle_files(tenant_id, row.id)
+            .await
+            .map_err(|err| err.to_string())
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<HashMap<_, _>>();
         let skill = Skill {
             metadata: SkillMetadata {
                 name: row.name,
@@ -3527,6 +3999,7 @@ async fn load_persisted_skills(
                 assets: row.assets,
             },
             body: row.body,
+            files,
         };
         if let Err(err) = registry.register_skill(skill) {
             tracing::warn!(error = %err, "could not register persisted skill");
@@ -4740,6 +5213,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 serde_json::json!({"prompt": "a fox"}),
             )
@@ -4881,6 +5355,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 serde_json::json!({"prompt": "a fox running through snow"}),
             )
@@ -4914,6 +5389,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 serde_json::json!({
                     "prompt": "make it rain",
@@ -4947,6 +5423,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 serde_json::json!({
                     "scenes": [
@@ -5040,6 +5517,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 serde_json::json!({
                     "prompt": "add a hat",

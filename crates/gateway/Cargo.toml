@@ -10,6 +10,7 @@ lanting-agent = { path = "../agent" }
 async-trait.workspace = true
 lanting-auth = { path = "../auth" }
 lanting-computer = { path = "../computer" }
+lanting-execution = { path = "../execution" }
 lanting-computerd = { path = "../computerd" }
 lanting-authz = { path = "../authz" }
 axum.workspace = true
@@ -51,6 +52,7 @@ tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
 uuid.workspace = true
 samael = { workspace = true, features = ["idp"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

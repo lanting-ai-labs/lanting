@@ -12,7 +12,9 @@ export interface TopBarProps {
   unreadNotifications: Accessor<number>;
   narrow: Accessor<boolean>;
   sidebarVisible: Accessor<boolean>;
+  summaryVisible: Accessor<boolean>;
   onToggleSidebar: () => void;
+  onToggleSummary: () => void;
   onSelectSpace: (value: string) => void;
   onOpenPulse: () => void;
   onOpenActivity: () => void;
@@ -74,6 +76,24 @@ export function TopBar(props: TopBarProps) {
         </If>
 
         <View class="flex-1" />
+
+        <Button
+          testID="session-info-toggle"
+          accessibilityLabel={props.summaryVisible() ? "收起会话信息" : "展开会话信息"}
+          accessibilityState={{ expanded: props.summaryVisible() }}
+          onPress={props.onToggleSummary}
+          class={
+            props.summaryVisible()
+              ? "h-8 w-8 items-center justify-center rounded-[8px] bg-primary/10 active:bg-primary/15"
+              : "h-8 w-8 items-center justify-center rounded-[8px] active:bg-accent"
+          }
+        >
+          <UiIcon
+            name="panel-right"
+            size={18}
+            color={token(props.summaryVisible() ? "primary" : "foreground")}
+          />
+        </Button>
 
         <If when={!props.narrow()}>
           <Button

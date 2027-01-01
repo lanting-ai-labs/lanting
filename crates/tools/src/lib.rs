@@ -101,6 +101,9 @@ pub struct ToolContext {
     pub computer_id: Option<ComputerId>,
     /// Optional project-local workspace root selected by the desktop client.
     pub workspace_root: Option<String>,
+    /// Permission mode of the current run. Local execution validates that
+    /// this value matches the only allowed execution target.
+    pub permission_mode: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,7 +280,21 @@ impl ToolRegistry {
 
     /// Registers the progressive-disclosure `skill_load` tool.
     pub fn with_skills(mut self, registry: Arc<SkillRegistry>) -> Self {
-        self = self.register(Arc::new(SkillLoadTool::new(registry)));
+        self = self.register(Arc::new(SkillLoadTool::new(registry, None)));
+        self
+    }
+
+    /// Registers skills and materializes UTF-8 bundle files into the attached
+    /// computer when a skill is loaded.
+    pub fn with_skill_files(
+        mut self,
+        registry: Arc<SkillRegistry>,
+        base_url_template: impl Into<String>,
+    ) -> Self {
+        self = self.register(Arc::new(SkillLoadTool::new(
+            registry,
+            Some(base_url_template.into()),
+        )));
         self
     }
 
@@ -3086,11 +3103,12 @@ fn inherit_budget(parent: Value, child: Value) -> Value {
 
 struct SkillLoadTool {
     registry: Arc<SkillRegistry>,
+    template: Option<String>,
 }
 
 impl SkillLoadTool {
-    fn new(registry: Arc<SkillRegistry>) -> Self {
-        Self { registry }
+    fn new(registry: Arc<SkillRegistry>, template: Option<String>) -> Self {
+        Self { registry, template }
     }
 }
 
@@ -3119,7 +3137,7 @@ impl Tool for SkillLoadTool {
         ApprovalPolicy::Auto
     }
 
-    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput, ToolError> {
         let name = args
             .get("name")
             .and_then(Value::as_str)
@@ -3128,10 +3146,71 @@ impl Tool for SkillLoadTool {
             .registry
             .load(name)
             .ok_or_else(|| ToolError::InvalidArguments(format!("unknown skill: {name}")))?;
+        let mut materialized = Vec::new();
+        let mut skipped = Vec::new();
+        if let (Some(template), Some(computer)) = (&self.template, ctx.computer_id) {
+            let base = template
+                .replace("{computer_id}", &computer.to_string())
+                .replace("{tenant_id}", &ctx.tenant_id.to_string())
+                .replace("{space_id}", &ctx.space_id.to_string())
+                .replace(
+                    "{user_id}",
+                    &ctx.user_id.map(|user| user.to_string()).unwrap_or_default(),
+                );
+            let safe_name: String = name
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                        character
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            for (path, bytes) in &skill.files {
+                let destination = format!(".lanting/skills/{safe_name}/{path}");
+                if let Ok(content) = std::str::from_utf8(bytes) {
+                    computerd_client()
+                        .put(format!("{}/fs/write", base.trim_end_matches('/')))
+                        .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
+                        .json(&FsWriteRequest {
+                            path: destination.clone(),
+                            content: content.to_owned(),
+                        })
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                } else if base.contains("/local-executor/proxy/") {
+                    use base64::Engine as _;
+                    computerd_client()
+                        .put(format!("{}/fs/write-bytes", base.trim_end_matches('/')))
+                        .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
+                        .json(&json!({
+                            "path": destination,
+                            "content_base64": base64::engine::general_purpose::STANDARD
+                                .encode(bytes),
+                        }))
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|err| ToolError::Daemon(err.to_string()))?;
+                } else {
+                    skipped.push(path.clone());
+                    continue;
+                }
+                materialized.push(destination);
+            }
+        }
         Ok(ToolOutput {
             content: format!(
-                "{}\n\nscripts={:?}\nassets={:?}",
-                skill.body, skill.metadata.scripts, skill.metadata.assets
+                "{}\n\nscripts={:?}\nassets={:?}\nfiles={:?}\nmaterialized={:?}\nskipped_binary={:?}",
+                skill.body,
+                skill.metadata.scripts,
+                skill.metadata.assets,
+                skill.files.keys().collect::<Vec<_>>(),
+                materialized,
+                skipped
             ),
             is_error: false,
             image_urls: Vec::new(),
@@ -3236,10 +3315,17 @@ impl Tool for ComputerExecTool {
         let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
         let base = self
             .template
-            .replace("{computer_id}", &computer.to_string());
+            .replace("{computer_id}", &computer.to_string())
+            .replace("{tenant_id}", &ctx.tenant_id.to_string())
+            .replace("{space_id}", &ctx.space_id.to_string())
+            .replace(
+                "{user_id}",
+                &ctx.user_id.map(|user| user.to_string()).unwrap_or_default(),
+            );
         let result = self
             .client
             .post(format!("{}/exec", base.trim_end_matches('/')))
+            .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
             .json(&request)
             .send()
             .await
@@ -3317,13 +3403,20 @@ impl Tool for ComputerFsTool {
         let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
         let base = self
             .template
-            .replace("{computer_id}", &computer.to_string());
+            .replace("{computer_id}", &computer.to_string())
+            .replace("{tenant_id}", &ctx.tenant_id.to_string())
+            .replace("{space_id}", &ctx.space_id.to_string())
+            .replace(
+                "{user_id}",
+                &ctx.user_id.map(|user| user.to_string()).unwrap_or_default(),
+            );
         let base = base.trim_end_matches('/');
         let content = match action {
             "list" => self
                 .client
                 .get(format!("{base}/fs"))
                 .query(&[("path", path.as_str())])
+                .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
@@ -3335,6 +3428,7 @@ impl Tool for ComputerFsTool {
                 .client
                 .get(format!("{base}/fs/read"))
                 .query(&[("path", path.as_str())])
+                .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
@@ -3348,6 +3442,7 @@ impl Tool for ComputerFsTool {
                 })?;
                 self.client
                     .put(format!("{base}/fs/write"))
+                    .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
                     .json(&FsWriteRequest {
                         path: path.clone(),
                         content: content.to_owned(),
@@ -3426,10 +3521,17 @@ impl Tool for BrowserTool {
         let computer = ctx.computer_id.ok_or(ToolError::NoComputer)?;
         let base = self
             .template
-            .replace("{computer_id}", &computer.to_string());
+            .replace("{computer_id}", &computer.to_string())
+            .replace("{tenant_id}", &ctx.tenant_id.to_string())
+            .replace("{space_id}", &ctx.space_id.to_string())
+            .replace(
+                "{user_id}",
+                &ctx.user_id.map(|user| user.to_string()).unwrap_or_default(),
+            );
         let response = self
             .client
             .post(format!("{}/browser", base.trim_end_matches('/')))
+            .header("X-Lanting-Permission-Mode", &ctx.permission_mode)
             .json(&request)
             .send()
             .await
@@ -3584,6 +3686,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "browser",
                 json!({"action": "snapshot"}),
@@ -3630,6 +3733,7 @@ mod tests {
                     agent_id: None,
                     computer_id: Some(ComputerId::new(uuid::Uuid::from_u128(0x55))),
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "browser",
                 json!({"action": "open", "url": "https://example.com"}),
@@ -3752,6 +3856,7 @@ mod tests {
                     agent_id: Some(agent.id),
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "search_knowledge",
                 json!({
@@ -3956,6 +4061,7 @@ mod tests {
             agent_id,
             computer_id: None,
             workspace_root: None,
+            permission_mode: "request".to_owned(),
         };
         let hit_names = |output: &ToolOutput| {
             let hits: Vec<Value> =
@@ -4091,6 +4197,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "skill_load",
                 json!({"name": "demo"}),
@@ -4207,6 +4314,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 json!({"query": "rust async", "depth": 2, "max_sources": 3}),
             )
@@ -4540,6 +4648,7 @@ mod tests {
             agent_id: None,
             computer_id: None,
             workspace_root: None,
+            permission_mode: "request".to_owned(),
         };
         let output = registry
             .execute(

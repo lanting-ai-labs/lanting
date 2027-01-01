@@ -35,6 +35,7 @@ export type UiIconName =
   | "more"
   | "music"
   | "panel-left"
+  | "panel-right"
   | "panel-top"
   | "paperclip"
   | "pencil"
@@ -44,6 +45,7 @@ export type UiIconName =
   | "power"
   | "refresh-cw"
   | "search"
+  | "send"
   | "settings"
   | "share"
   | "shield"
@@ -131,6 +133,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
   "panel-left":
     '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  "panel-right":
+    '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
   "panel-top":
     '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/>',
   paperclip:
@@ -149,6 +153,8 @@ const PATHS: Record<UiIconName, string> = {
     '<path d="M21 12a9 9 0 0 0-15.5-6.2L3 8M3 3v5h5M3 12a9 9 0 0 0 15.5 6.2L21 16M21 21v-5h-5"/>',
   search:
     '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  send:
+    '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
   settings:
     '<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/>',
   share:

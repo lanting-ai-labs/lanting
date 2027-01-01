@@ -3068,6 +3068,7 @@ async fn agent_store_listings_are_globally_discoverable_without_exposing_source_
     let discovered = db
         .store
         .list_agent_listings(agent_store::AgentListingFilter {
+            tenant_id: a.tenant,
             query: "catalog",
             category: Some("research"),
             sort: agent_store::AgentListingSort::Popular,

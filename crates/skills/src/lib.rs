@@ -51,6 +51,8 @@ pub struct Skill {
     pub metadata: SkillMetadata,
     /// Markdown body after the frontmatter.
     pub body: String,
+    /// Complete bundle keyed by a workspace-safe relative path.
+    pub files: HashMap<String, Vec<u8>>,
 }
 
 /// Registry of available skills.
@@ -197,6 +199,7 @@ pub fn parse_skill_md(markdown: &str) -> Result<Skill, SkillError> {
             assets: Vec::new(),
         },
         body,
+        files: HashMap::new(),
     })
 }
 

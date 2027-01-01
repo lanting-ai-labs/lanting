@@ -1,9 +1,9 @@
 //! Public Agent Store listings and installation metadata.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
-use lanting_types::{SpaceId, UserId};
+use lanting_types::{SpaceId, TenantId, UserId};
 use uuid::Uuid;
 
 use crate::agent_actions::StoredAgentAction;
@@ -24,6 +24,8 @@ pub enum AgentListingSort {
 /// Filters for a public Agent Store query.
 #[derive(Clone, Copy, Debug)]
 pub struct AgentListingFilter<'a> {
+    /// The internal market is visible only inside this tenant.
+    pub tenant_id: TenantId,
     /// Free-text search across name, description, creator and tags.
     pub query: &'a str,
     /// Optional category filter.
@@ -138,6 +140,7 @@ pub async fn publish(
     .fetch_one(tx.conn())
     .await?;
     set_agent_catalog_listing(tx, agent_id, Some(row.id)).await?;
+    record_listing_version(tx, &row, Some(user_id)).await?;
     Ok(row)
 }
 
@@ -182,6 +185,300 @@ pub async fn sync_after_update(
     .bind(agent.id.into_inner())
     .fetch_optional(tx.conn())
     .await?;
+    if let Some(row) = row.as_ref() {
+        record_listing_version(tx, row, None).await?;
+    }
+    Ok(row)
+}
+
+async fn record_listing_version(
+    tx: &mut TenantTx<'_>,
+    row: &AgentListingRow,
+    user_id: Option<UserId>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO agent_listing_versions
+             (id, listing_id, tenant_id, version, definition, published_by)
+         VALUES (
+             $1, $2, $3, $4,
+             jsonb_build_object(
+                 'name', $5::text,
+                 'role', $6::text,
+                 'description', $7::text,
+                 'model', $8::text,
+                 'tools', $9::text[],
+                 'skills', $10::text[],
+                 'conversation_starters', $11::text[],
+                 'action_names', $12::text[]
+             ),
+             NULLIF($13::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+         )
+         ON CONFLICT (listing_id, version) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(row.id.into_inner())
+    .bind(tx.tenant_id().into_inner())
+    .bind(row.version)
+    .bind(&row.name)
+    .bind(&row.role)
+    .bind(&row.description)
+    .bind(&row.model)
+    .bind(&row.tools)
+    .bind(&row.skills)
+    .bind(&row.conversation_starters)
+    .bind(&row.action_names)
+    .bind(user_id.map(|id| id.into_inner()))
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Returns installed source versions keyed by listing id.
+pub async fn installed_versions(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+) -> Result<HashMap<AgentListingId, i32>> {
+    let rows = sqlx::query_as::<_, (Uuid, i32)>(
+        "SELECT i.listing_id, v.version
+           FROM agent_installations i
+           JOIN agent_listing_versions v
+             ON v.tenant_id = i.tenant_id AND v.id = i.source_version_id
+          WHERE i.tenant_id = $1 AND i.space_id = $2",
+    )
+    .bind(tx.tenant_id().into_inner())
+    .bind(space_id.into_inner())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, version)| (AgentListingId::new(id), version))
+        .collect())
+}
+
+/// Links a locally installed Agent to the immutable source version.
+pub async fn record_installation(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    agent_id: AgentId,
+    listing: &AgentListingRow,
+    installed_by: UserId,
+) -> Result<()> {
+    let source_version_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM agent_listing_versions
+          WHERE tenant_id = $1 AND listing_id = $2 AND version = $3",
+    )
+    .bind(tx.tenant_id().into_inner())
+    .bind(listing.id.into_inner())
+    .bind(listing.version)
+    .fetch_one(tx.conn())
+    .await?;
+    let definition: serde_json::Value =
+        sqlx::query_scalar("SELECT definition FROM agent_listing_versions WHERE id = $1")
+            .bind(source_version_id)
+            .fetch_one(tx.conn())
+            .await?;
+    sqlx::query(
+        "INSERT INTO agent_installations
+             (id, tenant_id, space_id, agent_id, listing_id,
+              source_version_id, base_definition, installed_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (tenant_id, space_id, agent_id) DO UPDATE
+            SET listing_id = EXCLUDED.listing_id,
+                source_version_id = EXCLUDED.source_version_id,
+                base_definition = EXCLUDED.base_definition,
+                installed_by = EXCLUDED.installed_by,
+                updated_at = now()",
+    )
+    .bind(Uuid::new_v4())
+    .bind(tx.tenant_id().into_inner())
+    .bind(space_id.into_inner())
+    .bind(agent_id.into_inner())
+    .bind(listing.id.into_inner())
+    .bind(source_version_id)
+    .bind(definition)
+    .bind(installed_by.into_inner())
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Applies an explicitly requested upstream update to an installed copy.
+/// Existing session definitions remain versioned by `agents::update`.
+pub async fn update_installation(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    listing: &AgentListingRow,
+    user_id: UserId,
+) -> Result<AgentRow> {
+    let installed = find_installed_agent(tx, space_id, listing.id)
+        .await?
+        .ok_or_else(|| StoreError::not_found("agent_installation", listing.id))?;
+    let source = agents::get(tx, listing.agent_id).await?;
+    let updated = agents::update(
+        tx,
+        space_id,
+        installed.id,
+        agents::AgentUpdate {
+            role: Some(&source.role),
+            description: Some(&source.description),
+            system_prompt: Some(&source.system_prompt),
+            model: Some(&source.model),
+            tools: Some(&source.tools),
+            skills: Some(&source.skills),
+            budget: Some(source.budget),
+            conversation_starters: Some(&source.conversation_starters),
+            actions: Some(source.actions),
+            ..agents::AgentUpdate::default()
+        },
+        user_id,
+    )
+    .await?;
+    record_installation(tx, space_id, installed.id, listing, user_id).await?;
+    Ok(updated)
+}
+
+/// One field changed by an upstream Agent revision.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentUpdateChange {
+    pub field: String,
+    pub current: serde_json::Value,
+    pub incoming: serde_json::Value,
+    pub locally_modified: bool,
+}
+
+/// A user-confirmable update preview for an installed Agent.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AgentUpdatePreview {
+    pub agent_id: AgentId,
+    pub current_version: i32,
+    pub incoming_version: i32,
+    pub changes: Vec<AgentUpdateChange>,
+}
+
+/// Compares an installed copy with its source listing without changing it.
+pub async fn preview_installation_update(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    listing: &AgentListingRow,
+) -> Result<AgentUpdatePreview> {
+    let installed = find_installed_agent(tx, space_id, listing.id)
+        .await?
+        .ok_or_else(|| StoreError::not_found("agent_installation", listing.id))?;
+    let source = agents::get(tx, listing.agent_id).await?;
+    let (base, current_version): (serde_json::Value, i32) = sqlx::query_as(
+        "SELECT i.base_definition, v.version
+           FROM agent_installations i
+           JOIN agent_listing_versions v
+             ON v.tenant_id = i.tenant_id AND v.id = i.source_version_id
+          WHERE i.tenant_id = $1 AND i.space_id = $2 AND i.agent_id = $3",
+    )
+    .bind(tx.tenant_id().into_inner())
+    .bind(space_id.into_inner())
+    .bind(installed.id.into_inner())
+    .fetch_one(tx.conn())
+    .await?;
+    let fields = [
+        (
+            "role",
+            serde_json::json!(installed.role),
+            serde_json::json!(source.role),
+        ),
+        (
+            "description",
+            serde_json::json!(installed.description),
+            serde_json::json!(source.description),
+        ),
+        (
+            "system_prompt",
+            serde_json::json!(installed.system_prompt),
+            serde_json::json!(source.system_prompt),
+        ),
+        (
+            "model",
+            serde_json::json!(installed.model),
+            serde_json::json!(source.model),
+        ),
+        (
+            "tools",
+            serde_json::json!(installed.tools),
+            serde_json::json!(source.tools),
+        ),
+        (
+            "skills",
+            serde_json::json!(installed.skills),
+            serde_json::json!(source.skills),
+        ),
+        (
+            "conversation_starters",
+            serde_json::json!(installed.conversation_starters),
+            serde_json::json!(source.conversation_starters),
+        ),
+    ];
+    let changes = fields
+        .into_iter()
+        .filter(|(_, current, incoming)| current != incoming)
+        .map(|(field, current, incoming)| AgentUpdateChange {
+            field: field.to_owned(),
+            locally_modified: base.get(field).is_some_and(|base| base != &current),
+            current,
+            incoming,
+        })
+        .collect();
+    Ok(AgentUpdatePreview {
+        agent_id: installed.id,
+        current_version,
+        incoming_version: listing.version,
+        changes,
+    })
+}
+
+/// Saves the upstream revision as a separate installed copy, leaving the
+/// locally modified installation untouched.
+pub async fn save_update_copy(
+    tx: &mut TenantTx<'_>,
+    space_id: SpaceId,
+    listing: &AgentListingRow,
+    user_id: UserId,
+) -> Result<AgentRow> {
+    let source = agents::get(tx, listing.agent_id).await?;
+    let existing = agents::list(tx, space_id).await?;
+    let base_name = format!("{}（更新副本）", source.name.trim());
+    let mut name = base_name.clone();
+    let mut suffix = 2usize;
+    while existing.iter().any(|agent| agent.name == name) {
+        name = format!("{base_name} {suffix}");
+        suffix += 1;
+    }
+    let actions = StoredAgentAction::list_to_value(
+        &StoredAgentAction::parse_list(&source.actions)
+            .into_iter()
+            .map(StoredAgentAction::without_secret)
+            .collect::<Vec<_>>(),
+    );
+    let row = agents::create(
+        tx,
+        agents::NewAgent {
+            space_id,
+            role: &source.role,
+            name: &name,
+            description: &source.description,
+            system_prompt: &source.system_prompt,
+            model: &source.model,
+            tools: &source.tools,
+            skills: &source.skills,
+            mcp_server_ids: &[],
+            budget: Some(source.budget),
+            conversation_starters: &source.conversation_starters,
+            knowledge_collection_ids: &[],
+            actions: &actions,
+            created_by_user_id: user_id,
+            visibility: "team",
+        },
+    )
+    .await?;
+    set_agent_catalog_listing(tx, row.id, Some(listing.id)).await?;
+    record_installation(tx, space_id, row.id, listing, user_id).await?;
+    record_install(tx, listing.id).await?;
     Ok(row)
 }
 
@@ -447,7 +744,7 @@ async fn mcp_server_names(
 }
 
 impl Store {
-    /// Searches published Agent Store listings across tenants.
+    /// Searches published Agent Store listings inside one tenant.
     pub async fn list_agent_listings(
         &self,
         filter: AgentListingFilter<'_>,
@@ -476,6 +773,7 @@ impl Store {
                          OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
                     AND ($2 = '' OR category = $2)
                     AND ($5::uuid[] IS NULL OR id = ANY($5))
+                    AND tenant_id = $6
                   ORDER BY install_count DESC, run_count DESC, published_at DESC, id
                   LIMIT $3 OFFSET $4"
             }
@@ -489,6 +787,7 @@ impl Store {
                          OR array_to_string(tags, ' ') ILIKE $1 ESCAPE '\\')
                     AND ($2 = '' OR category = $2)
                     AND ($5::uuid[] IS NULL OR id = ANY($5))
+                    AND tenant_id = $6
                   ORDER BY published_at DESC, install_count DESC, id
                   LIMIT $3 OFFSET $4"
             }
@@ -499,6 +798,7 @@ impl Store {
             .bind(limit)
             .bind(offset)
             .bind(favorite_ids)
+            .bind(filter.tenant_id.into_inner())
             .fetch_all(&self.pool)
             .await
             .map_err(Into::into)
@@ -524,6 +824,24 @@ impl Store {
         sqlx::query_as::<_, AgentListingRow>(
             "SELECT * FROM agent_listings WHERE id = $1 AND published",
         )
+        .bind(listing_id.into_inner())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Loads a published listing only when it belongs to the caller's
+    /// organization. This is the access path used by the internal market.
+    pub async fn get_internal_agent_listing(
+        &self,
+        tenant_id: TenantId,
+        listing_id: AgentListingId,
+    ) -> Result<Option<AgentListingRow>> {
+        sqlx::query_as::<_, AgentListingRow>(
+            "SELECT * FROM agent_listings
+              WHERE tenant_id = $1 AND id = $2 AND published",
+        )
+        .bind(tenant_id.into_inner())
         .bind(listing_id.into_inner())
         .fetch_optional(&self.pool)
         .await

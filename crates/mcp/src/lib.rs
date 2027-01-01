@@ -1053,6 +1053,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "mcp:docs:search",
                 json!({"q":"x"}),
@@ -1200,6 +1201,7 @@ mod tests {
             agent_id: None,
             computer_id: None,
             workspace_root: None,
+            permission_mode: "request".to_owned(),
         };
 
         let resources = set
@@ -1290,6 +1292,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "mcp:weather:forecast",
                 json!({}),
@@ -1352,6 +1355,7 @@ mod tests {
                     agent_id: None,
                     computer_id: None,
                     workspace_root: None,
+                    permission_mode: "request".to_owned(),
                 },
                 "mcp:weather:forecast",
                 json!({"city": "Shanghai"}),

@@ -91,44 +91,54 @@ docker compose --env-file deploy/selfhost.env -f deploy/compose.yaml up -d
 The migration service must complete before server and worker start. The server
 exposes `/healthz` and `/readyz`; the latter verifies PostgreSQL.
 
-### Local computer daemon (host execution)
+### Local desktop executor
 
-`full_access` only bypasses tool approval; the run still needs an attached
-computer. A self-hosted stack can attach the host itself through a local
-`computerd`:
+Local tools no longer call a container-visible `computerd`. Pair the desktop
+with `POST /local-executor/devices`, then run `lanting-local-executor` with
+the one-time device token, the control-plane URL, and a local grant map:
 
 ```bash
-cargo build --release -p lanting-computerd
-scripts/install-local-computerd.sh
+LANTING_CONTROL_PLANE_URL=https://lanting.example \
+LANTING_DEVICE_TOKEN='ld.<tenant>.<secret>' \
+LANTING_WORKSPACE_GRANTS='{"<grant-uuid>":"/home/ada/project"}' \
+lanting-local-executor
 ```
 
-The script writes `LANTING_COMPUTERD_ADDR=0.0.0.0:7777`,
-`LANTING_COMPUTERD_WORKSPACE=$HOME`, a random `LANTING_COMPUTERD_TOKEN`, and
-the container-facing URLs (`http://host.containers.internal:7777` and
-`ws://host.containers.internal:7777/terminal`) into
-`~/.config/lanting/selfhost.env`, then enables the
-`lanting-computerd.service` user unit. The server and worker must receive the
-same token and URLs; the bundled `deploy/compose.yaml` already forwards these
-variables. Set `LANTING_LOCAL_COMPUTER_ENABLED=true` on the worker to fall back
-to the built-in local computer id when a space has no ready cloud computer.
+The executor opens no listening port. It registers only a path digest, pulls
+leased jobs over an authenticated outbound connection, and returns results.
+The worker uses the matching internal proxy:
 
-Rootless Podman reaches the host through `host.containers.internal`, which is
-why the daemon binds a non-loopback address. Restrict TCP port 7777 with the
-host firewall to the container bridge and localhost, or change
-`LANTING_COMPUTERD_ADDR` to a private bridge address. The bearer token is
-required for every endpoint except `/healthz`; keep it out of logs and version
-control. Narrow `LANTING_COMPUTERD_WORKSPACE` if the model should not see the
-entire home directory.
+```text
+LANTING_GATEWAY_URL=https://lanting.example
+LANTING_LOCAL_EXECUTOR_TOKEN=<shared worker-to-gateway token>
+LANTING_COMPUTERD_TOKEN=<the same shared token>
+```
 
-Desktop clients can bind a project to a local folder. The absolute path stays
-in the client's own config directory and is sent as `workspace_root` only for
-interactive runs. The worker validates it through `computerd` and rejects
-paths outside `LANTING_COMPUTERD_WORKSPACE`; repository URLs stored on the
-project are shared metadata and are not automatically cloned.
+`request` and `approve_for_me` are rejected unless the executor can start its
+OS sandbox; `full_access` is the only mode sent to the host process. There is
+no fallback to `host.containers.internal`, a cloud computer, or the worker.
+Cloud computers remain available as an explicitly selected target.
 
-If you do not want host execution, leave `LANTING_LOCAL_COMPUTER_ENABLED=false`
-and do not install the daemon; cloud computers created through the API continue
-to work as before.
+Build the desktop executor with `scripts/build-local-executor.sh`. On Windows
+that script also places `lanting-sandbox-win.exe` beside the executor. The
+helper starts commands in an AppContainer with no capabilities and assigns
+them to a kill-on-close Job Object; only the granted workspace receives an ACL
+for the AppContainer SID. Browser actions use the same boundary through
+Bubblewrap on Linux, Seatbelt on macOS, or the AppContainer helper on Windows.
+
+### Feishu bots
+
+When `LANTING_MASTER_KEY` is configured, the worker keeps one outbound Feishu
+long connection for every enabled bot. No public callback URL is required.
+Private chats and group messages that explicitly mention the bot are mapped to
+persistent Lanting sessions; connector task output is replied in the original
+thread. A Feishu `open_id` must be linked to a current space member through
+`POST /feishu-bots/{id}/bind` before it can start a run. Feishu-triggered runs
+only use `request` or `approve_for_me`; `full_access` is rejected.
+For browser-based linking, set `LANTING_FEISHU_OAUTH_REDIRECT_URI` to the
+public `https://…/feishu-oauth/callback` URL registered in the Feishu app and
+use “通过飞书授权绑定” in the connector panel. The one-time state expires after
+ten minutes.
 
 ## 3. Bootstrap the first owner
 

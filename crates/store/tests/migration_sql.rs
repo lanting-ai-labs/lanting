@@ -146,9 +146,17 @@ const MIGRATION: &str = concat!(
     "\n",
     include_str!("../migrations/0081_project_sources_and_connection_urls.sql"),
     "\n",
+    include_str!("../migrations/0082_workspace_model_settings.sql"),
+    "\n",
     include_str!("../migrations/0083_agent_workspace_profiles.sql"),
     "\n",
     include_str!("../migrations/0084_plans_and_goals.sql"),
+    "\n",
+    include_str!("../migrations/0085_backfill_exact_model_references.sql"),
+    "\n",
+    include_str!("../migrations/0086_platform_product_upgrade.sql"),
+    "\n",
+    include_str!("../migrations/0087_platform_admin_directory_rls.sql"),
 );
 const BOOTSTRAP: &str = include_str!("../sql/bootstrap_roles.sql");
 const FILE_EXPORTS: &str = include_str!("../src/file_exports.rs");
@@ -210,6 +218,17 @@ const TENANT_SCOPED_TABLES: &[&str] = &[
     "goals",
     "goal_steps",
     "goal_events",
+    "local_devices",
+    "local_workspace_grants",
+    "local_executor_jobs",
+    "connector_bots",
+    "connector_identities",
+    "connector_sessions",
+    "connector_events",
+    "skill_revisions",
+    "skill_files",
+    "agent_listing_versions",
+    "agent_installations",
 ];
 
 /// Global tables: `tenants` is readable per tenant, `users` is shared, and
@@ -242,6 +261,11 @@ const GLOBAL_TABLES: &[&str] = &[
     "service_account_tokens",
     "local_credentials",
     "auth_sessions",
+    "platform_admins",
+    "platform_admin_emails",
+    "connector_oauth_states",
+    "platform_audit_events",
+    "model_services",
 ];
 
 /// Indexes that are allowed to not lead with `tenant_id`.
@@ -271,6 +295,10 @@ const INDEX_WHITELIST: &[(&str, &str)] = &[
     (
         "agent_listings_discovery_idx",
         "public cross-tenant Agent Store catalog ordering; only public listing metadata is stored",
+    ),
+    (
+        "platform_audit_events_created_idx",
+        "deployment-level administrator audit stream is global",
     ),
 ];
 
@@ -452,7 +480,7 @@ fn every_table_is_created_exactly_once() {
             "{table} must be created exactly once"
         );
     }
-    assert_eq!(tables.len(), 81, "unexpected extra table in the migration");
+    assert_eq!(tables.len(), 97, "unexpected extra table in the migration");
 }
 
 #[test]

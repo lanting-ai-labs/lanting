@@ -33,6 +33,7 @@ COPY --from=build /src/target/release/lanting-worker /usr/local/bin/lanting-work
 COPY --from=build /src/target/release/lanting-migrate /usr/local/bin/lanting-migrate
 COPY --from=build /src/target/release/lanting-bootstrap /usr/local/bin/lanting-bootstrap
 COPY --from=build /src/target/release/lanting-cli /usr/local/bin/lanting-cli
+COPY --from=build /src/crates/store/migrations /src/crates/store/migrations
 COPY --from=build /out/web/client /usr/share/lanting/web
 
 ENV LANTING_WEB_DIR=/usr/share/lanting/web

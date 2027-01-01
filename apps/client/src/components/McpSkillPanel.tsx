@@ -1,4 +1,4 @@
-import { openUrl, Picker, Scroll, signal, Text, token, View } from "nsh";
+import { Image, openUrl, Picker, Scroll, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Dialog, Input } from "nsh/base";
 
 import {
@@ -9,13 +9,15 @@ import {
   disconnectMcpOAuthAccount,
   importSkills,
   listMcpServers,
+  listSkillFiles,
   listSkills,
   setDefaultMcpOAuthAccount,
   startMcpOAuth,
   updateMcpServer,
   updateSkill,
+  getSkillFile,
 } from "../api";
-import type { McpServer, Skill } from "../api";
+import type { McpServer, Skill, SkillFile, SkillFileContent } from "../api";
 import { describeError } from "../format";
 
 const fieldStyle = {
@@ -169,6 +171,10 @@ export function McpSkillPanel() {
   const skillVersion = signal("");
   const skillBody = signal("");
   const skillEnabled = signal(true);
+  const skillFiles = signal<SkillFile[]>([]);
+  const selectedSkillPath = signal("");
+  const selectedSkillFile = signal<SkillFileContent | null>(null);
+  const skillFilesError = signal<string | null>(null);
 
   const load = async (): Promise<void> => {
     try {
@@ -396,6 +402,37 @@ export function McpSkillPanel() {
     }
   };
 
+  const openSkillFile = async (path: string): Promise<void> => {
+    const id = editingSkillId();
+    if (!id) return;
+    selectedSkillPath.set(path);
+    skillFilesError.set(null);
+    try {
+      selectedSkillFile.set(await getSkillFile(id, path));
+    } catch (error) {
+      selectedSkillFile.set(null);
+      skillFilesError.set(describeError(error));
+    }
+  };
+
+  const loadSkillFiles = async (skillId: string): Promise<void> => {
+    skillFilesError.set(null);
+    try {
+      const files = await listSkillFiles(skillId);
+      skillFiles.set(files);
+      if (files.length > 0) {
+        await openSkillFile(files[0].path);
+      } else {
+        selectedSkillPath.set("");
+        selectedSkillFile.set(null);
+      }
+    } catch (error) {
+      skillFiles.set([]);
+      selectedSkillFile.set(null);
+      skillFilesError.set(describeError(error));
+    }
+  };
+
   const openSkillEdit = (skill: Skill): void => {
     editingSkillId.set(skill.id);
     skillName.set(skill.name);
@@ -403,6 +440,7 @@ export function McpSkillPanel() {
     skillVersion.set(skill.version);
     skillBody.set(skill.body);
     skillEnabled.set(skill.enabled);
+    void loadSkillFiles(skill.id);
   };
 
   const saveSkillEdit = async (): Promise<void> => {
@@ -740,12 +778,78 @@ export function McpSkillPanel() {
         </View>
       </Dialog>
 
-      <Dialog closeOnBackdropPress={true} open={editingSkillId() !== null} onOpenChange={({ open }) => { if (!open) editingSkillId.set(null); }} testID="skill-editor" class="m-auto w-[560px] gap-3 rounded-xl bg-background p-5">
+      <Dialog closeOnBackdropPress={true} open={editingSkillId() !== null} onOpenChange={({ open }) => { if (!open) editingSkillId.set(null); }} testID="skill-editor" class="m-auto w-[880px] gap-3 rounded-xl bg-background p-5" style={{ maxWidth: 720 }}>
         <Text class="text-lg font-semibold text-foreground">编辑 Skill</Text>
         <Input testID="skill-edit-name" value={skillName()} onChange={({ value }) => skillName.set(value)} placeholder="名称" style={fieldStyle} />
         <Input testID="skill-edit-description" value={skillDescription()} onChange={({ value }) => skillDescription.set(value)} placeholder="描述" style={fieldStyle} />
         <Input testID="skill-edit-version" value={skillVersion()} onChange={({ value }) => skillVersion.set(value)} placeholder="版本" style={fieldStyle} />
         <Input testID="skill-edit-body" value={skillBody()} onChange={({ value }) => skillBody.set(value)} placeholder="指令正文" multiline style={{ ...fieldStyle, minHeight: 120 }} />
+        <View class="h-[260px] flex-row gap-3 rounded-(--radius) border border-border">
+          <Scroll class="w-[250px] border-r border-border" contentStyle={{ padding: 8, gap: 3 }}>
+            <Text class="px-2 pb-1 text-xs font-semibold text-foreground">文件目录</Text>
+            <If when={skillFilesError()}>
+              {(text) => <Text class="p-2 text-xs text-destructive">{text()}</Text>}
+            </If>
+            <Each of={skillFiles()} key={(file) => file.path}>
+              {(file) => (
+                <Button
+                  testID={`skill-file-${file().path}`}
+                  onPress={() => {
+                    void openSkillFile(file().path);
+                  }}
+                  class={
+                    selectedSkillPath() === file().path
+                      ? "rounded-[6px] bg-primary/10 px-2 py-1.5"
+                      : "rounded-[6px] px-2 py-1.5 active:bg-muted"
+                  }
+                  style={{ paddingLeft: 8 + (file().path.split("/").length - 1) * 12 }}
+                >
+                  <Text class="text-left text-xs text-foreground">{file().path}</Text>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+          <Scroll class="min-w-0 flex-1" contentStyle={{ padding: 12, gap: 8 }}>
+            <If when={selectedSkillFile()}>
+              {(file) => (
+                <View class="gap-2">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-xs font-semibold text-foreground">{file().path}</Text>
+                    <Text class="text-[11px] text-muted-foreground">
+                      v{file().revision} · {file().mime} · {file().size_bytes} B
+                    </Text>
+                  </View>
+                  <If when={file().kind === "text"}>
+                    <Text testID="skill-file-content" class="text-xs text-foreground" style={{ fontFamily: "monospace" }}>
+                      {file().content ?? ""}
+                    </Text>
+                  </If>
+                  <If when={file().kind === "image" && Boolean(file().content_base64)}>
+                    <Image
+                      src={`data:${file().mime};base64,${file().content_base64 ?? ""}`}
+                      style={{ width: 360, height: 180, borderRadius: 6 }}
+                    />
+                  </If>
+                  <If when={file().kind !== "text" && file().kind !== "image"}>
+                    <Text class="text-xs text-muted-foreground">
+                      此文件为 {file().kind} 格式，可打开原文件查看。
+                    </Text>
+                    <Button
+                      onPress={() => {
+                        void openUrl(
+                          `data:${file().mime};base64,${file().content_base64 ?? ""}`,
+                        ).catch(() => {});
+                      }}
+                      class="self-start rounded-(--radius) border border-border px-3 py-1.5 active:bg-muted"
+                    >
+                      <Text class="text-xs text-foreground">打开文件</Text>
+                    </Button>
+                  </If>
+                </View>
+              )}
+            </If>
+          </Scroll>
+        </View>
         <Checkbox testID="skill-edit-enabled" checked={skillEnabled()} onChange={({ checked }) => skillEnabled.set(checked)} class="flex-row items-center gap-2">
           <Text class="text-sm text-foreground">启用此 Skill</Text>
         </Checkbox>

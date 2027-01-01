@@ -1,17 +1,22 @@
-import { Clipboard, Scroll, signal, Text, token, View } from "nsh";
+import { Clipboard, Scroll, openUrl, signal, Text, token, View } from "nsh";
 import { AlertDialog, Button, Checkbox, Input, Select } from "nsh/base";
 import type { SelectItem } from "nsh/base";
 
 import {
+  bindFeishuIdentity,
   createConnector,
+  createFeishuBot,
   deleteConnector,
+  deleteFeishuBot,
   listAgents,
   listConnectors,
+  listFeishuBots,
   rotateConnectorToken,
+  startFeishuOAuth,
   triggerConnector,
   updateConnector,
 } from "../api";
-import type { Agent, ScheduledTask } from "../api";
+import type { Agent, FeishuBot, ScheduledTask } from "../api";
 import { apiBaseUrl } from "../config";
 import { describeError } from "../format";
 import { ModelSelect } from "./ModelSelect";
@@ -45,15 +50,24 @@ export function ConnectorsPanel() {
   const error = signal<string | null>(null);
   const busy = signal(false);
   const webhookLink = signal<{ connectorId: string; url: string } | null>(null);
+  const feishuBots = signal<FeishuBot[]>([]);
+  const feishuOpen = signal(false);
+  const feishuName = signal("");
+  const feishuAppId = signal("");
+  const feishuAppSecret = signal("");
+  const feishuAgentId = signal("");
+  const feishuOpenId = signal("");
 
   const load = async (): Promise<void> => {
     try {
-      const [connectorRows, agentRows] = await Promise.all([
+      const [connectorRows, agentRows, botRows] = await Promise.all([
         listConnectors(),
         listAgents().catch(() => []),
+        listFeishuBots().catch(() => []),
       ]);
       connectors.set(connectorRows);
       agents.set(agentRows);
+      feishuBots.set(botRows);
     } catch (err) {
       error.set(describeError(err));
     }
@@ -138,6 +152,35 @@ export function ConnectorsPanel() {
         resetForm();
         message.set("连接器已创建，请保存 Webhook URL");
       }
+    } catch (err) {
+      error.set(describeError(err));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const saveFeishu = async (): Promise<void> => {
+    if (!feishuName().trim() || !feishuAppId().trim() || !feishuAppSecret().trim()) {
+      error.set("请填写机器人名称、App ID 和 App Secret");
+      return;
+    }
+    busy.set(true);
+    error.set(null);
+    message.set(null);
+    try {
+      const bot = await createFeishuBot({
+        name: feishuName().trim(),
+        app_id: feishuAppId().trim(),
+        app_secret: feishuAppSecret().trim(),
+        agent_id: feishuAgentId().trim() || null,
+        allowed_modes: ["request", "approve_for_me"],
+      });
+      feishuBots.update((rows) => [bot, ...rows]);
+      feishuAppSecret.set("");
+      feishuName.set("");
+      feishuAppId.set("");
+      feishuOpen.set(false);
+      message.set("飞书机器人已绑定，将通过长连接接收私聊和群内 @ 消息");
     } catch (err) {
       error.set(describeError(err));
     } finally {
@@ -274,6 +317,140 @@ export function ConnectorsPanel() {
           </Text>
         )}
       </If>
+
+      <View testID="feishu-connectors" class="gap-3 rounded-(--radius) border border-border p-3">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class="text-sm font-semibold text-foreground">飞书机器人</Text>
+            <Text class="text-xs text-muted-foreground">
+              通过长连接接收私聊和群内 @ 消息，运行只使用本机沙箱
+            </Text>
+          </View>
+          <Button
+            testID="feishu-bot-new"
+            onPress={() => feishuOpen.update((open) => !open)}
+            class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted"
+          >
+            <Text class="text-sm text-foreground">绑定机器人</Text>
+          </Button>
+        </View>
+        <If when={feishuOpen()}>
+          <View class="gap-2 rounded-(--radius) bg-muted/50 p-3">
+            <Input
+              testID="feishu-bot-name"
+              value={feishuName()}
+              onChange={({ value }) => feishuName.set(value)}
+              placeholder="机器人名称"
+              style={fieldStyle}
+            />
+            <Input
+              testID="feishu-app-id"
+              value={feishuAppId()}
+              onChange={({ value }) => feishuAppId.set(value)}
+              placeholder="飞书 App ID"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Input
+              testID="feishu-app-secret"
+              value={feishuAppSecret()}
+              onChange={({ value }) => feishuAppSecret.set(value)}
+              placeholder="App Secret（保存后不再显示）"
+              masked
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={fieldStyle}
+            />
+            <Select
+              items={agentItems()}
+              value={feishuAgentId()}
+              onChange={({ value }) => {
+                if (typeof value === "string") feishuAgentId.set(value);
+              }}
+              accessibilityLabel="飞书机器人 Agent"
+              trigger={
+                <View class="flex-row items-center justify-between rounded-(--radius) border border-input bg-background px-2.5 py-2">
+                  <Text class="text-sm text-foreground">{agentLabel(feishuAgentId())}</Text>
+                  <UiIcon name="chevron-down" size={13} color={token("muted-foreground")} />
+                </View>
+              }
+            />
+            <Button
+              testID="feishu-bot-save"
+              disabled={busy()}
+              onPress={() => {
+                void saveFeishu();
+              }}
+              class="items-center rounded-(--radius) bg-primary px-3 py-2 disabled:opacity-50"
+            >
+              <Text class="text-sm text-primary-foreground">保存绑定</Text>
+            </Button>
+          </View>
+        </If>
+        <If when={feishuBots().length === 0}>
+          <Text class="text-xs text-muted-foreground">尚未绑定飞书机器人</Text>
+        </If>
+        <Each of={feishuBots()} key={(bot) => bot.id}>
+          {(bot) => (
+            <View testID={`feishu-bot-${bot().id}`} class="flex-row flex-wrap items-center gap-2 rounded-(--radius) border border-border px-3 py-2">
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class="text-sm font-medium text-foreground">{bot().app_id}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {agentLabel(bot().agent_id)} · 请求批准 / 帮我批准
+                </Text>
+              </View>
+              <Button
+                onPress={() => {
+                  void deleteFeishuBot(bot().id).then(() => {
+                    feishuBots.update((rows) => rows.filter((row) => row.id !== bot().id));
+                  }).catch((err) => error.set(describeError(err)));
+                }}
+                class="rounded-(--radius) px-2 py-1 active:bg-muted"
+              >
+                <Text class="text-xs text-destructive">解绑</Text>
+              </Button>
+              <View class="w-full flex-row flex-wrap gap-2 border-t border-border pt-2">
+                <Button
+                  testID={`feishu-bind-oauth-${bot().id}`}
+                  onPress={() => {
+                    void startFeishuOAuth(bot().id)
+                      .then((started) => openUrl(started.authorization_url))
+                      .catch((err) => error.set(describeError(err)));
+                  }}
+                  class="rounded-(--radius) bg-primary px-3 py-2 active:bg-primary/90"
+                >
+                  <Text class="text-xs text-primary-foreground">通过飞书授权绑定</Text>
+                </Button>
+                <View class="min-w-56 flex-1">
+                  <Input
+                    testID={`feishu-bind-open-id-${bot().id}`}
+                    value={feishuOpenId()}
+                    onChange={({ value }) => feishuOpenId.set(value)}
+                    placeholder="飞书 OAuth 返回的 open_id"
+                    style={fieldStyle}
+                  />
+                </View>
+                <Button
+                  testID={`feishu-bind-${bot().id}`}
+                  disabled={!feishuOpenId().trim()}
+                  onPress={() => {
+                    void bindFeishuIdentity(bot().id, feishuOpenId().trim())
+                      .then(() => {
+                        feishuOpenId.set("");
+                        message.set("当前账号已绑定到该机器人");
+                      })
+                      .catch((err) => error.set(describeError(err)));
+                  }}
+                  class="rounded-(--radius) border border-border px-3 py-2 active:bg-muted disabled:opacity-50"
+                >
+                  <Text class="text-xs text-foreground">绑定当前账号</Text>
+                </Button>
+              </View>
+            </View>
+          )}
+        </Each>
+      </View>
 
       <If when={webhookLink()}>
         {(link) => (

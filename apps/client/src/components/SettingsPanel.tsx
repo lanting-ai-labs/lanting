@@ -31,6 +31,8 @@ import { ImportPanel } from "./ImportPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { MediaPanel } from "./MediaPanel";
 import { ModelConfigPanel } from "./ModelConfigPanel";
+import { ModelServicesPanel } from "./ModelServicesPanel";
+import { PlatformAdminPanel } from "./PlatformAdminPanel";
 import { WorkspaceModelsPanel } from "./WorkspaceModelsPanel";
 import { PolicyPanel } from "./PolicyPanel";
 import { PluginsPanel } from "./PluginsPanel";
@@ -138,6 +140,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
   const apiKey = signal("");
   const editingCredentialId = signal<string | null>(null);
   const message = signal<string | null>(null);
+  const legacyModelUi = signal(false);
   const busy = signal(false);
   const tab = signal<SettingsTab>(props.initialTab ?? "credentials");
   const mobileDetail = signal(false);
@@ -602,6 +605,15 @@ export function SettingsPanel(props: SettingsPanelProps) {
       </If>
 
       <If when={tab() === "credentials"}>
+        <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
+          <ModelServicesPanel
+            onChanged={props.onModelsChanged}
+            onUnavailable={() => legacyModelUi.set(true)}
+          />
+          <PlatformAdminPanel />
+        </Scroll>
+      </If>
+      <If when={legacyModelUi() && tab() === "credentials"}>
         <Scroll style={{ flex: 1 }} contentStyle={{ padding: 20, gap: 16 }}>
           <ModelConfigPanel
             canManageTeam={props.canManageCredentials}

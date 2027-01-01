@@ -172,9 +172,29 @@ impl IntoResponse for BrowserError {
 #[derive(Clone, Default)]
 pub struct BrowserManager {
     session: Arc<Mutex<Option<BrowserSession>>>,
+    launch: Option<BrowserLaunch>,
+}
+
+/// Optional launcher prefix used when Chromium itself must run under an OS
+/// sandbox. `args` are placed before Chromium's CDP arguments and normally
+/// include the Chromium executable at their end.
+#[derive(Clone, Debug)]
+pub struct BrowserLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub port: u16,
+    pub user_data_dir: String,
 }
 
 impl BrowserManager {
+    /// Builds a manager whose Chromium process starts through `launch`.
+    pub fn with_launch(launch: BrowserLaunch) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(None)),
+            launch: Some(launch),
+        }
+    }
+
     /// Executes one browser action, starting Chromium on first use.
     pub async fn execute(&self, request: BrowserRequest) -> Result<BrowserResponse, BrowserError> {
         let mut guard = self.session.lock().await;
@@ -184,7 +204,7 @@ impl BrowserManager {
             *guard = None;
         }
         if guard.is_none() {
-            *guard = Some(BrowserSession::start().await?);
+            *guard = Some(BrowserSession::start(self.launch.as_ref()).await?);
         }
         let session = guard.as_mut().expect("browser session was just started");
         match session.execute(&request).await {
@@ -208,16 +228,20 @@ struct BrowserSession {
 }
 
 impl BrowserSession {
-    async fn start() -> Result<Self, BrowserError> {
+    async fn start(launch: Option<&BrowserLaunch>) -> Result<Self, BrowserError> {
         let binary = std::env::var("LANTING_CHROMIUM_BIN")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_CHROMIUM_BIN.to_owned());
-        let port = std::env::var("LANTING_CHROMIUM_PORT")
-            .ok()
-            .and_then(|value| value.parse::<u16>().ok())
-            .unwrap_or(DEFAULT_DEBUG_PORT);
-        let user_data = format!("/tmp/lanting-chrome-{port}");
+        let port = launch.map(|launch| launch.port).unwrap_or_else(|| {
+            std::env::var("LANTING_CHROMIUM_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_DEBUG_PORT)
+        });
+        let user_data = launch
+            .map(|launch| launch.user_data_dir.clone())
+            .unwrap_or_else(|| format!("/tmp/lanting-chrome-{port}"));
         let mut args = vec![
             "--headless=new".to_owned(),
             "--disable-gpu".to_owned(),
@@ -237,7 +261,11 @@ impl BrowserSession {
         {
             args.push(format!("--proxy-server={}", proxy.trim()));
         }
-        let mut child = Command::new(&binary)
+        let (program, prefix) = launch
+            .map(|launch| (launch.program.as_str(), launch.args.as_slice()))
+            .unwrap_or((binary.as_str(), &[]));
+        let mut child = Command::new(program)
+            .args(prefix)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -113,6 +113,81 @@ impl ModelResolver {
                 "model reference {selector:?} is not a configured model selector"
             ))
         })?;
+        let service_id = match &reference {
+            ModelReference::Config { id, .. } | ModelReference::Credential { id, .. } => *id,
+        };
+        if let Some(secret) = self
+            .store
+            .get_model_service_secret(tenant_id, space_id, actor_user_id, service_id)
+            .await?
+        {
+            if secret.scope == "personal"
+                && (actor_user_id.is_none()
+                    || secret.user_id != actor_user_id.map(|id| id.into_inner()))
+            {
+                return Err(ModelResolutionError::Unavailable(
+                    "personal model services are only available to their owner".to_owned(),
+                ));
+            }
+            if role != ModelRole::Chat && secret.scope == "personal" {
+                return Err(ModelResolutionError::Unavailable(
+                    "shared capabilities require a team or platform model service".to_owned(),
+                ));
+            }
+            let (_model_id, configured_capabilities) = match &reference {
+                ModelReference::Config { model, .. } => {
+                    let models: Vec<StoredModel> =
+                        serde_json::from_value(secret.models.clone()).unwrap_or_default();
+                    let configured =
+                        models
+                            .iter()
+                            .find(|entry| entry.id == *model)
+                            .ok_or_else(|| {
+                                ModelResolutionError::Unavailable(format!(
+                                    "model {model:?} is not present in model service"
+                                ))
+                            })?;
+                    if !configured.roles.contains(&role) {
+                        return Err(ModelResolutionError::Unavailable(format!(
+                            "model {model:?} is not enabled for {}",
+                            role.as_str()
+                        )));
+                    }
+                    (model.clone(), configured.capabilities)
+                }
+                ModelReference::Credential { model, .. } => (
+                    model.clone(),
+                    lanting_provider::capabilities_for(&secret.provider, model),
+                ),
+            };
+            let cipher = self.cipher.as_ref().ok_or_else(|| {
+                ModelResolutionError::Credential(
+                    "model service requires LANTING_MASTER_KEY".to_owned(),
+                )
+            })?;
+            let plaintext = cipher
+                .decrypt(&secret.ciphertext, &secret.nonce)
+                .map_err(|err| ModelResolutionError::Credential(err.to_string()))?;
+            let token = String::from_utf8(plaintext).map_err(|_| {
+                ModelResolutionError::Credential(
+                    "decrypted model service token is not UTF-8".to_owned(),
+                )
+            })?;
+            let provider = build_provider_with_capabilities(
+                &secret.provider,
+                token,
+                (!secret.base_url.trim().is_empty()).then_some(secret.base_url.clone()),
+                Some(configured_capabilities),
+            )
+            .map_err(|err| ModelResolutionError::Unavailable(err.to_string()))?;
+            return Ok(ResolvedModel {
+                reference,
+                provider,
+                provider_name: secret.provider,
+                base_url: secret.base_url,
+                capabilities: configured_capabilities,
+            });
+        }
         let mut tx = self.store.begin_tenant(tenant_id).await?;
         let (provider_name, base_url, token, capabilities) = match &reference {
             ModelReference::Config { id, model } => {

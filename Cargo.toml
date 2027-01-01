@@ -14,6 +14,9 @@ members = [
     "crates/skills",
     "crates/mcp",
     "crates/computer",
+    "crates/execution",
+    "crates/feishu",
+    "crates/sandbox-win",
     "crates/computerd",
     "crates/gateway",
     "crates/server",
@@ -58,6 +61,7 @@ sqlx = { version = "0.8", default-features = false, features = [
     "chrono",
     "json",
     "migrate",
+    "macros",
 ] }
 redis = "1"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }

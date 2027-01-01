@@ -411,6 +411,76 @@ export interface ModelConfigInput {
   models: ModelConfigModel[];
 }
 
+export type ModelServiceScope = "platform" | "team" | "personal";
+
+export interface ModelService {
+  id: string;
+  scope: ModelServiceScope;
+  name: string;
+  provider: string;
+  base_url: string;
+  models: ModelConfigModel[];
+  can_manage: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ModelServiceInput {
+  scope: ModelServiceScope;
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key: string;
+  models: ModelConfigModel[];
+}
+
+export interface SkillFile {
+  path: string;
+  kind: "text" | "image" | "pdf" | "binary";
+  mime: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface SkillFileContent extends SkillFile {
+  revision: number;
+  created_at: string;
+  content?: string;
+  content_base64?: string;
+}
+
+export interface FeishuBot {
+  id: string;
+  connector_id: string;
+  space_id: string;
+  agent_id: string | null;
+  app_id: string;
+  allowed_modes: Array<"request" | "approve_for_me">;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlatformSpace {
+  tenant_id: string;
+  tenant_name: string;
+  space_id: string;
+  space_name: string;
+  admin_count: number;
+  member_count: number;
+  created_at: string;
+}
+
+export interface PlatformMember {
+  tenant_id: string;
+  space_id: string;
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: "admin" | "member" | "viewer";
+  created_at: string;
+}
+
 export interface FetchModelsInput {
   base_url: string;
   token?: string;
@@ -1055,9 +1125,23 @@ export interface AgentStoreListing {
   run_count: number;
   published: boolean;
   installed: boolean;
+  installed_version?: number | null;
+  update_available?: boolean;
   favorited: boolean;
   published_at?: string;
   updated_at?: string;
+}
+
+export interface AgentUpdatePreview {
+  agent_id: string;
+  current_version: number;
+  incoming_version: number;
+  changes: Array<{
+    field: string;
+    current: unknown;
+    incoming: unknown;
+    locally_modified: boolean;
+  }>;
 }
 
 export interface AgentStoreAnalyticsDay {
@@ -3232,6 +3316,161 @@ export function createModelConfig(
   );
 }
 
+/** List every model service visible to the caller (`GET /model-services`). */
+export async function listModelServices(
+  options: ApiOptions = {},
+): Promise<ModelService[]> {
+  return request<ModelService[]>("GET", "/model-services", undefined, options);
+}
+
+/** Create one platform, team or personal model service. */
+export function createModelService(
+  input: ModelServiceInput,
+  options: ApiOptions = {},
+): Promise<ModelService> {
+  return request<ModelService>("POST", "/model-services", input, options);
+}
+
+/** Revoke one model service without revealing its stored credential. */
+export function deleteModelService(
+  id: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>("DELETE", `/model-services/${id}`, undefined, options);
+}
+
+export function getPlatformStatus(
+  options: ApiOptions = {},
+): Promise<{ is_platform_admin: boolean }> {
+  return request("GET", "/platform/me", undefined, options);
+}
+
+export async function listSkillFiles(
+  skillId: string,
+  options: ApiOptions = {},
+): Promise<SkillFile[]> {
+  return request<SkillFile[]>("GET", `/skills/${skillId}/files`, undefined, options);
+}
+
+export function getSkillFile(
+  skillId: string,
+  path: string,
+  options: ApiOptions = {},
+): Promise<SkillFileContent> {
+  return request<SkillFileContent>(
+    "GET",
+    withQuery(`/skills/${skillId}/files/content`, [["path", path]]),
+    undefined,
+    options,
+  );
+}
+
+export async function listFeishuBots(
+  options: ApiOptions = {},
+): Promise<FeishuBot[]> {
+  return request<FeishuBot[]>("GET", "/feishu-bots", undefined, options);
+}
+
+export function createFeishuBot(
+  input: {
+    name: string;
+    app_id: string;
+    app_secret: string;
+    agent_id?: string | null;
+    allowed_modes: Array<"request" | "approve_for_me">;
+  },
+  options: ApiOptions = {},
+): Promise<FeishuBot> {
+  return request<FeishuBot>("POST", "/feishu-bots", input, options);
+}
+
+export function deleteFeishuBot(
+  id: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>("DELETE", `/feishu-bots/${id}`, undefined, options);
+}
+
+export function bindFeishuIdentity(
+  id: string,
+  externalUserId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "POST",
+    `/feishu-bots/${id}/bind`,
+    { external_user_id: externalUserId },
+    options,
+  );
+}
+
+export function startFeishuOAuth(
+  id: string,
+  options: ApiOptions = {},
+): Promise<{ authorization_url: string; expires_in: number }> {
+  return request(
+    "POST",
+    `/feishu-bots/${id}/oauth/start`,
+    {},
+    options,
+  );
+}
+
+export async function listPlatformSpaces(
+  options: ApiOptions = {},
+): Promise<PlatformSpace[]> {
+  return request<PlatformSpace[]>("GET", "/platform/spaces", undefined, options);
+}
+
+export function createPlatformSpace(
+  input: { tenant_id: string; name: string; administrator_user_id: string },
+  options: ApiOptions = {},
+): Promise<PlatformSpace> {
+  return request<PlatformSpace>("POST", "/platform/spaces", input, options);
+}
+
+export function listPlatformMembers(
+  tenantId: string,
+  spaceId: string,
+  options: ApiOptions = {},
+): Promise<PlatformMember[]> {
+  return request<PlatformMember[]>(
+    "GET",
+    `/platform/spaces/${tenantId}/${spaceId}/members`,
+    undefined,
+    options,
+  );
+}
+
+export function setPlatformMemberRole(
+  tenantId: string,
+  spaceId: string,
+  userId: string,
+  role: PlatformMember["role"],
+  options: ApiOptions = {},
+): Promise<PlatformMember> {
+  return request<PlatformMember>(
+    "PUT",
+    `/platform/spaces/${tenantId}/${spaceId}/members`,
+    { user_id: userId, role },
+    options,
+  );
+}
+
+export function removePlatformMember(
+  tenantId: string,
+  spaceId: string,
+  userId: string,
+  options: ApiOptions = {},
+): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/platform/spaces/${tenantId}/${spaceId}/members/${userId}`,
+    undefined,
+    options,
+  );
+}
+
 /** Update a model configuration (`PATCH /model-configs/{id}`). */
 export function updateModelConfig(
   configId: string,
@@ -4819,6 +5058,32 @@ export function listUserFiles(
   );
 }
 
+/** Browse the active desktop workspace grant without exposing its absolute path. */
+export function listLocalWorkspaceFiles(
+  path = "",
+  options: ApiOptions = {},
+): Promise<FsListing> {
+  return request<FsListing>(
+    "GET",
+    withQuery("/local-executor/files", [["path", path || undefined]]),
+    undefined,
+    options,
+  );
+}
+
+/** Read a UTF-8 file from the active desktop workspace grant. */
+export function readLocalWorkspaceFile(
+  path: string,
+  options: ApiOptions = {},
+): Promise<{ path: string; content: string; size: number }> {
+  return request(
+    "GET",
+    withQuery("/local-executor/files/read", [["path", path]]),
+    undefined,
+    options,
+  );
+}
+
 /** Load one personal file library item. */
 export function getUserFile(id: string, options: ApiOptions = {}): Promise<UserFile> {
   return request<UserFile>(
@@ -5694,6 +5959,42 @@ export function installAgentStoreListing(
   return request<Agent>(
     "POST",
     `/agent-store/${encodeURIComponent(listingId)}/install`,
+    {},
+    options,
+  );
+}
+
+export function updateAgentStoreInstallation(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "POST",
+    `/agent-store/${encodeURIComponent(listingId)}/update`,
+    {},
+    options,
+  );
+}
+
+export function previewAgentStoreInstallationUpdate(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<AgentUpdatePreview> {
+  return request<AgentUpdatePreview>(
+    "GET",
+    `/agent-store/${encodeURIComponent(listingId)}/update-preview`,
+    undefined,
+    options,
+  );
+}
+
+export function saveAgentStoreUpdateCopy(
+  listingId: string,
+  options: ApiOptions = {},
+): Promise<Agent> {
+  return request<Agent>(
+    "POST",
+    `/agent-store/${encodeURIComponent(listingId)}/update-copy`,
     {},
     options,
   );

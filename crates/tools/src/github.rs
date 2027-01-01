@@ -1066,6 +1066,7 @@ mod tests {
             agent_id: None,
             computer_id: None,
             workspace_root: None,
+            permission_mode: "request".to_owned(),
         }
     }
 

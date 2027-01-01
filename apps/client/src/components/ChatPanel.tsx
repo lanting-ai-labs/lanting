@@ -1893,15 +1893,25 @@ export function ChatPanel(props: ChatPanelProps) {
                 props.draft().trim().length === 0 &&
                 props.pendingAttachments().length === 0
               }
-              class="h-10 w-10 items-center justify-center rounded-full bg-primary active:opacity-80 disabled:bg-muted"
+              accessibilityState={{
+                disabled:
+                  props.draft().trim().length === 0 &&
+                  props.pendingAttachments().length === 0,
+              }}
+              class={
+                props.draft().trim().length === 0 &&
+                props.pendingAttachments().length === 0
+                  ? "h-10 flex-row items-center justify-center gap-1.5 rounded-full border border-border bg-muted px-4"
+                  : "h-10 flex-row items-center justify-center gap-1.5 rounded-full bg-primary px-4 shadow-sm active:opacity-80"
+              }
               style={{
                 display: !props.running() && !showVoiceButton() ? "flex" : "none",
               }}
             >
               <UiIcon
-                name="arrow-up"
-                size={19}
-                strokeWidth={2.2}
+                name="send"
+                size={16}
+                strokeWidth={2.3}
                 color={
                   props.draft().trim().length === 0 &&
                   props.pendingAttachments().length === 0
@@ -1909,6 +1919,16 @@ export function ChatPanel(props: ChatPanelProps) {
                     : token("primary-foreground")
                 }
               />
+              <Text
+                class={
+                  props.draft().trim().length === 0 &&
+                  props.pendingAttachments().length === 0
+                    ? "text-sm font-medium text-muted-foreground"
+                    : "text-sm font-semibold text-primary-foreground"
+                }
+              >
+                发送
+              </Text>
             </Button>
           </View>
           <View class="relative z-50 h-6 flex-row items-center justify-between gap-2 px-0.5">

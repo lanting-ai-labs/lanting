@@ -253,6 +253,12 @@ impl RunExecutor {
             .await
             .unwrap_or_default();
         let mut system = build_system_prompt(&run, &recalled, &past_history, &project_docs);
+        let permission_mode = run
+            .budget
+            .get("permission_mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("request")
+            .to_owned();
         let tool_context = self
             .tools
             .context_for(ToolContext {
@@ -264,6 +270,7 @@ impl RunExecutor {
                 agent_id: run.agent_id,
                 computer_id: self.computer_id,
                 workspace_root,
+                permission_mode,
             })
             .await;
         if let Err(message) = self.tools.validate_context(&tool_context).await {
